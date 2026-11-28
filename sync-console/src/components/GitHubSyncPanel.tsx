@@ -140,6 +140,7 @@ interface WorkspaceDiffEntry {
   remoteSizeBytes?: number;
   remoteSha?: string;
   hasBase: boolean;
+  localUpdatedSinceBase: boolean;
   remoteUpdatedSinceBase: boolean;
   canPush: boolean;
   canPull: boolean;
@@ -224,7 +225,16 @@ function statusDisplayLabel(file: WorkspaceDiffEntry): string {
   if (file.status === 'remote_only') {
     return file.hasBase && !file.remoteUpdatedSinceBase ? 'Removed here' : 'New on GitHub';
   }
-  return file.remoteUpdatedSinceBase ? 'Both changed · merge' : 'Edited here';
+  if (file.hasBase) {
+    if (!file.localUpdatedSinceBase && file.remoteUpdatedSinceBase) {
+      return 'Updated on GitHub';
+    }
+    if (file.localUpdatedSinceBase && file.remoteUpdatedSinceBase) {
+      return 'Both changed · merge';
+    }
+    return 'Edited here';
+  }
+  return 'Differs · review';
 }
 
 function statusColorClass(file: WorkspaceDiffEntry): string {
@@ -240,7 +250,13 @@ function statusColorClass(file: WorkspaceDiffEntry): string {
   if (file.status === 'added_local') {
     return 'text-emerald-700 dark:text-emerald-400';
   }
-  if (file.status === 'remote_only') {
+  if (
+    file.status === 'remote_only' ||
+    (file.status === 'modified' &&
+      file.hasBase &&
+      !file.localUpdatedSinceBase &&
+      file.remoteUpdatedSinceBase)
+  ) {
     return 'text-[#1D4ED8] dark:text-[#60A5FA]';
   }
   return 'text-amber-700 dark:text-amber-400';
@@ -635,7 +651,10 @@ export function GitHubSyncPanel({
   );
 
   const selectedPullModifiedCount = useMemo(
-    () => selectedPullFiles.filter((f) => f.status === 'modified').length,
+    () =>
+      selectedPullFiles.filter(
+        (f) => f.status === 'modified' && (f.localUpdatedSinceBase || !f.hasBase)
+      ).length,
     [selectedPullFiles]
   );
 
@@ -788,7 +807,7 @@ export function GitHubSyncPanel({
         : selectedPullFiles.map((f) => f.path);
 
     if (targetPaths.length === 0) {
-      setError('Select at least one edited or GitHub-only file to pull.');
+      setError('Select at least one file with GitHub updates or conflicts to pull.');
       return;
     }
 

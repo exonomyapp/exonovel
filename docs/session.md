@@ -97,6 +97,10 @@
    - Evaluates active workspace diffs against `.gitignore` (`ignore` parser) with locked safety rules, per-file `Ignore` / `Unignore`, and debounced live file filtering.
 4. **Header Toolbar, Render-Loop Fix & Persistent Unlock Session (`src/App.tsx`, `server/workspaceAuth.ts`, `workspace.md`)**:
    - Moved `Refresh Diff` to the sticky header and persisted the 7-day `exonovel_ws_session` unlock cookie across server restarts.
+5. **Commit Audit (`7ce158d4`), `99890fac` Full Workspace Sync-Down & Symmetric `Pushable`/`Pullable` Gating (`sync-console/server/githubSync.ts`, `sync-console/src/components/GitHubSyncPanel.tsx`)**:
+   - Verified `7ce158d4` pushed only `14` valid Sync Console/doc/workspace files and retired `56` obsolete TypeScript prototype/asset files cleanly with zero impact to Rust crates, ADRs, or CI.
+   - Synced all `72` updates from `exonomyapp/exonovel@main` (`99890fac`), removed the `10` retired pre-segregation root `server/`/`src/`/`skills-lock.json`/translated `AGENTS.md` files plus `7` retired local Neon skill folders, and seeded `164` `.aistudio/sync-base/` baselines.
+   - Added `localUpdatedSinceBase` diff state and symmetric push/pull gating: `Pushable` selects strictly locally added (`Add to GitHub`) or locally edited (`Edited here`) files, while `Pullable` and `Pull & Merge` count only entries with incoming or reconcilable GitHub changes (`New on GitHub`, `Updated on GitHub`, `Both changed · merge`, `Differs · review`, and `Deleted on GitHub`)—keeping `Pull & Merge (0)` disabled when GitHub matches baseline and cleanly fast-forwarding untouched text and binary files on pull.
 
 ---
 

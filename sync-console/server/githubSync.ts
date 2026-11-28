@@ -122,6 +122,7 @@ export interface WorkspaceDiffEntry {
   remoteSizeBytes?: number;
   remoteSha?: string;
   hasBase: boolean;
+  localUpdatedSinceBase: boolean;
   remoteUpdatedSinceBase: boolean;
   canPush: boolean;
   canPull: boolean;
@@ -940,18 +941,35 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
 
     if (!remote) {
       const wasOnRemoteBefore = Boolean(baseRecord);
+      const localUpdatedSinceBase = wasOnRemoteBefore
+        ? baseRecord!.blobSha !== localSha
+        : true;
       changed.push({
         path: relPath,
         status: wasOnRemoteBefore ? 'deleted_remote' : 'added_local',
         category,
         sizeBytes: content.length,
         hasBase: wasOnRemoteBefore,
+        localUpdatedSinceBase,
         remoteUpdatedSinceBase: wasOnRemoteBefore,
-        canPush: category !== 'superseded',
+        canPush: !wasOnRemoteBefore && category !== 'superseded',
         canPull: wasOnRemoteBefore,
         canDeleteRemote: false,
       });
     } else if (remote.sha !== localSha) {
+      const hasBase = Boolean(baseRecord);
+      const localUpdatedSinceBase = hasBase
+        ? baseRecord!.blobSha !== localSha
+        : false;
+      const remoteUpdatedSinceBase = hasBase
+        ? baseRecord!.blobSha !== remote.sha
+        : false;
+      const canPush =
+        hasBase &&
+        localUpdatedSinceBase &&
+        !remoteUpdatedSinceBase &&
+        category !== 'superseded';
+      const canPull = !hasBase || remoteUpdatedSinceBase;
       changed.push({
         path: relPath,
         status: 'modified',
@@ -959,10 +977,11 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
         sizeBytes: content.length,
         remoteSizeBytes: remote.size,
         remoteSha: remote.sha,
-        hasBase: Boolean(baseRecord),
-        remoteUpdatedSinceBase: Boolean(baseRecord && baseRecord.blobSha !== remote.sha),
-        canPush: true,
-        canPull: true,
+        hasBase,
+        localUpdatedSinceBase,
+        remoteUpdatedSinceBase,
+        canPush,
+        canPull,
         canDeleteRemote: false,
       });
     } else {
@@ -986,6 +1005,7 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
         remoteSizeBytes: remote.size,
         remoteSha: remote.sha,
         hasBase: Boolean(baseRecord),
+        localUpdatedSinceBase: false,
         remoteUpdatedSinceBase: Boolean(baseRecord && baseRecord.blobSha !== remote.sha),
         canPush: false,
         canPull: false,
@@ -1018,6 +1038,7 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
       remoteSizeBytes: remote.size,
       remoteSha: remote.sha,
       hasBase: Boolean(baseRecord),
+      localUpdatedSinceBase: false,
       remoteUpdatedSinceBase: Boolean(baseRecord && baseRecord.blobSha !== remote.sha),
       canPush: false,
       canPull: true,
@@ -1370,17 +1391,23 @@ export async function pullFilesFromGitHub(
     }
 
     const baseSnapshot = getSyncBaseSnapshot(file.relPath);
+    if (baseSnapshot && localSha === baseSnapshot.blobSha) {
+      fs.writeFileSync(file.absPath, file.buffer);
+      saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'pull');
+      pulledPaths.push(file.relPath);
+      continue;
+    }
+    if (baseSnapshot && baseSnapshot.blobSha === file.sha) {
+      keptLocalPaths.push(file.relPath);
+      continue;
+    }
+
     const isBinary =
       isBufferBinary(localBuf, file.relPath) ||
       isBufferBinary(file.buffer, file.relPath) ||
       Boolean(baseSnapshot && isBufferBinary(baseSnapshot.buffer, file.relPath));
 
     if (baseSnapshot && !isBinary) {
-      if (baseSnapshot.blobSha === file.sha) {
-        keptLocalPaths.push(file.relPath);
-        continue;
-      }
-
       const localText = localBuf.toString('utf8');
       const baseText = baseSnapshot.buffer.toString('utf8');
       const remoteText = file.buffer.toString('utf8');
