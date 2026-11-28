@@ -107,6 +107,9 @@
    - Verified `7ce158d4` pushed only `14` valid Sync Console/doc/workspace files and retired `56` obsolete TypeScript prototype/asset files cleanly with zero impact to Rust crates, ADRs, or CI.
    - Synced all `72` updates from `exonomyapp/exonovel@main` (`99890fac`), removed the `10` retired pre-segregation root `server/`/`src/`/`skills-lock.json`/translated `AGENTS.md` files plus `7` retired local Neon skill folders, and seeded `164` `.aistudio/sync-base/` baselines.
    - Added `localUpdatedSinceBase` diff state and symmetric push/pull gating: `Pushable` selects strictly locally added (`Add to GitHub`) or locally edited (`Edited here`) files, while `Pullable` and `Pull & Merge` count only entries with incoming or reconcilable GitHub changes (`New on GitHub`, `Updated on GitHub`, `Both changed · merge`, `Differs · review`, and `Deleted on GitHub`)—keeping `Pull & Merge (0)` disabled when GitHub matches baseline and cleanly fast-forwarding untouched text and binary files on pull.
+6. **`f810d112` CI Build Unblock & Tab Validation Alignment (`crates/app/src/scratchpad.rs`, `crates/server/src/db.rs`)**:
+   - Inspected `ExoNovel CI Failure Diagnostic` on `f810d112` (`Build & Package ExoNovel (Leptos 0.8)`) and resolved `error[E0282]: type annotations needed` at `crates/app/src/scratchpad.rs:516` by explicitly annotating `next_id: String` (and `next_loc: String`) in the `ExoSelect` `Callback::new` closures and dropping the redundant `.clone()`.
+   - Completed full static audit across `crates/app` and `crates/server` (`ssr`, `wasm32` `hydrate`, `loro 1.19.1` WASM parity, `.ftl` localization keys, and `.agents/skills/exonovel-rust-audit/scripts/audit.py`), and added `"guides"` to `last_active_tab` validation in `crates/server/src/db.rs` to match `DearWorldGuidesView`.
 
 ---
 

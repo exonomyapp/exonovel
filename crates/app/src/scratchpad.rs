@@ -513,8 +513,8 @@ pub fn ScratchpadEditor(
                             })
                             aria_label=Signal::derive(move || i18n.tr("scratchpad_switcher_label", "Active scratchpad"))
                             class_extra="exo-select-compact".to_string()
-                            on_change=Callback::new(move |next_id| {
-                                active_scratchpad_id.set(Some(next_id.clone()));
+                            on_change=Callback::new(move |next_id: String| {
+                                active_scratchpad_id.set(Some(next_id));
                             })
                         />
                     </Show>
@@ -525,7 +525,7 @@ pub fn ScratchpadEditor(
                             options=locale_options
                             aria_label=Signal::derive(move || i18n.tr("input_lang_aria", "Writing Input Language"))
                             class_extra="exo-select-compact".to_string()
-                            on_change=Callback::new(move |next_loc| {
+                            on_change=Callback::new(move |next_loc: String| {
                                 i18n.input_locale.set(next_loc);
                             })
                         />
