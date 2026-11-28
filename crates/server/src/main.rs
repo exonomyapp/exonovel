@@ -10,6 +10,7 @@ mod i18n;
 mod live;
 mod media;
 mod notify;
+mod scratchpad;
 
 use std::{fs, path::PathBuf};
 
@@ -65,6 +66,11 @@ use crate::{
         api_list_notifications, api_mark_notification_read, api_register_notification_device,
         api_test_notification, api_update_notification_prefs, ensure_notify_and_billing_schema,
     },
+    scratchpad::{
+        api_accept_scratchpad_invite, api_create_work_from_scratchpad, api_get_scratchpad,
+        api_invite_scratchpad_collaborator, api_list_works, api_loro_sync_scratchpad,
+        ensure_scratchpad_schema,
+    },
 };
 
 #[derive(Clone)]
@@ -116,6 +122,9 @@ async fn main() {
         }
         if let Err(err) = ensure_guides_schema(pool).await {
             eprintln!("Dear World guides schema warning: {err}");
+        }
+        if let Err(err) = ensure_scratchpad_schema(pool).await {
+            eprintln!("Scratchpad/works schema warning: {err}");
         }
         seed_cms_from_disk(pool, &root_dir).await;
         seed_guides_from_disk(pool, &root_dir).await;
@@ -182,6 +191,12 @@ async fn main() {
         .route("/api/billing/sync-plan", post(api_activate_sync_plan))
         .route("/api/guides", get(api_list_guides))
         .route("/api/guides/{slug}", get(api_get_guide))
+        .route("/api/scratchpad", get(api_get_scratchpad))
+        .route("/api/scratchpad/loro-sync", post(api_loro_sync_scratchpad))
+        .route("/api/scratchpad/invite", post(api_invite_scratchpad_collaborator))
+        .route("/api/scratchpad/accept", post(api_accept_scratchpad_invite))
+        .route("/api/scratchpad/create-work", post(api_create_work_from_scratchpad))
+        .route("/api/works", get(api_list_works))
         .route("/api/docs", get(api_docs))
         .route("/api/doc", get(api_doc))
         .route("/api/cms/adrs", get(api_cms_list_adrs).post(api_cms_upsert_adr))
@@ -683,6 +698,8 @@ async fn api_list_invites(
 #[serde(rename_all = "camelCase")]
 struct CreateInviteBody {
     group_id: Option<String>,
+    #[serde(default)]
+    extra_group_ids: Vec<String>,
     target_group_role: Option<String>,
     note: Option<String>,
     persona_did: Option<String>,
@@ -712,6 +729,7 @@ async fn api_create_invite(
         owner_did,
         persona_did,
         body.group_id.as_deref(),
+        &body.extra_group_ids,
         body.target_group_role.as_deref().unwrap_or("member"),
         body.note.as_deref().unwrap_or(""),
     )

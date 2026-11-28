@@ -140,6 +140,10 @@ pub struct GroupView {
     pub created_by_persona_did: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub group_kind: String,
+    #[serde(default)]
+    pub context_scope: String,
     pub my_role: String,
     pub willow_path: String,
     pub willow_timestamp_us: i64,
@@ -158,6 +162,8 @@ pub struct InviteView {
     pub code: String,
     pub group_id: Option<String>,
     pub group_name: Option<String>,
+    #[serde(default)]
+    pub extra_group_names: Vec<String>,
     pub target_group_role: String,
     pub note: String,
     pub use_count: i32,
@@ -199,6 +205,8 @@ pub struct InvitePreview {
     pub inviter_display_name: String,
     pub inviter_avatar_thumb_url: String,
     pub group_name: Option<String>,
+    #[serde(default)]
+    pub extra_group_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -403,11 +411,102 @@ pub struct NotificationItem {
     pub action_url: String,
     pub is_read: bool,
     pub email_sent: bool,
+    #[serde(default)]
+    pub meta_json: serde_json::Value,
     pub willow_namespace: String,
     pub willow_subspace: String,
     pub willow_path: String,
     pub willow_timestamp_us: i64,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadSummary {
+    pub scratchpad_id: String,
+    pub owner_did: String,
+    pub owner_name: String,
+    pub title: String,
+    pub is_owner: bool,
+    pub my_status: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadCollaboratorView {
+    pub did_peer: String,
+    pub persona_did: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_thumb_url: String,
+    pub status: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollaboratorCandidate {
+    pub did_peer: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_thumb_url: String,
+    pub in_collaborators: bool,
+    pub scratchpad_status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadStateView {
+    pub scratchpad_id: String,
+    pub owner_did: String,
+    pub is_owner: bool,
+    pub title: String,
+    pub body: String,
+    pub input_locale: String,
+    pub snapshot_b64: String,
+    pub promoted_work_id: Option<String>,
+    pub promoted_work_title: Option<String>,
+    pub collaborators: Vec<ScratchpadCollaboratorView>,
+    pub candidates: Vec<CollaboratorCandidate>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadWorkspaceResponse {
+    pub scratchpads: Vec<ScratchpadSummary>,
+    pub active: ScratchpadStateView,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkCollaboratorView {
+    pub did_peer: String,
+    pub display_name: String,
+    pub avatar_thumb_url: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSummaryView {
+    pub work_id: String,
+    pub owner_did: String,
+    pub source_scratchpad_id: Option<String>,
+    pub title: String,
+    pub format: String,
+    pub excerpt: String,
+    pub willow_path: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub collaborators: Vec<WorkCollaboratorView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorksResponse {
+    pub works: Vec<WorkSummaryView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

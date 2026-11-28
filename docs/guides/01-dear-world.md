@@ -1,40 +1,67 @@
-# Dear World: Welcome to Your New Writing Desk
+# Hello World, Dear Writer
 
-*Pick up a pen—or open a blank page—without giving up what belongs to you.*
+*Learn the core workflow of ExoNovel in five minutes—start on your Desk, sketch in a live Scratchpad, create a Persona, invite a Collaborator, and keep credit for every idea you write.*
 
-If you have ever stayed up late scribbling a scene in a notebook, trading Google Docs links with friends for a class project, or worrying where your stories really live once you hit "upload," pull up a chair. **ExoNovel** was built for you.
+## In this guide
 
-Most writing websites treat every piece of text you type as one giant blob owned by whichever platform hosts it. ExoNovel works differently. Here, every idea—a character you invent, a plot twist you sketch at midnight, a timeline, a stanza, or even a thoughtful note you leave on a classmate's draft—stays tied to you.
+In this quickstart tutorial you will:
+- Open your personal **Desk** and pick a story format.
+- Draft inside a live **Scratchpad** that syncs seamlessly with classmates or co-writers.
+- Separate pen names with **Personas** and built-in **Collaborators** and **Readers** groups.
+- Invite a co-writer and edit the same document live in real time.
 
-This short guide series (**Dear World**) works like a quick tour around a seasoned writer's table. We aren't here to lecture you on how to write. You already have stories inside you. We're here to show you how to use **ExoNovel** in a fresh way.
+## Prerequisites
 
----
-
-## Before You Begin
-
-You don't need special software, servers, or technical background to start:
-
-- **On the Web:** Sign in with your browser and land straight on your **Desk**.
-- **Or on Your Device:** Use ExoNovel offline on Windows, macOS, Linux, Android, or iOS whenever you want to write away from the internet.
+You only need an ExoNovel account. You do not need to install servers, configure sync tools, or leave your browser to begin.
 
 ---
 
-## Five Everyday Ideas That Power Your Desk
+## Step 1: Open your Desk
 
-When you look around ExoNovel for the first time, you'll see a few short words. None of them require an engineering manual:
+Every story starts on your **Desk** (`Desk` in the top navigation bar):
 
-1. **Your Desk:** The main table where you open projects, jot quick ideas in your scratchpad, and see what your writing groups are working on.
-2. **Stories & Formats:** Whether you're drafting a **Novel**, an **Article or Class Essay**, a **Short Story**, a **Screenplay**, or **Poetry**, your Desk adjusts cleanly to the shape of your project.
-3. **Story Building Blocks:** Instead of burying everything inside one endless document, ExoNovel lets you keep reusable cards for **Characters**, **Plots**, **Timelines**, and **Themes** right beside your chapters.
-4. **Personas:** Pen names and genre hats—all inside one account. Write sci-fi with friends under one persona and poetry under another, without creating separate logins.
-5. **That Short Key in the Corner (`did:peer:…`):** Look at the top-right corner of your Desk and you'll spot a compact badge you can click to copy. Think of it as your writer's wax seal—an independent signature that proves your characters, scenes, and edits came from you, even when you collaborate in a group.
+1. Open **Desk** from the top bar after signing in.
+2. In the **Start a New Project** shelf, choose the format that matches your project—**Novels**, **Articles & Nonfiction**, **Short Stories**, **Screenplays & Scripts**, or **Poetry**.
+3. Just below, browse your **Story Building Blocks** (**Characters**, **Plots**, **Timelines**, **Themes**) so big casts and timelines stay separate from prose chapters.
 
 ---
 
-## Try This in 60 Seconds
+## Step 2: Write in your Scratchpad
 
-- [ ] Click **Desk** in the top bar and pick any format tile (**Short Stories**, **Novels**, **Poetry**, and more).
-- [ ] Type a two-sentence premise into the **Quick Idea Scratchpad** and switch its writing language if you draft in more than one tongue.
-- [ ] Click the compact key badge in the top-right corner of your Desk just once to see how copying your writer seal works.
+Below your shelves sits your **Scratchpad**—a calm sheet for scenes, openings, or class brainstorms:
 
-When you're ready for the next step, move on to **Your Desk, Your First Story & Building Blocks**.
+1. Type a working title and begin drafting right on the page.
+2. Use the compact language selector at the top of the Scratchpad if you write dialogue or poems in another language (including right-to-left scripts like Arabic and Hebrew).
+3. Your text is stored incrementally so every keystroke merges cleanly across devices without overwriting anyone else's sentences.
+
+---
+
+## Step 3: Set up a Persona & your Groups
+
+In ExoNovel, your root key stays yours across everything you write, while **Personas** and **Groups** organize who sees what:
+
+1. Open your user chip in the top-right corner and select **Profile -> Personas** to create pen names for different genres or school projects.
+2. Open **Profile -> Groups & Invites** to inspect your two built-in circles:
+   - **Collaborators** — co-writers you invite directly into live Scratchpads and shared drafts (inviting someone to Collaborate automatically grants them **Readers** access too).
+   - **Readers** — people you invite to read your finished or shared pages (with checkboxes if you also want to include **Collaborators** or custom circles).
+
+---
+
+## Step 4: Invite a Collaborator & edit live
+
+Co-writing in the Scratchpad works in real time across laptops, tablets, and phones:
+
+1. Click the **Collaborators** chip in the top-right corner of the Scratchpad.
+2. Select a peer from the list; an inline note box opens directly underneath their name inside the menu.
+3. Add a short invitation note and click **Send Invite**. They appear in your Scratchpad footer marked **`invited`** immediately.
+4. When your collaborator clicks **Accept** right inside their notification bell, they land on the same live Scratchpad and see your words appear live as you type—with the footer updating automatically.
+
+---
+
+## Step 5: Keep what you write yours
+
+Look at the compact key badge (`did:peer:…`) in the top-right corner of your Desk. Every character card, Scratchpad sentence, and story block carries your independent signature so sharing ideas with a group never transfers ownership of your work.
+
+## Next steps
+
+Continue to **Your Desk, Your First Story & Building Blocks** to see how Chapters, Characters, Plots, Timelines, and Themes fit together inside a full project.

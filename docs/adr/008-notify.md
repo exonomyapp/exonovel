@@ -58,5 +58,7 @@ ExoNovel adopts a **modern GitHub UI format** for both **Profile** (tabbed heade
     - `notify_maturity_releases` *(Admin / Owner)* — Watched dependency announces an upcoming feature or ships a new release
     - `notify_maturity_unblocked` *(Admin / Owner)* — An `on-hold` ADR has its blocking tool requirement satisfied (`ready-to-build`) or a new capability proposal (`maturity_proposal_notes`) is ready for review
 
-### 3. Neon + Willow Storage Parity
-`notification_preferences`, `notification_devices`, and `notifications` follow the same `willow_*` coordinate conventions (`willow_namespace`, `willow_subspace`, `willow_path`, `willow_timestamp_us`) so device-local native installs without Neon maintain full notification preferences and history cleanly.
+### 3. Actionable In-App Collaboration Notifications & Neon/Willow Parity
+- `notifications` carries a structured `meta_json JSONB` payload (`NotificationItem::meta_json`) alongside `willow_*` coordinates so invite alerts (`kind = 'scratchpad_invite'`) render an embedded **`Accept`** button directly inside the notification item. Accepting activates the collaboration session, updates `Collaborators`/`Readers` groups, and marks the notification read in one server transaction (`docs/adr/012-scratchpad.md`).
+- `notification_preferences`, `notification_devices`, and `notifications` follow the same `willow_*` coordinate conventions (`willow_namespace`, `willow_subspace`, `willow_path`, `willow_timestamp_us`) so device-local native installs without Neon maintain full notification preferences and history cleanly.
+

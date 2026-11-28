@@ -7,6 +7,7 @@ mod live;
 mod models;
 mod preferences;
 mod profile;
+mod scratchpad;
 mod ui;
 
 use gloo_net::http::Request;
@@ -21,7 +22,7 @@ use web_sys::RequestCredentials;
 
 use crate::{
     cms::DocsCmsView,
-    i18n::{fetch_locale_catalog, fetch_locale_pack, use_i18n, I18nState, InputLocaleBar},
+    i18n::{fetch_locale_catalog, fetch_locale_pack, use_i18n, I18nState},
     live::{spawn_live_sse_connector, use_live_sync, LiveSyncState},
     models::{
         active_persona_for_user, copy_text_to_clipboard, detect_browser_timezone,
@@ -35,6 +36,11 @@ use crate::{
     },
     preferences::PreferencesView,
     profile::ProfileView,
+    scratchpad::ScratchpadEditor,
+    ui::{
+        use_settings_resize, DynamicNavGroup, DynamicNavItem, ExoReactiveSettingsSplit,
+        ExoSettingsPage, SettingsNavIcon,
+    },
 };
 
 #[cfg(not(feature = "ssr"))]
@@ -173,6 +179,7 @@ fn HomeView(
     let (sse_started, set_sse_started) = signal(false);
     let preferences_initial_section = RwSignal::new(None::<PreferencesSection>);
     let profile_initial_tab = RwSignal::new(None::<ProfileTab>);
+    let active_scratchpad_id = RwSignal::new(None::<String>);
     let (oauth_banner, set_oauth_banner) = signal::<Option<(bool, String)>>(None);
 
     let is_authenticated = Memo::new(move |_| current_user.get().is_some());
@@ -441,6 +448,56 @@ fn HomeView(
         });
     };
 
+    let accept_scratchpad_invite = move |pad_id: String, ntf_id: String| {
+        leptos::task::spawn_local(async move {
+            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                return;
+            };
+            if let Ok(req) = Request::post("/api/scratchpad/accept")
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .json(&serde_json::json!({
+                    "scratchpadId": pad_id,
+                    "notificationId": ntf_id,
+                }))
+            {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        set_notifications.update(|list| {
+                            for item in list.iter_mut() {
+                                if item.id == ntf_id
+                                    || (item.kind == "scratchpad_invite"
+                                        && item.meta_json.get("scratchpadId").and_then(|v| v.as_str())
+                                            == Some(pad_id.as_str()))
+                                {
+                                    item.is_read = true;
+                                    if let Some(obj) = item.meta_json.as_object_mut() {
+                                        obj.insert(
+                                            "inviteStatus".to_string(),
+                                            serde_json::Value::String("accepted".to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        set_unread_count.set(
+                            notifications
+                                .get_untracked()
+                                .iter()
+                                .filter(|n| !n.is_read)
+                                .count(),
+                        );
+                        set_bell_open.set(false);
+                        active_scratchpad_id.set(Some(pad_id));
+                        set_active_tab.set(ActiveTab::Workspace);
+                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
+                        reload_notifications();
+                        show_toast("Joined collaborative Scratchpad".to_string());
+                    }
+                }
+            }
+        });
+    };
+
     let refresh_session = move || {
         let Some(cfg) = auth_config.get_untracked() else {
             return;
@@ -681,22 +738,61 @@ fn HomeView(
                                                     } else {
                                                         list.into_iter().take(12).map(|n| {
                                                             let nid = n.id.clone();
+                                                            let nid_accept = n.id.clone();
                                                             let nid_anim = n.id.clone();
+                                                            let is_scratch_inv = n.kind == "scratchpad_invite";
+                                                            let pad_id = n
+                                                                .meta_json
+                                                                .get("scratchpadId")
+                                                                .and_then(|v| v.as_str())
+                                                                .unwrap_or("")
+                                                                .to_string();
+                                                            let inv_status = n
+                                                                .meta_json
+                                                                .get("inviteStatus")
+                                                                .and_then(|v| v.as_str())
+                                                                .unwrap_or("pending")
+                                                                .to_string();
+                                                            let can_accept_inline = is_scratch_inv
+                                                                && !pad_id.is_empty()
+                                                                && inv_status != "accepted";
+                                                            let is_accepted = is_scratch_inv && inv_status == "accepted";
                                                             let base_cls = if n.is_read { "exo-notif-row" } else { "exo-notif-row exo-notif-row-unread" };
                                                             view! {
                                                                 <div class=move || format!("{base_cls} {}", live.anim_class("notification", &nid_anim))>
                                                                     <div style="font-weight: 600; font-size: 15px;">{n.title}</div>
                                                                     <div class="exo-sub" style="font-size: 14px; margin-top: 2px;">{n.body}</div>
-                                                                    {(!n.is_read).then(|| view! {
-                                                                        <button
-                                                                            type="button"
-                                                                            class="exo-btn"
-                                                                            style="min-height: 28px; padding: 0 8px; font-size: 13px; margin-top: 6px;"
-                                                                            on:click=move |_| mark_notification_read(nid.clone())
-                                                                        >
-                                                                            {move || i18n.tr("mark_read", "Mark read")}
-                                                                        </button>
-                                                                    })}
+                                                                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+                                                                        {can_accept_inline.then(|| {
+                                                                            let p_click = pad_id.clone();
+                                                                            let n_click = nid_accept.clone();
+                                                                            view! {
+                                                                                <button
+                                                                                    type="button"
+                                                                                    class="exo-btn exo-btn-primary"
+                                                                                    style="min-height: 30px; padding: 0 12px; font-size: 13px;"
+                                                                                    on:click=move |_| accept_scratchpad_invite(p_click.clone(), n_click.clone())
+                                                                                >
+                                                                                    {move || i18n.tr("notif_accept_btn", "Accept")}
+                                                                                </button>
+                                                                            }
+                                                                        })}
+                                                                        {is_accepted.then(|| view! {
+                                                                            <span class="exo-tag exo-tag-ok" style="font-size: 12px;">
+                                                                                {move || i18n.tr("notif_accepted_badge", "Accepted")}
+                                                                            </span>
+                                                                        })}
+                                                                        {(!n.is_read && !can_accept_inline).then(|| view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class="exo-btn"
+                                                                                style="min-height: 28px; padding: 0 8px; font-size: 13px;"
+                                                                                on:click=move |_| mark_notification_read(nid.clone())
+                                                                            >
+                                                                                {move || i18n.tr("mark_read", "Mark read")}
+                                                                            </button>
+                                                                        })}
+                                                                    </div>
                                                                 </div>
                                                             }
                                                         }).collect_view().into_any()
@@ -1102,8 +1198,12 @@ fn HomeView(
                             }
                             _ => view! {
                                 <WorkspaceHomeView
+                                    auth_config=auth_config
+                                    initial_jwt=session_jwt
                                     current_user=current_user
+                                    active_scratchpad_id=active_scratchpad_id
                                     on_copy_did=show_did_copied_toast
+                                    on_toast=show_toast
                                 />
                             }.into_any(),
                         }
@@ -1124,15 +1224,16 @@ fn HomeView(
 
 #[component]
 fn WorkspaceHomeView(
+    auth_config: ReadSignal<Option<AuthConfigResponse>>,
+    initial_jwt: ReadSignal<Option<String>>,
     current_user: ReadSignal<Option<VerifiedUser>>,
+    active_scratchpad_id: RwSignal<Option<String>>,
     on_copy_did: impl Fn(String) + Copy + Send + Sync + 'static,
+    on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let live = use_live_sync();
     let (selected_format, set_selected_format) = signal("novel".to_string());
-    let (scratch_title, set_scratch_title) = signal(String::new());
-    let (scratch_body, set_scratch_body) = signal(String::new());
-    let (scratch_saved, set_scratch_saved) = signal(false);
 
     view! {
         <main class="page-main">
@@ -1253,66 +1354,15 @@ fn WorkspaceHomeView(
                                 </div>
                             </section>
 
-                            <section class="exo-desk-section exo-desk-scratchpad">
-                                <div class="exo-eyebrow">{move || i18n.tr("desk_scratchpad_eyebrow", "Scratchpad")}</div>
-                                <h2 class="exo-h2">{move || i18n.tr("desk_scratchpad_title", "Jot Down a Quick Idea")}</h2>
-                                <InputLocaleBar
-                                    context_label=i18n.tr("desk_scratchpad_label", "Quick Idea Scratchpad")
-                                    pinned_codes=pinned_input
-                                />
-                                <div class="exo-field">
-                                    <label class="exo-label">{move || i18n.tr("desk_note_title_label", "Working title or prompt")}</label>
-                                    <input
-                                        type="text"
-                                        class="exo-input"
-                                        dir=move || i18n.input_dir()
-                                        placeholder=move || i18n.tr("desk_note_title_ph", "e.g. Rain over the library steps...")
-                                        prop:value=move || scratch_title.get()
-                                        on:input=move |ev| {
-                                            set_scratch_saved.set(false);
-                                            set_scratch_title.set(event_target_value(&ev));
-                                        }
-                                    />
-                                </div>
-                                <div class="exo-field">
-                                    <label class="exo-label">{move || i18n.tr("desk_note_body_label", "Opening lines or scene sketch")}</label>
-                                    <textarea
-                                        class="exo-input exo-textarea"
-                                        dir=move || i18n.input_dir()
-                                        placeholder=move || i18n.tr("desk_note_body_ph", "Write a few sentences, test dialogue, or switch your writing language above...")
-                                        prop:value=move || scratch_body.get()
-                                        on:input=move |ev| {
-                                            set_scratch_saved.set(false);
-                                            set_scratch_body.set(event_target_value(&ev));
-                                        }
-                                    />
-                                </div>
-                                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                                    <button
-                                        type="button"
-                                        class="exo-btn exo-btn-primary"
-                                        on:click=move |_| set_scratch_saved.set(true)
-                                    >
-                                        {move || i18n.tr("desk_note_keep_btn", "Pin Idea on Desk")}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="exo-btn"
-                                        on:click=move |_| {
-                                            set_scratch_title.set(String::new());
-                                            set_scratch_body.set(String::new());
-                                            set_scratch_saved.set(false);
-                                        }
-                                    >
-                                        {move || i18n.tr("desk_note_clear_btn", "Clear")}
-                                    </button>
-                                    <Show when=move || scratch_saved.get()>
-                                        <span class="exo-tag exo-tag-ok">
-                                            {move || i18n.tr("desk_note_pinned_msg", "Idea pinned on your desk for this session")}
-                                        </span>
-                                    </Show>
-                                </div>
-                            </section>
+                            <ScratchpadEditor
+                                auth_config=auth_config
+                                initial_jwt=initial_jwt
+                                self_did=user.did_peer.clone().unwrap_or_default()
+                                pinned_codes=pinned_input
+                                selected_format=selected_format
+                                active_scratchpad_id=active_scratchpad_id
+                                on_toast=on_toast
+                            />
                         </div>
                     </div>
                 }.into_any()
@@ -1328,6 +1378,7 @@ fn DearWorldGuidesView(
     on_open_signin: impl Fn() + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let resize = use_settings_resize(260, Callback::new(|_| {}));
     let (guides, set_guides) = signal::<Vec<GuideChapterSummary>>(Vec::new());
     let (selected_slug, set_selected_slug) = signal("01-dear-world".to_string());
     let (active_guide, set_active_guide) = signal::<Option<GuideChapterDetail>>(None);
@@ -1365,70 +1416,94 @@ fn DearWorldGuidesView(
         });
     });
 
+    let nav_groups = Signal::derive(move || {
+        let list = guides.get();
+        let cur = selected_slug.get();
+        let mut first_items = Vec::new();
+        let mut chapter_items = Vec::new();
+        for g in list {
+            let s_click = g.slug.clone();
+            let is_active = cur == g.slug;
+            let meta = format!("{}m", g.reading_minutes);
+            let item = DynamicNavItem {
+                icon: if g.chapter_order == 1 {
+                    SettingsNavIcon::Overview
+                } else {
+                    SettingsNavIcon::Book
+                },
+                label: format!("{}. {}", g.chapter_order, g.title),
+                meta,
+                is_active,
+                on_click: Callback::new(move |_| set_selected_slug.set(s_click.clone())),
+            };
+            if g.chapter_order == 1 {
+                first_items.push(item);
+            } else {
+                chapter_items.push(item);
+            }
+        }
+
+        let mut groups = Vec::new();
+        if !first_items.is_empty() {
+            groups.push(DynamicNavGroup {
+                divider_before: false,
+                heading: Some(i18n.tr("guides_group_start", "Getting Started")),
+                items: first_items,
+            });
+        }
+        if !chapter_items.is_empty() {
+            groups.push(DynamicNavGroup {
+                divider_before: true,
+                heading: Some(i18n.tr("guides_group_chapters", "Chapters")),
+                items: chapter_items,
+            });
+        }
+        groups
+    });
+
     view! {
-        <main class="page-main">
-            <div class="exo-guides-layout">
-                <aside class="exo-guides-sidebar">
-                    <div class="exo-eyebrow">{move || i18n.tr("guides_eyebrow", "Dear World · User Guides")}</div>
-                    <h2 class="exo-h2" style="margin-bottom: 10px;">{move || i18n.tr("guides_sidebar_title", "Getting Started")}</h2>
-                    <p class="exo-sub" style="margin-top: 0; margin-bottom: 14px; font-size: 15px;">
-                        {move || i18n.tr("guides_sidebar_sub", "Step-by-step guides written for High School and University writers exploring collaborative storytelling on ExoNovel.")}
+        <ExoSettingsPage resize=resize>
+            <header class="exo-gh-header">
+                <div style="min-width: 0; flex: 1;">
+                    <h1 class="exo-h1" style="margin: 0; font-size: 30px;">
+                        {move || i18n.tr("nav_dear_world", "Dear World")}
+                    </h1>
+                    <p class="exo-sub" style="margin: 4px 0 0;">
+                        {move || i18n.tr(
+                            "guides_header_sub",
+                            "Step-by-step guides for High School and University writers exploring collaborative storytelling on ExoNovel.",
+                        )}
                     </p>
-                    <div style="display: flex; flex-direction: column; gap: 6px;">
-                        {move || {
-                            let cur = selected_slug.get();
-                            guides.get().into_iter().map(|g| {
-                                let is_active = cur == g.slug;
-                                let slug_click = g.slug.clone();
-                                let mins_suffix = i18n.tr("cms_min_read_suffix", "min read");
-                                view! {
-                                    <button
-                                        type="button"
-                                        class=if is_active {
-                                            "exo-guides-chapter-btn exo-guides-chapter-active"
-                                        } else {
-                                            "exo-guides-chapter-btn"
-                                        }
-                                        on:click=move |_| set_selected_slug.set(slug_click.clone())
-                                    >
-                                        <div style="font-weight: 600;">{format!("{}. {}", g.chapter_order, g.title)}</div>
-                                        <div class="exo-eyebrow" style="margin: 2px 0 0; font-size: 13px;">
-                                            {format!("{} {}", g.reading_minutes, mins_suffix)}
-                                        </div>
-                                    </button>
-                                }
-                            }).collect_view()
-                        }}
-                    </div>
+                </div>
+                {if is_authenticated {
+                    view! {
+                        <button
+                            type="button"
+                            class="exo-btn exo-btn-primary"
+                            on:click=move |_| on_open_desk()
+                        >
+                            {move || i18n.tr("guides_open_desk_btn", "Go to Your Desk")}
+                        </button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button
+                            type="button"
+                            class="exo-btn exo-btn-primary"
+                            on:click=move |_| on_open_signin()
+                        >
+                            {move || i18n.tr("guides_signin_btn", "Sign in to Start Writing")}
+                        </button>
+                    }.into_any()
+                }}
+            </header>
 
-                    <div style="margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);">
-                        {if is_authenticated {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="exo-btn exo-btn-primary"
-                                    style="width: 100%;"
-                                    on:click=move |_| on_open_desk()
-                                >
-                                    {move || i18n.tr("guides_open_desk_btn", "Go to Your Desk")}
-                                </button>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="exo-btn exo-btn-primary"
-                                    style="width: 100%;"
-                                    on:click=move |_| on_open_signin()
-                                >
-                                    {move || i18n.tr("guides_signin_btn", "Sign in to Start Writing")}
-                                </button>
-                            }.into_any()
-                        }}
-                    </div>
-                </aside>
-
-                <article class="exo-card exo-guides-article">
+            <ExoReactiveSettingsSplit
+                resize=resize
+                nav_aria_label=Signal::derive(move || i18n.tr("nav_dear_world", "Dear World"))
+                groups=nav_groups
+            >
+                <article class="exo-guides-doc">
                     {move || {
                         if loading.get() && active_guide.get().is_none() {
                             return view! {
@@ -1447,7 +1522,7 @@ fn DearWorldGuidesView(
 
                         view! {
                             <>
-                                <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 14px;">
+                                <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px;">
                                     <span class="exo-eyebrow" style="margin: 0;">
                                         {format!(
                                             "{} · {} {} · {} {}",
@@ -1465,7 +1540,7 @@ fn DearWorldGuidesView(
                                     })}
                                 </div>
 
-                                <div class="exo-markdown" inner_html=ch.html />
+                                <div class="exo-markdown exo-guide-prose" inner_html=ch.html />
 
                                 <div class="exo-prev-next">
                                     <div>
@@ -1503,8 +1578,8 @@ fn DearWorldGuidesView(
                         }.into_any()
                     }}
                 </article>
-            </div>
-        </main>
+            </ExoReactiveSettingsSplit>
+        </ExoSettingsPage>
     }
 }
 

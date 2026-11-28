@@ -42,13 +42,9 @@ The current demo scaffold is implemented in `WorkspaceHomeView` (`crates/app/src
 - **What the demo does today**: Static 2x2 descriptive cards introducing the four building-block categories.
 - **Planned backend wiring**: Live counters and direct launchers into each writer's personal and shared entity libraries (plus incoming fork/remix invitations).
 
-### 4. Placeholder Block C — Quick Idea Scratchpad ("Jot Down a Quick Idea", `lib.rs` lines 1256–1315)
-- **What it is**: An always-ready, zero-setup capture box modeled after Scrivener's Scratchpad:
-  - Integrated **`InputLocaleBar`** ([007-i18n](007-i18n.md)) so writers can switch writing languages and RTL/LTR direction right at the pad.
-  - **Working title or prompt** text input + **Opening lines or scene sketch** textarea.
-  - **Pin Idea on Desk** and **Clear** buttons.
-- **What the demo does today**: Updates in-memory Leptos signals (`scratch_title`, `scratch_body`, `scratch_saved`) and displays `"Idea pinned on your desk for this session"`. Notes disappear on page reload because PostgreSQL persistence is not wired yet.
-- **Planned backend wiring**: Persist scratchpad notes in PostgreSQL (`desk_notes`) under the author's `did:peer`, with a future **"Promote to Project / Scene / Character"** action.
+### 4. Live Collaborative Loro Scratchpad (Promoted to Accepted Architecture in [012-scratchpad](012-scratchpad.md))
+- **Status Update**: Replaced the former in-memory form placeholder with the calm, student-centered **Loro CRDT (`1.18.0`)** collaborative Scratchpad specified in [012-scratchpad](012-scratchpad.md), featuring top-right chip `Collaborators` inline invites, `Collaborators`/`Readers` group rules, collaborator status footer, and live SSE document synchronization.
+
 
 ## Open Interview Questions for Owner Approval
 

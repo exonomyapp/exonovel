@@ -517,3 +517,138 @@ pub fn ExoSettingsSplit(
     }
 }
 
+#[derive(Clone)]
+pub struct DynamicNavItem {
+    pub icon: SettingsNavIcon,
+    pub label: String,
+    pub meta: String,
+    pub is_active: bool,
+    pub on_click: Callback<()>,
+}
+
+#[derive(Clone)]
+pub struct DynamicNavGroup {
+    pub divider_before: bool,
+    pub heading: Option<String>,
+    pub items: Vec<DynamicNavItem>,
+}
+
+#[component]
+pub fn ExoReactiveSettingsSplit(
+    resize: SettingsResizeCtl,
+    #[prop(into)] nav_aria_label: Signal<String>,
+    #[prop(into)] groups: Signal<Vec<DynamicNavGroup>>,
+    children: Children,
+) -> impl IntoView {
+    let i18n = use_i18n();
+
+    view! {
+        <div class="exo-gh-layout">
+            <aside
+                class="exo-gh-nav-col"
+                style=move || format!("--exo-gh-nav-w: {}px;", resize.width.get())
+            >
+                <nav class="exo-gh-nav" aria-label=move || nav_aria_label.get()>
+                    {move || {
+                        groups
+                            .get()
+                            .into_iter()
+                            .map(|group| {
+                                let heading = group.heading;
+                                let divider_before = group.divider_before;
+                                view! {
+                                    <div class="exo-gh-nav-group">
+                                        {divider_before.then(|| view! {
+                                            <div class="exo-gh-nav-divider" role="separator" />
+                                        })}
+                                        {heading.map(|h| view! {
+                                            <div class="exo-gh-nav-group-title">{h}</div>
+                                        })}
+                                        {group
+                                            .items
+                                            .into_iter()
+                                            .map(|item| {
+                                                let is_active = item.is_active;
+                                                let on_clk = item.on_click;
+                                                let meta = item.meta;
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=if is_active {
+                                                            "exo-gh-nav-item exo-gh-nav-item-active"
+                                                        } else {
+                                                            "exo-gh-nav-item"
+                                                        }
+                                                        aria-current=if is_active { Some("page") } else { None }
+                                                        on:click=move |_| on_clk.run(())
+                                                    >
+                                                        <SettingsNavSvg icon=item.icon />
+                                                        <span class="exo-gh-nav-label">{item.label}</span>
+                                                        {(!meta.is_empty()).then(|| view! {
+                                                            <span style="font-size: 12px; color: var(--text-muted); flex-shrink: 0;">{meta}</span>
+                                                        })}
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                </nav>
+            </aside>
+
+            <div
+                class=move || {
+                    if resize.dragging.get() {
+                        "exo-gh-resizer exo-gh-resizer-dragging"
+                    } else {
+                        "exo-gh-resizer"
+                    }
+                }
+                role="separator"
+                tabindex="0"
+                aria-orientation="vertical"
+                aria-valuemin="200"
+                aria-valuemax="420"
+                aria-valuenow=move || resize.width.get().to_string()
+                aria-label=move || i18n.tr("settings_resize_aria", "Resize settings navigation sidebar")
+                on:pointerdown=move |ev: web_sys::PointerEvent| {
+                    if ev.button() != 0 {
+                        return;
+                    }
+                    ev.prevent_default();
+                    resize.start_x.set(ev.client_x());
+                    resize.start_width.set(resize.width.get_untracked());
+                    resize.dragging.set(true);
+                }
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    let cur = resize.width.get_untracked();
+                    let is_rtl = i18n.ui_dir() == "rtl";
+                    let next_opt = match ev.key().as_str() {
+                        "ArrowLeft" => Some(if is_rtl { cur + 16 } else { cur - 16 }),
+                        "ArrowRight" => Some(if is_rtl { cur - 16 } else { cur + 16 }),
+                        "Home" => Some(200),
+                        "End" => Some(420),
+                        _ => None,
+                    };
+                    if let Some(raw_next) = next_opt {
+                        ev.prevent_default();
+                        let clamped = raw_next.clamp(200, 420);
+                        if clamped != cur {
+                            resize.width.set(clamped);
+                            resize.on_commit.run(clamped);
+                        }
+                    }
+                }
+            />
+
+            <div class="exo-gh-content">
+                {children()}
+            </div>
+        </div>
+    }
+}
+
+

@@ -1,40 +1,67 @@
-# Dear World: Witaj przy swoim nowym Biurku pisarskim
+# Witaj, świecie! Twój nowy warsztat pisarski
 
-*Chwyć za pióro – albo otwórz pustą stronę – nie oddając nikomu praw do tego, co tworzysz.*
+*Poznaj najważniejsze możliwości ExoNovel w pięć minut — otwórz Biurko, zapisz pomysł w żywym Brudnopisie, utwórz Personę, zaproś współpracownika i zachowaj pełnię praw do każdego słowa.*
 
-Jeśli zdarzyło Ci się pisać scenę późno w nocy w zeszycie, wymieniać linki do dokumentów ze znajomymi przy szkolnym projekcie albo zastanawiać się, komu właściwie należą Twoje opowiadania po kliknięciu „wyślij” – usiądź wygodnie. **ExoNovel** powstało właśnie dla Ciebie.
+## W tym przewodniku
 
-Większość serwisów pisarskich traktuje cały Twój tekst jak jeden wielki plik należący do platformy. ExoNovel działa inaczej. Tutaj każdy pomysł – wymyślona postać, nocny zwrot akcji, oś czasu, zwrotka wiersza, a nawet trafna uwaga zostawiona na szkicu koleżanki – pozostaje trwale powiązany z Tobą.
+W tym krótkim samouczku:
+- otworzysz swoje **Biurko** i wybierzesz format opowieści,
+- napiszesz tekst w wspólnym **Brudnopisie** działającym na żywo między urządzeniami,
+- skonfigurujesz pseudonimy (**Persony**) oraz wbudowane kręgi **Collaborators** i **Readers**,
+- wyślesz zaproszenie i zobaczysz wspólną edycję dokumentu w czasie rzeczywistym.
 
-Ten krótki cykl przewodników (**Dear World**) działa jak rozmowa z doświadczonym autorem przy wspólnym stole. Nie uczymy Cię samego rzemiosła pisania – własne historie już w sobie masz. Pokazujemy, jak wykorzystać **ExoNovel** do pisania w zupełnie nowy sposób.
+## Wymagania wstępne
 
----
-
-## Zanim zaczniesz
-
-Nie potrzebujesz specjalistycznego oprogramowania, serwerów ani zaplecza technicznego:
-
-- **W przeglądarce:** Zaloguj się w sieci i traf prosto na swoje **Biurko**.
-- **Lub na swoim urządzeniu:** Korzystaj z ExoNovel offline na Windows, macOS, Linuxie, Androidzie lub iOS zawsze wtedy, gdy piszesz bez dostępu do internetu.
+Potrzebujesz wyłącznie konta ExoNovel. Nie trzeba instalować serwerów ani opuszczać przeglądarki.
 
 ---
 
-## Pięć prostych pojęć, na których opiera się Biurko
+## Krok 1: Otwórz swoje Biurko
 
-Przy pierwszym spotkaniu z ExoNovel zobaczysz kilka krótkich haseł – żadne nie wymaga podręcznika technicznego:
+Każda opowieść zaczyna się na **Biurku** (`Biurko` na górnym pasku):
 
-1. **Twoje Biurko (Desk):** Główne miejsce pracy, w którym otwierasz projekty, notujesz szybkie pomysły w brudnopisie i widzisz prace swoich grup.
-2. **Historie i formaty:** Niezależnie od tego, czy piszesz **powieść**, **artykuł lub esej szkolny**, **opowiadanie**, **scenariusz** czy **poezję**, Biurko dopasowuje układ do wybranej formy.
-3. **Klocki opowieści:** Zamiast chować wszystko w jednym niekończącym się dokumencie, trzymasz osobne karty na **Postacie**, **Fabułę**, **Osie czasu** i **Motywy** tuż obok rozdziałów.
-4. **Persony:** Pseudonimy literackie i role gatunkowe na jednym koncie. Możesz pisać sci-fi ze znajomymi pod jedną Personą, a poezję pod drugą.
-5. **Krótki klucz w rogu (`did:peer:…`):** W prawym górnym rogu Biurka zobaczysz mały identyfikator z przyciskiem kopiowania. Potraktuj go jak autorską pieczęć lakową: potwierdza, że Twoje postacie, sceny i komentarze pochodzą właśnie od Ciebie.
+1. Po zalogowaniu przejdź do zakładki **Biurko**.
+2. W sekcji **Rozpocznij nowy projekt** wybierz pasujący format — **Powieści**, **Artykuły i literatura faktu**, **Opowiadania**, **Scenariusze** lub **Poezja**.
+3. Poniżej obejrzyj **Klocki fabularne** (**Postacie**, **Wątki**, **Osie czasu**, **Motywy**), dzięki którym szczegóły świata nigdy nie gubią się w długim pliku.
 
 ---
 
-## Wypróbuj to w 60 sekund
+## Krok 2: Twórz w Brudnopisie na żywo
 
-- [ ] Kliknij **Biurko** na górnym pasku i wybierz dowolny kafel formatu (**Opowiadania**, **Powieści**, **Poezja** itd.).
-- [ ] Wpisz dwa zdania pomysłu w **Szybkim brudnopisie** i sprawdź przełącznik języka pisania.
-- [ ] Kliknij raz mały klucz w prawym górnym rogu Biurka, aby zobaczyć, jak kopiuje się Twoją pieczęć autora.
+Poniżej znajduje się Twój **Brudnopis** — spokojna kartka na pierwsze zdania, sceny lub notatki z zajęć:
 
-Gdy poczujesz gotowość, przejdź do rozdziału **Twoje Biurko, pierwsza historia i klocki opowieści**.
+1. Wpisz roboczy tytuł i zacznij pisać bezpośrednio na stronie.
+2. Skorzystaj z kompaktowego przełącznika języka na górze Brudnopisu, jeśli piszesz dialogi lub wiersze w innym języku (również od prawej do lewej).
+3. Każde naciśnięcie klawisza łączy się przyrostowo między laptopem a telefonem bez nadpisywania cudzych zdań.
+
+---
+
+## Krok 3: Ustaw Personę oraz Grupy
+
+Twój główny klucz zawsze należy wyłącznie do Ciebie, natomiast **Persony** i **Grupy** porządkują współpracę:
+
+1. Otwórz menu profilu w prawym górnym rogu i wybierz **Profil -> Persony**, aby utworzyć pseudonimy do różnych gatunków.
+2. Przejdź do **Profil -> Grupy i zaproszenia**, aby skorzystać z dwóch wbudowanych kręgów:
+   - **Collaborators** — współautorzy wspólnie redagujący brudnopisy i teksty (zaproszenie do **Collaborators** automatycznie dodaje także do **Readers**).
+   - **Readers** — czytelnicy Twoich prac (z polami wyboru pozwalającymi dołączyć inne grupy, w tym **Collaborators** na samej górze listy).
+
+---
+
+## Krok 4: Zaproś współpracownika i piszcie razem na żywo
+
+Wspólne pisanie w Brudnopisie działa płynnie w czasie rzeczywistym:
+
+1. Kliknij układ **Collaborators** w prawym górnym rogu Brudnopisu.
+2. Wybierz osobę z listy — bezpośrednio pod nią wewnątrz rozwijanego panelu pojawi się pole na krótką notatkę.
+3. Wpisz wiadomość i wyślij zaproszenie. Zaproszona osoba od razu pojawi się w stopce Brudnopisu ze statusem **`invited`**.
+4. Gdy adresat kliknie **Akceptuj** bezpośrednio wewnątrz powiadomienia, trafi od razu do wspólnego Brudnopisu i zobaczy pojawiający się na żywo tekst.
+
+---
+
+## Krok 5: Zachowaj własność każdego pomysłu
+
+Zwróć uwagę na kompaktowy podpis (`did:peer:…`) w prawym górnym rogu Biurka. Każda postać, zdanie w brudnopisie i element fabuły pozostaje trwale podpisany Twoim kluczem.
+
+## Dalsze kroki
+
+Przejdź do rozdziału **Twoje Biurko, pierwsza historia i klocki fabularne**, aby rozwinąć projekt o pełne rozdziały i relacje między postaciami.

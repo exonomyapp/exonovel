@@ -23,7 +23,7 @@ pub fn now_timestamp_us() -> i64 {
         .unwrap_or(0)
 }
 
-fn random_token(prefix: &str, num_bytes: usize) -> String {
+pub fn random_token(prefix: &str, num_bytes: usize) -> String {
     let mut bytes = vec![0_u8; num_bytes];
     OsRng.fill_bytes(&mut bytes);
     format!("{prefix}_{}", bs58::encode(&bytes).into_string())
@@ -143,6 +143,8 @@ pub struct GroupView {
     pub created_by_persona_did: String,
     pub name: String,
     pub description: String,
+    pub group_kind: String,
+    pub context_scope: String,
     pub my_role: String,
     pub willow_path: String,
     pub willow_timestamp_us: i64,
@@ -156,6 +158,8 @@ pub struct InviteView {
     pub code: String,
     pub group_id: Option<String>,
     pub group_name: Option<String>,
+    #[serde(default)]
+    pub extra_group_names: Vec<String>,
     pub target_group_role: String,
     pub note: String,
     pub use_count: i32,
@@ -183,6 +187,8 @@ pub struct InvitePreview {
     pub inviter_display_name: String,
     pub inviter_avatar_thumb_url: String,
     pub group_name: Option<String>,
+    #[serde(default)]
+    pub extra_group_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -492,6 +498,8 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             created_by_persona_did TEXT NOT NULL DEFAULT '',
             name TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
+            group_kind TEXT NOT NULL DEFAULT 'custom',
+            context_scope TEXT NOT NULL DEFAULT 'both',
             willow_namespace TEXT NOT NULL DEFAULT 'exonovel',
             willow_subspace TEXT NOT NULL DEFAULT '',
             willow_path TEXT NOT NULL DEFAULT '',
@@ -500,6 +508,18 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS group_kind TEXT NOT NULL DEFAULT 'custom';")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS context_scope TEXT NOT NULL DEFAULT 'both';")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_system_owner_kind ON groups(owner_did, group_kind) WHERE group_kind IN ('collaborators', 'readers');",
     )
     .execute(pool)
     .await?;
@@ -531,6 +551,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             inviter_owner_did TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
             inviter_persona_did TEXT NOT NULL DEFAULT '',
             group_id TEXT REFERENCES groups(group_id) ON DELETE SET NULL,
+            extra_group_ids TEXT[] NOT NULL DEFAULT ARRAY[]::text[],
             target_group_role TEXT NOT NULL DEFAULT 'member',
             note TEXT NOT NULL DEFAULT '',
             use_count INTEGER NOT NULL DEFAULT 0,
@@ -545,6 +566,10 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    sqlx::query("ALTER TABLE invites ADD COLUMN IF NOT EXISTS extra_group_ids TEXT[] NOT NULL DEFAULT ARRAY[]::text[];")
+        .execute(pool)
+        .await?;
 
     sqlx::query(
         r#"
@@ -986,6 +1011,7 @@ pub async fn resolve_and_sync_identity(
     if !personas.iter().any(|p| p.persona_did == profile.active_persona_did) {
         profile.active_persona_did = did_peer.clone();
     }
+    let _ = ensure_system_groups_for_user(pool, &did_peer, &profile.active_persona_did).await;
 
     Ok(IdentitySyncOutput {
         did_peer,
@@ -1967,6 +1993,146 @@ pub async fn delete_allowlist_entry(
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn ensure_system_groups_for_user(
+    pool: &PgPool,
+    owner_did: &str,
+    persona_did: &str,
+) -> Result<(String, String), String> {
+    let clean_persona = if persona_did.trim().is_empty() {
+        owner_did
+    } else {
+        persona_did.trim()
+    };
+    let ts_us = now_timestamp_us();
+    let specs = [
+        (
+            "collaborators",
+            "Collaborators",
+            "Co-writers invited to draft, edit, and remix together.",
+            "collaboration",
+        ),
+        (
+            "readers",
+            "Readers",
+            "Readers invited to follow and read your shared drafts and works.",
+            "readership",
+        ),
+    ];
+
+    for (kind, name, desc, scope) in specs {
+        let gid = random_token("grp", 12);
+        let willow_path = format!("/groups/{gid}");
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO groups (
+                group_id, owner_did, created_by_persona_did, name, description,
+                group_kind, context_scope,
+                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'exonovel', $2, $8, $9)
+            ON CONFLICT (owner_did, group_kind) WHERE group_kind IN ('collaborators', 'readers')
+            DO NOTHING
+            "#,
+        )
+        .bind(&gid)
+        .bind(owner_did)
+        .bind(clean_persona)
+        .bind(name)
+        .bind(desc)
+        .bind(kind)
+        .bind(scope)
+        .bind(&willow_path)
+        .bind(ts_us)
+        .execute(pool)
+        .await;
+    }
+
+    let rows = sqlx::query(
+        r#"
+        SELECT group_id, group_kind
+        FROM groups
+        WHERE owner_did = $1 AND group_kind IN ('collaborators', 'readers')
+        "#,
+    )
+    .bind(owner_did)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut collab_id = String::new();
+    let mut readers_id = String::new();
+    for r in rows {
+        let gid: String = r.try_get("group_id").unwrap_or_default();
+        let kind: String = r.try_get("group_kind").unwrap_or_default();
+        if kind == "collaborators" {
+            collab_id = gid.clone();
+        } else if kind == "readers" {
+            readers_id = gid.clone();
+        }
+        if !gid.is_empty() {
+            let member_path = format!("/groups/{gid}/members/{owner_did}");
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO group_members (
+                    group_id, member_owner_did, member_persona_did, role, invited_by_did,
+                    willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+                )
+                VALUES ($1, $2, $3, 'manager', $2, 'exonovel', $2, $4, $5)
+                ON CONFLICT (group_id, member_owner_did) DO NOTHING
+                "#,
+            )
+            .bind(&gid)
+            .bind(owner_did)
+            .bind(clean_persona)
+            .bind(&member_path)
+            .bind(ts_us)
+            .execute(pool)
+            .await;
+        }
+    }
+
+    Ok((collab_id, readers_id))
+}
+
+pub async fn add_member_to_group(
+    pool: &PgPool,
+    group_id: &str,
+    member_owner_did: &str,
+    member_persona_did: &str,
+    invited_by_did: &str,
+    role: &str,
+) -> Result<(), String> {
+    let ts_us = now_timestamp_us();
+    let member_path = format!("/groups/{group_id}/members/{member_owner_did}");
+    let clean_role = if role == "manager" { "manager" } else { "member" };
+    let clean_persona = if member_persona_did.trim().is_empty() {
+        member_owner_did
+    } else {
+        member_persona_did.trim()
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO group_members (
+            group_id, member_owner_did, member_persona_did, role, invited_by_did,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        )
+        VALUES ($1, $2, $3, $4, $5, 'exonovel', $2, $6, $7)
+        ON CONFLICT (group_id, member_owner_did) DO NOTHING
+        "#,
+    )
+    .bind(group_id)
+    .bind(member_owner_did)
+    .bind(clean_persona)
+    .bind(clean_role)
+    .bind(invited_by_did)
+    .bind(&member_path)
+    .bind(ts_us)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn create_group(
     pool: &PgPool,
     owner_did: &str,
@@ -1986,9 +2152,10 @@ pub async fn create_group(
         r#"
         INSERT INTO groups (
             group_id, owner_did, created_by_persona_did, name, description,
+            group_kind, context_scope,
             willow_namespace, willow_subspace, willow_path, willow_timestamp_us
         )
-        VALUES ($1, $2, $3, $4, $5, 'exonovel', $2, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, 'custom', 'both', 'exonovel', $2, $6, $7)
         "#,
     )
     .bind(&group_id)
@@ -2029,10 +2196,13 @@ pub async fn create_group(
 }
 
 pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<GroupView>, String> {
+    let _ = ensure_system_groups_for_user(pool, owner_did, owner_did).await;
     let rows = sqlx::query(
         r#"
         SELECT
             g.group_id, g.owner_did, g.created_by_persona_did, g.name, g.description,
+            COALESCE(NULLIF(g.group_kind, ''), 'custom') AS group_kind,
+            COALESCE(NULLIF(g.context_scope, ''), 'both') AS context_scope,
             g.willow_path, g.willow_timestamp_us,
             to_char(g.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
             COALESCE(my_m.role, CASE WHEN g.owner_did = $1 THEN 'manager' ELSE 'member' END) AS my_role
@@ -2040,7 +2210,13 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
         LEFT JOIN group_members my_m
             ON my_m.group_id = g.group_id AND my_m.member_owner_did = $1
         WHERE g.owner_did = $1 OR my_m.member_owner_did IS NOT NULL
-        ORDER BY g.created_at DESC
+        ORDER BY
+            CASE
+                WHEN g.owner_did = $1 AND g.group_kind = 'collaborators' THEN 0
+                WHEN g.owner_did = $1 AND g.group_kind = 'readers' THEN 1
+                ELSE 2
+            END,
+            g.created_at DESC
         "#,
     )
     .bind(owner_did)
@@ -2090,6 +2266,8 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
             created_by_persona_did: r.try_get("created_by_persona_did").unwrap_or_default(),
             name: r.try_get("name").unwrap_or_default(),
             description: r.try_get("description").unwrap_or_default(),
+            group_kind: r.try_get("group_kind").unwrap_or_else(|_| "custom".to_string()),
+            context_scope: r.try_get("context_scope").unwrap_or_else(|_| "both".to_string()),
             my_role: r.try_get("my_role").unwrap_or_else(|_| "member".to_string()),
             willow_path: r.try_get("willow_path").unwrap_or_default(),
             willow_timestamp_us: r.try_get("willow_timestamp_us").unwrap_or(0),
@@ -2161,9 +2339,12 @@ pub async fn create_invite(
     inviter_owner_did: &str,
     inviter_persona_did: &str,
     group_id: Option<&str>,
+    extra_group_ids: &[String],
     target_group_role: &str,
     note: &str,
 ) -> Result<InviteView, String> {
+    let (collab_gid, readers_gid) =
+        ensure_system_groups_for_user(pool, inviter_owner_did, inviter_persona_did).await?;
     let clean_group_id = group_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_role = if target_group_role.trim() == "manager" {
         "manager"
@@ -2171,10 +2352,11 @@ pub async fn create_invite(
         "member"
     };
 
+    let mut primary_kind = String::new();
     if let Some(gid) = clean_group_id {
         let check = sqlx::query(
             r#"
-            SELECT g.owner_did, gm.role
+            SELECT g.owner_did, COALESCE(g.group_kind, 'custom') AS group_kind, gm.role
             FROM groups g
             LEFT JOIN group_members gm ON gm.group_id = g.group_id AND gm.member_owner_did = $2
             WHERE g.group_id = $1
@@ -2191,9 +2373,50 @@ pub async fn create_invite(
         };
         let owner: String = r.try_get("owner_did").unwrap_or_default();
         let member_role: Option<String> = r.try_get("role").unwrap_or(None);
+        primary_kind = r.try_get("group_kind").unwrap_or_else(|_| "custom".to_string());
         if owner != inviter_owner_did && member_role.is_none() {
             return Err("You must belong to a group to create invites for it.".to_string());
         }
+    }
+
+    let mut validated_extras: Vec<String> = Vec::new();
+    for raw_gid in extra_group_ids {
+        let egid = raw_gid.trim();
+        if egid.is_empty() || Some(egid) == clean_group_id || validated_extras.iter().any(|x| x == egid) {
+            continue;
+        }
+        let allowed = sqlx::query(
+            r#"
+            SELECT g.owner_did, gm.role
+            FROM groups g
+            LEFT JOIN group_members gm ON gm.group_id = g.group_id AND gm.member_owner_did = $2
+            WHERE g.group_id = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(egid)
+        .bind(inviter_owner_did)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(r) = allowed {
+            let owner: String = r.try_get("owner_did").unwrap_or_default();
+            let role: Option<String> = r.try_get("role").unwrap_or(None);
+            if owner == inviter_owner_did || role.is_some() {
+                validated_extras.push(egid.to_string());
+            }
+        }
+    }
+
+    // Rule: inviting someone to Collaborate automatically includes Readers access
+    let includes_collab = primary_kind == "collaborators"
+        || (!collab_gid.is_empty() && validated_extras.iter().any(|x| x == &collab_gid));
+    if includes_collab
+        && !readers_gid.is_empty()
+        && clean_group_id != Some(readers_gid.as_str())
+        && !validated_extras.iter().any(|x| x == &readers_gid)
+    {
+        validated_extras.push(readers_gid);
     }
 
     let code = random_token("inv", 14);
@@ -2203,16 +2426,17 @@ pub async fn create_invite(
     sqlx::query(
         r#"
         INSERT INTO invites (
-            code, inviter_owner_did, inviter_persona_did, group_id,
+            code, inviter_owner_did, inviter_persona_did, group_id, extra_group_ids,
             target_group_role, note, willow_namespace, willow_subspace, willow_path, willow_timestamp_us
         )
-        VALUES ($1, $2, $3, $4, $5, $6, 'exonovel', $2, $7, $8)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'exonovel', $2, $8, $9)
         "#,
     )
     .bind(&code)
     .bind(inviter_owner_did)
     .bind(inviter_persona_did)
     .bind(clean_group_id)
+    .bind(&validated_extras)
     .bind(clean_role)
     .bind(note.trim())
     .bind(&willow_path)
@@ -2240,7 +2464,10 @@ pub async fn preview_invite(pool: &PgPool, code: &str) -> Result<InvitePreview, 
             i.active,
             COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), 'An ExoNovel Writer') AS inviter_display_name,
             COALESCE(NULLIF(p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS inviter_avatar_thumb_url,
-            g.name AS group_name
+            g.name AS group_name,
+            COALESCE(ARRAY(
+                SELECT eg.name FROM groups eg WHERE eg.group_id = ANY(i.extra_group_ids) ORDER BY eg.name ASC
+            ), ARRAY[]::text[]) AS extra_group_names
         FROM invites i
         LEFT JOIN user_personas p ON p.persona_did = i.inviter_persona_did
         LEFT JOIN user_profiles up ON up.did_peer = i.inviter_owner_did
@@ -2261,6 +2488,7 @@ pub async fn preview_invite(pool: &PgPool, code: &str) -> Result<InvitePreview, 
             inviter_display_name: r.try_get("inviter_display_name").unwrap_or_default(),
             inviter_avatar_thumb_url: r.try_get("inviter_avatar_thumb_url").unwrap_or_default(),
             group_name: r.try_get("group_name").unwrap_or(None),
+            extra_group_names: r.try_get("extra_group_names").unwrap_or_default(),
         }),
         None => Ok(InvitePreview {
             code: clean.to_string(),
@@ -2268,6 +2496,7 @@ pub async fn preview_invite(pool: &PgPool, code: &str) -> Result<InvitePreview, 
             inviter_display_name: String::new(),
             inviter_avatar_thumb_url: String::new(),
             group_name: None,
+            extra_group_names: Vec::new(),
         }),
     }
 }
@@ -2285,7 +2514,7 @@ pub async fn claim_invite(
 
     let inv_row = sqlx::query(
         r#"
-        SELECT inviter_owner_did, inviter_persona_did, group_id, target_group_role, active
+        SELECT inviter_owner_did, inviter_persona_did, group_id, extra_group_ids, target_group_role, active
         FROM invites
         WHERE code = $1
         LIMIT 1
@@ -2307,6 +2536,7 @@ pub async fn claim_invite(
     let inviter_owner_did: String = r.try_get("inviter_owner_did").map_err(|e| e.to_string())?;
     let inviter_persona_did: String = r.try_get("inviter_persona_did").unwrap_or_default();
     let group_id: Option<String> = r.try_get("group_id").unwrap_or(None);
+    let extra_group_ids: Vec<String> = r.try_get("extra_group_ids").unwrap_or_default();
     let target_role: String = r.try_get("target_group_role").unwrap_or_else(|_| "member".to_string());
 
     if inviter_owner_did == claimer_owner_did {
@@ -2346,28 +2576,57 @@ pub async fn claim_invite(
             .await;
     }
 
+    let mut target_gids: Vec<String> = Vec::new();
     if let Some(gid) = group_id {
-        let member_path = format!("/groups/{gid}/members/{claimer_owner_did}");
-        let role_to_grant = if target_role == "manager" { "manager" } else { "member" };
-        let _ = sqlx::query(
-            r#"
-            INSERT INTO group_members (
-                group_id, member_owner_did, member_persona_did, role, invited_by_did,
-                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
-            )
-            VALUES ($1, $2, $3, $4, $5, 'exonovel', $2, $6, $7)
-            ON CONFLICT (group_id, member_owner_did) DO NOTHING
-            "#,
+        target_gids.push(gid);
+    }
+    for eg in extra_group_ids {
+        if !eg.trim().is_empty() && !target_gids.iter().any(|x| x == &eg) {
+            target_gids.push(eg);
+        }
+    }
+
+    let mut joined_collab = false;
+    let role_to_grant = if target_role == "manager" { "manager" } else { "member" };
+    for gid in &target_gids {
+        let kind_opt: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(group_kind, 'custom') FROM groups WHERE group_id = $1 LIMIT 1",
         )
-        .bind(&gid)
-        .bind(claimer_owner_did)
-        .bind(claimer_persona_did)
-        .bind(role_to_grant)
-        .bind(&inviter_owner_did)
-        .bind(&member_path)
-        .bind(ts_us)
-        .execute(pool)
+        .bind(gid)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        if kind_opt.as_deref() == Some("collaborators") {
+            joined_collab = true;
+        }
+        let _ = add_member_to_group(
+            pool,
+            gid,
+            claimer_owner_did,
+            claimer_persona_did,
+            &inviter_owner_did,
+            role_to_grant,
+        )
         .await;
+    }
+
+    if joined_collab {
+        if let Ok((_, readers_gid)) =
+            ensure_system_groups_for_user(pool, &inviter_owner_did, &inviter_persona_did).await
+        {
+            if !readers_gid.is_empty() {
+                let _ = add_member_to_group(
+                    pool,
+                    &readers_gid,
+                    claimer_owner_did,
+                    claimer_persona_did,
+                    &inviter_owner_did,
+                    "member",
+                )
+                .await;
+            }
+        }
     }
 
     Ok(true)
@@ -2381,6 +2640,9 @@ pub async fn list_invites_and_referrals(
         r#"
         SELECT
             i.code, i.group_id, g.name AS group_name,
+            COALESCE(ARRAY(
+                SELECT eg.name FROM groups eg WHERE eg.group_id = ANY(i.extra_group_ids) ORDER BY eg.name ASC
+            ), ARRAY[]::text[]) AS extra_group_names,
             i.target_group_role, i.note, i.use_count, i.active,
             to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM invites i
@@ -2400,6 +2662,7 @@ pub async fn list_invites_and_referrals(
             code: r.try_get("code").unwrap_or_default(),
             group_id: r.try_get("group_id").unwrap_or(None),
             group_name: r.try_get("group_name").unwrap_or(None),
+            extra_group_names: r.try_get("extra_group_names").unwrap_or_default(),
             target_group_role: r.try_get("target_group_role").unwrap_or_else(|_| "member".to_string()),
             note: r.try_get("note").unwrap_or_default(),
             use_count: r.try_get("use_count").unwrap_or(0),

@@ -1,0 +1,1618 @@
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use loro::{ExportMode, LoroDoc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
+
+use crate::{
+    auth::AuthUser,
+    db::{add_member_to_group, ensure_system_groups_for_user, now_timestamp_us, random_token},
+    live::{emit_live_patch, LiveBus},
+    notify::dispatch_notification_with_meta,
+    AppState,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadSummary {
+    pub scratchpad_id: String,
+    pub owner_did: String,
+    pub owner_name: String,
+    pub title: String,
+    pub is_owner: bool,
+    pub my_status: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadCollaboratorView {
+    pub did_peer: String,
+    pub persona_did: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_thumb_url: String,
+    pub status: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollaboratorCandidate {
+    pub did_peer: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_thumb_url: String,
+    pub in_collaborators: bool,
+    pub scratchpad_status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadStateView {
+    pub scratchpad_id: String,
+    pub owner_did: String,
+    pub is_owner: bool,
+    pub title: String,
+    pub body: String,
+    pub input_locale: String,
+    pub snapshot_b64: String,
+    pub promoted_work_id: Option<String>,
+    pub promoted_work_title: Option<String>,
+    pub collaborators: Vec<ScratchpadCollaboratorView>,
+    pub candidates: Vec<CollaboratorCandidate>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadWorkspaceResponse {
+    pub scratchpads: Vec<ScratchpadSummary>,
+    pub active: ScratchpadStateView,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkCollaboratorView {
+    pub did_peer: String,
+    pub display_name: String,
+    pub avatar_thumb_url: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSummaryView {
+    pub work_id: String,
+    pub owner_did: String,
+    pub source_scratchpad_id: Option<String>,
+    pub title: String,
+    pub format: String,
+    pub excerpt: String,
+    pub willow_path: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub collaborators: Vec<WorkCollaboratorView>,
+}
+
+pub async fn ensure_scratchpad_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS scratchpads (
+            scratchpad_id TEXT PRIMARY KEY,
+            owner_did TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
+            owner_persona_did TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            input_locale TEXT NOT NULL DEFAULT 'en',
+            loro_snapshot BYTEA NOT NULL DEFAULT '\x'::bytea,
+            promoted_work_id TEXT,
+            promoted_work_title TEXT,
+            willow_namespace TEXT NOT NULL DEFAULT 'exonovel',
+            willow_subspace TEXT NOT NULL DEFAULT '',
+            willow_path TEXT NOT NULL DEFAULT '',
+            willow_timestamp_us BIGINT NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_scratchpads_owner ON scratchpads(owner_did, updated_at DESC);",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS scratchpad_collaborators (
+            scratchpad_id TEXT NOT NULL REFERENCES scratchpads(scratchpad_id) ON DELETE CASCADE,
+            collaborator_did TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
+            collaborator_persona_did TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'invited',
+            invite_note TEXT NOT NULL DEFAULT '',
+            invited_by_did TEXT NOT NULL DEFAULT '',
+            notification_id TEXT NOT NULL DEFAULT '',
+            willow_namespace TEXT NOT NULL DEFAULT 'exonovel',
+            willow_subspace TEXT NOT NULL DEFAULT '',
+            willow_path TEXT NOT NULL DEFAULT '',
+            willow_timestamp_us BIGINT NOT NULL DEFAULT 0,
+            invited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            accepted_at TIMESTAMPTZ,
+            PRIMARY KEY (scratchpad_id, collaborator_did)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_scratchpad_collabs_member ON scratchpad_collaborators(collaborator_did, status);",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS scratchpad_updates (
+            seq BIGSERIAL PRIMARY KEY,
+            scratchpad_id TEXT NOT NULL REFERENCES scratchpads(scratchpad_id) ON DELETE CASCADE,
+            author_did TEXT NOT NULL DEFAULT '',
+            loro_update BYTEA NOT NULL,
+            willow_timestamp_us BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_scratchpad_updates_pad ON scratchpad_updates(scratchpad_id, seq DESC);",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS works (
+            work_id TEXT PRIMARY KEY,
+            owner_did TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
+            source_scratchpad_id TEXT,
+            title TEXT NOT NULL,
+            format TEXT NOT NULL DEFAULT 'novel',
+            body TEXT NOT NULL DEFAULT '',
+            loro_snapshot BYTEA NOT NULL DEFAULT '\x'::bytea,
+            willow_namespace TEXT NOT NULL DEFAULT 'exonovel',
+            willow_subspace TEXT NOT NULL DEFAULT '',
+            willow_path TEXT NOT NULL DEFAULT '',
+            willow_timestamp_us BIGINT NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_works_owner ON works(owner_did, updated_at DESC);",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS work_collaborators (
+            work_id TEXT NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
+            collaborator_did TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
+            role TEXT NOT NULL DEFAULT 'co-writer',
+            willow_namespace TEXT NOT NULL DEFAULT 'exonovel',
+            willow_subspace TEXT NOT NULL DEFAULT '',
+            willow_path TEXT NOT NULL DEFAULT '',
+            willow_timestamp_us BIGINT NOT NULL DEFAULT 0,
+            joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (work_id, collaborator_did)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+fn empty_loro_snapshot() -> Vec<u8> {
+    let doc = LoroDoc::new();
+    let _ = doc.get_text("title");
+    let _ = doc.get_text("body");
+    doc.commit();
+    doc.export(ExportMode::Snapshot).unwrap_or_default()
+}
+
+fn doc_from_snapshot(bytes: &[u8]) -> LoroDoc {
+    if bytes.is_empty() {
+        let doc = LoroDoc::new();
+        let _ = doc.get_text("title");
+        let _ = doc.get_text("body");
+        doc.commit();
+        doc
+    } else {
+        LoroDoc::from_snapshot(bytes).unwrap_or_else(|_| {
+            let doc = LoroDoc::new();
+            let _ = doc.get_text("title");
+            let _ = doc.get_text("body");
+            doc.commit();
+            doc
+        })
+    }
+}
+
+async fn ensure_personal_scratchpad(
+    pool: &PgPool,
+    owner_did: &str,
+    persona_did: &str,
+) -> Result<String, String> {
+    if let Some(existing) = sqlx::query_scalar::<_, String>(
+        "SELECT scratchpad_id FROM scratchpads WHERE owner_did = $1 ORDER BY updated_at DESC, created_at ASC LIMIT 1",
+    )
+    .bind(owner_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        return Ok(existing);
+    }
+
+    let pad_id = random_token("pad", 12);
+    let ts_us = now_timestamp_us();
+    let willow_path = format!("/scratchpads/{pad_id}");
+    let snapshot = empty_loro_snapshot();
+    let clean_persona = if persona_did.trim().is_empty() {
+        owner_did
+    } else {
+        persona_did.trim()
+    };
+    let default_locale: String = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(default_input_locale, ''), 'en') FROM user_profiles WHERE did_peer = $1 LIMIT 1",
+    )
+    .bind(owner_did)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "en".to_string());
+
+    sqlx::query(
+        r#"
+        INSERT INTO scratchpads (
+            scratchpad_id, owner_did, owner_persona_did, title, body, input_locale,
+            loro_snapshot, willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        )
+        VALUES ($1, $2, $3, '', '', $4, $5, 'exonovel', $2, $6, $7)
+        "#,
+    )
+    .bind(&pad_id)
+    .bind(owner_did)
+    .bind(clean_persona)
+    .bind(&default_locale)
+    .bind(&snapshot)
+    .bind(&willow_path)
+    .bind(ts_us)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(pad_id)
+}
+
+async fn user_can_read_or_edit_scratchpad(
+    pool: &PgPool,
+    scratchpad_id: &str,
+    caller_did: &str,
+) -> Result<(bool, String), String> {
+    let row = sqlx::query(
+        r#"
+        SELECT s.owner_did, sc.status AS member_status
+        FROM scratchpads s
+        LEFT JOIN scratchpad_collaborators sc
+            ON sc.scratchpad_id = s.scratchpad_id AND sc.collaborator_did = $2
+        WHERE s.scratchpad_id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(scratchpad_id)
+    .bind(caller_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(r) = row else {
+        return Err("Scratchpad not found.".to_string());
+    };
+    let owner_did: String = r.try_get("owner_did").unwrap_or_default();
+    let member_status: Option<String> = r.try_get("member_status").unwrap_or(None);
+    if owner_did == caller_did {
+        return Ok((true, owner_did));
+    }
+    if member_status.as_deref() == Some("active") {
+        return Ok((true, owner_did));
+    }
+    Ok((false, owner_did))
+}
+
+async fn active_recipient_dids_for_scratchpad(pool: &PgPool, scratchpad_id: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    if let Ok(Some(owner)) = sqlx::query_scalar::<_, String>(
+        "SELECT owner_did FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1",
+    )
+    .bind(scratchpad_id)
+    .fetch_optional(pool)
+    .await
+    {
+        targets.push(owner);
+    }
+    if let Ok(rows) = sqlx::query_scalar::<_, String>(
+        "SELECT collaborator_did FROM scratchpad_collaborators WHERE scratchpad_id = $1 AND status = 'active'",
+    )
+    .bind(scratchpad_id)
+    .fetch_all(pool)
+    .await
+    {
+        for d in rows {
+            if !targets.iter().any(|x| x == &d) {
+                targets.push(d);
+            }
+        }
+    }
+    targets
+}
+
+async fn emit_scratchpad_live_patch(
+    pool: &PgPool,
+    bus: &LiveBus,
+    scratchpad_id: &str,
+    action: &str,
+    payload: serde_json::Value,
+) {
+    let recipients = active_recipient_dids_for_scratchpad(pool, scratchpad_id).await;
+    for target_did in recipients {
+        emit_live_patch(
+            Some(pool),
+            bus,
+            format!("user:{target_did}"),
+            "scratchpad",
+            scratchpad_id,
+            action,
+            vec!["scratchpad".to_string()],
+            payload.clone(),
+        )
+        .await;
+    }
+}
+
+async fn list_scratchpads_for_user(
+    pool: &PgPool,
+    caller_did: &str,
+) -> Result<Vec<ScratchpadSummary>, String> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            s.scratchpad_id,
+            s.owner_did,
+            COALESCE(NULLIF(up_p.display_name, ''), NULLIF(up.display_name, ''), s.owner_did) AS owner_name,
+            s.title,
+            (s.owner_did = $1) AS is_owner,
+            CASE
+                WHEN s.owner_did = $1 THEN 'owner'
+                ELSE COALESCE(sc.status, 'invited')
+            END AS my_status,
+            to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM scratchpads s
+        LEFT JOIN scratchpad_collaborators sc
+            ON sc.scratchpad_id = s.scratchpad_id AND sc.collaborator_did = $1
+        LEFT JOIN user_personas up_p ON up_p.persona_did = s.owner_persona_did
+        LEFT JOIN user_profiles up ON up.did_peer = s.owner_did
+        WHERE s.owner_did = $1 OR sc.status = 'active'
+        ORDER BY
+            CASE WHEN sc.status = 'active' AND s.owner_did <> $1 THEN 0 ELSE 1 END,
+            s.updated_at DESC
+        "#,
+    )
+    .bind(caller_did)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| ScratchpadSummary {
+            scratchpad_id: r.try_get("scratchpad_id").unwrap_or_default(),
+            owner_did: r.try_get("owner_did").unwrap_or_default(),
+            owner_name: r.try_get("owner_name").unwrap_or_default(),
+            title: r.try_get("title").unwrap_or_default(),
+            is_owner: r.try_get("is_owner").unwrap_or(false),
+            my_status: r.try_get("my_status").unwrap_or_else(|_| "owner".to_string()),
+            updated_at: r.try_get("updated_at").unwrap_or_default(),
+        })
+        .collect())
+}
+
+async fn load_scratchpad_state(
+    pool: &PgPool,
+    scratchpad_id: &str,
+    caller_did: &str,
+) -> Result<ScratchpadStateView, String> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            s.scratchpad_id, s.owner_did, s.owner_persona_did, s.title, s.body,
+            s.input_locale, s.loro_snapshot, s.promoted_work_id, s.promoted_work_title,
+            to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM scratchpads s
+        WHERE s.scratchpad_id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(scratchpad_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Scratchpad not found.".to_string())?;
+
+    let owner_did: String = row.try_get("owner_did").unwrap_or_default();
+    let owner_persona_did: String = row.try_get("owner_persona_did").unwrap_or_default();
+    let raw_snapshot: Vec<u8> = row.try_get("loro_snapshot").unwrap_or_default();
+    let doc = doc_from_snapshot(&raw_snapshot);
+    let snapshot_bytes = doc.export(ExportMode::Snapshot).unwrap_or(raw_snapshot);
+    let doc_title = doc.get_text("title").to_string();
+    let doc_body = doc.get_text("body").to_string();
+
+    let title = if doc_title.is_empty() {
+        row.try_get::<String, _>("title").unwrap_or_default()
+    } else {
+        doc_title
+    };
+    let body = if doc_body.is_empty() {
+        row.try_get::<String, _>("body").unwrap_or_default()
+    } else {
+        doc_body
+    };
+
+    let owner_profile = sqlx::query(
+        r#"
+        SELECT
+            COALESCE(NULLIF(up_p.display_name, ''), NULLIF(up.display_name, ''), $1) AS display_name,
+            COALESCE(up_p.handle, '') AS handle,
+            COALESCE(NULLIF(up_p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS avatar_thumb_url
+        FROM user_identities ui
+        LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
+        LEFT JOIN user_personas up_p ON up_p.persona_did = $2
+        WHERE ui.did_peer = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(&owner_did)
+    .bind(if owner_persona_did.is_empty() {
+        &owner_did
+    } else {
+        &owner_persona_did
+    })
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    let mut collaborators = Vec::new();
+    if let Some(op) = owner_profile {
+        collaborators.push(ScratchpadCollaboratorView {
+            did_peer: owner_did.clone(),
+            persona_did: owner_persona_did.clone(),
+            display_name: op.try_get("display_name").unwrap_or_default(),
+            handle: op.try_get("handle").unwrap_or_default(),
+            avatar_thumb_url: op.try_get("avatar_thumb_url").unwrap_or_default(),
+            status: "owner".to_string(),
+            note: String::new(),
+        });
+    }
+
+    let collab_rows = sqlx::query(
+        r#"
+        SELECT
+            sc.collaborator_did,
+            sc.collaborator_persona_did,
+            COALESCE(NULLIF(up_p.display_name, ''), NULLIF(up.display_name, ''), sc.collaborator_did) AS display_name,
+            COALESCE(up_p.handle, '') AS handle,
+            COALESCE(NULLIF(up_p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS avatar_thumb_url,
+            sc.status,
+            sc.invite_note
+        FROM scratchpad_collaborators sc
+        LEFT JOIN user_personas up_p ON up_p.persona_did = sc.collaborator_persona_did
+        LEFT JOIN user_profiles up ON up.did_peer = sc.collaborator_did
+        WHERE sc.scratchpad_id = $1 AND sc.collaborator_did <> $2
+        ORDER BY CASE WHEN sc.status = 'active' THEN 0 ELSE 1 END, sc.invited_at ASC
+        "#,
+    )
+    .bind(scratchpad_id)
+    .bind(&owner_did)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    for r in collab_rows {
+        collaborators.push(ScratchpadCollaboratorView {
+            did_peer: r.try_get("collaborator_did").unwrap_or_default(),
+            persona_did: r.try_get("collaborator_persona_did").unwrap_or_default(),
+            display_name: r.try_get("display_name").unwrap_or_default(),
+            handle: r.try_get("handle").unwrap_or_default(),
+            avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
+            status: r.try_get("status").unwrap_or_else(|_| "invited".to_string()),
+            note: r.try_get("invite_note").unwrap_or_default(),
+        });
+    }
+
+    // List candidates cleanly (Collaborators group members first, then registered writers — public display/did fields only)
+    let (collab_gid, _) = ensure_system_groups_for_user(pool, caller_did, caller_did).await?;
+    let candidate_rows = sqlx::query(
+        r#"
+        SELECT
+            ui.did_peer,
+            COALESCE(NULLIF(up.display_name, ''), NULLIF(up_p.display_name, ''), ui.did_peer) AS display_name,
+            COALESCE(up_p.handle, '') AS handle,
+            COALESCE(NULLIF(up.avatar_thumb_url, ''), COALESCE(up_p.avatar_thumb_url, '')) AS avatar_thumb_url,
+            (gm.member_owner_did IS NOT NULL) AS in_collaborators,
+            COALESCE(sc.status, '') AS scratchpad_status
+        FROM user_identities ui
+        LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
+        LEFT JOIN user_personas up_p ON up_p.persona_did = COALESCE(NULLIF(up.active_persona_did, ''), ui.did_peer)
+        LEFT JOIN group_members gm
+            ON gm.group_id = $1 AND gm.member_owner_did = ui.did_peer
+        LEFT JOIN scratchpad_collaborators sc
+            ON sc.scratchpad_id = $2 AND sc.collaborator_did = ui.did_peer
+        WHERE ui.did_peer <> $3 AND ui.did_peer <> $4 AND ui.account_status = 'active'
+        ORDER BY
+            (gm.member_owner_did IS NOT NULL) DESC,
+            up.last_sign_in_at DESC NULLS LAST,
+            display_name ASC
+        LIMIT 40
+        "#,
+    )
+    .bind(&collab_gid)
+    .bind(scratchpad_id)
+    .bind(caller_did)
+    .bind(&owner_did)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let candidates = candidate_rows
+        .into_iter()
+        .map(|r| CollaboratorCandidate {
+            did_peer: r.try_get("did_peer").unwrap_or_default(),
+            display_name: r.try_get("display_name").unwrap_or_default(),
+            handle: r.try_get("handle").unwrap_or_default(),
+            avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
+            in_collaborators: r.try_get("in_collaborators").unwrap_or(false),
+            scratchpad_status: r.try_get("scratchpad_status").unwrap_or_default(),
+        })
+        .collect();
+
+    Ok(ScratchpadStateView {
+        scratchpad_id: row.try_get("scratchpad_id").unwrap_or_default(),
+        owner_did: owner_did.clone(),
+        is_owner: owner_did == caller_did,
+        title,
+        body,
+        input_locale: row
+            .try_get("input_locale")
+            .unwrap_or_else(|_| "en".to_string()),
+        snapshot_b64: B64.encode(&snapshot_bytes),
+        promoted_work_id: row.try_get("promoted_work_id").unwrap_or(None),
+        promoted_work_title: row.try_get("promoted_work_title").unwrap_or(None),
+        collaborators,
+        candidates,
+        updated_at: row.try_get("updated_at").unwrap_or_default(),
+    })
+}
+
+async fn build_workspace_response(
+    pool: &PgPool,
+    caller_did: &str,
+    caller_persona_did: &str,
+    requested_id: Option<&str>,
+) -> Result<ScratchpadWorkspaceResponse, String> {
+    let personal_id = ensure_personal_scratchpad(pool, caller_did, caller_persona_did).await?;
+    let summaries = list_scratchpads_for_user(pool, caller_did).await?;
+
+    let target_id = if let Some(req) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if summaries.iter().any(|s| s.scratchpad_id == req) {
+            req.to_string()
+        } else {
+            summaries
+                .first()
+                .map(|s| s.scratchpad_id.clone())
+                .unwrap_or(personal_id)
+        }
+    } else {
+        summaries
+            .first()
+            .map(|s| s.scratchpad_id.clone())
+            .unwrap_or(personal_id)
+    };
+
+    let active = load_scratchpad_state(pool, &target_id, caller_did).await?;
+    Ok(ScratchpadWorkspaceResponse {
+        scratchpads: summaries,
+        active,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ScratchpadQuery {
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+pub async fn api_get_scratchpad(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(query): Query<ScratchpadQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+    let caller_persona = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.persona_did.as_str())
+        .unwrap_or(caller_did);
+
+    let resp = build_workspace_response(pool, caller_did, caller_persona, query.id.as_deref())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoroSyncBody {
+    pub scratchpad_id: String,
+    pub update_b64: String,
+    #[serde(default)]
+    pub input_locale: Option<String>,
+}
+
+pub async fn api_loro_sync_scratchpad(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<LoroSyncBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+
+    let pad_id = body.scratchpad_id.trim();
+    if pad_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Scratchpad ID is required." })),
+        ));
+    }
+
+    let (allowed, _owner) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e }))))?;
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "You do not have active access to this Scratchpad." })),
+        ));
+    }
+
+    let delta_bytes = B64.decode(body.update_b64.trim()).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid Loro binary encoding." })),
+        )
+    })?;
+    if delta_bytes.len() > 512 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Loro update exceeds 512 KB limit." })),
+        ));
+    }
+
+    let row = sqlx::query("SELECT loro_snapshot, input_locale FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1")
+        .bind(pad_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
+    let existing_snap: Vec<u8> = row.try_get("loro_snapshot").unwrap_or_default();
+    let existing_loc: String = row
+        .try_get("input_locale")
+        .unwrap_or_else(|_| "en".to_string());
+    let next_loc = body
+        .input_locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 16)
+        .unwrap_or(&existing_loc)
+        .to_string();
+
+    let doc = doc_from_snapshot(&existing_snap);
+    if !delta_bytes.is_empty() {
+        doc.import(&delta_bytes).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Loro CRDT merge failed: {e}") })),
+            )
+        })?;
+    }
+
+    let merged_title = doc.get_text("title").to_string();
+    let merged_body = doc.get_text("body").to_string();
+    let next_snap = doc
+        .export(ExportMode::Snapshot)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Snapshot export failed: {e}") })),
+            )
+        })?;
+    let ts_us = now_timestamp_us();
+
+    let updated_row = sqlx::query(
+        r#"
+        UPDATE scratchpads
+        SET title = $2,
+            body = $3,
+            input_locale = $4,
+            loro_snapshot = $5,
+            willow_timestamp_us = $6,
+            updated_at = NOW()
+        WHERE scratchpad_id = $1
+        RETURNING to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        "#,
+    )
+    .bind(pad_id)
+    .bind(&merged_title)
+    .bind(&merged_body)
+    .bind(&next_loc)
+    .bind(&next_snap)
+    .bind(ts_us)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if !delta_bytes.is_empty() {
+        let _ = sqlx::query(
+            "INSERT INTO scratchpad_updates (scratchpad_id, author_did, loro_update, willow_timestamp_us) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(pad_id)
+        .bind(caller_did)
+        .bind(&delta_bytes)
+        .bind(ts_us)
+        .execute(pool)
+        .await;
+    }
+
+    let editor_name: String = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| user.name.clone())
+        .unwrap_or_else(|| "Collaborator".to_string());
+
+    let inline_b64 = if body.update_b64.len() <= 5200 {
+        body.update_b64.clone()
+    } else {
+        String::new()
+    };
+
+    emit_scratchpad_live_patch(
+        pool,
+        &state.live_bus,
+        pad_id,
+        "loro_delta",
+        serde_json::json!({
+            "scratchpadId": pad_id,
+            "editorDid": caller_did,
+            "editorName": editor_name,
+            "updateB64": inline_b64,
+            "inputLocale": next_loc,
+        }),
+    )
+    .await;
+
+    let updated_at: String = updated_row.try_get("updated_at").unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "scratchpadId": pad_id,
+        "title": merged_title,
+        "body": merged_body,
+        "inputLocale": next_loc,
+        "updatedAt": updated_at,
+        "snapshotB64": B64.encode(&next_snap),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadInviteBody {
+    pub scratchpad_id: String,
+    pub target_did: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+pub async fn api_invite_scratchpad_collaborator(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ScratchpadInviteBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+
+    let pad_id = body.scratchpad_id.trim();
+    let target_did = body.target_did.trim();
+    let note: String = body.note.trim().chars().take(280).collect();
+
+    if pad_id.is_empty() || target_did.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Scratchpad and collaborator are required." })),
+        ));
+    }
+    if target_did == caller_did {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "You are already on this Scratchpad." })),
+        ));
+    }
+
+    let (allowed, _owner_did) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e }))))?;
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "You cannot invite collaborators to this Scratchpad." })),
+        ));
+    }
+
+    let target_exists = sqlx::query_scalar::<_, String>(
+        "SELECT did_peer FROM user_identities WHERE did_peer = $1 LIMIT 1",
+    )
+    .bind(target_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?
+    .is_some();
+
+    if !target_exists {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Selected collaborator account was not found." })),
+        ));
+    }
+
+    let caller_persona = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.persona_did.as_str())
+        .unwrap_or(caller_did);
+
+    // Inviting to collaborate automatically ensures Collaborators + Readers group membership
+    let (collab_gid, readers_gid) = ensure_system_groups_for_user(pool, caller_did, caller_persona)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    let target_persona: String = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(active_persona_did, ''), $1) FROM user_profiles WHERE did_peer = $1 LIMIT 1",
+    )
+    .bind(target_did)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| target_did.to_string());
+
+    if !collab_gid.is_empty() {
+        let _ = add_member_to_group(pool, &collab_gid, target_did, &target_persona, caller_did, "member").await;
+    }
+    if !readers_gid.is_empty() {
+        let _ = add_member_to_group(pool, &readers_gid, target_did, &target_persona, caller_did, "member").await;
+    }
+
+    let ts_us = now_timestamp_us();
+    let willow_path = format!("/scratchpads/{pad_id}/collaborators/{target_did}");
+    sqlx::query(
+        r#"
+        INSERT INTO scratchpad_collaborators (
+            scratchpad_id, collaborator_did, collaborator_persona_did,
+            status, invite_note, invited_by_did,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        )
+        VALUES ($1, $2, $3, 'invited', $4, $5, 'exonovel', $5, $6, $7)
+        ON CONFLICT (scratchpad_id, collaborator_did) DO UPDATE
+        SET status = CASE WHEN scratchpad_collaborators.status = 'active' THEN 'active' ELSE 'invited' END,
+            invite_note = EXCLUDED.invite_note,
+            invited_by_did = EXCLUDED.invited_by_did,
+            willow_timestamp_us = EXCLUDED.willow_timestamp_us,
+            invited_at = NOW()
+        "#,
+    )
+    .bind(pad_id)
+    .bind(target_did)
+    .bind(&target_persona)
+    .bind(&note)
+    .bind(caller_did)
+    .bind(&willow_path)
+    .bind(ts_us)
+    .execute(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let inviter_name: String = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| user.name.clone())
+        .unwrap_or_else(|| "A co-writer".to_string());
+
+    let pad_title: String = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(title, ''), 'Shared Scratchpad') FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1",
+    )
+    .bind(pad_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "Shared Scratchpad".to_string());
+
+    let notif_title = format!("{inviter_name} invited you to collaborate in Scratchpad");
+    let notif_body = if note.is_empty() {
+        format!("Open live Scratchpad \"{pad_title}\" to write together in real time.")
+    } else {
+        format!("\"{note}\" — {pad_title}")
+    };
+
+    if let Ok(ntf) = dispatch_notification_with_meta(
+        pool,
+        &state.live_bus,
+        target_did,
+        "scratchpad_invite",
+        &notif_title,
+        &notif_body,
+        "/",
+        serde_json::json!({
+            "scratchpadId": pad_id,
+            "inviterDid": caller_did,
+            "inviterName": inviter_name,
+            "scratchpadTitle": pad_title,
+            "note": note,
+            "inviteStatus": "pending",
+        }),
+    )
+    .await
+    {
+        let _ = sqlx::query(
+            "UPDATE scratchpad_collaborators SET notification_id = $3 WHERE scratchpad_id = $1 AND collaborator_did = $2",
+        )
+        .bind(pad_id)
+        .bind(target_did)
+        .bind(&ntf.id)
+        .execute(pool)
+        .await;
+    }
+
+    emit_scratchpad_live_patch(
+        pool,
+        &state.live_bus,
+        pad_id,
+        "collaborator_invited",
+        serde_json::json!({
+            "scratchpadId": pad_id,
+            "targetDid": target_did,
+        }),
+    )
+    .await;
+
+    let workspace = build_workspace_response(pool, caller_did, caller_persona, Some(pad_id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(workspace))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadAcceptBody {
+    pub scratchpad_id: String,
+    #[serde(default)]
+    pub notification_id: Option<String>,
+}
+
+pub async fn api_accept_scratchpad_invite(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ScratchpadAcceptBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+
+    let pad_id = body.scratchpad_id.trim();
+    if pad_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Scratchpad ID is required." })),
+        ));
+    }
+
+    let caller_persona = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.persona_did.as_str())
+        .unwrap_or(caller_did);
+
+    let pad_row = sqlx::query(
+        "SELECT owner_did, owner_persona_did FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1",
+    )
+    .bind(pad_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let Some(pr) = pad_row else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Scratchpad not found." })),
+        ));
+    };
+    let owner_did: String = pr.try_get("owner_did").unwrap_or_default();
+    let owner_persona: String = pr.try_get("owner_persona_did").unwrap_or_default();
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE scratchpad_collaborators
+        SET status = 'active',
+            collaborator_persona_did = $3,
+            accepted_at = COALESCE(accepted_at, NOW()),
+            willow_timestamp_us = $4
+        WHERE scratchpad_id = $1 AND collaborator_did = $2
+        RETURNING invited_by_did
+        "#,
+    )
+    .bind(pad_id)
+    .bind(caller_did)
+    .bind(caller_persona)
+    .bind(now_timestamp_us())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if updated.is_none() && owner_did != caller_did {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "No invitation exists for this Scratchpad." })),
+        ));
+    }
+
+    // Ensure host Collaborators & Readers group membership is recorded upon acceptance as well
+    if let Ok((collab_gid, readers_gid)) =
+        ensure_system_groups_for_user(pool, &owner_did, &owner_persona).await
+    {
+        if !collab_gid.is_empty() {
+            let _ = add_member_to_group(pool, &collab_gid, caller_did, caller_persona, &owner_did, "member").await;
+        }
+        if !readers_gid.is_empty() {
+            let _ = add_member_to_group(pool, &readers_gid, caller_did, caller_persona, &owner_did, "member").await;
+        }
+    }
+
+    if let Some(ntf_id) = body.notification_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = sqlx::query(
+            r#"
+            UPDATE notifications
+            SET is_read = TRUE,
+                meta_json = jsonb_set(COALESCE(meta_json, '{}'::jsonb), '{inviteStatus}', '"accepted"'::jsonb)
+            WHERE id = $1 AND recipient_did = $2
+            "#,
+        )
+        .bind(ntf_id)
+        .bind(caller_did)
+        .execute(pool)
+        .await;
+    }
+
+    // Also mark any matching pending scratchpad invite notifications for this user/scratchpad as read + accepted
+    let _ = sqlx::query(
+        r#"
+        UPDATE notifications
+        SET is_read = TRUE,
+            meta_json = jsonb_set(COALESCE(meta_json, '{}'::jsonb), '{inviteStatus}', '"accepted"'::jsonb)
+        WHERE recipient_did = $1
+          AND kind = 'scratchpad_invite'
+          AND meta_json->>'scratchpadId' = $2
+        "#,
+    )
+    .bind(caller_did)
+    .bind(pad_id)
+    .execute(pool)
+    .await;
+
+    emit_live_patch(
+        Some(pool),
+        &state.live_bus,
+        format!("user:{caller_did}"),
+        "notification",
+        pad_id,
+        "update",
+        vec!["isRead".to_string(), "inviteStatus".to_string()],
+        serde_json::json!({ "scratchpadId": pad_id, "inviteStatus": "accepted" }),
+    )
+    .await;
+
+    emit_scratchpad_live_patch(
+        pool,
+        &state.live_bus,
+        pad_id,
+        "collaborator_accepted",
+        serde_json::json!({
+            "scratchpadId": pad_id,
+            "collaboratorDid": caller_did,
+        }),
+    )
+    .await;
+
+    let workspace = build_workspace_response(pool, caller_did, caller_persona, Some(pad_id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(workspace))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkFromScratchpadBody {
+    pub scratchpad_id: String,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+pub async fn api_create_work_from_scratchpad(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<CreateWorkFromScratchpadBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+    let caller_persona = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.persona_did.as_str())
+        .unwrap_or(caller_did);
+
+    let pad_id = body.scratchpad_id.trim();
+    if pad_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Scratchpad ID is required." })),
+        ));
+    }
+
+    let pad_row = sqlx::query(
+        r#"
+        SELECT owner_did, title, body, loro_snapshot, promoted_work_id, promoted_work_title
+        FROM scratchpads
+        WHERE scratchpad_id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(pad_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let Some(r) = pad_row else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Scratchpad not found." })),
+        ));
+    };
+    let owner_did: String = r.try_get("owner_did").unwrap_or_default();
+    if owner_did != caller_did {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Only the inviting scratchpad owner can create the Work." })),
+        ));
+    }
+
+    if let Ok(Some(existing_work_id)) = r.try_get::<Option<String>, _>("promoted_work_id") {
+        let existing_title: String = r
+            .try_get::<Option<String>, _>("promoted_work_title")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Collaborative Work".to_string());
+        let workspace = build_workspace_response(pool, caller_did, caller_persona, Some(pad_id))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
+        return Ok(Json(serde_json::json!({
+            "workId": existing_work_id,
+            "title": existing_title,
+            "workspace": workspace,
+        })));
+    }
+
+    let raw_fmt = body
+        .format
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("novel");
+    let format = if ["novel", "article", "short", "screenplay", "poetry"].contains(&raw_fmt) {
+        raw_fmt
+    } else {
+        "novel"
+    };
+
+    let raw_title: String = r.try_get("title").unwrap_or_default();
+    let title = if raw_title.trim().is_empty() {
+        "Untitled Collaborative Work".to_string()
+    } else {
+        raw_title.trim().to_string()
+    };
+    let pad_body: String = r.try_get("body").unwrap_or_default();
+    let snapshot: Vec<u8> = r.try_get("loro_snapshot").unwrap_or_else(|_| empty_loro_snapshot());
+
+    let work_id = random_token("wrk", 12);
+    let ts_us = now_timestamp_us();
+    let willow_path = format!("/works/{work_id}");
+
+    sqlx::query(
+        r#"
+        INSERT INTO works (
+            work_id, owner_did, source_scratchpad_id, title, format, body, loro_snapshot,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'exonovel', $2, $8, $9)
+        "#,
+    )
+    .bind(&work_id)
+    .bind(&owner_did)
+    .bind(pad_id)
+    .bind(&title)
+    .bind(format)
+    .bind(&pad_body)
+    .bind(&snapshot)
+    .bind(&willow_path)
+    .bind(ts_us)
+    .execute(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    // Owner + all active Scratchpad collaborators automatically share the newly created Work
+    let owner_member_path = format!("/works/{work_id}/collaborators/{owner_did}");
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO work_collaborators (
+            work_id, collaborator_did, role,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        )
+        VALUES ($1, $2, 'owner', 'exonovel', $2, $3, $4)
+        ON CONFLICT (work_id, collaborator_did) DO NOTHING
+        "#,
+    )
+    .bind(&work_id)
+    .bind(&owner_did)
+    .bind(&owner_member_path)
+    .bind(ts_us)
+    .execute(pool)
+    .await;
+
+    let active_collabs: Vec<String> = sqlx::query_scalar(
+        "SELECT collaborator_did FROM scratchpad_collaborators WHERE scratchpad_id = $1 AND status = 'active' AND collaborator_did <> $2",
+    )
+    .bind(pad_id)
+    .bind(&owner_did)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for collab_did in &active_collabs {
+        let member_path = format!("/works/{work_id}/collaborators/{collab_did}");
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO work_collaborators (
+                work_id, collaborator_did, role,
+                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+            )
+            VALUES ($1, $2, 'co-writer', 'exonovel', $3, $4, $5)
+            ON CONFLICT (work_id, collaborator_did) DO NOTHING
+            "#,
+        )
+        .bind(&work_id)
+        .bind(collab_did)
+        .bind(&owner_did)
+        .bind(&member_path)
+        .bind(ts_us)
+        .execute(pool)
+        .await;
+
+        let _ = dispatch_notification_with_meta(
+            pool,
+            &state.live_bus,
+            collab_did,
+            "work_created",
+            &format!("New collaborative Work: {title}"),
+            "Your shared Scratchpad draft has been started as an active collaborative Work.",
+            "/",
+            serde_json::json!({
+                "workId": work_id,
+                "scratchpadId": pad_id,
+            }),
+        )
+        .await;
+    }
+
+    let _ = sqlx::query(
+        "UPDATE scratchpads SET promoted_work_id = $2, promoted_work_title = $3, updated_at = NOW() WHERE scratchpad_id = $1",
+    )
+    .bind(pad_id)
+    .bind(&work_id)
+    .bind(&title)
+    .execute(pool)
+    .await;
+
+    emit_scratchpad_live_patch(
+        pool,
+        &state.live_bus,
+        pad_id,
+        "work_created",
+        serde_json::json!({
+            "scratchpadId": pad_id,
+            "workId": work_id,
+            "workTitle": title,
+        }),
+    )
+    .await;
+
+    for member_did in std::iter::once(owner_did.clone()).chain(active_collabs.into_iter()) {
+        emit_live_patch(
+            Some(pool),
+            &state.live_bus,
+            format!("user:{member_did}"),
+            "work",
+            &work_id,
+            "insert",
+            vec!["workId".to_string(), "title".to_string()],
+            serde_json::json!({ "workId": work_id, "title": title }),
+        )
+        .await;
+    }
+
+    let workspace = build_workspace_response(pool, caller_did, caller_persona, Some(pad_id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "workId": work_id,
+        "title": title,
+        "workspace": workspace,
+    })))
+}
+
+pub async fn api_list_works(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+
+    let rows = sqlx::query(
+        r#"
+        SELECT DISTINCT
+            w.work_id, w.owner_did, w.source_scratchpad_id, w.title, w.format,
+            LEFT(w.body, 220) AS excerpt, w.willow_path,
+            to_char(w.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at,
+            to_char(w.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at,
+            w.updated_at AS sort_ts
+        FROM works w
+        LEFT JOIN work_collaborators wc
+            ON wc.work_id = w.work_id AND wc.collaborator_did = $1
+        WHERE w.owner_did = $1 OR wc.collaborator_did IS NOT NULL
+        ORDER BY sort_ts DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(caller_did)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let mut works = Vec::with_capacity(rows.len());
+    for r in rows {
+        let work_id: String = r.try_get("work_id").unwrap_or_default();
+        let collab_rows = sqlx::query(
+            r#"
+            SELECT
+                wc.collaborator_did,
+                COALESCE(NULLIF(up.display_name, ''), NULLIF(up_p.display_name, ''), wc.collaborator_did) AS display_name,
+                COALESCE(NULLIF(up.avatar_thumb_url, ''), COALESCE(up_p.avatar_thumb_url, '')) AS avatar_thumb_url,
+                wc.role
+            FROM work_collaborators wc
+            LEFT JOIN user_profiles up ON up.did_peer = wc.collaborator_did
+            LEFT JOIN user_personas up_p ON up_p.persona_did = COALESCE(NULLIF(up.active_persona_did, ''), wc.collaborator_did)
+            WHERE wc.work_id = $1
+            ORDER BY CASE WHEN wc.role = 'owner' THEN 0 ELSE 1 END, wc.joined_at ASC
+            "#,
+        )
+        .bind(&work_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        let collaborators = collab_rows
+            .into_iter()
+            .map(|cr| WorkCollaboratorView {
+                did_peer: cr.try_get("collaborator_did").unwrap_or_default(),
+                display_name: cr.try_get("display_name").unwrap_or_default(),
+                avatar_thumb_url: cr.try_get("avatar_thumb_url").unwrap_or_default(),
+                role: cr.try_get("role").unwrap_or_else(|_| "co-writer".to_string()),
+            })
+            .collect();
+
+        works.push(WorkSummaryView {
+            work_id,
+            owner_did: r.try_get("owner_did").unwrap_or_default(),
+            source_scratchpad_id: r.try_get("source_scratchpad_id").unwrap_or(None),
+            title: r.try_get("title").unwrap_or_default(),
+            format: r.try_get("format").unwrap_or_else(|_| "novel".to_string()),
+            excerpt: r.try_get("excerpt").unwrap_or_default(),
+            willow_path: r.try_get("willow_path").unwrap_or_default(),
+            created_at: r.try_get("created_at").unwrap_or_default(),
+            updated_at: r.try_get("updated_at").unwrap_or_default(),
+            collaborators,
+        });
+    }
+
+    Ok(Json(serde_json::json!({ "works": works })))
+}

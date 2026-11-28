@@ -10,7 +10,7 @@ use crate::{
         save_profile_patch, upload_avatar_file, ActiveTab, AuthConfigResponse, BillingLedgerItem,
         BillingResponse, CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView,
         InvitesResponse, LocaleFlag, NotificationPreferences, NotificationPrefsResponse,
-        PersonasResponse, ProfileTab, ReferralView, VerifiedUser,
+        PersonasResponse, ProfileTab, ReferralView, VerifiedUser, WorkSummaryView, WorksResponse,
     },
     ui::{
         select_opt, ExoFileButton, ExoSelect, ExoSettingsPage, ExoSettingsSplit, SettingsNavGroup,
@@ -47,9 +47,12 @@ pub fn ProfileView(
         });
     }
     let (groups, set_groups) = signal::<Vec<GroupView>>(Vec::new());
+    let (works, set_works) = signal::<Vec<WorkSummaryView>>(Vec::new());
     let (invites, set_invites) = signal::<Vec<InviteView>>(Vec::new());
     let (referrals, set_referrals) = signal::<Vec<ReferralView>>(Vec::new());
     let (referred_by, set_referred_by) = signal::<Option<String>>(None);
+    let (readers_invite_group_id, set_readers_invite_group_id) = signal::<Option<String>>(None);
+    let (readers_extra_group_ids, set_readers_extra_group_ids) = signal::<Vec<String>>(Vec::new());
     let (billing_entries, set_billing_entries) = signal::<Vec<BillingLedgerItem>>(Vec::new());
     let (exo_sync_peer_did, set_exo_sync_peer_did) =
         signal("did:peer:0zExoNovelRelaySyncService".to_string());
@@ -129,6 +132,17 @@ pub fn ProfileView(
                     }
                 }
             }
+            if let Ok(resp) = Request::get("/api/works")
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .send()
+                .await
+            {
+                if resp.ok() {
+                    if let Ok(data) = resp.json::<WorksResponse>().await {
+                        set_works.set(data.works);
+                    }
+                }
+            }
             if let Ok(resp) = Request::get("/api/notifications/preferences")
                 .header("Authorization", &format!("Bearer {jwt}"))
                 .send()
@@ -150,6 +164,8 @@ pub fn ProfileView(
         if live.matches_kind(&[
             "group",
             "invite",
+            "work",
+            "scratchpad",
             "persona",
             "billing",
             "notification_prefs",
@@ -364,7 +380,7 @@ pub fn ProfileView(
         });
     };
 
-    let create_and_copy_invite = move |group_id_opt: Option<String>| {
+    let create_and_copy_invite = move |group_id_opt: Option<String>, extra_group_ids: Vec<String>| {
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -373,6 +389,7 @@ pub fn ProfileView(
                 .header("Authorization", &format!("Bearer {jwt}"))
                 .json(&serde_json::json!({
                     "groupId": group_id_opt,
+                    "extraGroupIds": extra_group_ids,
                     "targetGroupRole": "member",
                 }))
             {
@@ -381,6 +398,8 @@ pub fn ProfileView(
                         if let Ok(created) = resp.json::<CreateInviteResponse>().await {
                             let url = invite_url_for_code(&created.invite.code);
                             copy_text_to_clipboard(&url);
+                            set_readers_invite_group_id.set(None);
+                            set_readers_extra_group_ids.set(Vec::new());
                             reload_profile_hub();
                             on_toast(i18n.tr_untracked(
                                 "profile_toast_invite_copied",
@@ -781,7 +800,61 @@ pub fn ProfileView(
                         <p class="exo-sub">
                             {move || i18n.tr("works_desc", "Every manuscript stores collaborative Loro CRDT edits alongside Willow Meadowcap capability paths anchored to your active persona.")}
                         </p>
-                        <div class="exo-format-grid">
+
+                        {move || {
+                            let list = works.get();
+                            if list.is_empty() {
+                                view! {
+                                    <p class="exo-sub" style="margin-top: 12px;">
+                                        {move || i18n.tr("works_shared_empty", "No collaborative works created from a Scratchpad yet.")}
+                                    </p>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <div style="display: flex; flex-direction: column; gap: 12px; margin-top: 16px;">
+                                        {list.into_iter().map(|w| {
+                                            let w_id = w.work_id.clone();
+                                            let collab_count = w.collaborators.len();
+                                            view! {
+                                                <div class=move || format!("exo-group-card {}", live.anim_class("work", &w_id)) style="margin-top: 0;">
+                                                    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+                                                        <div>
+                                                            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                                                <strong style="font-size: 17px;">{w.title}</strong>
+                                                                <span class="exo-tag exo-tag-accent">{w.format}</span>
+                                                                <span class="exo-tag">{format!("{collab_count} {}", i18n.tr("works_collab_count_suffix", "collaborators"))}</span>
+                                                            </div>
+                                                            {(!w.excerpt.is_empty()).then(|| view! {
+                                                                <p class="exo-sub" style="margin: 6px 0 0;">{w.excerpt}</p>
+                                                            })}
+                                                        </div>
+                                                        <span class="exo-mono" style="font-size: 12px; color: var(--text-muted);">{w.willow_path}</span>
+                                                    </div>
+                                                    <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;">
+                                                        {w.collaborators.into_iter().map(|c| {
+                                                            let c_init = c.display_name.chars().next().unwrap_or('W').to_uppercase().to_string();
+                                                            view! {
+                                                                <span class="exo-scratch-collab-pill">
+                                                                    {if is_safe_avatar_url(&c.avatar_thumb_url) {
+                                                                        view! { <img src=c.avatar_thumb_url alt=c.display_name.clone() class="exo-avatar-xs" /> }.into_any()
+                                                                    } else {
+                                                                        view! { <span class="exo-avatar-xs">{c_init}</span> }.into_any()
+                                                                    }}
+                                                                    <span>{c.display_name}</span>
+                                                                    <span class="exo-scratch-status-tag">{c.role}</span>
+                                                                </span>
+                                                            }
+                                                        }).collect_view()}
+                                                    </div>
+                                                </div>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                }.into_any()
+                            }
+                        }}
+
+                        <div class="exo-format-grid" style="margin-top: 18px;">
                             <div class="exo-format-tile">
                                 <h3>{move || i18n.tr("works_novels_title", "Novels & Serials")}</h3>
                                 <p>{move || i18n.tr("works_novels_desc", "Chapters and scenes saved with free public or paid reader tiers configured in Paywalls.")}</p>
@@ -831,18 +904,47 @@ pub fn ProfileView(
                                 <button type="submit" class="exo-btn exo-btn-primary">{move || i18n.tr("groups_create_btn", "Create Group")}</button>
                             </form>
 
-                            {move || groups.get().into_iter().map(|g| {
+                            {move || {
+                                let all_groups = groups.get();
+                                let candidate_groups_for_readers: Vec<(String, String, bool)> = {
+                                    let mut items: Vec<(String, String, bool)> = all_groups
+                                        .iter()
+                                        .filter(|cg| cg.group_kind != "readers")
+                                        .map(|cg| (cg.group_id.clone(), cg.name.clone(), cg.group_kind == "collaborators"))
+                                        .collect();
+                                    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+                                    items
+                                };
+
+                                all_groups.into_iter().map(|g| {
                                 let gid = g.group_id.clone();
                                 let gid_invite = gid.clone();
+                                let gid_toggle = gid.clone();
+                                let gid_cmp = gid.clone();
+                                let gid_submit_sv = StoredValue::new(gid.clone());
                                 let anim_id = gid.clone();
                                 let is_mgr = g.my_role == "manager";
+                                let is_builtin = g.group_kind == "collaborators" || g.group_kind == "readers";
+                                let is_collaborators = g.group_kind == "collaborators";
+                                let is_readers = g.group_kind == "readers";
                                 let group_owner = g.owner_did.clone();
+                                let selectable_extras_sv = StoredValue::new(candidate_groups_for_readers.clone());
                                 view! {
                                     <div class=move || format!("exo-group-card {}", live.anim_class("group", &anim_id))>
                                         <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
                                             <div>
-                                                <div style="display: flex; align-items: center; gap: 10px;">
+                                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                                                     <h3 style="margin: 0;">{g.name}</h3>
+                                                    {is_builtin.then(|| view! {
+                                                        <span class="exo-tag exo-tag-ok">{move || i18n.tr("groups_builtin_badge", "Built-in")}</span>
+                                                    })}
+                                                    <span class="exo-tag">
+                                                        {move || match g.context_scope.as_str() {
+                                                            "collaboration" => i18n.tr("groups_context_collab", "Collaboration context"),
+                                                            "readership" => i18n.tr("groups_context_readers", "Readership context"),
+                                                            _ => i18n.tr("groups_context_custom", "Custom group"),
+                                                        }}
+                                                    </span>
                                                     <span class=if is_mgr { "exo-tag exo-tag-accent" } else { "exo-tag" }>
                                                         {move || if is_mgr { i18n.tr("status_manager", "Manager") } else { i18n.tr("status_member", "Member") }}
                                                     </span>
@@ -850,15 +952,107 @@ pub fn ProfileView(
                                                 {(!g.description.is_empty()).then(|| view! {
                                                     <p class="exo-sub" style="margin: 6px 0 0;">{g.description}</p>
                                                 })}
+                                                {is_collaborators.then(|| view! {
+                                                    <p class="exo-sub" style="margin: 4px 0 0; font-size: 13px;">
+                                                        {move || i18n.tr("groups_auto_readers_hint", "Inviting to Collaborate automatically adds membership to Readers.")}
+                                                    </p>
+                                                })}
                                             </div>
-                                            <button
-                                                type="button"
-                                                class="exo-btn"
-                                                on:click=move |_| create_and_copy_invite(Some(gid_invite.clone()))
-                                            >
-                                                {move || i18n.tr("groups_invite_btn", "Invite to Group")}
-                                            </button>
+                                            {if is_readers {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        on:click=move |_| {
+                                                            if readers_invite_group_id.get_untracked().as_deref() == Some(gid_toggle.as_str()) {
+                                                                set_readers_invite_group_id.set(None);
+                                                                set_readers_extra_group_ids.set(Vec::new());
+                                                            } else {
+                                                                set_readers_invite_group_id.set(Some(gid_toggle.clone()));
+                                                                set_readers_extra_group_ids.set(Vec::new());
+                                                            }
+                                                        }
+                                                    >
+                                                        {move || i18n.tr("groups_invite_readers_btn", "Invite to Readers")}
+                                                    </button>
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        on:click=move |_| create_and_copy_invite(Some(gid_invite.clone()), Vec::new())
+                                                    >
+                                                        {move || i18n.tr("groups_invite_btn", "Invite to Group")}
+                                                    </button>
+                                                }.into_any()
+                                            }}
                                         </div>
+
+                                        <Show when=move || { is_readers && readers_invite_group_id.get().as_deref() == Some(gid_cmp.as_str()) }>
+                                            <div class="exo-readers-invite-box">
+                                                <div class="exo-eyebrow" style="margin-bottom: 8px;">
+                                                    {move || i18n.tr("groups_also_include_label", "Also include in this invitation:")}
+                                                </div>
+                                                <div class="exo-readers-check-list">
+                                                    {selectable_extras_sv.get_value().into_iter().map(|(eg_id, eg_name, is_coll)| {
+                                                        let eg_id_chk = eg_id.clone();
+                                                        let eg_id_chg = eg_id.clone();
+                                                        view! {
+                                                            <label class="exo-readers-check-row">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    prop:checked=move || readers_extra_group_ids.get().iter().any(|x| x == &eg_id_chk)
+                                                                    on:change=move |ev| {
+                                                                        let checked = event_target_checked(&ev);
+                                                                        let id_val = eg_id_chg.clone();
+                                                                        set_readers_extra_group_ids.update(|list| {
+                                                                            if checked {
+                                                                                if !list.iter().any(|x| x == &id_val) {
+                                                                                    list.push(id_val);
+                                                                                }
+                                                                            } else {
+                                                                                list.retain(|x| x != &id_val);
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                />
+                                                                <span>{eg_name}</span>
+                                                                {is_coll.then(|| view! {
+                                                                    <span class="exo-tag exo-tag-accent">{move || i18n.tr("groups_context_collab", "Collaboration context")}</span>
+                                                                })}
+                                                            </label>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                                <div style="display: flex; gap: 8px; margin-top: 10px;">
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn exo-btn-primary"
+                                                        style="min-height: 36px; font-size: 14px;"
+                                                        on:click=move |_| {
+                                                            create_and_copy_invite(
+                                                                Some(gid_submit_sv.get_value()),
+                                                                readers_extra_group_ids.get_untracked(),
+                                                            );
+                                                        }
+                                                    >
+                                                        {move || i18n.tr("invites_create_btn", "Create Invite Link")}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        style="min-height: 36px; font-size: 14px;"
+                                                        on:click=move |_| {
+                                                            set_readers_invite_group_id.set(None);
+                                                            set_readers_extra_group_ids.set(Vec::new());
+                                                        }
+                                                    >
+                                                        {move || i18n.tr("cancel_label", "Cancel")}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </Show>
 
                                         <div style="margin-top: 12px;">
                                             {g.members.into_iter().map(|m| {
@@ -900,7 +1094,8 @@ pub fn ProfileView(
                                         </div>
                                     </div>
                                 }
-                            }).collect_view()}
+                            }).collect_view()
+                            }}
                         </div>
 
                         <div class="exo-card">
@@ -912,7 +1107,7 @@ pub fn ProfileView(
                                 <button
                                     type="button"
                                     class="exo-btn exo-btn-primary"
-                                    on:click=move |_| create_and_copy_invite(None)
+                                    on:click=move |_| create_and_copy_invite(None, Vec::new())
                                 >
                                     {move || i18n.tr("invites_create_btn", "Create Invite Link")}
                                 </button>
@@ -936,9 +1131,17 @@ pub fn ProfileView(
                                                 let url_copy = url.clone();
                                                 let inv_code = inv.code.clone();
                                                 let scope = inv.group_name.unwrap_or_else(|| i18n.tr("invites_scope_general", "General ExoNovel Invite"));
+                                                let extra_names = inv.extra_group_names.clone();
                                                 view! {
                                                     <tr class=move || live.anim_class("invite", &inv_code)>
-                                                        <td>{scope}</td>
+                                                        <td>
+                                                            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                                                <span>{scope}</span>
+                                                                {extra_names.into_iter().map(|eg| view! {
+                                                                    <span class="exo-tag">{format!("+ {eg}")}</span>
+                                                                }).collect_view()}
+                                                            </div>
+                                                        </td>
                                                         <td>
                                                             <div class="exo-id-cell">
                                                                 <button

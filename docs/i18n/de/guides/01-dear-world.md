@@ -1,40 +1,67 @@
-# Dear World: Willkommen an deinem neuen Schreibtisch
+# Hallo Welt, lieber Autor
 
-*Greif zum Stift – oder öffne eine leere Seite –, ohne abzugeben, was dir gehört.*
+*Lerne den Kernablauf von ExoNovel in fünf Minuten kennen—starte am Schreibtisch, skizziere im Live-Notizblock, erstelle eine Persona, lade eine Mitautorin oder einen Mitautor ein und behalte die Urheberschaft für jede deiner Ideen.*
 
-Wenn du schon einmal bis spät in die Nacht an einer Szene in einem Notizbuch gefeilt hast, Google-Docs-Links mit Freunden für ein Schulprojekt geteilt hast oder dich gefragt hast, wem deine Geschichten nach dem Hochladen eigentlich gehören: Nimm Platz. **ExoNovel** wurde genau für dich geschaffen.
+## In diesem Leitfaden
 
-Die meisten Schreibplattformen behandeln alles, was du tippst, als eine einzige große Datei, die dem jeweiligen Betreiber gehört. ExoNovel funktioniert anders. Hier bleibt jede einzelne Idee – eine Figur, die du erfindest, eine Wendung um Mitternacht, eine Zeitlinie, eine Strophe oder selbst ein hilfreicher Kommentar am Entwurf einer Mitschülerin – fest mit dir verknüpft.
+In dieser Kurzanleitung wirst du:
+- deinen persönlichen **Schreibtisch** öffnen und ein passendes Story-Format wählen,
+- in einem gemeinsamen Live-**Notizblock** schreiben, der nahtlos über Geräte hinweg synchronisiert,
+- Pseudonyme über **Personas** sowie die integrierten Kreise **Collaborators** (Mitwirkende) und **Readers** (Lesende) verwalten,
+- eine Person einladen und dasselbe Dokument gleichzeitig live bearbeiten.
 
-Diese kurze Leitfadenreihe (**Dear World**) führt dich wie ein erfahrener Autor einmal entspannt um den Schreibtisch. Wir wollen dir nicht vorschreiben, wie man schreibt – deine Geschichten trägst du schon in dir. Wir zeigen dir nur, wie du **ExoNovel** auf eine ganz neue Art nutzt.
+## Voraussetzungen
 
----
-
-## Bevor du startest
-
-Du brauchst keine Spezialsoftware, keinen eigenen Server und kein Technikstudium:
-
-- **Im Web:** Melde dich einfach im Browser an und lande direkt auf deinem **Desk**.
-- **Oder auf deinem Gerät:** Nutze ExoNovel offline unter Windows, macOS, Linux, Android oder iOS, wann immer du ohne Internet schreiben willst.
+Du brauchst nur ein ExoNovel-Konto. Du musst weder Server installieren noch Synchronisationsprogramme einrichten oder deinen Browser verlassen.
 
 ---
 
-## Fünf einfache Begriffe für deinen Schreibtisch
+## Schritt 1: Öffne deinen Schreibtisch
 
-Bei deinem ersten Blick auf ExoNovel begegnen dir ein paar kurze Wörter – keines davon braucht ein Handbuch:
+Jede Geschichte beginnt auf deinem **Schreibtisch** (`Schreibtisch` in der oberen Leiste):
 
-1. **Dein Desk (Schreibtisch):** Dein zentraler Arbeitsplatz, an dem du Projekte öffnest, spontane Ideen im Notizblock festhältst und deine Schreibgruppen im Blick behältst.
-2. **Geschichten & Formate:** Ob **Roman**, **Artikel oder Schulaufsatz**, **Kurzgeschichte**, **Drehbuch** oder **Lyrik** – dein Desk passt sich sauber an dein Format an.
-3. **Bausteine einer Geschichte:** Statt alles in einem endlosen Dokument zu vergraben, legst du eigene Karten für **Figuren**, **Handlungsbögen**, **Zeitlinien** und **Themen** direkt neben deinen Kapiteln an.
-4. **Personas:** Künstlernamen und Genre-Identitäten – alles in einem einzigen Konto. Schreibe Sci-Fi mit Freunden unter einer Persona und Gedichte unter einer anderen.
-5. **Der kurze Schlüssel in der Ecke (`did:peer:…`):** Oben rechts auf deinem Desk siehst du eine kompakte Kennung zum Kopieren. Stell sie dir wie dein persönliches Autoren-Wachssiegel vor: Es belegt dauerhaft, dass deine Figuren, Szenen und Anmerkungen von dir stammen.
+1. Öffne nach der Anmeldung den Bereich **Schreibtisch**.
+2. Wähle im Regal **Neues Projekt starten** das passende Format—**Romane**, **Artikel & Sachbuch**, **Kurzgeschichten**, **Drehbücher & Skripte** oder **Lyrik**.
+3. Entdecke direkt darunter deine **Story-Bausteine** (**Charaktere**, **Handlungsbögen**, **Zeitlinien**, **Themen**), damit Figuren und Abläufe sauber neben den Kapiteln liegen.
 
 ---
 
-## Probier es in 60 Sekunden aus
+## Schritt 2: Schreibe in deinem Notizblock
 
-- [ ] Klicke oben auf **Desk** und wähle eine beliebige Formatkarte (**Kurzgeschichten**, **Romane**, **Lyrik** usw.).
-- [ ] Tippe eine kurze Zwei-Satz-Idee in den **Schnell-Ideenblock** und wechsle dort bei Bedarf die Schreibsprache.
-- [ ] Klicke einmal auf das kompakte Schlüssel-Abzeichen oben rechts auf deinem Desk, um dein Autoren-Siegel zu kopieren.
+Unter den Regalen liegt dein **Notizblock**—ein ruhiges Blatt für erste Szenen, Ideen oder gemeinsame Kursnotizen:
 
-Wenn du bereit bist, geht es weiter mit **Dein Desk, deine erste Geschichte & Bausteine**.
+1. Vergib einen Arbeitstitel und schreibe einfach drauflos.
+2. Nutze die kompakte Sprachwahl direkt über dem Textblatt, wenn du Dialoge oder Gedichte in einer anderen Sprache (einschließlich Rechts-nach-Links wie Arabisch oder Hebräisch) verfasst.
+3. Jeder Tastenanschlag wird inkrementell zusammengeführt, sodass sich Beiträge über Laptop und Smartphone sauber ergänzen, ohne fremde Sätze zu überschreiben.
+
+---
+
+## Schritt 3: Persona & Gruppen einrichten
+
+Dein Hauptschlüssel bleibt fest bei dir, während **Personas** und **Gruppen** regeln, mit wem du schreibst oder teilst:
+
+1. Öffne dein Profilmenü oben rechts und gehe auf **Profil -> Personas**, um Pseudonyme für verschiedene Genres anzulegen.
+2. Öffne **Profil -> Gruppen & Einladungen**, um deine zwei integrierten Kreise zu nutzen:
+   - **Collaborators** — Mitwirkende für gemeinsame Entwürfe und Live-Notizblöcke (wer als Collaborator eingeladen wird, erhält automatisch auch **Readers**-Zugang).
+   - **Readers** — Lesekreis mit Kontrollkästchen, um bei Bedarf direkt **Collaborators** (ganz oben) oder eigene Kreise einzuschließen.
+
+---
+
+## Schritt 4: Mitwirkende einladen & live mitschreiben
+
+Gemeinsames Schreiben im Notizblock funktioniert nahtlos zwischen Laptop und Smartphone:
+
+1. Klicke oben rechts im Notizblock auf den Chip **Collaborators**.
+2. Wähle eine Person aus der Liste; direkt darunter öffnet sich im Menü ein kurzes Notizfeld für deine Einladung.
+3. Schreibe einen kurzen Gruß und klicke auf **Einladung senden**. Die Person erscheint sofort im Fußbereich des Notizblocks mit dem Status **`invited`**.
+4. Klickt dein Gegenüber in der Benachrichtigungsglocke direkt auf **Akzeptieren**, öffnet sich sofort derselbe Live-Notizblock—und jeder neue Satz erscheint in Echtzeit.
+
+---
+
+## Schritt 5: Behalte das Eigentum an deinen Ideen
+
+Schau auf das kompakte Schlüssel-Abzeichen (`did:peer:…`) oben rechts am Schreibtisch. Jede Figur, jede Notizblock-Zeile und jeder Baustein bleibt eindeutig mit deinem eigenen kryptografischen Siegel verknüpft.
+
+## Nächste Schritte
+
+Lies weiter in **Dein Schreibtisch, deine erste Geschichte & Bausteine**, um Kapitel und Story-Bausteine voll auszunutzen.

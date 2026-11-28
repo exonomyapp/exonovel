@@ -58,6 +58,8 @@ pub struct NotificationItem {
     pub action_url: String,
     pub is_read: bool,
     pub email_sent: bool,
+    #[serde(default)]
+    pub meta_json: serde_json::Value,
     pub willow_namespace: String,
     pub willow_subspace: String,
     pub willow_path: String,
@@ -145,6 +147,12 @@ pub async fn ensure_notify_and_billing_schema(pool: &PgPool) -> Result<(), sqlx:
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS meta_json JSONB NOT NULL DEFAULT '{}'::jsonb;",
     )
     .execute(pool)
     .await?;
@@ -343,6 +351,29 @@ pub async fn dispatch_notification(
     body: &str,
     action_url: &str,
 ) -> Result<NotificationItem, String> {
+    dispatch_notification_with_meta(
+        pool,
+        bus,
+        recipient_did,
+        kind,
+        title,
+        body,
+        action_url,
+        serde_json::json!({}),
+    )
+    .await
+}
+
+pub async fn dispatch_notification_with_meta(
+    pool: &PgPool,
+    bus: &LiveBus,
+    recipient_did: &str,
+    kind: &str,
+    title: &str,
+    body: &str,
+    action_url: &str,
+    meta_json: serde_json::Value,
+) -> Result<NotificationItem, String> {
     let prefs = get_or_init_preferences(pool, recipient_did).await?;
     let id = format!("ntf_{}", now_timestamp_us());
     let ts_us = now_timestamp_us();
@@ -387,11 +418,12 @@ pub async fn dispatch_notification(
         r#"
         INSERT INTO notifications (
             id, recipient_did, kind, title, body, action_url,
-            is_read, email_sent, willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+            is_read, email_sent, meta_json, willow_namespace, willow_subspace, willow_path, willow_timestamp_us
         )
-        VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, 'exonovel', $2, $8, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7, $8, 'exonovel', $2, $9, $10)
         RETURNING
             id, recipient_did, kind, title, body, action_url, is_read, email_sent,
+            COALESCE(meta_json, '{}'::jsonb) AS meta_json,
             willow_namespace, willow_subspace, willow_path, willow_timestamp_us,
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         "#,
@@ -403,6 +435,7 @@ pub async fn dispatch_notification(
     .bind(body)
     .bind(action_url)
     .bind(email_sent)
+    .bind(&meta_json)
     .bind(&willow_path)
     .bind(ts_us)
     .fetch_one(pool)
@@ -418,6 +451,9 @@ pub async fn dispatch_notification(
         action_url: row.try_get("action_url").unwrap_or_default(),
         is_read: row.try_get("is_read").unwrap_or(false),
         email_sent: row.try_get("email_sent").unwrap_or(false),
+        meta_json: row
+            .try_get("meta_json")
+            .unwrap_or_else(|_| serde_json::json!({})),
         willow_namespace: row
             .try_get("willow_namespace")
             .unwrap_or_else(|_| "exonovel".to_string()),
@@ -463,6 +499,7 @@ pub async fn api_list_notifications(
         r#"
         SELECT
             id, recipient_did, kind, title, body, action_url, is_read, email_sent,
+            COALESCE(meta_json, '{}'::jsonb) AS meta_json,
             willow_namespace, willow_subspace, willow_path, willow_timestamp_us,
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM notifications
@@ -492,6 +529,9 @@ pub async fn api_list_notifications(
             action_url: row.try_get("action_url").unwrap_or_default(),
             is_read: row.try_get("is_read").unwrap_or(false),
             email_sent: row.try_get("email_sent").unwrap_or(false),
+            meta_json: row
+                .try_get("meta_json")
+                .unwrap_or_else(|_| serde_json::json!({})),
             willow_namespace: row
                 .try_get("willow_namespace")
                 .unwrap_or_else(|_| "exonovel".to_string()),
