@@ -269,7 +269,7 @@ fn event_matches_principal(ev: &LivePatchEvent, p: &SseTicketPrincipal) -> bool 
 pub async fn api_events_stream(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
-) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
+) -> Result<impl IntoResponse, StatusCode> {
     let Some(principal) = state.live_bus.consume_ticket(query.ticket.trim()).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
@@ -312,11 +312,23 @@ pub async fn api_events_stream(
         }
     });
 
-    Ok(Sse::new(sse_stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(20))
-            .text("keep-alive"),
-    ))
+    let mut resp = Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("keep-alive"),
+        )
+        .into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        "x-accel-buffering",
+        axum::http::HeaderValue::from_static("no"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    Ok(resp)
 }
 
 #[cfg(test)]

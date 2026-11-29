@@ -374,13 +374,42 @@ pub async fn dispatch_notification_with_meta(
     action_url: &str,
     meta_json: serde_json::Value,
 ) -> Result<NotificationItem, String> {
+    dispatch_notification_full(
+        pool,
+        bus,
+        recipient_did,
+        kind,
+        title,
+        body,
+        action_url,
+        meta_json,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_notification_full(
+    pool: &PgPool,
+    bus: &LiveBus,
+    recipient_did: &str,
+    kind: &str,
+    title: &str,
+    body: &str,
+    action_url: &str,
+    meta_json: serde_json::Value,
+    email_override: Option<bool>,
+) -> Result<NotificationItem, String> {
     let prefs = get_or_init_preferences(pool, recipient_did).await?;
     let id = format!("ntf_{}", now_timestamp_us());
     let ts_us = now_timestamp_us();
     let willow_path = format!("/notifications/{id}");
 
     let mut email_sent = false;
-    let should_email = prefs.email_enabled && prefs.email_digest_mode == "instant";
+    let should_email = match email_override {
+        Some(v) => v,
+        None => prefs.email_enabled && prefs.email_digest_mode == "instant",
+    };
     if should_email {
         if let Ok(Some(row)) = sqlx::query(
             r#"

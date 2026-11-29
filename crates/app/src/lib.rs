@@ -394,14 +394,70 @@ fn HomeView(
         let _seq = live.pulse_seq.get();
         if let Some(ev) = live.last_event.get() {
             if ev.entity_kind == "notification" {
-                reload_notifications();
                 if ev.op == "insert" {
-                    if let Some(t) = ev.payload.get("title").and_then(|v| v.as_str()) {
+                    if let Ok(item) = serde_json::from_value::<NotificationItem>(ev.payload.clone()) {
+                        let title_push = item.title.clone();
+                        let body_push = item.body.clone();
+                        set_notifications.update(|list| {
+                            if !list.iter().any(|x| x.id == item.id) {
+                                list.insert(0, item);
+                            }
+                        });
+                        set_unread_count.set(
+                            notifications
+                                .get_untracked()
+                                .iter()
+                                .filter(|n| !n.is_read)
+                                .count(),
+                        );
+                        fire_browser_push_ping(&title_push, &body_push);
+                    } else if let Some(t) = ev.payload.get("title").and_then(|v| v.as_str()) {
                         let b = ev.payload.get("body").and_then(|v| v.as_str()).unwrap_or("");
                         fire_browser_push_ping(t, b);
                     }
+                } else if ev.op == "update" {
+                    let target_pad = ev.payload.get("scratchpadId").and_then(|v| v.as_str());
+                    let target_id = ev.entity_id.as_str();
+                    set_notifications.update(|list| {
+                        for n in list.iter_mut() {
+                            if target_id == "all"
+                                || n.id == target_id
+                                || (target_pad.is_some()
+                                    && n.kind == "scratchpad_invite"
+                                    && n.meta_json.get("scratchpadId").and_then(|v| v.as_str())
+                                        == target_pad)
+                            {
+                                n.is_read = true;
+                                if let Some(inv_st) =
+                                    ev.payload.get("inviteStatus").and_then(|v| v.as_str())
+                                {
+                                    if let Some(obj) = n.meta_json.as_object_mut() {
+                                        obj.insert(
+                                            "inviteStatus".to_string(),
+                                            serde_json::Value::String(inv_st.to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    set_unread_count.set(
+                        notifications
+                            .get_untracked()
+                            .iter()
+                            .filter(|n| !n.is_read)
+                            .count(),
+                    );
                 }
+                reload_notifications();
             }
+        }
+    });
+
+    Effect::new(move |_| {
+        let seq = live.resync_seq.get();
+        if seq > 0 && is_authenticated.get_untracked() {
+            reload_notifications();
         }
     });
 
@@ -1992,9 +2048,9 @@ fn SignInView(
                     view! {
                         <div class="exo-invite-banner">
                             {if is_safe_avatar_url(&av) {
-                                view! { <img src=av alt=inviter_name.clone() class="exo-avatar-sm" /> }.into_any()
+                                view! { <img src=av alt=inviter_name.clone() class="exo-avatar-inline" /> }.into_any()
                             } else {
-                                view! { <div class="exo-avatar-sm">{init}</div> }.into_any()
+                                view! { <span class="exo-avatar-inline">{init}</span> }.into_any()
                             }}
                             <div>
                                 <div style="font-weight: 700;">{move || i18n.tr("signin_invite_badge", "Personal Invitation")}</div>

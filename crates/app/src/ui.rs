@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::i18n::use_i18n;
+use crate::{i18n::use_i18n, models::LocaleFlag};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectOption {
@@ -27,6 +27,7 @@ pub fn ExoSelect(
     #[prop(optional, into)] style_extra: String,
     #[prop(optional, into)] menu_direction: String,
     #[prop(optional, into)] disabled: Option<Signal<bool>>,
+    #[prop(optional)] render_flag_from_value: bool,
 ) -> impl IntoView {
     let (open, set_open) = signal(false);
     let drop_up = menu_direction == "up";
@@ -63,14 +64,34 @@ pub fn ExoSelect(
                     }
                 }
             >
-                <span class="exo-select-value">
+                <span class=if render_flag_from_value {
+                    "exo-select-value exo-select-value-flagged"
+                } else {
+                    "exo-select-value"
+                }>
                     {move || {
                         let cur = value.get();
                         let opts = options.get();
-                        opts.into_iter()
+                        let raw_label = opts
+                            .into_iter()
                             .find(|o| o.value == cur)
                             .map(|o| o.label)
-                            .unwrap_or(cur)
+                            .unwrap_or_else(|| cur.clone());
+                        if render_flag_from_value {
+                            let label_text = raw_label
+                                .split_once(' ')
+                                .map(|(_, rest)| rest.to_string())
+                                .unwrap_or(raw_label);
+                            view! {
+                                <span class="exo-select-flag-part">
+                                    <LocaleFlag code=cur />
+                                </span>
+                                <span class="exo-select-label-part">{label_text}</span>
+                            }
+                            .into_any()
+                        } else {
+                            view! { <span>{raw_label}</span> }.into_any()
+                        }
                     }}
                 </span>
                 <span class="exo-select-caret" aria-hidden="true">"▾"</span>
@@ -84,8 +105,17 @@ pub fn ExoSelect(
                             .get()
                             .into_iter()
                             .map(|opt| {
+                                let opt_code = opt.value.clone();
                                 let val_click = opt.value.clone();
                                 let is_sel = opt.value == cur;
+                                let display_label = if render_flag_from_value {
+                                    opt.label
+                                        .split_once(' ')
+                                        .map(|(_, rest)| rest.to_string())
+                                        .unwrap_or(opt.label)
+                                } else {
+                                    opt.label
+                                };
                                 view! {
                                     <button
                                         type="button"
@@ -101,7 +131,12 @@ pub fn ExoSelect(
                                             on_change.run(val_click.clone());
                                         }
                                     >
-                                        <span>{opt.label}</span>
+                                        <span class="exo-select-option-main">
+                                            {render_flag_from_value.then(|| view! {
+                                                <LocaleFlag code=opt_code.clone() />
+                                            })}
+                                            <span>{display_label}</span>
+                                        </span>
                                         {is_sel.then(|| view! {
                                             <span class="exo-select-check" aria-hidden="true">"✓"</span>
                                         })}
@@ -650,5 +685,47 @@ pub fn ExoReactiveSettingsSplit(
         </div>
     }
 }
+
+#[component]
+pub fn EnvelopeClosedIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="1.5" y="3.25" width="13" height="9.5" rx="1.5" />
+            <path d="m2 4.25 6 4.25 6-4.25" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn CertificateOwnerIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="6.25" r="4.25" />
+            <path d="M5.75 9.85 4.75 14.5 8 12.75l3.25 1.75-1-4.65" />
+            <path d="m6.4 6.25 1.15 1.15 2.15-2.2" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn ChevronToggleIcon(#[prop(into)] expanded: Signal<bool>) -> impl IntoView {
+    view! {
+        <svg
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            class=move || if expanded.get() { "exo-chevron-icon exo-chevron-icon-open" } else { "exo-chevron-icon" }
+        >
+            <path d="m4 6 4 4 4-4" />
+        </svg>
+    }
+}
+
 
 

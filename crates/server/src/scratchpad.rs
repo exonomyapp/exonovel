@@ -13,7 +13,7 @@ use crate::{
     auth::AuthUser,
     db::{add_member_to_group, ensure_system_groups_for_user, now_timestamp_us, random_token},
     live::{emit_live_patch, LiveBus},
-    notify::dispatch_notification_with_meta,
+    notify::{dispatch_notification_full, dispatch_notification_with_meta, get_or_init_preferences},
     AppState,
 };
 
@@ -886,6 +886,10 @@ pub struct ScratchpadInviteBody {
     pub target_did: String,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub as_reader: Option<bool>,
+    #[serde(default)]
+    pub as_collaborator: Option<bool>,
 }
 
 pub async fn api_invite_scratchpad_collaborator(
@@ -909,11 +913,19 @@ pub async fn api_invite_scratchpad_collaborator(
     let pad_id = body.scratchpad_id.trim();
     let target_did = body.target_did.trim();
     let note: String = body.note.trim().chars().take(280).collect();
+    let grant_collab = body.as_collaborator.unwrap_or(true);
+    let grant_reader = body.as_reader.unwrap_or(true) || grant_collab;
 
     if pad_id.is_empty() || target_did.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Scratchpad and collaborator are required." })),
+        ));
+    }
+    if !grant_collab && !grant_reader {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Select Readers or Collaborators." })),
         ));
     }
     if target_did == caller_did {
@@ -929,7 +941,7 @@ pub async fn api_invite_scratchpad_collaborator(
     if !allowed {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "You cannot invite collaborators to this Scratchpad." })),
+            Json(serde_json::json!({ "error": "You cannot invite participants to this Scratchpad." })),
         ));
     }
 
@@ -950,9 +962,16 @@ pub async fn api_invite_scratchpad_collaborator(
     if !target_exists {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Selected collaborator account was not found." })),
+            Json(serde_json::json!({ "error": "Selected writer account was not found." })),
         ));
     }
+
+    let inviter_prefs = get_or_init_preferences(pool, caller_did)
+        .await
+        .unwrap_or_default();
+    let inviter_wants_email = inviter_prefs.email_enabled
+        && inviter_prefs.email_digest_mode != "off"
+        && inviter_prefs.notify_group_invites;
 
     let caller_persona = user
         .active_persona
@@ -960,7 +979,7 @@ pub async fn api_invite_scratchpad_collaborator(
         .map(|p| p.persona_did.as_str())
         .unwrap_or(caller_did);
 
-    // Inviting to collaborate automatically ensures Collaborators + Readers group membership
+    // Ensure built-in Collaborators & Readers groups exist; Collaborators implies Readers
     let (collab_gid, readers_gid) = ensure_system_groups_for_user(pool, caller_did, caller_persona)
         .await
         .map_err(|e| {
@@ -979,46 +998,12 @@ pub async fn api_invite_scratchpad_collaborator(
     .flatten()
     .unwrap_or_else(|| target_did.to_string());
 
-    if !collab_gid.is_empty() {
+    if grant_collab && !collab_gid.is_empty() {
         let _ = add_member_to_group(pool, &collab_gid, target_did, &target_persona, caller_did, "member").await;
     }
-    if !readers_gid.is_empty() {
+    if grant_reader && !readers_gid.is_empty() {
         let _ = add_member_to_group(pool, &readers_gid, target_did, &target_persona, caller_did, "member").await;
     }
-
-    let ts_us = now_timestamp_us();
-    let willow_path = format!("/scratchpads/{pad_id}/collaborators/{target_did}");
-    sqlx::query(
-        r#"
-        INSERT INTO scratchpad_collaborators (
-            scratchpad_id, collaborator_did, collaborator_persona_did,
-            status, invite_note, invited_by_did,
-            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
-        )
-        VALUES ($1, $2, $3, 'invited', $4, $5, 'exonovel', $5, $6, $7)
-        ON CONFLICT (scratchpad_id, collaborator_did) DO UPDATE
-        SET status = CASE WHEN scratchpad_collaborators.status = 'active' THEN 'active' ELSE 'invited' END,
-            invite_note = EXCLUDED.invite_note,
-            invited_by_did = EXCLUDED.invited_by_did,
-            willow_timestamp_us = EXCLUDED.willow_timestamp_us,
-            invited_at = NOW()
-        "#,
-    )
-    .bind(pad_id)
-    .bind(target_did)
-    .bind(&target_persona)
-    .bind(&note)
-    .bind(caller_did)
-    .bind(&willow_path)
-    .bind(ts_us)
-    .execute(pool)
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
 
     let inviter_name: String = user
         .active_persona
@@ -1038,53 +1023,133 @@ pub async fn api_invite_scratchpad_collaborator(
     .flatten()
     .unwrap_or_else(|| "Shared Scratchpad".to_string());
 
-    let notif_title = format!("{inviter_name} invited you to collaborate in Scratchpad");
-    let notif_body = if note.is_empty() {
-        format!("Open live Scratchpad \"{pad_title}\" to write together in real time.")
-    } else {
-        format!("\"{note}\" — {pad_title}")
-    };
-
-    if let Ok(ntf) = dispatch_notification_with_meta(
-        pool,
-        &state.live_bus,
-        target_did,
-        "scratchpad_invite",
-        &notif_title,
-        &notif_body,
-        "/",
-        serde_json::json!({
-            "scratchpadId": pad_id,
-            "inviterDid": caller_did,
-            "inviterName": inviter_name,
-            "scratchpadTitle": pad_title,
-            "note": note,
-            "inviteStatus": "pending",
-        }),
-    )
-    .await
-    {
-        let _ = sqlx::query(
-            "UPDATE scratchpad_collaborators SET notification_id = $3 WHERE scratchpad_id = $1 AND collaborator_did = $2",
+    if grant_collab {
+        let ts_us = now_timestamp_us();
+        let willow_path = format!("/scratchpads/{pad_id}/collaborators/{target_did}");
+        sqlx::query(
+            r#"
+            INSERT INTO scratchpad_collaborators (
+                scratchpad_id, collaborator_did, collaborator_persona_did,
+                status, invite_note, invited_by_did,
+                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+            )
+            VALUES ($1, $2, $3, 'invited', $4, $5, 'exonovel', $5, $6, $7)
+            ON CONFLICT (scratchpad_id, collaborator_did) DO UPDATE
+            SET status = CASE WHEN scratchpad_collaborators.status = 'active' THEN 'active' ELSE 'invited' END,
+                invite_note = EXCLUDED.invite_note,
+                invited_by_did = EXCLUDED.invited_by_did,
+                willow_timestamp_us = EXCLUDED.willow_timestamp_us,
+                invited_at = NOW()
+            "#,
         )
         .bind(pad_id)
         .bind(target_did)
-        .bind(&ntf.id)
+        .bind(&target_persona)
+        .bind(&note)
+        .bind(caller_did)
+        .bind(&willow_path)
+        .bind(ts_us)
         .execute(pool)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
+        let notif_title = format!("{inviter_name} invited you to collaborate in Scratchpad");
+        let notif_body = if note.is_empty() {
+            format!("Open live Scratchpad \"{pad_title}\" to write together in real time.")
+        } else {
+            format!("\"{note}\" — {pad_title}")
+        };
+
+        if let Ok(ntf) = dispatch_notification_full(
+            pool,
+            &state.live_bus,
+            target_did,
+            "scratchpad_invite",
+            &notif_title,
+            &notif_body,
+            "/",
+            serde_json::json!({
+                "scratchpadId": pad_id,
+                "inviterDid": caller_did,
+                "inviterName": inviter_name,
+                "scratchpadTitle": pad_title,
+                "note": note,
+                "inviteStatus": "pending",
+                "asReader": grant_reader,
+                "asCollaborator": true,
+            }),
+            Some(inviter_wants_email),
+        )
+        .await
+        {
+            let _ = sqlx::query(
+                "UPDATE scratchpad_collaborators SET notification_id = $3 WHERE scratchpad_id = $1 AND collaborator_did = $2",
+            )
+            .bind(pad_id)
+            .bind(target_did)
+            .bind(&ntf.id)
+            .execute(pool)
+            .await;
+        }
+
+        emit_scratchpad_live_patch(
+            pool,
+            &state.live_bus,
+            pad_id,
+            "collaborator_invited",
+            serde_json::json!({
+                "scratchpadId": pad_id,
+                "targetDid": target_did,
+            }),
+        )
+        .await;
+    } else {
+        let notif_title = format!("{inviter_name} added you to Readers");
+        let notif_body = if note.is_empty() {
+            format!("You were invited as a Reader by {inviter_name}.")
+        } else {
+            format!("\"{note}\" — Invited to Readers")
+        };
+
+        let _ = dispatch_notification_full(
+            pool,
+            &state.live_bus,
+            target_did,
+            "reader_invite",
+            &notif_title,
+            &notif_body,
+            "/?tab=profile",
+            serde_json::json!({
+                "scratchpadId": pad_id,
+                "inviterDid": caller_did,
+                "inviterName": inviter_name,
+                "note": note,
+                "asReader": true,
+                "asCollaborator": false,
+            }),
+            Some(inviter_wants_email),
+        )
         .await;
     }
 
-    emit_scratchpad_live_patch(
-        pool,
-        &state.live_bus,
-        pad_id,
-        "collaborator_invited",
-        serde_json::json!({
-            "scratchpadId": pad_id,
-            "targetDid": target_did,
-        }),
-    )
-    .await;
+    for scope_did in [caller_did, target_did] {
+        emit_live_patch(
+            Some(pool),
+            &state.live_bus,
+            format!("user:{scope_did}"),
+            "group",
+            &readers_gid,
+            "update",
+            vec!["members".to_string()],
+            serde_json::json!({ "targetDid": target_did }),
+        )
+        .await;
+    }
 
     let workspace = build_workspace_response(pool, caller_did, caller_persona, Some(pad_id))
         .await

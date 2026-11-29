@@ -898,8 +898,8 @@ html[data-appearance="dark"] .navbar-logo-dark {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 0;
+  gap: 10px;
+  padding: 6px 0;
   border-top: 1px solid var(--border);
   flex-wrap: wrap;
 }
@@ -1215,6 +1215,31 @@ html[data-appearance="dark"] .exo-btn-google {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.exo-select-value-flagged {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.exo-select-flag-part {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.exo-select-label-part {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exo-select-option-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .exo-select-caret {
@@ -2019,6 +2044,12 @@ html[data-appearance="dark"] .exo-btn-google {
     grid-template-columns: auto minmax(0, 1fr);
     padding: 6px 12px;
     gap: 8px;
+    background: #ffffff;
+    border-bottom-color: #cbd5e1;
+  }
+  html[data-appearance="dark"] .navbar-solid {
+    background: #0b0d10;
+    border-bottom-color: var(--nav-border);
   }
   .navbar-logo {
     height: 32px;
@@ -2697,7 +2728,7 @@ html[data-appearance="dark"] .exo-btn-google {
   cursor: pointer;
 }
 
-/* Shared Micro Avatar & Compact Select */
+/* Shared Micro Avatars, Role Icons & Compact Select */
 .exo-avatar-xs {
   width: 22px;
   height: 22px;
@@ -2714,6 +2745,50 @@ html[data-appearance="dark"] .exo-btn-google {
   flex-shrink: 0;
 }
 
+.exo-avatar-inline {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  line-height: 1;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.exo-role-icon,
+.exo-invite-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.exo-role-icon {
+  color: var(--accent);
+}
+
+.exo-invite-icon {
+  color: var(--warn-text);
+}
+
+.exo-chevron-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+
+.exo-chevron-icon-open {
+  transform: rotate(180deg);
+}
+
 .exo-select-compact .exo-select-trigger {
   min-height: 32px;
   font-size: 13px;
@@ -2722,36 +2797,36 @@ html[data-appearance="dark"] .exo-btn-google {
 }
 
 /* Paper-Centered Collaborative Loro Scratchpad */
+.exo-scratch-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.exo-scratch-outer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
 .exo-desk-section.exo-scratch-sheet {
   position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 18px 24px 16px;
-}
-
-.exo-scratch-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--border);
-}
-
-.exo-scratch-top-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
+  padding: 16px 24px 16px;
 }
 
 .exo-scratch-lang-inline {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.exo-scratch-lang-inline .exo-select-menu {
+  max-width: min(300px, calc(100vw - 32px));
 }
 
 .exo-scratch-dir-tag {
@@ -2772,10 +2847,11 @@ html[data-appearance="dark"] .exo-btn-google {
   z-index: 60;
 }
 
-.exo-collab-chip-btn {
+.exo-collab-chip-btn,
+.exo-collab-panel-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-height: 32px;
   padding: 4px 10px;
   border-radius: 6px;
@@ -2787,7 +2863,8 @@ html[data-appearance="dark"] .exo-btn-google {
   transition: border-color 0.15s ease, background 0.15s ease;
 }
 
-.exo-collab-chip-btn:hover {
+.exo-collab-chip-btn:hover,
+.exo-collab-panel-toggle:hover {
   border-color: var(--accent);
   background: var(--surface);
 }
@@ -2812,7 +2889,8 @@ html[data-appearance="dark"] .exo-btn-google {
 
 .exo-collab-menu {
   position: absolute;
-  top: calc(100% + 6px);
+  top: auto;
+  bottom: calc(100% + 6px);
   inset-inline-end: 0;
   width: 340px;
   max-width: calc(100vw - 48px);
@@ -2846,7 +2924,7 @@ html[data-appearance="dark"] .exo-btn-google {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -2885,14 +2963,62 @@ html[data-appearance="dark"] .exo-btn-google {
 .exo-collab-inline-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+  justify-content: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.exo-collab-cancel-btn {
+  margin-inline-end: auto;
+  min-height: 32px;
+  font-size: 13px;
+  padding: 0 10px;
+}
+
+.exo-collab-role-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.exo-collab-role-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.exo-collab-role-chk input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  margin: 0;
+  cursor: pointer;
+}
+
+.exo-collab-role-chk-locked {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.exo-collab-role-chk-locked input[type="checkbox"] {
+  cursor: not-allowed;
+}
+
+.exo-collab-invite-btn {
+  min-height: 32px;
+  font-size: 13px;
+  padding: 0 12px;
 }
 
 .exo-scratch-canvas {
   display: flex;
   flex-direction: column;
-  padding-top: 16px;
+  padding-top: 2px;
 }
 
 .exo-scratch-title-input {
@@ -2945,10 +3071,80 @@ html[data-appearance="dark"] .exo-btn-google {
   padding-top: 12px;
   border-top: 1px solid var(--border);
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.exo-scratch-util-row {
+  display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.exo-scratch-lang-led {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.exo-scratch-util-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+
+@keyframes exoSyncBlink {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1.12);
+    box-shadow: 0 0 0 3px var(--ok-bg);
+  }
+  50% {
+    opacity: 0.25;
+    transform: scale(0.92);
+    box-shadow: none;
+  }
+}
+
+.exo-sync-led {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ok-text);
+  border: 1.5px solid var(--ok-border);
+  opacity: 0.72;
+  flex-shrink: 0;
+  transition: opacity 0.2s ease, box-shadow 0.2s ease;
+}
+
+.exo-sync-led-active {
+  opacity: 1;
+  box-shadow: 0 0 0 3px var(--ok-bg);
+  animation: exoSyncBlink 0.72s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .exo-sync-led-active {
+    animation: none;
+    opacity: 1;
+    box-shadow: 0 0 0 3px var(--ok-bg);
+  }
+}
+
+.exo-collab-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 .exo-scratch-footer-collabs {
@@ -2984,41 +3180,10 @@ html[data-appearance="dark"] .exo-btn-google {
   font-weight: 600;
 }
 
-.exo-scratch-status-owner {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.exo-scratch-status-active {
-  background: var(--ok-bg);
-  border-color: var(--ok-border);
-  color: var(--ok-text);
-}
-
-.exo-scratch-status-invited {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn-text);
-}
-
-.exo-scratch-footer-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-inline-start: auto;
-}
-
-.exo-scratch-sync-label {
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
-
 .exo-scratch-work-btn {
-  min-height: 36px;
-  padding: 6px 14px;
-  font-size: 14px;
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: 13px;
   border-radius: 6px;
 }
 
@@ -3034,16 +3199,41 @@ html[data-appearance="dark"] .exo-btn-google {
   font-weight: 600;
 }
 
+@media (orientation: portrait) {
+  .exo-scratch-lang-inline .exo-select-label-part,
+  .exo-scratch-lang-inline .exo-scratch-dir-tag {
+    display: none;
+  }
+  .exo-scratch-lang-inline .exo-select-trigger {
+    padding: 4px 8px;
+    gap: 6px;
+    min-height: 32px;
+  }
+}
+
+@media (max-width: 768px) and (prefers-color-scheme: dark) {
+  html[data-appearance="system"] .navbar-solid {
+    background: #0b0d10;
+    border-bottom-color: var(--nav-border);
+  }
+}
+
 @media (max-width: 768px) {
   .exo-desk-section.exo-scratch-sheet {
     padding: 14px 16px 12px;
   }
   .exo-collab-menu {
-    width: min(320px, calc(100vw - 44px));
+    position: fixed;
+    inset-inline: 10px;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    top: auto;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: calc(100dvh - 140px);
+    z-index: 95;
   }
-  .exo-scratch-footer-actions {
-    width: 100%;
-    justify-content: space-between;
+  .exo-scratch-util-right {
     margin-inline-start: 0;
   }
 }

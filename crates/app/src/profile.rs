@@ -13,8 +13,9 @@ use crate::{
         PersonasResponse, ProfileTab, ReferralView, VerifiedUser, WorkSummaryView, WorksResponse,
     },
     ui::{
-        select_opt, ExoFileButton, ExoSelect, ExoSettingsPage, ExoSettingsSplit, SettingsNavGroup,
-        SettingsNavIcon, SettingsNavItem, normalize_settings_nav_width, use_settings_resize,
+        normalize_settings_nav_width, select_opt, use_settings_resize, CertificateOwnerIcon,
+        ExoFileButton, ExoSelect, ExoSettingsPage, ExoSettingsSplit, SettingsNavGroup,
+        SettingsNavIcon, SettingsNavItem,
     },
 };
 
@@ -835,15 +836,24 @@ pub fn ProfileView(
                                                     <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;">
                                                         {w.collaborators.into_iter().map(|c| {
                                                             let c_init = c.display_name.chars().next().unwrap_or('W').to_uppercase().to_string();
+                                                            let is_owner = c.role == "owner";
                                                             view! {
                                                                 <span class="exo-scratch-collab-pill">
                                                                     {if is_safe_avatar_url(&c.avatar_thumb_url) {
-                                                                        view! { <img src=c.avatar_thumb_url alt=c.display_name.clone() class="exo-avatar-xs" /> }.into_any()
+                                                                        view! { <img src=c.avatar_thumb_url alt=c.display_name.clone() class="exo-avatar-inline" /> }.into_any()
                                                                     } else {
-                                                                        view! { <span class="exo-avatar-xs">{c_init}</span> }.into_any()
+                                                                        view! { <span class="exo-avatar-inline">{c_init}</span> }.into_any()
                                                                     }}
                                                                     <span>{c.display_name}</span>
-                                                                    <span class="exo-scratch-status-tag">{c.role}</span>
+                                                                    {is_owner.then(|| view! {
+                                                                        <span
+                                                                            class="exo-role-icon"
+                                                                            title=move || i18n.tr("scratchpad_owner_title", "Owner / Manager")
+                                                                            aria-label=move || i18n.tr("scratchpad_owner_title", "Owner / Manager")
+                                                                        >
+                                                                            <CertificateOwnerIcon />
+                                                                        </span>
+                                                                    })}
                                                                 </span>
                                                             }
                                                         }).collect_view()}
@@ -1069,22 +1079,28 @@ pub fn ProfileView(
                                                 let next_role = if m_is_mgr { "member" } else { "manager" };
                                                 view! {
                                                     <div class="exo-member-row">
-                                                        <div style="display: flex; align-items: center; gap: 10px;">
+                                                        <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
                                                             {if is_safe_avatar_url(&m_av) {
-                                                                view! { <img src=m_av alt=m_name.clone() class="exo-avatar-sm" /> }.into_any()
+                                                                view! { <img src=m_av alt=m_name.clone() class="exo-avatar-inline" /> }.into_any()
                                                             } else {
-                                                                view! { <div class="exo-avatar-sm">{m_init}</div> }.into_any()
+                                                                view! { <span class="exo-avatar-inline">{m_init}</span> }.into_any()
                                                             }}
-                                                            <span>{m_name}</span>
-                                                            <span class=if m_is_mgr { "exo-tag exo-tag-accent" } else { "exo-tag" }>
-                                                                {move || if m_is_mgr { i18n.tr("status_manager", "Manager") } else { i18n.tr("status_member", "Member") }}
-                                                            </span>
+                                                            <span style="font-size: 15px;">{m_name}</span>
+                                                            {m_is_mgr.then(|| view! {
+                                                                <span
+                                                                    class="exo-role-icon"
+                                                                    title=move || i18n.tr("status_manager", "Manager")
+                                                                    aria-label=move || i18n.tr("status_manager", "Manager")
+                                                                >
+                                                                    <CertificateOwnerIcon />
+                                                                </span>
+                                                            })}
                                                         </div>
                                                         {(is_mgr && !is_creator).then(|| view! {
                                                             <button
                                                                 type="button"
                                                                 class="exo-btn"
-                                                                style="min-height: 36px; font-size: 15px;"
+                                                                style="min-height: 30px; padding: 0 10px; font-size: 13.5px;"
                                                                 on:click=move |_| set_member_role(gid_role.clone(), m_did_action.clone(), next_role)
                                                             >
                                                                 {move || if m_is_mgr { i18n.tr("groups_set_member_btn", "Set as Member") } else { i18n.tr("groups_assign_mgr_btn", "Assign Manager") }}

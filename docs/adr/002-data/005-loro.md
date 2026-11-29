@@ -22,8 +22,9 @@ Following [002-003](003-crdt-report.md), the owner selected **Loro (`loro` `1.18
   - Leverages `loro 1.18.0` safety checks (`ConcurrentOpsWithSamePeerID` prevention and `LoroMovableList` element tracking across snapshots/checkouts) so offline merges never silently fork history.
 - **DAG Version History & Time Travel (`Frontiers` / `VersionVector` / `checkout`)**:
   - Records causal edit graphs natively so authors can browse draft history, inspect who wrote which passage, rewind to any historical frontier, or branch/fork a Story Architecture work cleanly.
-- **`EphemeralStore` (Transient Presence)**:
-  - Broadcasts live collaborator cursors, text selections, active scene focus, and typing indicators **without** bloating permanent CRDT document history or Willow storage.
+- **`EphemeralStore` & Per-Collaborator Sync Attribution (Transient Presence)**:
+  - Broadcasts live collaborator cursors, text selections, active scene focus, and transient `editorDid` delta-sync attribution **without** bloating permanent CRDT document history or Willow storage.
+  - Web and SSE clients attribute each live `loro_delta` event to its sender `did:peer` (`editorDid`) so active participant indicators blink subtly beside the specific contributor's name and editor footer without remounting inputs or losing cursor selection ranges.
 
 ### 2. Dual Persistence & Transport Across Cloud (Neon) and Native (`willow25` + `iroh`)
 - **In Neon PostgreSQL (Centralized Web + Cloud Backup)**:

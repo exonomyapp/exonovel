@@ -19,8 +19,10 @@ Research on collaborative fiction workspaces (Scrivener's Binder/Corkboard/Scrat
 
 The current demo scaffold is implemented in `WorkspaceHomeView` (`crates/app/src/lib.rs`, lines 1125–1322) and styled via `.exo-desk-*` (`style/main.css`, lines 1286–1376). Today it runs purely in client memory (no PostgreSQL project/note tables yet) so the owner can see and test the proposed layout:
 
-### 1. Desk Header & Identity Chip (`lib.rs` lines 1171–1193)
-- **Layout**: Left column shows the `Desk` heading and a plain-language introduction written for High School and University writers. Top-right shows the truncated `did:peer` preview (`short_did_preview`) with a one-click copy icon and full `did:peer` hover tooltip.
+### 1. Desk Header, Identity Chip, Inline User Lists & Mobile Navbar Contrast (`crates/app/src/lib.rs`, `style/main.css`)
+- **Layout**: Left column shows the `Desk` heading and a plain-language introduction written for High School and University writers (`grid-column: 1 / -1` on narrow viewports so prose spans full width). Top-right shows the truncated `did:peer` preview (`short_did_preview`) with a one-click copy icon and full `did:peer` hover tooltip.
+- **Mobile-Only Light Navbar Contrast**: Strictly inside `@media (max-width: 768px)`, `.navbar-solid` adopts pure `#ffffff` background and crisp `#cbd5e1` border in light appearance (preserving `#0b0d10` in dark appearance and leaving desktop navbar tokens untouched) so the black `ExoNovel` wordmark maintains crisp legibility on mobile screens.
+- **Inline Circular User Avatars & Icon-Only Membership Semantics**: Shared user rows across Desk, Scratchpad, Profile Works, and Groups & Invites size peer avatars to display-name line height (`.exo-avatar-inline`: `20px × 20px` circular, leaving the current user's own hero/chip/persona avatars larger) and distinguish roles using compact SVG icons (`<CertificateOwnerIcon />` for owners/managers, `<EnvelopeClosedIcon />` for pending invites, zero redundant `"active"` pills).
 - **Status**: Functional (reads the active persona's `did:peer` from `/api/me`).
 
 ### 2. Placeholder Block A — Format Starter Shelf ("Start a New Project", `lib.rs` lines 1196–1231)
@@ -42,8 +44,8 @@ The current demo scaffold is implemented in `WorkspaceHomeView` (`crates/app/src
 - **What the demo does today**: Static 2x2 descriptive cards introducing the four building-block categories.
 - **Planned backend wiring**: Live counters and direct launchers into each writer's personal and shared entity libraries (plus incoming fork/remix invitations).
 
-### 4. Live Collaborative Loro Scratchpad (Promoted to Accepted Architecture in [012-scratchpad](012-scratchpad.md))
-- **Status Update**: Replaced the former in-memory form placeholder with the calm, student-centered **Loro CRDT (`1.18.0`)** collaborative Scratchpad specified in [012-scratchpad](012-scratchpad.md), featuring top-right chip `Collaborators` inline invites, `Collaborators`/`Readers` group rules, collaborator status footer, and live SSE document synchronization.
+### 4. Live Collaborative Loro Scratchpad (Accepted Architecture in [012-scratchpad](012-scratchpad.md))
+- **Status Update**: Replaced the former in-memory form placeholder with the calm, student-centered **Loro CRDT (`1.18.0`)** collaborative Scratchpad specified in [012-scratchpad](012-scratchpad.md), featuring the external `Scratchpad` eyebrow above the paper sheet, bottom-left Writing Input switcher (flag-only in portrait) paired with a live sync LED, collapsible bottom `Collaborators` panel housing participant status (`CertificateOwnerIcon` / `EnvelopeClosedIcon` / per-user sync LED) and the viewport-bounded `Collaborators` invite dropdown with stacked `Readers`/`Collaborators` checkboxes, and owner-only **Create Work** graduation.
 
 
 ## Open Interview Questions for Owner Approval

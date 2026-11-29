@@ -13,6 +13,7 @@ pub struct LiveSyncState {
     #[cfg_attr(feature = "ssr", allow(dead_code))]
     pub last_origin: RwSignal<String>,
     pub pulse_seq: RwSignal<u64>,
+    pub resync_seq: RwSignal<u64>,
     pub active_animations: RwSignal<HashMap<String, (&'static str, u64)>>,
 }
 
@@ -23,8 +24,15 @@ impl LiveSyncState {
             last_event: RwSignal::new(None),
             last_origin: RwSignal::new("cloud".to_string()),
             pulse_seq: RwSignal::new(0),
+            resync_seq: RwSignal::new(0),
             active_animations: RwSignal::new(HashMap::new()),
         }
+    }
+
+    #[cfg_attr(feature = "ssr", allow(dead_code))]
+    pub fn bump_resync(&self) {
+        let next = self.resync_seq.get_untracked() + 1;
+        self.resync_seq.set(next);
     }
 
     #[cfg_attr(feature = "ssr", allow(dead_code))]
@@ -97,8 +105,61 @@ pub fn spawn_live_sse_connector(
     }
 
     leptos::task::spawn_local(async move {
+        let active_done: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let immediate_wake = std::rc::Rc::new(std::cell::Cell::new(false));
+
+        let wake_conn = {
+            let active_done = active_done.clone();
+            let immediate_wake = immediate_wake.clone();
+            move || {
+                immediate_wake.set(true);
+                live.bump_resync();
+                if let Some(done) = active_done.borrow_mut().take() {
+                    done();
+                }
+            }
+        };
+
+        let on_visibility = {
+            let wake_conn = wake_conn.clone();
+            Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                let is_visible = web_sys::window()
+                    .and_then(|w| w.document())
+                    .map(|d| !d.hidden())
+                    .unwrap_or(true);
+                if is_visible {
+                    wake_conn();
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+        let on_online = {
+            let wake_conn = wake_conn.clone();
+            Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                wake_conn();
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+        let on_focus = {
+            let wake_conn = wake_conn.clone();
+            Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                wake_conn();
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+
+        if let Some(win) = web_sys::window() {
+            if let Some(doc) = win.document() {
+                let _ = doc.add_event_listener_with_callback(
+                    "visibilitychange",
+                    on_visibility.as_ref().unchecked_ref(),
+                );
+            }
+            let _ = win.add_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
+            let _ = win.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+        }
+
         let mut backoff_ms = 1500_i32;
         while active.get_untracked() {
+            immediate_wake.set(false);
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 live.connected.set(false);
                 sleep_ms(backoff_ms).await;
@@ -130,11 +191,15 @@ pub fn spawn_live_sse_connector(
             };
 
             let (done_tx, done_rx) = futures_channel_oneshot();
-            let done_signal = std::rc::Rc::new(std::cell::RefCell::new(Some(done_tx)));
+            *active_done.borrow_mut() = Some(done_tx);
+            let opened_ok = std::rc::Rc::new(std::cell::Cell::new(false));
 
             let live_open = live;
+            let opened_flag = opened_ok.clone();
             let on_open = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                opened_flag.set(true);
                 live_open.connected.set(true);
+                live_open.bump_resync();
             }) as Box<dyn FnMut(web_sys::Event)>);
             let _ = es.add_event_listener_with_callback("open", on_open.as_ref().unchecked_ref());
 
@@ -153,7 +218,7 @@ pub fn spawn_live_sse_connector(
 
             let live_err = live;
             let es_err_close = es.clone();
-            let done_err = done_signal.clone();
+            let done_err = active_done.clone();
             let on_err = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
                 live_err.connected.set(false);
                 es_err_close.close();
@@ -163,8 +228,9 @@ pub fn spawn_live_sse_connector(
             }) as Box<dyn FnMut(web_sys::Event)>);
             let _ = es.add_event_listener_with_callback("error", on_err.as_ref().unchecked_ref());
 
-            // Wait until connection drops or session signs out
+            // Wait until connection drops, window wakes, or session signs out
             done_rx.await;
+            *active_done.borrow_mut() = None;
             es.close();
             drop(on_open);
             drop(on_patch);
@@ -174,9 +240,32 @@ pub fn spawn_live_sse_connector(
             if !active.get_untracked() {
                 break;
             }
-            sleep_ms(backoff_ms).await;
-            backoff_ms = (backoff_ms * 2).min(15_000);
+            if opened_ok.get() {
+                backoff_ms = 1500;
+            }
+            if immediate_wake.get() {
+                immediate_wake.set(false);
+                backoff_ms = 1500;
+                sleep_ms(120).await;
+            } else {
+                sleep_ms(backoff_ms).await;
+                backoff_ms = (backoff_ms * 2).min(15_000);
+            }
         }
+
+        if let Some(win) = web_sys::window() {
+            if let Some(doc) = win.document() {
+                let _ = doc.remove_event_listener_with_callback(
+                    "visibilitychange",
+                    on_visibility.as_ref().unchecked_ref(),
+                );
+            }
+            let _ = win.remove_event_listener_with_callback("online", on_online.as_ref().unchecked_ref());
+            let _ = win.remove_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+        }
+        drop(on_visibility);
+        drop(on_online);
+        drop(on_focus);
     });
 }
 

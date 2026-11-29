@@ -300,6 +300,7 @@ pub fn PreferencesView(
                     "nativePushEnabled": p.native_push_enabled,
                     "emailEnabled": p.email_enabled,
                     "emailDigestMode": p.email_digest_mode,
+                    "notifyGroupInvites": p.notify_group_invites,
                     "notifySecuritySignins": p.notify_security_signins,
                     "notifyMaturityReleases": p.notify_maturity_releases,
                     "notifyMaturityUnblocked": p.notify_maturity_unblocked,
@@ -1136,6 +1137,17 @@ pub fn PreferencesView(
                                                         })
                                                     />
                                                 </div>
+                                                <label class="exo-check-row">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=p.notify_group_invites
+                                                        on:change=move |ev| {
+                                                            let v = event_target_checked(&ev);
+                                                            set_notif_prefs.update(|np| np.notify_group_invites = v);
+                                                        }
+                                                    />
+                                                    <span><strong>{move || i18n.tr("notif_invite_email_pref_title", "Collaborator & Reader Invites")}</strong> " — " {move || i18n.tr("notif_invite_email_pref_desc", "Send notifications and transactional emails when inviting participants.")}</span>
+                                                </label>
                                                 <label class="exo-check-row">
                                                     <input
                                                         type="checkbox"
