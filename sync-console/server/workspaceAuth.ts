@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import { Pool } from 'pg';
+import { getSyncNeonPool } from './neonDb.ts';
 
 const WORKSPACE_SIGNING_KEY_FILE = path.join(
   process.cwd(),
@@ -22,7 +22,6 @@ let cachedEnvPasscodeSalt: Buffer | null = null;
 let cachedEnvPasscodeHash: Buffer | null = null;
 let fallbackMemoryPasscodeHash: string | null = null;
 let workspaceTableReady = false;
-let pgPool: Pool | null = null;
 
 const unlockAttempts = new Map<string, { count: number; resetAt: number }>();
 
@@ -35,18 +34,7 @@ function getGithubPat(): string {
 }
 
 function isPostgresConfigured(): boolean {
-  return Boolean(process.env.DATABASE_URL);
-}
-
-function getPool(): Pool {
-  if (!pgPool) {
-    pgPool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      max: 5,
-      idleTimeoutMillis: 30000,
-    });
-  }
-  return pgPool;
+  return Boolean(process.env.DATABASE_URL?.trim() || process.env.NEON_API_KEY?.trim());
 }
 
 function getOrCreateLocalSigningSecret(): string {
@@ -108,7 +96,8 @@ function getSessionSigningKey(): Buffer {
 
 async function ensureWorkspacePasscodeTable(): Promise<void> {
   if (!isPostgresConfigured() || workspaceTableReady) return;
-  const db = getPool();
+  const db = await getSyncNeonPool();
+  if (!db) return;
   await db.query(`
     CREATE TABLE IF NOT EXISTS workspace_admin_passcode (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -200,14 +189,16 @@ async function getStoredPasscodeHash(): Promise<string | null> {
   if (isPostgresConfigured()) {
     try {
       await ensureWorkspacePasscodeTable();
-      const db = getPool();
-      const res = await db.query<{ passcode_hash: string }>(
-        `SELECT passcode_hash FROM workspace_admin_passcode WHERE id = 1 LIMIT 1`
-      );
-      if (res.rows.length > 0) {
-        return res.rows[0].passcode_hash;
+      const db = await getSyncNeonPool();
+      if (db) {
+        const res = await db.query<{ passcode_hash: string }>(
+          `SELECT passcode_hash FROM workspace_admin_passcode WHERE id = 1 LIMIT 1`
+        );
+        if (res.rows.length > 0) {
+          return res.rows[0].passcode_hash;
+        }
+        return null;
       }
-      return null;
     } catch (err) {
       console.error('Unable to read workspace passcode table:', err);
     }
@@ -469,9 +460,9 @@ export async function claimWorkspacePasscode(passcode: string): Promise<string> 
   }
 
   const hashed = hashPasscodeScrypt(cleaned);
-  if (isPostgresConfigured()) {
+  const db = isPostgresConfigured() ? await getSyncNeonPool() : null;
+  if (db) {
     await ensureWorkspacePasscodeTable();
-    const db = getPool();
     const inserted = await db.query<{ id: number }>(
       `INSERT INTO workspace_admin_passcode (id, passcode_hash)
        VALUES (1, $1)

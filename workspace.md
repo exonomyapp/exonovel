@@ -13,12 +13,13 @@ Working conditions for this **AI Studio ExoNovel Workspace Container** (see `AGE
 
 3. **Segregated Sync Console & Local-Only Runtime Boundaries**:
    - Keep secrets (`.env`, `.env.local`), pending commit intent notes (`.local/pending-commit.json`), local build caches (`node_modules/`, `dist/`, `target/`), and local chat/runtime folders (`public/assets/aistudio/`, `.aistudio/`, `.neon/`, and `.agents/` internals outside `.agents/skills/`) strictly inside the local container. Sync `.agents/skills/` across workspaces so shared project skills stay aligned.
+   - Persist Sync Console UI settings (`statusPanelExpanded`, `theme`, and future workspace preferences) inside ExoNovel's Neon PostgreSQL backend under the isolated `sync_console.settings` table (resolved via `DATABASE_URL` or `NEON_API_KEY`)—never in `.local/ui-prefs.json` or browser `localStorage`—so settings survive switching to new AI Studio sessions.
    - Maintain the segregated **Sync Console** codebase inside `sync-console/` alongside the root launcher/config files (`server.ts`, `index.html`, `package.json`, `vite.config.ts`, `tsconfig.json`, `metadata.json`, `.env.example`, `AGENTS.md`, `workspace.md`) in `exonomyapp/exonovel` cleanly separated from the ExoNovel Rust application (`crates/`, `style/`, `assets/`).
    - Protect remote-managed lockfiles (`Cargo.lock`) from accidental deletion or clutter, and keep all sync actions (pulling from `main`, pushing to `main`, creating PRs with Standard Merge, and deleting superseded remote files) optional and individually or batch-selectable.
 
 4. **Direct Root GitHub Sync Console & Access Setup**:
    - Serve the **Sync Console** directly at the AI Studio preview root URL (`/`) while rejecting non-AI-Studio public hosts with HTTP `403`.
-   - Keep `GITHUB_PAT` and `ADMIN_PASSCODE` strictly on the server (never exposed to browser bundles or logs).
+   - Keep `GITHUB_PAT`, `ADMIN_PASSCODE`, and `NEON_API_KEY` strictly on the server (never exposed to browser bundles or logs).
    - Persist workspace passcode unlock via a 7-day `HttpOnly; Secure; SameSite=None; Partitioned` cookie and in-memory Bearer token with `scrypt` verification, lockout after 5 failed attempts, and `X-Requested-With` + Origin enforcement on mutations.
 
 5. **Target Repository & Container Build Boundary**:

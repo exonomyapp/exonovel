@@ -119,6 +119,40 @@ async function startServer() {
     res.json({ locked: true });
   });
 
+  app.get('/api/workspace/ui-prefs', async (_req, res) => {
+    try {
+      const prefs = await getSyncConsoleUiPrefs();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(prefs);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to load workspace UI preferences.',
+      });
+    }
+  });
+
+  app.patch('/api/workspace/ui-prefs', async (req, res) => {
+    if (!hasValidCsrfGuard(req)) {
+      res.status(403).json({ error: 'Invalid request origin or missing sync header.' });
+      return;
+    }
+    try {
+      const updated = await updateSyncConsoleUiPrefs(req.body);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to save workspace UI preferences.',
+      });
+    }
+  });
+
   app.get('/api/admin/github/events', requireWorkspaceSession, (req, res) => {
     subscribeGitHubEvents(req, res);
   });
@@ -134,14 +168,24 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/github/ui-prefs', requireWorkspaceSession, (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(getSyncConsoleUiPrefs());
+  app.get('/api/admin/github/ui-prefs', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const prefs = await getSyncConsoleUiPrefs();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(prefs);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to load workspace UI preferences.',
+      });
+    }
   });
 
-  app.patch('/api/admin/github/ui-prefs', requireWorkspaceSession, (req, res) => {
+  app.patch('/api/admin/github/ui-prefs', requireWorkspaceSession, async (req, res) => {
     try {
-      const updated = updateSyncConsoleUiPrefs(req.body);
+      const updated = await updateSyncConsoleUiPrefs(req.body);
       res.setHeader('Cache-Control', 'no-store');
       res.json(updated);
     } catch (err) {

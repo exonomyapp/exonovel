@@ -34,11 +34,11 @@ Notifications are generated once as structured events in Neon PostgreSQL / local
     - **General / Non-Notification (`BREVO_SENDER_NOREPLY_EMAIL` / `BREVO_SENDER_NOREPLY_NAME`)**: **`noreply@exosystems.net`** (`"Exosystems"`) — general automated/auth emails outside the notification domain.
     - **User Support (`BREVO_SENDER_SUPPORT_EMAIL` / `BREVO_SENDER_SUPPORT_NAME`)**: **`support@exosystems.net`** (`"ExoSupport"`) — user support inquiries and issue replies.
 
-### 2. GitHub-Style Profile vs. Preferences Split (Strict Ownership Boundary)
-ExoNovel adopts a **modern GitHub UI format** for both **Profile** (tabbed header workspace) and **Preferences** (left-rail category sidebar), with a strict boundary: **100% of commercial, wallet, purchase, and billing activity lives in Profile — zero commercial items live in Preferences**:
+### 2. Modular Split Layout Across Profile, Preferences & Shared Pages (Strict Ownership Boundary)
+ExoNovel standardizes **Profile**, **Preferences**, **Dear World**, and upcoming split-navigation views on a **single modular collapsible/resizable left-rail shell** (`crates/app/src/ui.rs` + `002-004` invisible DB preferences, with collapse-to-zero icon and `50%` half-page desktop maximum rail width), while enforcing a strict boundary between identity/commerce (**Profile**) and technical/account configuration (**Preferences**):
 
 - **Profile Page (Identity, Collaboration & ALL Commercial / Wallet Activity)**:
-  - *Tabs*: `Overview`, `Works`, `Groups & Invites`, **`Wallet`**, **`Paywalls`**, **`Plans`**, `Personas`, `Languages & Notifications`.
+  - *Sections*: `Overview`, `Works`, `Groups & Invites`, `Personas`, **`Wallet`**, **`Paywalls`**, **`Plans`**, `Languages & Notifications`.
   - **Everything financial belongs here**, divided cleanly by concept:
     - **`Wallet`**: Payment rails (`Stripe Connect`, `dLocal`, `Razorpay`, `Flutterwave`, `Airwallex`, `TON`, `Lightning`, `Reown AppKit` / `USDC`) and full financial transaction ledger.
     - **`Paywalls`**: Author paywall pricing, collaborator attribution splits, and reader purchase receipts for unlocked works.
@@ -52,7 +52,7 @@ ExoNovel adopts a **modern GitHub UI format** for both **Profile** (tabbed heade
       - `notify_collaborator_comments` — Collaborator & reader comments/replies
       - `notify_mentions_and_forks` — `@mentions`, persona messages, and story architecture forks
 - **Preferences Page (Strictly Technical Preferences, Languages, Web/Device Sync Overview & Admin Maturity)**:
-  - *Sidebar sections*: `Account & Sovereign Identity`, `Connected Apps & Google Docs`, `Languages (29)` (App Language, Writing Input default, offline `.ftl` pack downloads; theme switching lives in the top navbar), `Web, Device & Collaboration Sync` (informational overview of free web, free device, free cross-device collaboration sync, and optional paid personal sync handled in Profile → Plans), `Notification Channels` (Web Push, Desktop/Mobile Push, transactional email & digest cadence, paired devices), and *(Admin only)* `Docs Allowlist & Accounts`.
+  - *Sidebar sections*: `Account & Sovereign Identity`, `Connected Apps & Google Docs`, `Appearance & Languages (29)` (App Language & Writing Input defaults filtered by the user's shortlist, direct multi-select shortlist chip clusters for Output UI and Composer Input languages, and offline `.ftl` pack info), `Web, Device & Collaboration Sync` (informational overview of free web, free device, free cross-device collaboration sync, and optional paid personal sync handled in Profile → Plans), `Notification Channels` (Web Push, Desktop/Mobile Push, transactional email & digest cadence, paired devices), and *(Admin only)* `Docs Allowlist & Accounts`.
   - **Preferences Notification Checkboxes**:
     - `notify_security_signins` — New device login, `did:peer` key linkage, or password/session events
     - `notify_maturity_releases` *(Admin / Owner)* — Watched dependency announces an upcoming feature or ships a new release

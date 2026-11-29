@@ -27,8 +27,14 @@ const ignoreFactory = require('ignore') as (options?: {
 const ROOT_DIR = process.cwd();
 const GITIGNORE_PATH = path.join(ROOT_DIR, '.gitignore');
 const PENDING_COMMIT_PATH = path.join(ROOT_DIR, '.local', 'pending-commit.json');
-const UI_PREFS_PATH = path.join(ROOT_DIR, '.local', 'ui-prefs.json');
 const PRODUCTION_SITE_URL = 'https://exonovel.exosystems.net';
+
+export {
+  getSyncConsoleUiPrefsFromDb as getSyncConsoleUiPrefs,
+  updateSyncConsoleUiPrefsInDb as updateSyncConsoleUiPrefs,
+  type SyncConsoleTheme,
+  type SyncConsoleUiPrefs,
+} from './neonDb.ts';
 
 export const GITHUB_OWNER = 'exonomyapp';
 export const GITHUB_REPO = 'exonovel';
@@ -1946,54 +1952,4 @@ export async function mergeGitHubPullRequest(params: {
     sha: res.data.sha || null,
     message: res.data.message || 'Pull request merged.',
   };
-}
-
-export interface SyncConsoleUiPrefs {
-  statusPanelExpanded: boolean;
-}
-
-const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
-  statusPanelExpanded: false,
-};
-
-function sanitizeUiPrefs(raw: unknown): SyncConsoleUiPrefs {
-  const input =
-    raw && typeof raw === 'object' && !Array.isArray(raw)
-      ? (raw as Record<string, unknown>)
-      : {};
-
-  return {
-    statusPanelExpanded: Boolean(input.statusPanelExpanded),
-  };
-}
-
-export function getSyncConsoleUiPrefs(): SyncConsoleUiPrefs {
-  try {
-    if (!fs.existsSync(UI_PREFS_PATH)) {
-      return { ...DEFAULT_UI_PREFS };
-    }
-    const parsed = JSON.parse(fs.readFileSync(UI_PREFS_PATH, 'utf8'));
-    return sanitizeUiPrefs(parsed);
-  } catch {
-    return { ...DEFAULT_UI_PREFS };
-  }
-}
-
-export function updateSyncConsoleUiPrefs(patch: unknown): SyncConsoleUiPrefs {
-  const current = getSyncConsoleUiPrefs();
-  const input =
-    patch && typeof patch === 'object' && !Array.isArray(patch)
-      ? (patch as Record<string, unknown>)
-      : {};
-
-  const next: SyncConsoleUiPrefs = {
-    statusPanelExpanded:
-      typeof input.statusPanelExpanded === 'boolean'
-        ? input.statusPanelExpanded
-        : current.statusPanelExpanded,
-  };
-
-  fs.mkdirSync(path.dirname(UI_PREFS_PATH), { recursive: true });
-  fs.writeFileSync(UI_PREFS_PATH, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  return next;
 }

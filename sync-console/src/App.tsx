@@ -22,13 +22,7 @@ export default function App() {
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [diffRefreshing, setDiffRefreshing] = useState(false);
   const memoryTokenRef = useRef<string | null>(null);
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('exonovel-sync-theme') === 'dark';
-    } catch {
-      return false;
-    }
-  });
+  const [darkMode, setDarkMode] = useState<boolean>(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -37,12 +31,40 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    try {
-      window.localStorage.setItem('exonovel-sync-theme', darkMode ? 'dark' : 'light');
-    } catch {
-      // Ignore storage failures
-    }
   }, [darkMode]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/workspace/ui-prefs', {
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { theme?: string } | null) => {
+        if (!active || !data) return;
+        setDarkMode(data.theme === 'dark');
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setDarkMode((prev) => {
+      const next = !prev;
+      void fetch('/api/workspace/ui-prefs', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'exonovel-sync',
+        },
+        body: JSON.stringify({ theme: next ? 'dark' : 'light' }),
+      }).catch(() => {});
+      return next;
+    });
+  }, []);
 
   const loadAuthStatus = useCallback(async () => {
     try {
@@ -180,7 +202,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setDarkMode((prev) => !prev)}
+            onClick={toggleTheme}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#171A21] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
             aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
           >

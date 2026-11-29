@@ -108,6 +108,8 @@ pub fn PreferencesView(
     } else {
         prof.default_input_locale.clone()
     });
+    let (pinned_ui_locs, set_pinned_ui_locs) = signal(prof.preferred_ui_locales.clone());
+    let (pinned_in_locs, set_pinned_in_locs) = signal(prof.preferred_input_locales.clone());
     let (profile_msg, set_profile_msg) = signal::<Option<String>>(None);
     let (saving_profile, set_saving_profile) = signal(false);
 
@@ -246,6 +248,8 @@ pub fn PreferencesView(
         let fallback_jwt = initial_jwt.get_untracked();
         let next_ui = ui_loc.get_untracked();
         let next_in = in_loc.get_untracked();
+        let next_pinned_ui = pinned_ui_locs.get_untracked();
+        let next_pinned_in = pinned_in_locs.get_untracked();
         let patch = serde_json::json!({
             "displayName": display_name.get_untracked(),
             "penName": pen_name.get_untracked(),
@@ -259,9 +263,12 @@ pub fn PreferencesView(
             "preferredFormat": preferred_format.get_untracked(),
             "uiLocale": next_ui,
             "defaultInputLocale": next_in,
+            "preferredUiLocales": next_pinned_ui,
+            "preferredInputLocales": next_pinned_in,
         });
         i18n.ui_locale.set(next_ui);
         i18n.input_locale.set(next_in);
+        i18n.pinned_ui_locales.set(next_pinned_ui);
 
         leptos::task::spawn_local(async move {
             match save_profile_patch(auth_url.as_deref(), fallback_jwt.as_deref(), patch).await {
@@ -507,8 +514,20 @@ pub fn PreferencesView(
     });
 
     let ui_lang_options = Signal::derive(move || {
-        i18n.catalog
-            .get()
+        let catalog = i18n.catalog.get();
+        let pinned = pinned_ui_locs.get();
+        let cur = ui_loc.get();
+        let filtered: Vec<_> = if pinned.is_empty() {
+            catalog.clone()
+        } else {
+            let subset: Vec<_> = catalog
+                .iter()
+                .filter(|loc| pinned.contains(&loc.code) || loc.code == cur)
+                .cloned()
+                .collect();
+            if subset.is_empty() { catalog.clone() } else { subset }
+        };
+        filtered
             .into_iter()
             .map(|loc| {
                 let lbl = format!(
@@ -524,8 +543,20 @@ pub fn PreferencesView(
     });
 
     let in_lang_options = Signal::derive(move || {
-        i18n.catalog
-            .get()
+        let catalog = i18n.catalog.get();
+        let pinned = pinned_in_locs.get();
+        let cur = in_loc.get();
+        let filtered: Vec<_> = if pinned.is_empty() {
+            catalog.clone()
+        } else {
+            let subset: Vec<_> = catalog
+                .iter()
+                .filter(|loc| pinned.contains(&loc.code) || loc.code == cur)
+                .cloned()
+                .collect();
+            if subset.is_empty() { catalog.clone() } else { subset }
+        };
+        filtered
             .into_iter()
             .map(|loc| {
                 let lbl = format!(
@@ -538,6 +569,24 @@ pub fn PreferencesView(
             })
             .collect()
     });
+
+    let toggle_pref_pin = move |list_sig: WriteSignal<Vec<String>>,
+                                active_sig: ReadSignal<String>,
+                                set_active_sig: WriteSignal<String>,
+                                code: String| {
+        list_sig.update(|vec| {
+            if let Some(pos) = vec.iter().position(|x| *x == code) {
+                vec.remove(pos);
+                if active_sig.get_untracked() == code {
+                    if let Some(first_remaining) = vec.first().cloned() {
+                        set_active_sig.set(first_remaining);
+                    }
+                }
+            } else {
+                vec.push(code);
+            }
+        });
+    };
 
     let digest_options = Signal::derive(move || {
         vec![
@@ -855,7 +904,7 @@ pub fn PreferencesView(
                                             value=Signal::derive(move || ui_loc.get())
                                             options=ui_lang_options
                                             aria_label=Signal::derive(move || i18n.tr("ui_lang_label", "App Language"))
-                                            on_change=Callback::new(move |val| set_ui_loc.set(val))
+                                            on_change=Callback::new(move |val: String| set_ui_loc.set(val))
                                         />
                                     </div>
 
@@ -865,12 +914,75 @@ pub fn PreferencesView(
                                             value=Signal::derive(move || in_loc.get())
                                             options=in_lang_options
                                             aria_label=Signal::derive(move || i18n.tr("input_lang_label", "Writing Input"))
-                                            on_change=Callback::new(move |val| set_in_loc.set(val))
+                                            on_change=Callback::new(move |val: String| set_in_loc.set(val))
                                         />
                                     </div>
                                 </div>
 
-                                <div class="exo-format-tile" style="margin-top: 14px;">
+                                <div style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border);">
+                                    <h3 style="margin: 0 0 6px; font-size: 17px; font-weight: 600;">
+                                        {move || i18n.tr("langs_quick_title", "Personal Quick-Switch Languages")}
+                                    </h3>
+                                    <p class="exo-sub" style="margin: 0 0 14px;">
+                                        {move || i18n.tr("langs_quick_sub", "Choose which of the 29 supported languages appear in your compact top-bar UI switcher and your writing composer Input switcher. All 29 remain available in Preferences.")}
+                                    </p>
+
+                                    <div class="exo-grid-2">
+                                        <div>
+                                            <div class="exo-label">{move || i18n.tr("langs_pinned_ui_label", "Pinned Output UI Languages")}</div>
+                                            <div class="exo-filter-bar">
+                                                {move || i18n.catalog.get().into_iter().map(|loc| {
+                                                    let code = loc.code.clone();
+                                                    let code_cmp = code.clone();
+                                                    let code_clk = code.clone();
+                                                    let code_flag = code.clone();
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class=move || if pinned_ui_locs.get().contains(&code_cmp) {
+                                                                "exo-filter-chip exo-filter-chip-active"
+                                                            } else {
+                                                                "exo-filter-chip"
+                                                            }
+                                                            on:click=move |_| toggle_pref_pin(set_pinned_ui_locs, ui_loc, set_ui_loc, code_clk.clone())
+                                                        >
+                                                            <LocaleFlag code=code_flag />
+                                                            <span>{loc.native_name} " (" {code} ")"</span>
+                                                        </button>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        </div>
+
+                                        <div>
+                                            <div class="exo-label">{move || i18n.tr("langs_pinned_input_label", "Pinned Composer Input Languages")}</div>
+                                            <div class="exo-filter-bar">
+                                                {move || i18n.catalog.get().into_iter().map(|loc| {
+                                                    let code = loc.code.clone();
+                                                    let code_cmp = code.clone();
+                                                    let code_clk = code.clone();
+                                                    let code_flag = code.clone();
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class=move || if pinned_in_locs.get().contains(&code_cmp) {
+                                                                "exo-filter-chip exo-filter-chip-active"
+                                                            } else {
+                                                                "exo-filter-chip"
+                                                            }
+                                                            on:click=move |_| toggle_pref_pin(set_pinned_in_locs, in_loc, set_in_loc, code_clk.clone())
+                                                        >
+                                                            <LocaleFlag code=code_flag />
+                                                            <span>{loc.native_name} " (" {code} ")"</span>
+                                                        </button>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="exo-format-tile" style="margin-top: 16px;">
                                     <h3>{move || i18n.tr("offline_packs_title", "Decentralized Offline Language Packs")}</h3>
                                     <p>
                                         {move || i18n.tr("offline_packs_desc", "ExoNovel device installs download any selected language pack directly from ExoNovel's public read-only Willow namespace: ")}

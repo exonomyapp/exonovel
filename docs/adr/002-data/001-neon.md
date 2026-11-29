@@ -22,4 +22,5 @@ ExoNovel standardizes its cloud persistence, authentication backend, and file st
    - Use `@neon/auth` client wrapper (`VITE_NEON_AUTH_URL`) for React UI and verify JWTs against `NEON_AUTH_JWKS_URL` on Express `/api/*` routes.
    - Register `https://exonovel.exosystems.net` as the production trusted origin (plus active preview origin when developing) and sync custom OAuth provider credentials (`GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`, `GITHUB_OAUTH_CLIENT_ID` / `GITHUB_OAUTH_CLIENT_SECRET`) from server environment secrets to Neon Auth.
    - Configure Neon Auth email delivery using **Brevo** custom SMTP (`smtp-relay.brevo.com:587`) sending from **`noreply@exosystems.net`** (`"Exosystems"` — general/auth emails outside the notification domain), resolving relay credentials via `BREVO_API_KEY`, `BREVO_SMTP_KEY`, and `BREVO_SENDER_NOREPLY_*` environment variables.
-
+5. **Sync Console Workspace Settings (`sync_console.settings`)**:
+   - Store Sync Console workspace preferences (`status_panel_expanded`, `theme`, and future `settings_json` keys) in an isolated PostgreSQL schema and table (`sync_console.settings`) inside the shared Neon `exonovel` database rather than browser `localStorage` or ephemeral container files (`.local/ui-prefs.json`), resolving credentials from `DATABASE_URL` or `NEON_API_KEY`.

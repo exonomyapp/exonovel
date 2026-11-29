@@ -467,6 +467,8 @@ pub fn ProfileView(
             .await
             {
                 Ok(updated) => {
+                    i18n.pinned_ui_locales
+                        .set(updated.profile.preferred_ui_locales.clone());
                     set_current_user.update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);

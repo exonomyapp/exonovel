@@ -1270,15 +1270,7 @@ fn WorkspaceHomeView(
                 view! {
                     <div class=move || format!("exo-card exo-desk-card {}", live.anim_class("profile", &did_anim))>
                         <div class="exo-desk-header">
-                            <div style="min-width: 0; flex: 1;">
-                                <h1 class="exo-h1">{move || i18n.tr("nav_desk", "Desk")}</h1>
-                                <p class="exo-sub" style="margin-top: 10px; max-width: 72ch;">
-                                    {move || i18n.tr(
-                                        "workspace_desc",
-                                        "Your writing desk keeps everything you're working on close at hand—whether you're outlining your very first story for class, shaping characters with friends, or drafting poems on your own. Every character, timeline, scene, and comment you add stays credited to your pen name, so you can share ideas freely, learn together, and know your work always remains yours.",
-                                    )}
-                                </p>
-                            </div>
+                            <h1 class="exo-h1">{move || i18n.tr("nav_desk", "Desk")}</h1>
                             <div class="exo-desk-did-chip">
                                 <button
                                     type="button"
@@ -1291,6 +1283,12 @@ fn WorkspaceHomeView(
                                 </button>
                                 <span class="exo-mono" title=did_title>{did_preview}</span>
                             </div>
+                            <p class="exo-sub exo-desk-intro">
+                                {move || i18n.tr(
+                                    "workspace_desc",
+                                    "Your writing desk keeps everything you're working on close at hand—whether you're outlining your very first story for class, shaping characters with friends, or drafting poems on your own. Every character, timeline, scene, and comment you add stays credited to your pen name, so you can share ideas freely, learn together, and know your work always remains yours.",
+                                )}
+                            </p>
                         </div>
 
                         <div class="exo-desk-sections">
@@ -1464,8 +1462,8 @@ fn DearWorldGuidesView(
     view! {
         <ExoSettingsPage resize=resize>
             <header class="exo-gh-header">
-                <div style="min-width: 0; flex: 1;">
-                    <h1 class="exo-h1" style="margin: 0; font-size: 30px;">
+                <div style="min-width: 0;">
+                    <h1 class="exo-h1">
                         {move || i18n.tr("nav_dear_world", "Dear World")}
                     </h1>
                     <p class="exo-sub" style="margin: 4px 0 0;">
@@ -2117,11 +2115,7 @@ fn PublicFooter() -> impl IntoView {
                     </a>
                 </span>
 
-                <div class="exo-footer-links">
-                    <a href="/privacy">{move || i18n.tr("nav_privacy", "Privacy Policy")}</a>
-                    <a href="/terms">{move || i18n.tr("nav_terms", "Terms of Service")}</a>
-                    <a href="mailto:support@exosystems.net">"support@exosystems.net"</a>
-                </div>
+                <a href="mailto:support@exosystems.net" class="exo-footer-support">"support@exosystems.net"</a>
 
                 <div class="exo-footer-lang-wrap">
                     <button
@@ -2195,6 +2189,9 @@ fn PublicFooter() -> impl IntoView {
                         </div>
                     </Show>
                 </div>
+
+                <a href="/privacy" class="exo-footer-privacy">{move || i18n.tr("nav_privacy", "Privacy Policy")}</a>
+                <a href="/terms" class="exo-footer-terms">{move || i18n.tr("nav_terms", "Terms of Service")}</a>
             </footer>
         </>
     }

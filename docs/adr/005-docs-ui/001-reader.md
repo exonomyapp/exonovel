@@ -1,16 +1,16 @@
 # 005-001. Markdown Reader & Statefully Collapsible/Resizable Left Nav
 
-Date: 2026-11-19
-Status: Accepted
+Date: 2026-11-28
+Status: Accepted (Aligned with `002-004` PostgreSQL invisible preferences & unified split-nav rules)
 Parent: [005-docs-ui](../005-docs-ui.md)
 
 ## Decision
 
 1. **Left-Nav Docs Explorer**:
    - Displays `docs/` hierarchy (parent ADRs paired with sub-ADR folders) and `AGENTS.md`.
-   - **Statefully Collapsible**: Desktop header toggle collapses/expands the sidebar and persists state in `localStorage`.
-   - **Statefully Resizable**: Right-edge pointer drag handle (minimum `210px`, no maximum width constraint, keyboard `ArrowLeft`/`ArrowRight`, double-click reset) persists width in `localStorage`.
-   - Folder expand/collapse states persist in `localStorage`, and live search filters by file name, title, and Markdown headings.
+   - **Statefully Collapsible**: Desktop header/rail icon toggle collapses the left sidebar to `0` (`docs_sidebar_collapsed`) and restores it seamlessly, persisted in PostgreSQL `user_profiles` (`002-004`, zero `localStorage`).
+   - **Statefully Resizable**: Pointer drag handle and keyboard arrows (`ArrowLeft`/`ArrowRight`) bounded up to half (`50%`) of the layout page width (`docs_sidebar_width`) persist cleanly in PostgreSQL `user_profiles` (`002-004`).
+   - Folder expand/collapse states and live filtering by file name, title, and Markdown headings keep navigation focused across large ADR trees.
 2. **Markdown Content Area**:
    - Full-width content area reaching the right edge of the viewport without artificial horizontal caps or empty right-side margins.
    - Full GitHub Flavored Markdown (tables, task checklists, blockquotes, fenced code blocks with copy, internal `.md` navigation, heading anchors).

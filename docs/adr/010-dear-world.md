@@ -31,13 +31,14 @@ At the same time, direct `willow25` (`v0.7.11`) peer replication is intentionall
    - Seed disk Markdown chapters idempotently on server startup (`seed_guides_from_disk`), sanitize rendered GFM HTML with `comrak` + `ammonia`, and fall back cleanly to English (`translationStatus: "en-fallback"`) for locales awaiting dedicated translation.
    - Because every guide record carries deterministic `willow_*` coordinates, the entire **"Dear World"** guide library will sync directly into ExoNovel's public read-only `willow25` namespace for offline device installs once `willow25` synchronization ships—without schema migration.
 
-4. **Unified Split Layout & GitHub Hello World Parity (`crates/app/src/lib.rs` :: `DearWorldGuidesView`)**:
-   - Render **Dear World** inside the exact same full-bleed `ExoSettingsPage` + `.exo-gh-header` + resizable left-rail split architecture (`.exo-gh-layout`, `.exo-gh-nav-col`, `.exo-gh-resizer`, `.exo-gh-content` on `var(--surface)`) used by **Profile** and **Preferences**—removing detached floating sidebar/article boxes.
+4. **Unified Modular Split Layout & GitHub Hello World Parity (`crates/app/src/lib.rs` :: `DearWorldGuidesView`)**:
+   - Render **Dear World** inside the exact same single modular split-page shell (`ExoSettingsPage` + `.exo-gh-header` + unified collapsible/resizable `.exo-gh-layout` module in `crates/app/src/ui.rs`) shared across **Profile**, **Preferences**, and upcoming split-navigation pages.
+   - Include the standard left-nav **collapse-to-zero icon toggle** and dynamic **half-page (`50%`) maximum rail width** on desktop viewports, persisting **Dear World**'s rail width (`guides_nav_width`) and collapsed state (`guides_nav_collapsed`) as invisible preferences in PostgreSQL `user_profiles` (`002-004`) when signed in (with session-free memory for guests).
    - Align Chapter 1 (`01-dear-world`) progression and scannability directly with GitHub Docs' **"Hello World"** structure (`Introduction`, `Prerequisites`, numbered progressive `Step 1`..`Step 5` walkthrough, and `Next steps`).
 
 ## Consequences
 
 - Prospective High School and University writers can explore **Dear World** before creating an account and jump straight from reading into signing in or opening their **Desk**.
-- Unified layout styling eliminates visual discontinuity when moving between **Dear World**, **Profile**, and **Preferences**.
+- Sharing one modular collapsible/resizable split component eliminates visual and behavioral drift across **Dear World**, **Profile**, **Preferences**, and future split-rail sections.
 - Deferring `willow25` avoids blocking public documentation on pre-1.0 crate wiring while guaranteeing zero-friction future federation into ExoNovel's public Willow store.
 
