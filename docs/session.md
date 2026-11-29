@@ -119,6 +119,11 @@
    - Converted `.navbar-solid`, `.navbar-menu`, `.exo-desktop-nav-links`, `.gadget-row`, `.exo-gh-header`, `.exo-desk-header`, and `.exo-footer` from wrapping flexbox to explicit CSS Grid layouts.
    - Reworked mobile `.exo-footer` across portrait (`<= 920px`) and landscape phones (`max-height: 520px` landscape) into a rigid 3-column × 2-row CSS Grid (`ExoNovel, from Exosystems` stacked above `support@exosystems.net` left, centered upward language picker spanning rows 1–2, `Privacy Policy` stacked above `Terms of Service` right) with scaled `9.5px–11.5px` typography.
    - Separated `.exo-desk-header` into 3 direct CSS Grid items (`h1`, `.exo-desk-did-chip`, and full-width `grid-column: 1 / -1` `.exo-desk-intro`) and scaled `<= 768px` mobile root typography (`15px`), headings, navbar logo (`32px`), and card padding (`16px 14px`) so mobile prose never gets squeezed beside the `did:peer` chip.
+9. **Automatic Stale-Baseline Convergence in Sync Console (`sync-console/server/{syncMerge,githubSync}.ts`)**:
+   - Added `isRemoteAncestorIncluded(localText, baseText, remoteText)` using `node-diff3` `mergeDigIn` convergence and `diffPatch` hunk-containment checks so stale baselines whose GitHub `main` edits are already present locally (including adjacent appended blocks like `docs/session.md`) self-heal automatically during diff scans, pulls, and pushes without false `Both changed · merge` prompts or manual baseline edits, while preserving real unpulled-change and deletion merge protection.
+10. **`5505adbf` CI Unblock & Component-Import Audit Guard (`crates/app/src/preferences.rs`, `.agents/skills/exonovel-rust-audit/scripts/audit.py`)**:
+   - Inspected `ExoNovel CI Failure Diagnostic` on `5505adbf` (`Build & Package ExoNovel (Leptos 0.8)`) and resolved `error[E0425]: cannot find value LocaleFlag in this scope` at `crates/app/src/preferences.rs:949,975` by importing `LocaleFlag` from `crate::models`.
+   - Added `check_component_imports()` to `.agents/skills/exonovel-rust-audit/scripts/audit.py` so missing `<Component ...>` module imports are caught statically before push.
 
 ---
 

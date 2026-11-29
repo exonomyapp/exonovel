@@ -178,6 +178,63 @@ def check_ftl_keys() -> list[str]:
     return []
 
 
+LEPTOS_BUILTIN_COMPONENTS = {
+    "AnimatedShow",
+    "Await",
+    "ErrorBoundary",
+    "Fallback",
+    "For",
+    "ForEnumerate",
+    "HashedStylesheet",
+    "HydrationScripts",
+    "Link",
+    "Meta",
+    "Outlet",
+    "ParentRoute",
+    "Portal",
+    "Provider",
+    "Redirect",
+    "Route",
+    "Router",
+    "Routes",
+    "Show",
+    "Stylesheet",
+    "Suspense",
+    "Title",
+    "Transition",
+}
+
+
+def check_component_imports(path: str, masked: str) -> list[str]:
+    """Flag <PascalCaseComponent> tags in view! macros when the symbol is neither defined nor imported in the file."""
+    if not path.startswith("crates/app/"):
+        return []
+    errors: list[str] = []
+    # Match JSX-style Leptos component tags (<MyComponent ...> or <MyComponent/>), ignoring <Vec<T>>, etc.
+    used_components = set(re.findall(r"view!\s*\{", masked))
+    if not used_components:
+        return []
+    # Collect all <PascalCase followed by whitespace, >, or />
+    candidates = set(re.findall(r"<\s*([A-Z][A-Za-z0-9_]*)\b(?=\s|/|>(?!>))", masked))
+    # Remove Rust generic type names inside turbofish/Type<...> like Option<String> or Result<Foo>
+    generic_ctx = set(re.findall(r"[A-Za-z0-9_:]<\s*([A-Z][A-Za-z0-9_]*)", masked))
+    for comp in sorted(candidates - LEPTOS_BUILTIN_COMPONENTS - generic_ctx):
+        # Skip common std/library type names that appear in Option<T> etc. if any slip through
+        if comp in {"String", "Vec", "Option", "Result", "Box", "RwSignal", "ReadSignal", "WriteSignal", "Signal", "Callback"}:
+            continue
+        # Check if defined (`fn Comp`, `struct Comp`, `enum Comp`) or imported (`use ... Comp`)
+        defined_or_imported = re.search(
+            rf"(?:\b(?:fn|struct|enum|type)\s+{re.escape(comp)}\b|\buse\b[^;]*\b{re.escape(comp)}\b)",
+            masked,
+            flags=re.DOTALL,
+        )
+        if not defined_or_imported:
+            errors.append(
+                f"{path}: component `<{comp} ...>` is not defined or imported (`use ... {comp}`) in this module"
+            )
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -186,13 +243,14 @@ def main() -> int:
         masked = strip_comments_and_strings(raw)
         issues.extend(check_brace_balance(p, masked))
         issues.extend(check_iterator_move_captures(p, raw, masked))
+        issues.extend(check_component_imports(p, masked))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, i18n keys, and workspace boundaries clean.")
     return 0
 
 

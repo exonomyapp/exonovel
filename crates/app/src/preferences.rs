@@ -9,8 +9,8 @@ use crate::{
         account_role_key, account_status_key, allowlist_status_key, detect_browser_timezone,
         display_name_for_user, is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt,
         save_profile_patch, upload_avatar_file, ActiveTab, AllowlistEntry, AllowlistResponse,
-        AuthConfigResponse, CopyIcon, IdentitiesResponse, IdentityRecord, NotificationDevice,
-        NotificationPreferences, NotificationPrefsResponse, PreferencesSection,
+        AuthConfigResponse, CopyIcon, IdentitiesResponse, IdentityRecord, LocaleFlag,
+        NotificationDevice, NotificationPreferences, NotificationPrefsResponse, PreferencesSection,
         ProfilePatchResponse, VerifiedUser,
     },
     ui::{

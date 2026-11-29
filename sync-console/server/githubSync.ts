@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
   getSyncBaseSnapshot,
+  isRemoteAncestorIncluded,
   loadSyncBaseIndex,
   removeSyncBaseSnapshot,
   runThreeWayMergeText,
@@ -41,6 +42,14 @@ export const GITHUB_REPO = 'exonovel';
 export const GITHUB_BASE_BRANCH = 'main';
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
+
+const nonAncestorRemoteCheckCache = new Set<string>();
+function rememberNonAncestorCheck(key: string): void {
+  if (nonAncestorRemoteCheckCache.size >= 500) {
+    nonAncestorRemoteCheckCache.clear();
+  }
+  nonAncestorRemoteCheckCache.add(key);
+}
 
 // Permanent structural/secret boundaries that must never be walked, un-ignored, or exposed.
 const HARD_PROTECTED_DIRS = new Set([
@@ -918,6 +927,13 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
   const changed: WorkspaceDiffEntry[] = [];
   const ignoredFiles: IgnoredFileEntry[] = [];
   const matchedCounts = new Map<string, number>();
+  const staleBaseCandidates: Array<{
+    entry: WorkspaceDiffEntry;
+    relPath: string;
+    localSha: string;
+    localContent: Buffer;
+    remoteSha: string;
+  }> = [];
 
   for (const relPath of localPaths) {
     const resolved = resolveSafeSyncPath(relPath);
@@ -976,7 +992,7 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
         !remoteUpdatedSinceBase &&
         category !== 'superseded';
       const canPull = !hasBase || remoteUpdatedSinceBase;
-      changed.push({
+      const entry: WorkspaceDiffEntry = {
         path: relPath,
         status: 'modified',
         category,
@@ -989,12 +1005,68 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
         canPush,
         canPull,
         canDeleteRemote: false,
-      });
+      };
+      changed.push(entry);
+      if (hasBase && localUpdatedSinceBase && remoteUpdatedSinceBase) {
+        staleBaseCandidates.push({
+          entry,
+          relPath,
+          localSha,
+          localContent: content,
+          remoteSha: remote.sha,
+        });
+      }
     } else {
       if (!baseRecord || baseRecord.blobSha !== remote.sha) {
         saveSyncBaseSnapshot(relPath, remote.sha, content, 'seed');
       }
     }
+  }
+
+  if (staleBaseCandidates.length > 0) {
+    await runWithConcurrency(staleBaseCandidates, 4, async (cand) => {
+      const baseSnapshot = getSyncBaseSnapshot(cand.relPath);
+      if (!baseSnapshot || baseSnapshot.blobSha === cand.remoteSha) return;
+      if (
+        isBufferBinary(cand.localContent, cand.relPath) ||
+        isBufferBinary(baseSnapshot.buffer, cand.relPath)
+      ) {
+        return;
+      }
+      const cacheKey = `${cand.relPath}|${baseSnapshot.blobSha}|${cand.remoteSha}|${cand.localSha}`;
+      if (nonAncestorRemoteCheckCache.has(cacheKey)) {
+        return;
+      }
+      try {
+        const blobRes = await githubRequest<{ content: string; encoding: string }>(
+          `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/blobs/${cand.remoteSha}`,
+          { token }
+        );
+        const remoteBuf = Buffer.from(
+          blobRes.data.content.replace(/\n/g, ''),
+          blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
+        );
+        if (isBufferBinary(remoteBuf, cand.relPath)) {
+          rememberNonAncestorCheck(cacheKey);
+          return;
+        }
+        const included = isRemoteAncestorIncluded(
+          cand.localContent.toString('utf8'),
+          baseSnapshot.buffer.toString('utf8'),
+          remoteBuf.toString('utf8')
+        );
+        if (included) {
+          saveSyncBaseSnapshot(cand.relPath, cand.remoteSha, remoteBuf, 'merge');
+          cand.entry.remoteUpdatedSinceBase = false;
+          cand.entry.canPull = false;
+          cand.entry.canPush = cand.entry.category !== 'superseded';
+        } else {
+          rememberNonAncestorCheck(cacheKey);
+        }
+      } catch {
+        // Non-fatal: keep conservative Both changed state if blob probe fails
+      }
+    });
   }
 
   for (const [remotePath, remote] of remoteBlobs.entries()) {
@@ -1417,6 +1489,11 @@ export async function pullFilesFromGitHub(
       const localText = localBuf.toString('utf8');
       const baseText = baseSnapshot.buffer.toString('utf8');
       const remoteText = file.buffer.toString('utf8');
+      if (isRemoteAncestorIncluded(localText, baseText, remoteText)) {
+        saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'merge');
+        keptLocalPaths.push(file.relPath);
+        continue;
+      }
       const merged = runThreeWayMergeText(localText, baseText, remoteText);
 
       if (!merged.hasConflict) {
@@ -1671,57 +1748,69 @@ export async function syncWorkspaceToGitHub(
   }
 
   if (remoteAheadFiles.length > 0 || remoteDeletedFiles.length > 0) {
-    const aheadConflicts = await runWithConcurrency(remoteAheadFiles, 6, async (item) => {
-      const blobRes = await githubRequest<{ content: string; encoding: string }>(
-        `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/blobs/${item.remoteSha}`,
-        { token }
-      );
-      const remoteBuf = Buffer.from(
-        blobRes.data.content.replace(/\n/g, ''),
-        blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
-      );
-      const isBinary =
-        isBufferBinary(item.file.content, item.file.relPath) ||
-        isBufferBinary(remoteBuf, item.file.relPath) ||
-        Boolean(item.baseSnapshot && isBufferBinary(item.baseSnapshot.buffer, item.file.relPath));
+    const maybeAheadConflicts = await runWithConcurrency(
+      remoteAheadFiles,
+      6,
+      async (item): Promise<MergeConflictEntry | null> => {
+        const blobRes = await githubRequest<{ content: string; encoding: string }>(
+          `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/blobs/${item.remoteSha}`,
+          { token }
+        );
+        const remoteBuf = Buffer.from(
+          blobRes.data.content.replace(/\n/g, ''),
+          blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
+        );
+        const isBinary =
+          isBufferBinary(item.file.content, item.file.relPath) ||
+          isBufferBinary(remoteBuf, item.file.relPath) ||
+          Boolean(item.baseSnapshot && isBufferBinary(item.baseSnapshot.buffer, item.file.relPath));
 
-      if (item.baseSnapshot && !isBinary) {
-        const localText = item.file.content.toString('utf8');
-        const baseText = item.baseSnapshot.buffer.toString('utf8');
-        const remoteText = remoteBuf.toString('utf8');
-        const merged = runThreeWayMergeText(localText, baseText, remoteText);
+        if (item.baseSnapshot && !isBinary) {
+          const localText = item.file.content.toString('utf8');
+          const baseText = item.baseSnapshot.buffer.toString('utf8');
+          const remoteText = remoteBuf.toString('utf8');
+          if (isRemoteAncestorIncluded(localText, baseText, remoteText)) {
+            saveSyncBaseSnapshot(item.file.relPath, item.remoteSha, remoteBuf, 'merge');
+            return null;
+          }
+          const merged = runThreeWayMergeText(localText, baseText, remoteText);
+          return {
+            path: item.file.relPath,
+            direction: 'push' as const,
+            reason: merged.hasConflict
+              ? ('overlap' as const)
+              : ('remote_ahead_clean' as const),
+            remoteSha: item.remoteSha,
+            baseSha: item.baseSnapshot.blobSha,
+            isBinary: false,
+            baseContent: baseText,
+            localContent: localText,
+            remoteContent: remoteText,
+            suggestedContent: merged.text,
+          };
+        }
+
         return {
           path: item.file.relPath,
           direction: 'push' as const,
-          reason: merged.hasConflict
-            ? ('overlap' as const)
-            : ('remote_ahead_clean' as const),
+          reason: isBinary ? ('binary' as const) : ('no_base' as const),
           remoteSha: item.remoteSha,
-          baseSha: item.baseSnapshot.blobSha,
-          isBinary: false,
-          baseContent: baseText,
-          localContent: localText,
-          remoteContent: remoteText,
-          suggestedContent: merged.text,
+          baseSha: item.baseSnapshot?.blobSha || null,
+          isBinary,
+          baseContent:
+            item.baseSnapshot && !isBinary
+              ? item.baseSnapshot.buffer.toString('utf8')
+              : null,
+          localContent: isBinary ? null : item.file.content.toString('utf8'),
+          remoteContent: isBinary ? null : remoteBuf.toString('utf8'),
+          suggestedContent: null,
         };
       }
+    );
 
-      return {
-        path: item.file.relPath,
-        direction: 'push' as const,
-        reason: isBinary ? ('binary' as const) : ('no_base' as const),
-        remoteSha: item.remoteSha,
-        baseSha: item.baseSnapshot?.blobSha || null,
-        isBinary,
-        baseContent:
-          item.baseSnapshot && !isBinary
-            ? item.baseSnapshot.buffer.toString('utf8')
-            : null,
-        localContent: isBinary ? null : item.file.content.toString('utf8'),
-        remoteContent: isBinary ? null : remoteBuf.toString('utf8'),
-        suggestedContent: null,
-      };
-    });
+    const aheadConflicts: MergeConflictEntry[] = maybeAheadConflicts.filter(
+      (entry): entry is MergeConflictEntry => entry !== null
+    );
 
     const deletedConflicts: MergeConflictEntry[] = remoteDeletedFiles.map((item) => {
       const isBinary =
@@ -1742,10 +1831,12 @@ export async function syncWorkspaceToGitHub(
     });
 
     const conflicts = [...aheadConflicts, ...deletedConflicts];
-    throw new GitHubSyncConflictError(
-      `${conflicts.length} checked file(s) changed or were deleted on GitHub main since their last synced baseline. Review and resolve below before pushing.`,
-      { conflicts, headSha }
-    );
+    if (conflicts.length > 0) {
+      throw new GitHubSyncConflictError(
+        `${conflicts.length} checked file(s) changed or were deleted on GitHub main since their last synced baseline. Review and resolve below before pushing.`,
+        { conflicts, headSha }
+      );
+    }
   }
 
   const resolvedDeletePaths: string[] = [];

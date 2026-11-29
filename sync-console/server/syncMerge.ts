@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { mergeDigIn } from 'node-diff3';
+import { diffPatch, mergeDigIn } from 'node-diff3';
 
 const ROOT_DIR = process.cwd();
 const SYNC_BASE_DIR = path.join(ROOT_DIR, '.aistudio', 'sync-base');
@@ -182,4 +182,60 @@ export function runThreeWayMergeText(
     text: joined,
     hasConflict: Boolean(merged.conflict),
   };
+}
+
+export function isRemoteAncestorIncluded(
+  localText: string,
+  baseText: string,
+  remoteText: string
+): boolean {
+  const localNorm = normalizeLineEndings(localText);
+  const baseNorm = normalizeLineEndings(baseText);
+  const remoteNorm = normalizeLineEndings(remoteText);
+
+  if (remoteNorm === localNorm || remoteNorm === baseNorm) {
+    return true;
+  }
+
+  const merged = runThreeWayMergeText(localNorm, baseNorm, remoteNorm);
+  if (!merged.hasConflict && merged.text === localNorm) {
+    return true;
+  }
+
+  const baseLines = baseNorm.split('\n');
+  const remoteLines = remoteNorm.split('\n');
+  const localLines = localNorm.split('\n');
+  const remoteFromBase = diffPatch(baseLines, remoteLines);
+  const localFromRemote = diffPatch(remoteLines, localLines);
+
+  for (const h of remoteFromBase) {
+    const rStart = h.buffer2.offset;
+    const rEnd = h.buffer2.offset + h.buffer2.length;
+    const deletedSet = new Set(h.buffer1.chunk);
+
+    for (const l of localFromRemote) {
+      const lStart = l.buffer1.offset;
+      const lEnd = l.buffer1.offset + l.buffer1.length;
+
+      if (h.buffer2.length > 0 && l.buffer1.length > 0) {
+        if (lStart < rEnd && lEnd > rStart) {
+          return false;
+        }
+      }
+      if (h.buffer2.length > 0 && l.buffer1.length === 0) {
+        if (lStart > rStart && lStart < rEnd) {
+          return false;
+        }
+      }
+      if (h.buffer2.length === 0 && h.buffer1.length > 0) {
+        if (lStart <= rStart && rStart <= lEnd) {
+          if (l.buffer2.chunk.some((line) => deletedSet.has(line))) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  return true;
 }
