@@ -17,7 +17,7 @@ use axum::{
     },
     Json,
 };
-use futures_util::stream::{Stream, StreamExt};
+use futures_util::stream::StreamExt;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgListener, PgPool};
@@ -287,7 +287,7 @@ pub async fn api_events_stream(
                         .event("live_patch")
                         .json_data(&ev)
                         .unwrap_or_else(|_| Event::default().comment("encode_error"));
-                    Some(Ok(event))
+                    Some(Ok::<Event, std::convert::Infallible>(event))
                 }
                 Ok(_) => None,
                 Err(BroadcastStreamRecvError::Lagged(_)) => {
@@ -306,7 +306,7 @@ pub async fn api_events_stream(
                         .event("live_patch")
                         .json_data(&sync_ev)
                         .ok()
-                        .map(Ok)
+                        .map(Ok::<Event, std::convert::Infallible>)
                 }
             }
         }
