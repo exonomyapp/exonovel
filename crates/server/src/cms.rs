@@ -827,11 +827,8 @@ pub async fn api_cms_list_adrs(
         ));
     };
 
-    let req_locale = match query.locale.as_deref().map(str::trim) {
-        Some("de") => "de",
-        Some("pl") => "pl",
-        _ => "en",
-    };
+    let _ = &query.locale;
+    let req_locale = "en";
 
     let rows = sqlx::query(
         r#"

@@ -182,6 +182,12 @@ pub fn normalize_doc_locale(raw: &str) -> &'static str {
         "de"
     } else if trimmed == "pl" || trimmed.starts_with("pl-") {
         "pl"
+    } else if trimmed == "ru" || trimmed.starts_with("ru-") {
+        "ru"
+    } else if trimmed == "uk" || trimmed.starts_with("uk-") {
+        "uk"
+    } else if trimmed == "fa" || trimmed.starts_with("fa-") {
+        "fa"
     } else {
         "en"
     }

@@ -175,7 +175,7 @@ pub async fn seed_guides_from_disk(pool: &PgPool, root_dir: &Path) {
         .await;
 
         let mut locale_variants: Vec<(&str, String)> = vec![("en", en_md.clone())];
-        for loc in ["de", "pl"] {
+        for loc in ["de", "pl", "ru", "uk", "fa"] {
             let loc_path = root_dir
                 .join("docs")
                 .join("i18n")

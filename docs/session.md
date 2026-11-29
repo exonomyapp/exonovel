@@ -64,6 +64,9 @@
    - Replaced the 4-quadrant status grid above `Latest GitHub Actions on main` in Sync Console with a single collapsible 4-row status panel (`Authenticated Account`, `Target Branch`, `Branch Protection`, `Live Website`) showing the vital TLDR bar when collapsed, persisted silently server-side via `/api/admin/github/ui-prefs` (`.local/ui-prefs.json`), fixed `Removed here` labeling for baseline-tracked deleted files, halved Sync Console perimeter padding, vertical spacing between stacked sections, and table row heights, kept the `Filter` checkbox active on `Select All`, and replaced native browser checkboxes with theme-matched custom checkboxes.
    - **Owner Retention Decision Noted**: Historical commit summaries in Section 2 remain retained in `docs/session.md` per owner direction.
    - **Open Checkpoint Awaiting Owner Reply**: Review Proposed ADR `011-desk.md` and the Desk demo implementation to decide which placeholder blocks to keep, simplify, or redesign before PostgreSQL wiring.
+9. **Two-Stage Workspace Synchronization with `exonomyapp/exonovel@main` (`e827c147`)**:
+   - **Stage 1 & 2 (`sync-console/`, `workspace.md`)**: Pulled the upgraded Sync Console (`neonDb.ts` Neon `sync_console.settings` persistence, `isRemoteAncestorIncluded` baseline convergence engine, symmetric `Pushable`/`Pullable` gating, and `theme` persistence), built cleanly, and restarted the dev server.
+   - **Stage 3 (`crates/`, `style/`, `docs/`, `.agents/skills/`, `AGENTS.md`)**: Reconciled all incoming Rust, Fluent, CSS Grid, Loro scratchpad, ADR, and skill updates against `e827c147`, pruned 38 retired `.aistudio/sync-base/` entries, and passed `.agents/skills/exonovel-rust-audit/scripts/audit.py` with zero `target/` artifacts.
 
 ### Author Session: `tamiroslaw@gmail.com` (AI Studio Workspace)
 *Scope: Sync Console clean segregation into `sync-console/` and feature/security upgrades prepared in that container.*

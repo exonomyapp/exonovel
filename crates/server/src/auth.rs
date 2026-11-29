@@ -7,23 +7,194 @@ use std::{
 use axum::{
     extract::FromRequestParts,
     http::{
-        header::{ACCEPT_LANGUAGE, AUTHORIZATION, USER_AGENT},
+        header::{ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, HOST, ORIGIN, USER_AGENT},
         request::Parts,
-        StatusCode,
+        HeaderMap, StatusCode,
     },
     Json,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::{
     db::{
-        is_authorized_for_docs, resolve_and_sync_identity, AuthCaptureContext, UserPersona,
-        UserProfile,
+        is_authorized_for_docs, load_identity_sync_by_did, resolve_and_sync_identity,
+        touch_device_slot, verify_device_slot, AuthCaptureContext, UserPersona, UserProfile,
     },
     AppState,
 };
+
+pub const DEVICE_ACCOUNTS_COOKIE: &str = "exo_device_accounts";
+pub const ACTIVE_ACCOUNT_COOKIE: &str = "exo_active_account";
+
+fn cookie_hmac_key() -> [u8; 32] {
+    let secret = std::env::var("DID_KEY_ENCRYPTION_SECRET")
+        .or_else(|_| std::env::var("NEON_AUTH_COOKIE_SECRET"))
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "exonovel-dev-cookie-hmac-fallback".to_string());
+    let mut hasher = Sha256::new();
+    hasher.update(b"exonovel-device-cookie-v1:");
+    hasher.update(secret.as_bytes());
+    hasher.finalize().into()
+}
+
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5c_u8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sign_token_payload(payload: &str) -> String {
+    let key = cookie_hmac_key();
+    let encoded = URL_SAFE_NO_PAD.encode(payload.as_bytes());
+    let mac = hmac_sha256(&key, encoded.as_bytes());
+    format!("{encoded}.{}", URL_SAFE_NO_PAD.encode(mac))
+}
+
+fn verify_signed_token(token: &str) -> Option<String> {
+    let (encoded, sig_b64) = token.trim().split_once('.')?;
+    let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
+    let key = cookie_hmac_key();
+    let expected = hmac_sha256(&key, encoded.as_bytes());
+    if !constant_time_eq(&sig_bytes, &expected) {
+        return None;
+    }
+    let raw = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    String::from_utf8(raw).ok()
+}
+
+pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Serialize, Deserialize)]
+struct CookieSlotEntry {
+    slot_id: String,
+    slot_token: String,
+}
+
+pub fn parse_device_slots(headers: &HeaderMap) -> Vec<(String, String)> {
+    let Some(raw) = extract_cookie_value(headers, DEVICE_ACCOUNTS_COOKIE) else {
+        return Vec::new();
+    };
+    let Some(json_str) = verify_signed_token(&raw) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<CookieSlotEntry>>(&json_str) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|e| !e.slot_id.is_empty() && !e.slot_token.is_empty())
+        .map(|e| (e.slot_id, e.slot_token))
+        .collect()
+}
+
+pub fn encode_device_slots(slots: &[(String, String)]) -> Result<String, String> {
+    let entries: Vec<CookieSlotEntry> = slots
+        .iter()
+        .take(12)
+        .map(|(slot_id, slot_token)| CookieSlotEntry {
+            slot_id: slot_id.clone(),
+            slot_token: slot_token.clone(),
+        })
+        .collect();
+    let json_str = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
+    Ok(sign_token_payload(&json_str))
+}
+
+pub fn parse_active_slot(headers: &HeaderMap) -> Option<String> {
+    let raw = extract_cookie_value(headers, ACTIVE_ACCOUNT_COOKIE)?;
+    let slot_id = verify_signed_token(&raw)?;
+    let trimmed = slot_id.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn encode_active_slot(slot_id: &str) -> String {
+    sign_token_payload(slot_id.trim())
+}
+
+pub fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        || std::env::var("FORCE_SECURE_COOKIES")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+pub fn build_cookie_header(name: &str, value: &str, max_age_secs: i64, is_https: bool) -> String {
+    let mut parts = vec![
+        format!("{name}={value}"),
+        "Path=/".to_string(),
+        "HttpOnly".to_string(),
+        "SameSite=Lax".to_string(),
+        format!("Max-Age={max_age_secs}"),
+    ];
+    if is_https {
+        parts.push("Secure".to_string());
+    }
+    parts.join("; ")
+}
+
+pub fn verify_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    reqwest::Url::parse(origin)
+        .ok()
+        .and_then(|u| {
+            let h = u.host_str()?.to_string();
+            Some(match u.port() {
+                Some(p) => format!("{h}:{p}").eq_ignore_ascii_case(host),
+                None => h.eq_ignore_ascii_case(host.split(':').next().unwrap_or(host)),
+            })
+        })
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,9 +463,9 @@ pub async fn verify_neon_auth_token(
     })
 }
 
-pub struct AuthUser(pub VerifiedSessionUser);
+pub struct PrimaryAuthUser(pub VerifiedSessionUser);
 
-impl FromRequestParts<AppState> for AuthUser {
+impl FromRequestParts<AppState> for PrimaryAuthUser {
     type Rejection = (StatusCode, Json<serde_json::Value>);
 
     async fn from_request_parts(
@@ -343,6 +514,67 @@ impl FromRequestParts<AppState> for AuthUser {
 
         let user =
             verify_neon_auth_token(state, token, ip_address, user_agent, accept_language).await?;
+        Ok(PrimaryAuthUser(user))
+    }
+}
+
+pub struct AuthUser(pub VerifiedSessionUser);
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = (StatusCode, Json<serde_json::Value>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let PrimaryAuthUser(mut user) = PrimaryAuthUser::from_request_parts(parts, state).await?;
+
+        if let Some(pool) = &state.db {
+            if let Some(active_slot) = parse_active_slot(&parts.headers) {
+                let slots = parse_device_slots(&parts.headers);
+                if let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == &active_slot) {
+                    if let Ok(Some((_, target_did))) =
+                        verify_device_slot(pool, &active_slot, raw_token).await
+                    {
+                        if Some(target_did.as_str()) != user.did_peer.as_deref() {
+                            if let Ok(Some((t_auth_id, t_email, t_name, out))) =
+                                load_identity_sync_by_did(pool, &target_did).await
+                            {
+                                touch_device_slot(pool, &active_slot).await;
+                                let (authorized, is_admin) = is_authorized_for_docs(
+                                    Some(pool),
+                                    Some(&out.did_peer),
+                                    t_email.as_deref(),
+                                )
+                                .await;
+                                let active_did = out.profile.active_persona_did.clone();
+                                let active_p = out
+                                    .personas
+                                    .iter()
+                                    .find(|p| p.persona_did == active_did)
+                                    .or_else(|| out.personas.first())
+                                    .cloned();
+                                user = VerifiedSessionUser {
+                                    auth_user_id: t_auth_id,
+                                    email: t_email,
+                                    name: t_name,
+                                    did_peer: Some(out.did_peer),
+                                    account_role: out.account_role,
+                                    account_status: out.account_status,
+                                    authorized,
+                                    is_admin,
+                                    profile: Some(out.profile),
+                                    personas: out.personas,
+                                    active_persona: active_p,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(AuthUser(user))
     }
 }
+

@@ -31,7 +31,7 @@ Jede Geschichte beginnt auf deinem **Schreibtisch** (`Schreibtisch` in der obere
 Unter den Regalen liegt dein **Notizblock**—ein ruhiges Blatt für erste Szenen, Ideen oder gemeinsame Kursnotizen:
 
 1. Vergib einen Arbeitstitel und schreibe einfach drauflos.
-2. Nutze die kompakte Sprachwahl direkt über dem Textblatt, wenn du Dialoge oder Gedichte in einer anderen Sprache (einschließlich Rechts-nach-Links wie Arabisch oder Hebräisch) verfasst.
+2. Nutze die kompakte Sprachwahl unten im Notizblock, wenn du Dialoge oder Gedichte in einer anderen Sprache (einschließlich Rechts-nach-Links wie Arabisch, Hebräisch oder Persisch) verfasst.
 3. Jeder Tastenanschlag wird inkrementell zusammengeführt, sodass sich Beiträge über Laptop und Smartphone sauber ergänzen, ohne fremde Sätze zu überschreiben.
 
 ---
@@ -51,7 +51,7 @@ Dein Hauptschlüssel bleibt fest bei dir, während **Personas** und **Gruppen** 
 
 Gemeinsames Schreiben im Notizblock funktioniert nahtlos zwischen Laptop und Smartphone:
 
-1. Klicke oben rechts im Notizblock auf den Chip **Collaborators**.
+1. Klicke im Notizblock auf die Schaltfläche **Mitglieder**.
 2. Wähle eine Person aus der Liste; direkt darunter öffnet sich im Menü ein kurzes Notizfeld für deine Einladung.
 3. Schreibe einen kurzen Gruß und klicke auf **Einladung senden**. Die Person erscheint sofort im Fußbereich des Notizblocks mit dem Status **`invited`**.
 4. Klickt dein Gegenüber in der Benachrichtigungsglocke direkt auf **Akzeptieren**, öffnet sich sofort derselbe Live-Notizblock—und jeder neue Satz erscheint in Echtzeit.

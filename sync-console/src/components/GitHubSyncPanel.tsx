@@ -674,6 +674,37 @@ export function GitHubSyncPanel({
   }, [includeRemoteDeletions, selectedRemoteDeleteCandidates, selectedUntrackPaths]);
 
   const effectivePushCount = selectedPushFiles.length + allDeletePaths.length;
+  const blockedPushSummary = useMemo(() => {
+    if (effectivePushCount > 0) return null;
+    if (selectedEntries.length === 0 && selectedUntrackPaths.length === 0) {
+      return 'Select at least one pushable local change or remote-only removal first.';
+    }
+    const needPullCount = selectedEntries.filter(
+      (f) => !f.canPush && !f.canDeleteRemote && f.canPull
+    ).length;
+    const remoteDeleteCount = selectedRemoteDeleteCandidates.length;
+    const parts: string[] = [];
+    if (needPullCount > 0) {
+      parts.push(
+        `${needPullCount} selected file${needPullCount === 1 ? '' : 's'} have incoming GitHub changes or conflicts that must be pulled first`
+      );
+    }
+    if (remoteDeleteCount > 0 && !includeRemoteDeletions) {
+      parts.push(
+        `${remoteDeleteCount} selected remote-only file${remoteDeleteCount === 1 ? '' : 's'} require checking "Include remote deletions" (or using Remove) before pushing`
+      );
+    }
+    if (parts.length === 0) {
+      return 'None of the currently checked files have pushable local changes.';
+    }
+    return `Push disabled: ${parts.join('; ')}.`;
+  }, [
+    effectivePushCount,
+    includeRemoteDeletions,
+    selectedEntries,
+    selectedRemoteDeleteCandidates.length,
+    selectedUntrackPaths.length,
+  ]);
   const suggestedCommitPlaceholder =
     (commitSuggestion?.source === 'authored' && commitSuggestion.commitMessage) ||
     commitSuggestion?.commitMessage ||
@@ -2176,54 +2207,63 @@ export function GitHubSyncPanel({
                     />
                   </div>
 
-                  <div className="sm:col-span-2 flex flex-wrap items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={githubSyncing || effectivePushCount === 0}
-                      onClick={() => handleGitHubSync('pr')}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors min-h-[40px] whitespace-nowrap shrink-0 disabled:opacity-50"
-                    >
-                      <GitPullRequest className="w-3.5 h-3.5" />
-                      <span>
-                        {githubSyncing
-                          ? 'Syncing...'
-                          : `Create Pull Request (${selectedPushFiles.length} push${
-                              allDeletePaths.length > 0
-                                ? `, ${allDeletePaths.length} remove`
-                                : ''
-                            })`}
-                      </span>
-                    </button>
-
-                    {!confirmDirectPush ? (
+                  <div className="sm:col-span-2 flex flex-col gap-1.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={githubSyncing || effectivePushCount === 0}
-                        onClick={() => setConfirmDirectPush(true)}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#EAE5DB] dark:hover:bg-[#1E232D] min-h-[40px] whitespace-nowrap shrink-0 disabled:opacity-50"
+                        title={blockedPushSummary ?? undefined}
+                        onClick={() => handleGitHubSync('pr')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors min-h-[40px] whitespace-nowrap shrink-0 disabled:opacity-50"
                       >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Push Directly to main</span>
+                        <GitPullRequest className="w-3.5 h-3.5" />
+                        <span>
+                          {githubSyncing
+                            ? 'Syncing...'
+                            : `Create Pull Request (${selectedPushFiles.length} push${
+                                allDeletePaths.length > 0
+                                  ? `, ${allDeletePaths.length} remove`
+                                  : ''
+                              })`}
+                        </span>
                       </button>
-                    ) : (
-                      <div className="inline-flex items-center gap-2">
+
+                      {!confirmDirectPush ? (
                         <button
                           type="button"
-                          disabled={githubSyncing}
-                          onClick={() => handleGitHubSync('direct')}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md bg-amber-700 hover:bg-amber-800 text-white min-h-[40px] whitespace-nowrap shrink-0 disabled:opacity-50"
+                          disabled={githubSyncing || effectivePushCount === 0}
+                          title={blockedPushSummary ?? undefined}
+                          onClick={() => setConfirmDirectPush(true)}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#EAE5DB] dark:hover:bg-[#1E232D] min-h-[40px] whitespace-nowrap shrink-0 disabled:opacity-50"
                         >
                           <Upload className="w-3.5 h-3.5" />
-                          <span>Confirm Push to main</span>
+                          <span>Push Directly to main</span>
                         </button>
-                        <button
-                          type="button"
-                          disabled={githubSyncing}
-                          onClick={() => setConfirmDirectPush(false)}
-                          className="px-3.5 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] min-h-[40px] whitespace-nowrap shrink-0"
-                        >
-                          Cancel
-                        </button>
+                      ) : (
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={githubSyncing}
+                            onClick={() => handleGitHubSync('direct')}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md bg-amber-700 hover:bg-amber-800 text-white min-h-[40px] whitespace-nowrap shrink-0 disabled:opacity-50"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>Confirm Push to main</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={githubSyncing}
+                            onClick={() => setConfirmDirectPush(false)}
+                            className="px-3.5 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] min-h-[40px] whitespace-nowrap shrink-0"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {blockedPushSummary && (
+                      <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                        {blockedPushSummary}
                       </div>
                     )}
                   </div>

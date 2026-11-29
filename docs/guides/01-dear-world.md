@@ -31,7 +31,7 @@ Every story starts on your **Desk** (`Desk` in the top navigation bar):
 Below your shelves sits your **Scratchpad**—a calm sheet for scenes, openings, or class brainstorms:
 
 1. Type a working title and begin drafting right on the page.
-2. Use the compact language selector at the top of the Scratchpad if you write dialogue or poems in another language (including right-to-left scripts like Arabic and Hebrew).
+2. Use the compact language selector at the bottom of the Scratchpad if you write dialogue or poems in another language (including right-to-left scripts like Arabic, Hebrew, and Persian).
 3. Your text is stored incrementally so every keystroke merges cleanly across devices without overwriting anyone else's sentences.
 
 ---
@@ -51,7 +51,7 @@ In ExoNovel, your root key stays yours across everything you write, while **Pers
 
 Co-writing in the Scratchpad works in real time across laptops, tablets, and phones:
 
-1. Click the **Collaborators** chip in the top-right corner of the Scratchpad.
+1. Click the **Members** button in the bottom-right corner of the Scratchpad panel.
 2. Select a peer from the list; an inline note box opens directly underneath their name inside the menu.
 3. Add a short invitation note and click **Send Invite**. They appear in your Scratchpad footer marked **`invited`** immediately.
 4. When your collaborator clicks **Accept** right inside their notification bell, they land on the same live Scratchpad and see your words appear live as you type—with the footer updating automatically.

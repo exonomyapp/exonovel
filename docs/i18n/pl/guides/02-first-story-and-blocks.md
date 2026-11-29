@@ -35,11 +35,11 @@ Ponieważ każdy klocek zachowuje własne autorstwo, możesz udostępnić pojedy
 
 ---
 
-## Krok 3: Pisz w 29 językach (nawet dwóch naraz)
+## Krok 3: Pisz w 30 językach (nawet dwóch naraz)
 
 Język menu aplikacji nigdy nie ogranicza języka Twojej twórczości:
 
-- W **stopce na dole ekranu** znajdziesz selektor **29 języków interfejsu** (z automatycznym układem od prawej do lewej dla języka **arabskiego** i **hebrajskiego**).
+- W **stopce na dole ekranu** znajdziesz selektor **30 języków interfejsu** (z automatycznym układem od prawej do lewej dla języka **arabskiego**, **hebrajskiego** i **perskiego**).
 - Pasek **Języka pisania** w szybkim brudnopisie i edytorach pozwala niezależnie zmieniać język oraz kierunek wpisywanego tekstu.
 
 > **Wskazówka autora:** Jeśli często przełączasz się między dwoma lub trzema językami, przypnij je w **Profil → Języki i powiadomienia**, aby mieć pod ręką krótką listę.

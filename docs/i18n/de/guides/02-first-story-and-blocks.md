@@ -35,11 +35,11 @@ Da jeder Baustein mit deiner Signatur gespeichert bleibt, kannst du eine einzeln
 
 ---
 
-## Schritt 3: Schreibe in 29 Sprachen (auch zweisprachig gleichzeitig)
+## Schritt 3: Schreibe in 30 Sprachen (auch zweisprachig gleichzeitig)
 
 Die Sprache der App-Menüs schränkt niemals die Sprache deiner Texte ein:
 
-- Mit dem **Sprachwähler in der Fußzeile** stellst du Menüs, Schaltflächen und Leitfäden auf **29 Sprachen** um (inklusive Rechts-nach-Links-Layout für **Arabisch** und **Hebräisch**).
+- Mit dem **Sprachwähler in der Fußzeile** stellst du Menüs, Schaltflächen und Leitfäden auf **30 Sprachen** um (inklusive Rechts-nach-Links-Layout für **Arabisch**, **Hebräisch** und **Persisch**).
 - Über die **Schreibsprachen-Leiste** im Ideenblock und in Editoren wechselst du unabhängig davon Sprache und Schreibrichtung deines Textes.
 
 > **Autoren-Tipp:** Wenn du oft zwischen zwei oder drei Sprachen wechselst, hefte sie unter **Profil → Sprachen & Benachrichtigungen** an, um deine Auswahl kurz zu halten.

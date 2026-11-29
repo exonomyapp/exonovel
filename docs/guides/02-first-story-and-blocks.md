@@ -35,11 +35,11 @@ Because each block lives as its own credited piece in ExoNovel, you can share a 
 
 ---
 
-## Step 3: Draft in Any of 29 Languages (Even Two at Once)
+## Step 3: Draft in Any of 30 Languages (Even Two at Once)
 
 Speaking one language in the menus shouldn't stop you from writing dialogue or poems in another.
 
-- Use the **language selector in the bottom footer** to change the app's menus, buttons, and guides across **29 languages** (including right-to-left layouts for **Arabic** and **Hebrew**).
+- Use the **language selector in the bottom footer** to change the app's menus, buttons, and guides across **30 languages** (including right-to-left layouts for **Arabic**, **Hebrew**, and **Persian**).
 - Inside your **Quick Idea Scratchpad** and composers, use the **Writing Input bar** to switch the language and text direction of what you are writing independently—without changing the rest of your screen.
 
 > **Author's tip:** If you keep switching between the same two or three languages, pin them in **Profile → Languages & Notifications** so your quick switchers stay short and fast.

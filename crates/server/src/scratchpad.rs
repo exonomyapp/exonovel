@@ -1429,8 +1429,9 @@ pub async fn api_create_work_from_scratchpad(
         .as_deref()
         .map(str::trim)
         .unwrap_or("novel");
-    let format = if ["novel", "article", "short", "screenplay", "poetry"].contains(&raw_fmt) {
-        raw_fmt
+    let normalized_fmt = if raw_fmt == "short-story" { "short" } else { raw_fmt };
+    let format = if ["novel", "article", "short", "screenplay", "poetry"].contains(&normalized_fmt) {
+        normalized_fmt
     } else {
         "novel"
     };

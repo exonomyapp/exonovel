@@ -30,7 +30,11 @@ use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::{
-    auth::{AuthUser, JwksCache},
+    auth::{
+        build_cookie_header, encode_active_slot, encode_device_slots, is_https_request,
+        parse_device_slots, verify_device_slot, verify_same_origin, AuthUser, PrimaryAuthUser,
+        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
+    },
     cms::{
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
         api_cms_list_tasks, api_cms_refresh_models, api_cms_run_deterministic_scan,
@@ -45,11 +49,12 @@ use crate::{
     },
     db::{
         claim_invite, connect_pool, create_group, create_invite, create_persona,
-        delete_allowlist_entry, ensure_schema, get_admin_email, list_allowlist,
-        list_groups_for_user, list_identities, list_invites_and_referrals, list_personas,
-        load_media_variant, preview_invite, save_avatar_asset, set_group_member_role,
-        update_identity_account_role, update_persona, update_user_profile, upsert_allowlist_entry,
-        PersonaUpdateInput, ProfileUpdateInput,
+        delete_allowlist_entry, ensure_schema, forget_device_session, get_admin_email,
+        list_allowlist, list_device_sessions_for_slots, list_groups_for_user, list_identities,
+        list_invites_and_referrals, list_personas, load_media_variant, preview_invite,
+        remember_device_session, save_avatar_asset, set_group_member_role, touch_device_slot,
+        update_identity_account_role, update_persona, update_user_email, update_user_profile,
+        upsert_allowlist_entry, PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
@@ -158,11 +163,16 @@ async fn main() {
         .route("/api/health", get(api_health))
         .route("/api/auth-config", get(api_auth_config))
         .route("/api/me", get(api_me))
+        .route("/api/auth/device-accounts", get(api_list_device_accounts))
+        .route("/api/auth/remember-device", post(api_remember_device))
+        .route("/api/auth/switch-account", post(api_switch_account))
+        .route("/api/auth/forget-device-account", post(api_forget_device_account))
         .route("/api/events/ticket", post(api_issue_sse_ticket))
         .route("/api/events/stream", get(api_events_stream))
         .route("/api/i18n/catalog", get(api_i18n_catalog))
         .route("/api/i18n/{locale}", get(api_i18n_pack))
         .route("/api/profile", put(api_update_profile))
+        .route("/api/account/email", put(api_update_account_email))
         .route(
             "/api/media/avatar",
             post(api_upload_avatar).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -287,7 +297,7 @@ fn shell(options: LeptosOptions) -> impl IntoView {
                 <meta property="og:image" content="https://exonovel.exosystems.net/exonovel-google-logo.png"/>
                 <link rel="preconnect" href="https://fonts.googleapis.com"/>
                 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin=""/>
-                <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet"/>
+                <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&family=Vazirmatn:wght@400;500;700&display=swap" rel="stylesheet"/>
                 <AutoReload options=options.clone() />
                 <HydrationScripts options=options.clone() />
                 <link rel="icon" type="image/png" href="/exonovel-symbol.png" />
@@ -401,6 +411,209 @@ async fn api_update_profile(
         "personas": personas,
         "activePersona": active_persona,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateEmailBody {
+    email: String,
+}
+
+async fn api_update_account_email(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<UpdateEmailBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let Some(did_peer) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+    let updated_email = update_user_email(pool, did_peer, &body.email)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+    emit_live_patch(
+        Some(pool),
+        &state.live_bus,
+        format!("user:{did_peer}"),
+        "profile",
+        did_peer,
+        "update",
+        vec!["email".to_string()],
+        serde_json::json!({ "email": updated_email }),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "email": updated_email })))
+}
+
+async fn api_list_device_accounts(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let slots = parse_device_slots(&headers);
+    let accounts = list_device_sessions_for_slots(pool, &slots, user.did_peer.as_deref())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "accounts": accounts })))
+}
+
+async fn api_remember_device(
+    State(state): State<AppState>,
+    PrimaryAuthUser(user): PrimaryAuthUser,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let Some(did_peer) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+    let mut slots = parse_device_slots(&headers);
+    let (slot_id, slot_token) =
+        remember_device_session(pool, &user.auth_user_id, did_peer, &slots)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
+    slots.retain(|(id, _)| id != &slot_id);
+    slots.insert(0, (slot_id.clone(), slot_token));
+    let encoded_slots = encode_device_slots(&slots).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+    let https = is_https_request(&headers);
+    let cookie_val = build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
+    let mut resp_headers = axum::http::HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+        resp_headers.insert(header::SET_COOKIE, hv);
+    }
+    Ok((resp_headers, Json(serde_json::json!({ "slotId": slot_id, "didPeer": did_peer }))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwitchAccountBody {
+    slot_id: Option<String>,
+}
+
+async fn api_switch_account(
+    State(state): State<AppState>,
+    PrimaryAuthUser(_primary): PrimaryAuthUser,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<SwitchAccountBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let https = is_https_request(&headers);
+    let mut resp_headers = axum::http::HeaderMap::new();
+    let target_slot = body.slot_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(sid) = target_slot {
+        let slots = parse_device_slots(&headers);
+        let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == sid) else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Remembered session not found on this device." })),
+            ));
+        };
+        let verified = verify_device_slot(pool, sid, raw_token)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?;
+        if verified.is_none() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Remembered session expired or revoked." })),
+            ));
+        }
+        touch_device_slot(pool, sid).await;
+        let signed = encode_active_slot(sid);
+        let cookie_val = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https);
+        if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+            resp_headers.insert(header::SET_COOKIE, hv);
+        }
+    } else {
+        let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
+        if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+            resp_headers.insert(header::SET_COOKIE, hv);
+        }
+    }
+    Ok((resp_headers, Json(serde_json::json!({ "ok": true }))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForgetAccountBody {
+    slot_id: String,
+}
+
+async fn api_forget_device_account(
+    State(state): State<AppState>,
+    PrimaryAuthUser(_primary): PrimaryAuthUser,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<ForgetAccountBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let sid = body.slot_id.trim();
+    let mut slots = parse_device_slots(&headers);
+    if let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == sid) {
+        let _ = forget_device_session(pool, sid, raw_token).await;
+    }
+    slots.retain(|(id, _)| id != sid);
+    let encoded_slots = encode_device_slots(&slots).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+    let https = is_https_request(&headers);
+    let mut resp_headers = axum::http::HeaderMap::new();
+    let slots_cookie = build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
+    if let Ok(hv) = HeaderValue::from_str(&slots_cookie) {
+        resp_headers.append(header::SET_COOKIE, hv);
+    }
+    if crate::auth::parse_active_slot(&headers).as_deref() == Some(sid) {
+        let clear_active = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
+        if let Ok(hv) = HeaderValue::from_str(&clear_active) {
+            resp_headers.append(header::SET_COOKIE, hv);
+        }
+    }
+    Ok((resp_headers, Json(serde_json::json!({ "ok": true }))))
 }
 
 #[derive(Deserialize)]
@@ -986,6 +1199,16 @@ async fn api_admin_update_identity_profile(
         willow_sync_enabled: None,
         profile_nav_width: None,
         preferences_nav_width: None,
+        profile_nav_collapsed: None,
+        preferences_nav_collapsed: None,
+        guides_nav_width: None,
+        guides_nav_collapsed: None,
+        docs_nav_width: None,
+        docs_nav_collapsed: None,
+        scratchpad_collabs_collapsed: None,
+        presence_status: None,
+        show_presence_status: None,
+        presence_statuses: None,
         last_active_tab: None,
         last_doc_path: None,
     };

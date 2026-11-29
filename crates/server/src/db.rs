@@ -54,6 +54,16 @@ pub struct UserProfile {
     pub willow_sync_enabled: bool,
     pub profile_nav_width: i32,
     pub preferences_nav_width: i32,
+    pub profile_nav_collapsed: bool,
+    pub preferences_nav_collapsed: bool,
+    pub guides_nav_width: i32,
+    pub guides_nav_collapsed: bool,
+    pub docs_nav_width: i32,
+    pub docs_nav_collapsed: bool,
+    pub scratchpad_collabs_collapsed: bool,
+    pub presence_status: String,
+    pub show_presence_status: bool,
+    pub presence_statuses: Vec<String>,
     pub last_active_tab: String,
     pub last_doc_path: String,
     pub provider_given_name: String,
@@ -115,6 +125,7 @@ pub struct IdentityRecord {
 pub struct AllowlistEntry {
     pub did_peer: Option<String>,
     pub display_name: String,
+    pub avatar_thumb_url: String,
     pub email: String,
     pub status: String,
     pub enabled: bool,
@@ -122,6 +133,27 @@ pub struct AllowlistEntry {
     pub note: String,
     pub added_by: String,
     pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferrerInfo {
+    pub did_peer: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub avatar_thumb_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberedAccountView {
+    pub slot_id: String,
+    pub did_peer: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub avatar_thumb_url: String,
+    pub is_current: bool,
+    pub last_used_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -354,6 +386,36 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
     sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_width INTEGER NOT NULL DEFAULT 260;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_width INTEGER NOT NULL DEFAULT 260;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_width INTEGER NOT NULL DEFAULT 320;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS scratchpad_collabs_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_status TEXT NOT NULL DEFAULT 'Active';")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS show_presence_status BOOLEAN NOT NULL DEFAULT TRUE;")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_statuses TEXT[] NOT NULL DEFAULT ARRAY['Active', 'Working', 'Away']::text[];")
         .execute(pool)
         .await?;
 
@@ -592,6 +654,27 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS device_sessions (
+            slot_id TEXT PRIMARY KEY,
+            slot_token_hash TEXT NOT NULL,
+            auth_user_id TEXT NOT NULL,
+            did_peer TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
+            revoked BOOLEAN NOT NULL DEFAULT FALSE
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_device_sessions_did ON device_sessions(did_peer);")
+        .execute(pool)
+        .await?;
 
     Ok(())
 }
@@ -978,7 +1061,13 @@ pub async fn resolve_and_sync_identity(
             avatar_asset_id, avatar_url, avatar_thumb_url, website, location,
             locale, timezone, preferred_format, appearance_mode,
             ui_locale, default_input_locale, preferred_ui_locales, preferred_input_locales,
-            sync_plan_tier, willow_sync_enabled, profile_nav_width, preferences_nav_width,
+            sync_plan_tier, willow_sync_enabled,
+            profile_nav_width, preferences_nav_width,
+            profile_nav_collapsed, preferences_nav_collapsed,
+            guides_nav_width, guides_nav_collapsed,
+            docs_nav_width, docs_nav_collapsed,
+            scratchpad_collabs_collapsed,
+            presence_status, show_presence_status, presence_statuses,
             last_active_tab, last_doc_path, provider_given_name, provider_family_name,
             provider_account_id, provider_name, provider_scopes, email_verified,
             to_char(auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
@@ -1044,8 +1133,27 @@ fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<UserProfile, String> 
         preferred_input_locales: row.try_get("preferred_input_locales").unwrap_or_else(|_| vec!["en".to_string()]),
         sync_plan_tier: row.try_get("sync_plan_tier").unwrap_or_else(|_| "free".to_string()),
         willow_sync_enabled: row.try_get("willow_sync_enabled").unwrap_or(false),
-        profile_nav_width: row.try_get::<i32, _>("profile_nav_width").unwrap_or(260).clamp(200, 420),
-        preferences_nav_width: row.try_get::<i32, _>("preferences_nav_width").unwrap_or(260).clamp(200, 420),
+        profile_nav_width: row.try_get::<i32, _>("profile_nav_width").unwrap_or(260).clamp(200, 1200),
+        preferences_nav_width: row.try_get::<i32, _>("preferences_nav_width").unwrap_or(260).clamp(200, 1200),
+        profile_nav_collapsed: row.try_get("profile_nav_collapsed").unwrap_or(false),
+        preferences_nav_collapsed: row.try_get("preferences_nav_collapsed").unwrap_or(false),
+        guides_nav_width: row.try_get::<i32, _>("guides_nav_width").unwrap_or(260).clamp(200, 1200),
+        guides_nav_collapsed: row.try_get("guides_nav_collapsed").unwrap_or(false),
+        docs_nav_width: row.try_get::<i32, _>("docs_nav_width").unwrap_or(320).clamp(200, 1200),
+        docs_nav_collapsed: row.try_get("docs_nav_collapsed").unwrap_or(false),
+        scratchpad_collabs_collapsed: row.try_get("scratchpad_collabs_collapsed").unwrap_or(false),
+        presence_status: {
+            let v: String = row.try_get("presence_status").unwrap_or_else(|_| "Active".to_string());
+            if v.trim().is_empty() { "Active".to_string() } else { v }
+        },
+        show_presence_status: row.try_get("show_presence_status").unwrap_or(true),
+        presence_statuses: {
+            let mut list: Vec<String> = row.try_get("presence_statuses").unwrap_or_else(|_| vec!["Active".to_string(), "Working".to_string(), "Away".to_string()]);
+            if list.is_empty() {
+                list = vec!["Active".to_string(), "Working".to_string(), "Away".to_string()];
+            }
+            list
+        },
         last_active_tab: row.try_get("last_active_tab").unwrap_or_else(|_| "workspace".to_string()),
         last_doc_path: row.try_get("last_doc_path").unwrap_or_default(),
         provider_given_name: row.try_get("provider_given_name").unwrap_or_default(),
@@ -1267,6 +1375,16 @@ pub struct ProfileUpdateInput {
     pub willow_sync_enabled: Option<bool>,
     pub profile_nav_width: Option<i32>,
     pub preferences_nav_width: Option<i32>,
+    pub profile_nav_collapsed: Option<bool>,
+    pub preferences_nav_collapsed: Option<bool>,
+    pub guides_nav_width: Option<i32>,
+    pub guides_nav_collapsed: Option<bool>,
+    pub docs_nav_width: Option<i32>,
+    pub docs_nav_collapsed: Option<bool>,
+    pub scratchpad_collabs_collapsed: Option<bool>,
+    pub presence_status: Option<String>,
+    pub show_presence_status: Option<bool>,
+    pub presence_statuses: Option<Vec<String>>,
     pub last_active_tab: Option<String>,
     pub last_doc_path: Option<String>,
 }
@@ -1355,15 +1473,49 @@ pub async fn update_user_profile(
         }
     }
     if let Some(w) = input.profile_nav_width {
-        if !(200..=420).contains(&w) {
-            return Err("Profile navigation panel width must be between 200 and 420 pixels.".to_string());
+        if !(200..=1200).contains(&w) {
+            return Err("Profile navigation panel width must be between 200 and 1200 pixels.".to_string());
         }
     }
     if let Some(w) = input.preferences_nav_width {
-        if !(200..=420).contains(&w) {
-            return Err("Preferences navigation panel width must be between 200 and 420 pixels.".to_string());
+        if !(200..=1200).contains(&w) {
+            return Err("Preferences navigation panel width must be between 200 and 1200 pixels.".to_string());
         }
     }
+    if let Some(w) = input.guides_nav_width {
+        if !(200..=1200).contains(&w) {
+            return Err("Guides navigation panel width must be between 200 and 1200 pixels.".to_string());
+        }
+    }
+    if let Some(w) = input.docs_nav_width {
+        if !(200..=1200).contains(&w) {
+            return Err("Docs navigation panel width must be between 200 and 1200 pixels.".to_string());
+        }
+    }
+
+    let clean_presence_status = input
+        .presence_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>());
+
+    let clean_presence_statuses: Option<Vec<String>> = input.presence_statuses.as_ref().map(|items| {
+        let mut out = Vec::new();
+        for raw in items {
+            let trimmed: String = raw.trim().chars().take(32).collect();
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&trimmed)) {
+                out.push(trimmed);
+                if out.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push("Active".to_string());
+        }
+        out
+    });
 
     let ts_us = now_timestamp_us();
     let row = sqlx::query(
@@ -1391,6 +1543,16 @@ pub async fn update_user_profile(
             willow_sync_enabled = COALESCE($22, willow_sync_enabled),
             profile_nav_width = COALESCE($23, profile_nav_width),
             preferences_nav_width = COALESCE($24, preferences_nav_width),
+            profile_nav_collapsed = COALESCE($25, profile_nav_collapsed),
+            preferences_nav_collapsed = COALESCE($26, preferences_nav_collapsed),
+            guides_nav_width = COALESCE($27, guides_nav_width),
+            guides_nav_collapsed = COALESCE($28, guides_nav_collapsed),
+            docs_nav_width = COALESCE($29, docs_nav_width),
+            docs_nav_collapsed = COALESCE($30, docs_nav_collapsed),
+            scratchpad_collabs_collapsed = COALESCE($31, scratchpad_collabs_collapsed),
+            presence_status = COALESCE($32, presence_status),
+            show_presence_status = COALESCE($33, show_presence_status),
+            presence_statuses = COALESCE($34, presence_statuses),
             willow_timestamp_us = $17,
             updated_at = NOW()
         WHERE did_peer = $1
@@ -1399,7 +1561,13 @@ pub async fn update_user_profile(
             avatar_asset_id, avatar_url, avatar_thumb_url, website, location,
             locale, timezone, preferred_format, appearance_mode,
             ui_locale, default_input_locale, preferred_ui_locales, preferred_input_locales,
-            sync_plan_tier, willow_sync_enabled, profile_nav_width, preferences_nav_width,
+            sync_plan_tier, willow_sync_enabled,
+            profile_nav_width, preferences_nav_width,
+            profile_nav_collapsed, preferences_nav_collapsed,
+            guides_nav_width, guides_nav_collapsed,
+            docs_nav_width, docs_nav_collapsed,
+            scratchpad_collabs_collapsed,
+            presence_status, show_presence_status, presence_statuses,
             last_active_tab, last_doc_path, provider_given_name, provider_family_name,
             provider_account_id, provider_name, provider_scopes, email_verified,
             to_char(auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
@@ -1432,6 +1600,16 @@ pub async fn update_user_profile(
     .bind(input.willow_sync_enabled)
     .bind(input.profile_nav_width)
     .bind(input.preferences_nav_width)
+    .bind(input.profile_nav_collapsed)
+    .bind(input.preferences_nav_collapsed)
+    .bind(input.guides_nav_width)
+    .bind(input.guides_nav_collapsed)
+    .bind(input.docs_nav_width)
+    .bind(input.docs_nav_collapsed)
+    .bind(input.scratchpad_collabs_collapsed)
+    .bind(clean_presence_status.as_deref())
+    .bind(input.show_presence_status)
+    .bind(clean_presence_statuses.as_deref())
     .fetch_one(pool)
     .await
     .map_err(|e| format!("Failed to update profile: {e}"))?;
@@ -1715,6 +1893,16 @@ pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, Strin
             COALESCE(up.willow_sync_enabled, FALSE) AS willow_sync_enabled,
             COALESCE(up.profile_nav_width, 260) AS profile_nav_width,
             COALESCE(up.preferences_nav_width, 260) AS preferences_nav_width,
+            COALESCE(up.profile_nav_collapsed, FALSE) AS profile_nav_collapsed,
+            COALESCE(up.preferences_nav_collapsed, FALSE) AS preferences_nav_collapsed,
+            COALESCE(up.guides_nav_width, 260) AS guides_nav_width,
+            COALESCE(up.guides_nav_collapsed, FALSE) AS guides_nav_collapsed,
+            COALESCE(up.docs_nav_width, 320) AS docs_nav_width,
+            COALESCE(up.docs_nav_collapsed, FALSE) AS docs_nav_collapsed,
+            COALESCE(up.scratchpad_collabs_collapsed, FALSE) AS scratchpad_collabs_collapsed,
+            COALESCE(up.presence_status, 'Active') AS presence_status,
+            COALESCE(up.show_presence_status, TRUE) AS show_presence_status,
+            COALESCE(up.presence_statuses, ARRAY['Active', 'Working', 'Away']::text[]) AS presence_statuses,
             COALESCE(up.last_active_tab, 'workspace') AS last_active_tab,
             COALESCE(up.last_doc_path, '') AS last_doc_path,
             COALESCE(up.provider_given_name, '') AS provider_given_name,
@@ -1780,6 +1968,7 @@ pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String
         SELECT
             COALESCE(a.did_peer, ui.did_peer) AS did_peer,
             COALESCE(NULLIF(up.display_name, ''), NULLIF(SPLIT_PART(a.email, '@', 1), ''), COALESCE(a.did_peer, ui.did_peer, a.email)) AS display_name,
+            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
             a.email,
             a.status,
             a.enabled,
@@ -1805,6 +1994,7 @@ pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String
             Ok(AllowlistEntry {
                 did_peer: r.try_get("did_peer").unwrap_or(None),
                 display_name: r.try_get("display_name").unwrap_or_default(),
+                avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
                 email: r.try_get("email").map_err(|e| e.to_string())?,
                 status: r.try_get("status").unwrap_or_else(|_| "reader".to_string()),
                 enabled: r.try_get("enabled").map_err(|e| e.to_string())?,
@@ -2635,7 +2825,7 @@ pub async fn claim_invite(
 pub async fn list_invites_and_referrals(
     pool: &PgPool,
     owner_did: &str,
-) -> Result<(Vec<InviteView>, Vec<ReferralView>, Option<String>), String> {
+) -> Result<(Vec<InviteView>, Vec<ReferralView>, Option<ReferrerInfo>), String> {
     let inv_rows = sqlx::query(
         r#"
         SELECT
@@ -2709,10 +2899,15 @@ pub async fn list_invites_and_referrals(
 
     let referred_by_row = sqlx::query(
         r#"
-        SELECT COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), rf.referrer_owner_did) AS ref_name
+        SELECT
+            rf.referrer_owner_did,
+            COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), rf.referrer_owner_did) AS ref_name,
+            ui.email AS ref_email,
+            COALESCE(NULLIF(p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS ref_avatar
         FROM referrals rf
         LEFT JOIN user_personas p ON p.persona_did = rf.referrer_persona_did
         LEFT JOIN user_profiles up ON up.did_peer = rf.referrer_owner_did
+        LEFT JOIN user_identities ui ON ui.did_peer = rf.referrer_owner_did
         WHERE rf.referred_owner_did = $1
         ORDER BY rf.created_at ASC
         LIMIT 1
@@ -2724,9 +2919,345 @@ pub async fn list_invites_and_referrals(
     .ok()
     .flatten();
 
-    let referred_by = referred_by_row.and_then(|r| r.try_get("ref_name").ok());
+    let referred_by = referred_by_row.map(|r| ReferrerInfo {
+        did_peer: r.try_get("referrer_owner_did").unwrap_or_default(),
+        display_name: r.try_get("ref_name").unwrap_or_default(),
+        email: r.try_get("ref_email").unwrap_or(None),
+        avatar_thumb_url: r.try_get("ref_avatar").unwrap_or_default(),
+    });
 
     Ok((invites, referrals, referred_by))
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub async fn update_user_email(
+    pool: &PgPool,
+    did_peer: &str,
+    new_email: &str,
+) -> Result<String, String> {
+    let cleaned = new_email.trim().to_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 254 || cleaned.chars().any(char::is_whitespace) {
+        return Err("Enter a valid email address without spaces.".to_string());
+    }
+    let parts: Vec<&str> = cleaned.split('@').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || !parts[1].contains('.') {
+        return Err("Enter a valid email address.".to_string());
+    }
+
+    let dup = sqlx::query(
+        "SELECT 1 FROM user_identities WHERE LOWER(email) = LOWER($1) AND did_peer <> $2 LIMIT 1",
+    )
+    .bind(&cleaned)
+    .bind(did_peer)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Failed to check email uniqueness: {e}"))?;
+    if dup.is_some() {
+        return Err("That email address is already registered to another account.".to_string());
+    }
+
+    let res = sqlx::query(
+        "UPDATE user_identities SET email = $2, updated_at = NOW() WHERE did_peer = $1",
+    )
+    .bind(did_peer)
+    .bind(&cleaned)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("Failed to update email: {e}"))?;
+    if res.rows_affected() == 0 {
+        return Err("Identity record not found.".to_string());
+    }
+
+    let _ = sqlx::query(
+        "UPDATE docs_access_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM docs_access_allowlist d2 WHERE LOWER(d2.email) = LOWER($2) AND (d2.did_peer IS NULL OR d2.did_peer <> $1))",
+    )
+    .bind(did_peer)
+    .bind(&cleaned)
+    .execute(pool)
+    .await;
+
+    Ok(cleaned)
+}
+
+pub async fn load_identity_sync_by_did(
+    pool: &PgPool,
+    did_peer: &str,
+) -> Result<Option<(String, Option<String>, Option<String>, IdentitySyncOutput)>, String> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            ui.auth_user_id,
+            ui.email,
+            ui.did_peer,
+            ui.account_role,
+            ui.account_status,
+            COALESCE(up.active_persona_did, ui.did_peer) AS active_persona_did,
+            COALESCE(up.display_name, '') AS display_name,
+            COALESCE(up.pen_name, '') AS pen_name,
+            COALESCE(up.bio, '') AS bio,
+            COALESCE(up.avatar_asset_id, '') AS avatar_asset_id,
+            COALESCE(up.avatar_url, '') AS avatar_url,
+            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
+            COALESCE(up.website, '') AS website,
+            COALESCE(up.location, '') AS location,
+            COALESCE(up.locale, '') AS locale,
+            COALESCE(up.timezone, '') AS timezone,
+            COALESCE(up.preferred_format, 'novel') AS preferred_format,
+            COALESCE(up.appearance_mode, 'system') AS appearance_mode,
+            COALESCE(up.ui_locale, 'en') AS ui_locale,
+            COALESCE(up.default_input_locale, 'en') AS default_input_locale,
+            COALESCE(up.preferred_ui_locales, ARRAY['en']::text[]) AS preferred_ui_locales,
+            COALESCE(up.preferred_input_locales, ARRAY['en']::text[]) AS preferred_input_locales,
+            COALESCE(up.sync_plan_tier, 'free') AS sync_plan_tier,
+            COALESCE(up.willow_sync_enabled, FALSE) AS willow_sync_enabled,
+            COALESCE(up.profile_nav_width, 260) AS profile_nav_width,
+            COALESCE(up.preferences_nav_width, 260) AS preferences_nav_width,
+            COALESCE(up.profile_nav_collapsed, FALSE) AS profile_nav_collapsed,
+            COALESCE(up.preferences_nav_collapsed, FALSE) AS preferences_nav_collapsed,
+            COALESCE(up.guides_nav_width, 260) AS guides_nav_width,
+            COALESCE(up.guides_nav_collapsed, FALSE) AS guides_nav_collapsed,
+            COALESCE(up.docs_nav_width, 320) AS docs_nav_width,
+            COALESCE(up.docs_nav_collapsed, FALSE) AS docs_nav_collapsed,
+            COALESCE(up.scratchpad_collabs_collapsed, FALSE) AS scratchpad_collabs_collapsed,
+            COALESCE(up.presence_status, 'Active') AS presence_status,
+            COALESCE(up.show_presence_status, TRUE) AS show_presence_status,
+            COALESCE(up.presence_statuses, ARRAY['Active', 'Working', 'Away']::text[]) AS presence_statuses,
+            COALESCE(up.last_active_tab, 'workspace') AS last_active_tab,
+            COALESCE(up.last_doc_path, '') AS last_doc_path,
+            COALESCE(up.provider_given_name, '') AS provider_given_name,
+            COALESCE(up.provider_family_name, '') AS provider_family_name,
+            COALESCE(up.provider_account_id, '') AS provider_account_id,
+            COALESCE(up.provider_name, ui.provider) AS provider_name,
+            COALESCE(up.provider_scopes, '') AS provider_scopes,
+            COALESCE(up.email_verified, FALSE) AS email_verified,
+            to_char(up.auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
+            COALESCE(to_char(up.last_sign_in_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '') AS last_sign_in_at,
+            COALESCE(up.last_sign_in_ip, '') AS last_sign_in_ip,
+            COALESCE(up.last_user_agent, '') AS last_user_agent,
+            COALESCE(up.provider_raw_json, '{}'::jsonb) AS provider_raw_json,
+            COALESCE(up.willow_namespace, 'exonovel') AS willow_namespace,
+            COALESCE(up.willow_subspace, ui.did_peer) AS willow_subspace,
+            COALESCE(up.willow_path, '/profile') AS willow_path,
+            COALESCE(up.willow_timestamp_us, 0) AS willow_timestamp_us
+        FROM user_identities ui
+        LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
+        WHERE ui.did_peer = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(did_peer)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+
+    let auth_user_id: String = r.try_get("auth_user_id").unwrap_or_default();
+    let email: Option<String> = r.try_get("email").unwrap_or(None);
+    let account_role: String = r.try_get("account_role").unwrap_or_else(|_| "user".to_string());
+    let account_status: String = r.try_get("account_status").unwrap_or_else(|_| "active".to_string());
+    let mut profile = profile_from_row(&r)?;
+    let personas = list_personas(pool, did_peer).await?;
+    if !personas.iter().any(|p| p.persona_did == profile.active_persona_did) {
+        profile.active_persona_did = did_peer.to_string();
+    }
+    let name = (!profile.display_name.trim().is_empty()).then(|| profile.display_name.clone());
+
+    Ok(Some((
+        auth_user_id,
+        email,
+        name,
+        IdentitySyncOutput {
+            did_peer: did_peer.to_string(),
+            account_role,
+            account_status,
+            profile,
+            personas,
+        },
+    )))
+}
+
+pub async fn remember_device_session(
+    pool: &PgPool,
+    auth_user_id: &str,
+    did_peer: &str,
+    existing_slots: &[(String, String)],
+) -> Result<(String, String), String> {
+    for (slot_id, raw_token) in existing_slots {
+        let token_hash = sha256_hex(raw_token);
+        let row = sqlx::query(
+            r#"
+            UPDATE device_sessions
+            SET last_used_at = NOW(), expires_at = NOW() + INTERVAL '30 days'
+            WHERE slot_id = $1
+              AND slot_token_hash = $2
+              AND did_peer = $3
+              AND revoked = FALSE
+              AND expires_at > NOW()
+            RETURNING slot_id
+            "#,
+        )
+        .bind(slot_id)
+        .bind(&token_hash)
+        .bind(did_peer)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if row.is_some() {
+            return Ok((slot_id.clone(), raw_token.clone()));
+        }
+    }
+
+    let slot_id = random_token("dvs", 12);
+    let raw_token = random_hex_token(32);
+    let token_hash = sha256_hex(&raw_token);
+
+    sqlx::query(
+        r#"
+        INSERT INTO device_sessions (slot_id, slot_token_hash, auth_user_id, did_peer)
+        VALUES ($1, $2, $3, $4)
+        "#,
+    )
+    .bind(&slot_id)
+    .bind(&token_hash)
+    .bind(auth_user_id)
+    .bind(did_peer)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("Failed to remember device session: {e}"))?;
+
+    Ok((slot_id, raw_token))
+}
+
+pub async fn verify_device_slot(
+    pool: &PgPool,
+    slot_id: &str,
+    raw_token: &str,
+) -> Result<Option<(String, String)>, String> {
+    let token_hash = sha256_hex(raw_token);
+    let row = sqlx::query(
+        r#"
+        SELECT auth_user_id, did_peer
+        FROM device_sessions
+        WHERE slot_id = $1
+          AND slot_token_hash = $2
+          AND revoked = FALSE
+          AND expires_at > NOW()
+        LIMIT 1
+        "#,
+    )
+    .bind(slot_id)
+    .bind(&token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    Ok(Some((
+        r.try_get("auth_user_id").unwrap_or_default(),
+        r.try_get("did_peer").unwrap_or_default(),
+    )))
+}
+
+pub async fn touch_device_slot(pool: &PgPool, slot_id: &str) {
+    let _ = sqlx::query(
+        "UPDATE device_sessions SET last_used_at = NOW() WHERE slot_id = $1 AND revoked = FALSE",
+    )
+    .bind(slot_id)
+    .execute(pool)
+    .await;
+}
+
+pub async fn list_device_sessions_for_slots(
+    pool: &PgPool,
+    slots: &[(String, String)],
+    active_did: Option<&str>,
+) -> Result<Vec<RememberedAccountView>, String> {
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot_ids: Vec<String> = slots.iter().map(|(id, _)| id.clone()).collect();
+    let token_hashes: Vec<String> = slots.iter().map(|(_, tok)| sha256_hex(tok)).collect();
+
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            ds.slot_id,
+            ds.slot_token_hash,
+            ds.did_peer,
+            COALESCE(NULLIF(up.display_name, ''), NULLIF(SPLIT_PART(ui.email, '@', 1), ''), ds.did_peer) AS display_name,
+            ui.email,
+            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
+            to_char(ds.last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_used_at
+        FROM device_sessions ds
+        JOIN user_identities ui ON ui.did_peer = ds.did_peer
+        LEFT JOIN user_profiles up ON up.did_peer = ds.did_peer
+        WHERE ds.slot_id = ANY($1)
+          AND ds.revoked = FALSE
+          AND ds.expires_at > NOW()
+        ORDER BY ds.last_used_at DESC
+        "#,
+    )
+    .bind(&slot_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut seen_dids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in rows {
+        let sid: String = r.try_get("slot_id").unwrap_or_default();
+        let db_hash: String = r.try_get("slot_token_hash").unwrap_or_default();
+        let did: String = r.try_get("did_peer").unwrap_or_default();
+        let matches = slots
+            .iter()
+            .zip(token_hashes.iter())
+            .any(|((s, _), h)| s == &sid && h == &db_hash);
+        if !matches || !seen_dids.insert(did.clone()) {
+            continue;
+        }
+        out.push(RememberedAccountView {
+            slot_id: sid,
+            is_current: active_did == Some(did.as_str()),
+            did_peer: did,
+            display_name: r.try_get("display_name").unwrap_or_default(),
+            email: r.try_get("email").unwrap_or(None),
+            avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
+            last_used_at: r.try_get("last_used_at").unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn forget_device_session(
+    pool: &PgPool,
+    slot_id: &str,
+    raw_token: &str,
+) -> Result<bool, String> {
+    let token_hash = sha256_hex(raw_token);
+    let res = sqlx::query(
+        "UPDATE device_sessions SET revoked = TRUE WHERE slot_id = $1 AND slot_token_hash = $2",
+    )
+    .bind(slot_id)
+    .bind(&token_hash)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(res.rows_affected() > 0)
 }
 
 #[cfg(test)]

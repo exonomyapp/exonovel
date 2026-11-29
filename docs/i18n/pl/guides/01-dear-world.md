@@ -31,7 +31,7 @@ Każda opowieść zaczyna się na **Biurku** (`Biurko` na górnym pasku):
 Poniżej znajduje się Twój **Brudnopis** — spokojna kartka na pierwsze zdania, sceny lub notatki z zajęć:
 
 1. Wpisz roboczy tytuł i zacznij pisać bezpośrednio na stronie.
-2. Skorzystaj z kompaktowego przełącznika języka na górze Brudnopisu, jeśli piszesz dialogi lub wiersze w innym języku (również od prawej do lewej).
+2. Skorzystaj z kompaktowego przełącznika języka w Brudnopisie, jeśli piszesz dialogi lub wiersze w innym języku (również od prawej do lewej: po arabsku, hebrajsku i persku).
 3. Każde naciśnięcie klawisza łączy się przyrostowo między laptopem a telefonem bez nadpisywania cudzych zdań.
 
 ---
@@ -51,7 +51,7 @@ Twój główny klucz zawsze należy wyłącznie do Ciebie, natomiast **Persony**
 
 Wspólne pisanie w Brudnopisie działa płynnie w czasie rzeczywistym:
 
-1. Kliknij układ **Collaborators** w prawym górnym rogu Brudnopisu.
+1. Kliknij przycisk **Członkowie** w panelu Brudnopisu.
 2. Wybierz osobę z listy — bezpośrednio pod nią wewnątrz rozwijanego panelu pojawi się pole na krótką notatkę.
 3. Wpisz wiadomość i wyślij zaproszenie. Zaproszona osoba od razu pojawi się w stopce Brudnopisu ze statusem **`invited`**.
 4. Gdy adresat kliknie **Akceptuj** bezpośrednio wewnątrz powiadomienia, trafi od razu do wspólnego Brudnopisu i zobaczy pojawiający się na żywo tekst.

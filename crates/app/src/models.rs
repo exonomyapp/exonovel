@@ -12,6 +12,30 @@ pub struct AuthConfigResponse {
     pub admin_email: String,
 }
 
+fn default_presence_status() -> String {
+    "Active".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_presence_statuses() -> Vec<String> {
+    vec![
+        "Active".to_string(),
+        "Working".to_string(),
+        "Away".to_string(),
+    ]
+}
+
+fn default_nav_width() -> i32 {
+    260
+}
+
+fn default_docs_nav_width() -> i32 {
+    320
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
@@ -37,6 +61,26 @@ pub struct UserProfile {
     pub willow_sync_enabled: bool,
     pub profile_nav_width: i32,
     pub preferences_nav_width: i32,
+    #[serde(default)]
+    pub profile_nav_collapsed: bool,
+    #[serde(default)]
+    pub preferences_nav_collapsed: bool,
+    #[serde(default = "default_nav_width")]
+    pub guides_nav_width: i32,
+    #[serde(default)]
+    pub guides_nav_collapsed: bool,
+    #[serde(default = "default_docs_nav_width")]
+    pub docs_nav_width: i32,
+    #[serde(default)]
+    pub docs_nav_collapsed: bool,
+    #[serde(default)]
+    pub scratchpad_collabs_collapsed: bool,
+    #[serde(default = "default_presence_status")]
+    pub presence_status: String,
+    #[serde(default = "default_true")]
+    pub show_presence_status: bool,
+    #[serde(default = "default_presence_statuses")]
+    pub presence_statuses: Vec<String>,
     pub last_active_tab: String,
     pub last_doc_path: String,
     pub provider_given_name: String,
@@ -185,10 +229,41 @@ pub struct ReferralView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReferrerInfo {
+    pub did_peer: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub avatar_thumb_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InvitesResponse {
     pub invites: Vec<InviteView>,
     pub referrals: Vec<ReferralView>,
-    pub referred_by: Option<String>,
+    pub referred_by: Option<ReferrerInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberedAccountView {
+    pub slot_id: String,
+    pub did_peer: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub avatar_thumb_url: String,
+    pub is_current: bool,
+    pub last_used_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAccountsResponse {
+    pub accounts: Vec<RememberedAccountView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,6 +641,8 @@ pub struct LivePatchEvent {
 pub struct AllowlistEntry {
     pub did_peer: Option<String>,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar_thumb_url: String,
     pub email: String,
     pub status: String,
     pub enabled: bool,
@@ -1316,6 +1393,7 @@ pub fn locale_flag_emoji(code: &str) -> &'static str {
         "el" => "🇬🇷",
         "ar" => "🇸🇦",
         "he" => "🇮🇱",
+        "fa" => "🇮🇷",
         "zh-Hans" => "🇨🇳",
         "zh-Hant" => "🇹🇼",
         "hi" | "mr" | "te" | "ta" => "🇮🇳",
@@ -1451,6 +1529,14 @@ pub fn LocaleFlag(#[prop(into)] code: String) -> impl IntoView {
                 <rect width="20" height="2.2" y="10.4" fill="#0038b8"/>
                 <polygon points="10,4.2 12.4,8.4 7.6,8.4" fill="none" stroke="#0038b8" stroke-width="0.9"/>
                 <polygon points="10,9.8 12.4,5.6 7.6,5.6" fill="none" stroke="#0038b8" stroke-width="0.9"/>
+            </svg>
+        }.into_any(),
+        "fa" => view! {
+            <svg viewBox="0 0 20 14" width="20" height="14" class="exo-locale-flag" aria-hidden="true">
+                <rect width="20" height="4.67" y="0" fill="#239f40"/>
+                <rect width="20" height="4.67" y="4.67" fill="#ffffff"/>
+                <rect width="20" height="4.67" y="9.33" fill="#da0000"/>
+                <circle cx="10" cy="7" r="1.4" fill="none" stroke="#da0000" stroke-width="0.9"/>
             </svg>
         }.into_any(),
         "zh-Hans" => view! {
