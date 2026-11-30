@@ -531,7 +531,7 @@ fn HomeView(
                             if target_id == "all"
                                 || n.id == target_id
                                 || (target_pad.is_some()
-                                    && n.kind == "scratchpad_invite"
+                                    && (n.kind == "scratchpad_invite" || n.kind == "reader_invite")
                                     && n.meta_json.get("scratchpadId").and_then(|v| v.as_str())
                                         == target_pad)
                             {
@@ -629,7 +629,7 @@ fn HomeView(
                         set_notifications.update(|list| {
                             for item in list.iter_mut() {
                                 if item.id == ntf_id
-                                    || (item.kind == "scratchpad_invite"
+                                    || ((item.kind == "scratchpad_invite" || item.kind == "reader_invite")
                                         && item.meta_json.get("scratchpadId").and_then(|v| v.as_str())
                                             == Some(pad_id.as_str()))
                                 {
@@ -951,7 +951,7 @@ fn HomeView(
                                                             let nid = n.id.clone();
                                                             let nid_accept = n.id.clone();
                                                             let nid_anim = n.id.clone();
-                                                            let is_scratch_inv = n.kind == "scratchpad_invite";
+                                                            let is_scratch_inv = n.kind == "scratchpad_invite" || n.kind == "reader_invite";
                                                             let pad_id = n
                                                                 .meta_json
                                                                 .get("scratchpadId")

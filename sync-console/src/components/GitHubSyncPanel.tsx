@@ -184,11 +184,64 @@ interface MergeConflictEntry {
   suggestedContent: string | null;
 }
 
+export interface SyncConsoleReportData {
+  capturedAt: string;
+  liveConnected: boolean;
+  githubLoading: boolean;
+  githubStatus: GitHubSyncStatus | null;
+  prodProbe: ProductionProbeResult | null;
+  diffHeadSha: string | null;
+  statusPanelExpanded: boolean;
+  expandedCheckId: number | null;
+  countsByCategory: {
+    all: number;
+    app: number;
+    console: number;
+    superseded: number;
+    ignored: number;
+  };
+  categoryFilter: CategoryFilter;
+  selectionScope: 'none' | 'all' | 'pushable' | 'pullable' | 'superseded' | 'custom';
+  filterBySelectedScope: boolean;
+  includeRemoteDeletions: boolean;
+  fileFilterInput: string;
+  selectedPaths: string[];
+  selectedUntrackPaths: string[];
+  visibleFiles: Array<WorkspaceDiffEntry & { displayLabel: string }>;
+  allDiffFiles: Array<WorkspaceDiffEntry & { displayLabel: string }>;
+  gitignoreRules: GitignoreRuleEntry[];
+  ignoredFiles: IgnoredFileEntry[];
+  mergeQueue: Array<
+    Pick<
+      MergeConflictEntry,
+      'path' | 'direction' | 'reason' | 'remoteSha' | 'baseSha' | 'isBinary'
+    >
+  >;
+  previewPath: string | null;
+  previewData: WorkspaceFileDiffDetail | null;
+  draft: {
+    commitMessage: string;
+    branchName: string;
+    prTitle: string;
+    prBody: string;
+    commitSuggestion: PreparedCommitSuggestion | null;
+    blockedPushSummary: string | null;
+  };
+  notice: { message: string; url?: string; label?: string } | null;
+  error: string | null;
+}
+
+export interface SyncConsoleReportControls {
+  getReportData: () => SyncConsoleReportData;
+  notifySaved: (filename: string) => void;
+}
+
 interface GitHubSyncPanelProps {
   getToken: () => Promise<string | null>;
   refreshTrigger?: number;
   onLoadingChange?: (loading: boolean) => void;
   onUnauthorized?: () => void;
+  onRegisterReport?: (controls: SyncConsoleReportControls | null) => void;
 }
 
 type CategoryFilter = 'all' | 'app' | 'console' | 'superseded' | 'ignored';
@@ -273,6 +326,7 @@ export function GitHubSyncPanel({
   refreshTrigger = 0,
   onLoadingChange,
   onUnauthorized,
+  onRegisterReport,
 }: GitHubSyncPanelProps) {
   const [githubStatus, setGithubStatus] = useState<GitHubSyncStatus | null>(null);
   const [prodProbe, setProdProbe] = useState<ProductionProbeResult | null>(null);
@@ -709,6 +763,106 @@ export function GitHubSyncPanel({
     (commitSuggestion?.source === 'authored' && commitSuggestion.commitMessage) ||
     commitSuggestion?.commitMessage ||
     buildFallbackSelectionCommit(selectedPushFiles, allDeletePaths);
+
+  const reportGetterRef = useRef<() => SyncConsoleReportData>(() => ({
+    capturedAt: new Date().toISOString(),
+    liveConnected: false,
+    githubLoading: false,
+    githubStatus: null,
+    prodProbe: null,
+    diffHeadSha: null,
+    statusPanelExpanded: false,
+    expandedCheckId: null,
+    countsByCategory: { all: 0, app: 0, console: 0, superseded: 0, ignored: 0 },
+    categoryFilter: 'all',
+    selectionScope: 'none',
+    filterBySelectedScope: false,
+    includeRemoteDeletions: false,
+    fileFilterInput: '',
+    selectedPaths: [],
+    selectedUntrackPaths: [],
+    visibleFiles: [],
+    allDiffFiles: [],
+    gitignoreRules: [],
+    ignoredFiles: [],
+    mergeQueue: [],
+    previewPath: null,
+    previewData: null,
+    draft: {
+      commitMessage: '',
+      branchName: '',
+      prTitle: '',
+      prBody: '',
+      commitSuggestion: null,
+      blockedPushSummary: null,
+    },
+    notice: null,
+    error: null,
+  }));
+
+  reportGetterRef.current = () => ({
+    capturedAt: new Date().toISOString(),
+    liveConnected,
+    githubLoading,
+    githubStatus,
+    prodProbe,
+    diffHeadSha,
+    statusPanelExpanded,
+    expandedCheckId,
+    countsByCategory,
+    categoryFilter,
+    selectionScope,
+    filterBySelectedScope,
+    includeRemoteDeletions,
+    fileFilterInput,
+    selectedPaths,
+    selectedUntrackPaths,
+    visibleFiles: visibleFiles.map((f) => ({
+      ...f,
+      displayLabel: statusDisplayLabel(f),
+    })),
+    allDiffFiles: githubDiff.map((f) => ({
+      ...f,
+      displayLabel: statusDisplayLabel(f),
+    })),
+    gitignoreRules,
+    ignoredFiles,
+    mergeQueue: mergeQueue.map(
+      ({ path, direction, reason, remoteSha, baseSha, isBinary }) => ({
+        path,
+        direction,
+        reason,
+        remoteSha,
+        baseSha,
+        isBinary,
+      })
+    ),
+    previewPath,
+    previewData,
+    draft: {
+      commitMessage,
+      branchName,
+      prTitle,
+      prBody,
+      commitSuggestion,
+      blockedPushSummary,
+    },
+    notice: githubNotice,
+    error,
+  });
+
+  useEffect(() => {
+    if (!onRegisterReport) return;
+    onRegisterReport({
+      getReportData: () => reportGetterRef.current(),
+      notifySaved: (filename: string) => {
+        setGithubNotice({
+          message: `Saved Sync Console report: ${filename}`,
+        });
+      },
+    });
+    return () => onRegisterReport(null);
+  }, [onRegisterReport]);
 
   const togglePathSelection = (filePath: string) => {
     setConfirmDirectPush(false);

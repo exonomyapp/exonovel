@@ -4,8 +4,12 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Lock, Moon, RefreshCw, ShieldAlert, Sun } from 'lucide-react';
-import { GitHubSyncPanel } from './components/GitHubSyncPanel';
+import { Lock, Moon, RefreshCw, Save, ShieldAlert, Sun } from 'lucide-react';
+import {
+  GitHubSyncPanel,
+  type SyncConsoleReportControls,
+  type SyncConsoleReportData,
+} from './components/GitHubSyncPanel';
 
 interface WorkspaceAuthStatus {
   claimed: boolean;
@@ -21,7 +25,9 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [diffRefreshing, setDiffRefreshing] = useState(false);
+  const [exportingReport, setExportingReport] = useState(false);
   const memoryTokenRef = useRef<string | null>(null);
+  const reportControlsRef = useRef<SyncConsoleReportControls | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(false);
 
   useEffect(() => {
@@ -166,6 +172,256 @@ export default function App() {
     }
   };
 
+  const handleRegisterReport = useCallback(
+    (controls: SyncConsoleReportControls | null) => {
+      reportControlsRef.current = controls;
+    },
+    []
+  );
+
+  const handleExportReport = useCallback(async () => {
+    const controls = reportControlsRef.current;
+    if (!controls) return;
+
+    setExportingReport(true);
+    try {
+      const data: SyncConsoleReportData = controls.getReportData();
+      const stamp = data.capturedAt.replace(/[:.]/g, '-');
+      const filename = `exonovel-sync-report-${stamp}.md`;
+      const selectedSet = new Set(data.selectedPaths);
+      const selectedUntrackSet = new Set(data.selectedUntrackPaths);
+
+      const lines: string[] = [
+        '# ExoNovel Sync Console Report',
+        '',
+        `- Captured At: ${data.capturedAt}`,
+        `- Theme Mode: ${darkMode ? 'Dark' : 'Light'}`,
+        `- Live Updates: ${data.liveConnected ? 'Connected' : 'Connecting / Disconnected'}`,
+        `- Diff Refreshing: ${data.githubLoading ? 'Yes' : 'No'}`,
+        `- Diff Head SHA: ${data.diffHeadSha || 'n/a'}`,
+        '',
+      ];
+
+      if (data.error) {
+        lines.push(`## Active Error Banner`, '', data.error, '');
+      }
+      if (data.notice) {
+        lines.push(
+          `## Active Notice Banner`,
+          '',
+          `${data.notice.message}${data.notice.url ? ` (${data.notice.url})` : ''}`,
+          ''
+        );
+      }
+
+      if (data.githubStatus) {
+        const gs = data.githubStatus;
+        lines.push(
+          '## Repository & Branch Status',
+          '',
+          `- Repository: ${gs.repo}`,
+          `- Target Branch: ${gs.baseBranch} (${gs.headSha || '—'})`,
+          `- Head Commit Message: ${gs.headMessage || '—'}`,
+          `- Authenticated Account: @${gs.tokenUser || 'unknown'} (${gs.permissions?.push ? 'write' : 'read-only'}${gs.scopes && gs.scopes.length > 0 ? ` · scopes: ${gs.scopes.join(', ')}` : ''})`,
+          `- Branch Protection: ${gs.protectedBranch === null ? 'unknown' : gs.protectedBranch ? 'Protected' : 'Direct push allowed'}`,
+          `- Status Panel Expanded: ${data.statusPanelExpanded ? 'Yes' : 'No'}`,
+          ''
+        );
+
+        lines.push('### Live Website Probe (`https://exonovel.exosystems.net`)', '');
+        if (!data.prodProbe) {
+          lines.push('- Probe status: pending / unavailable', '');
+        } else {
+          lines.push(
+            `- Checked At: ${data.prodProbe.checkedAt}`,
+            `- Overall Health: ${data.prodProbe.allHealthy ? 'All healthy' : 'Issues detected'}`,
+            ...data.prodProbe.results.map(
+              (r) => `- ${r.path}: HTTP ${r.status} (${r.ok ? 'OK' : 'FAIL'}) · ${r.note} · ${r.latencyMs}ms`
+            ),
+            ''
+          );
+        }
+
+        lines.push(`### Latest GitHub Actions on \`${gs.baseBranch}\` (${gs.checkRuns.length})`, '');
+        if (gs.checkRuns.length === 0) {
+          lines.push('- None recorded on current head commit.', '');
+        } else {
+          for (const run of gs.checkRuns) {
+            lines.push(
+              `- **${run.name}**: ${run.status}${run.conclusion ? ` · ${run.conclusion}` : ''} (${run.htmlUrl})`
+            );
+            if (run.outputSummary) {
+              lines.push(`  - Summary: ${run.outputSummary.replace(/\n+/g, ' | ')}`);
+            }
+            if (run.outputText) {
+              lines.push('  - Output Log:');
+              lines.push('```text');
+              lines.push(run.outputText.trim());
+              lines.push('```');
+            }
+          }
+          lines.push('');
+        }
+
+        lines.push(`### Open Pull Requests (${gs.openPulls.length})`, '');
+        if (gs.openPulls.length === 0) {
+          lines.push('- None open.', '');
+        } else {
+          for (const pr of gs.openPulls) {
+            lines.push(
+              `- #${pr.number} ${pr.title} (${pr.headRef} -> ${pr.baseRef} by @${pr.userLogin}) — ${pr.htmlUrl}`
+            );
+          }
+          lines.push('');
+        }
+      }
+
+      lines.push(
+        '## Diff Overview & Active Filters',
+        '',
+        `- Category Counts: All (${data.countsByCategory.all}), ExoNovel App & CI (${data.countsByCategory.app}), Sync Console (${data.countsByCategory.console}), Superseded (${data.countsByCategory.superseded}), Ignored (${data.countsByCategory.ignored})`,
+        `- Active Category Tab: ${data.categoryFilter}`,
+        `- Selection Scope: ${data.selectionScope}`,
+        `- Filter To Selected Checked: ${data.filterBySelectedScope ? 'Yes' : 'No'}`,
+        `- Include Remote Deletions: ${data.includeRemoteDeletions ? 'Yes' : 'No'}`,
+        `- File Search Query: ${data.fileFilterInput ? `\`${data.fileFilterInput}\`` : '(none)'}`,
+        `- Visible Rows Shown: ${data.visibleFiles.length} of ${data.allDiffFiles.length}`,
+        `- Selected Diff Paths: ${data.selectedPaths.length}`,
+        ''
+      );
+
+      lines.push(`### Workspace Diff Files (${data.allDiffFiles.length})`, '');
+      if (data.allDiffFiles.length === 0) {
+        lines.push('- Clean workspace (matches GitHub `main`).', '');
+      } else {
+        for (const f of data.allDiffFiles) {
+          const checkMark = selectedSet.has(f.path) ? '[x]' : '[ ]';
+          lines.push(
+            `- ${checkMark} \`${f.path}\` — **${f.displayLabel}** · category=${f.category} · rawStatus=${f.status} · size=${f.sizeBytes}B · base=${f.hasBase ? 'yes' : 'no'} · localEdited=${f.localUpdatedSinceBase ? 'yes' : 'no'} · remoteEdited=${f.remoteUpdatedSinceBase ? 'yes' : 'no'} · canPush=${f.canPush} · canPull=${f.canPull} · canDeleteRemote=${f.canDeleteRemote}`
+          );
+        }
+        lines.push('');
+      }
+
+      if (data.previewPath) {
+        lines.push(`### Currently Open Line Diff Preview: \`${data.previewPath}\``, '');
+        if (data.previewData) {
+          lines.push(
+            `- Status: ${data.previewData.status || 'n/a'} · Binary: ${data.previewData.isBinary ? 'Yes' : 'No'} · Summary: ${data.previewData.summary || '—'}`,
+            ''
+          );
+        } else {
+          lines.push('- Preview loading or unavailable.', '');
+        }
+      }
+
+      if (data.mergeQueue.length > 0) {
+        lines.push(`### Active Merge Review Queue (${data.mergeQueue.length})`, '');
+        for (const item of data.mergeQueue) {
+          lines.push(
+            `- \`${item.path}\` (${item.direction} · ${item.reason} · remoteSha=${item.remoteSha.slice(0, 8)} · binary=${item.isBinary})`
+          );
+        }
+        lines.push('');
+      }
+
+      lines.push(`### .gitignore Rules (${data.gitignoreRules.length}) & Ignored Files (${data.ignoredFiles.length})`, '');
+      if (data.ignoredFiles.length === 0) {
+        lines.push('- No matched ignored workspace files outside protected caches.', '');
+      } else {
+        for (const ig of data.ignoredFiles) {
+          const untrackMark = selectedUntrackSet.has(ig.path) ? '[x]' : '[ ]';
+          lines.push(
+            `- ${untrackMark} \`${ig.path}\` (rule: \`${ig.matchedRule}\` · ${ig.existsRemote ? 'tracked on main' : 'local only'} · ${ig.sizeBytes}B)`
+          );
+        }
+        lines.push('');
+      }
+
+      lines.push(
+        '## Pending Push / Pull Request Form State',
+        '',
+        `- Selected Untrack Paths: ${data.selectedUntrackPaths.length > 0 ? data.selectedUntrackPaths.join(', ') : '(none)'}`,
+        `- Blocked Push Summary: ${data.draft.blockedPushSummary || 'Ready'}`,
+        `- Branch Name: \`${data.draft.branchName}\``,
+        `- PR Title: ${data.draft.prTitle || '(placeholder)'}`,
+        `- Commit Message:`,
+        '```text',
+        data.draft.commitMessage || '(empty / using prepared note placeholder)',
+        '```',
+        `- PR Description:`,
+        '```text',
+        data.draft.prBody || '(empty)',
+        '```',
+        '',
+        '## Full State JSON Snapshot',
+        '',
+        '```json',
+        JSON.stringify(
+          {
+            theme: darkMode ? 'dark' : 'light',
+            unlocked: Boolean(authStatus?.unlocked),
+            ...data,
+          },
+          null,
+          2
+        ),
+        '```',
+        ''
+      );
+
+      const content = lines.join('\n');
+
+      if (window.self === window.top && 'showSaveFilePicker' in window) {
+        try {
+          const pickerWindow = window as unknown as {
+            showSaveFilePicker: (options: {
+              suggestedName: string;
+              types: Array<{ description: string; accept: Record<string, string[]> }>;
+            }) => Promise<{
+              createWritable: () => Promise<{
+                write: (data: string) => Promise<void>;
+                close: () => Promise<void>;
+              }>;
+            }>;
+          };
+          const handle = await pickerWindow.showSaveFilePicker({
+            suggestedName: filename,
+            types: [
+              {
+                description: 'Sync Console Report (Markdown)',
+                accept: { 'text/markdown': ['.md'] },
+              },
+            ],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(content);
+          await writable.close();
+          controls.notifySaved(filename);
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+        }
+      }
+
+      const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      controls.notifySaved(filename);
+    } finally {
+      setExportingReport(false);
+    }
+  }, [authStatus?.unlocked, darkMode]);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]">
       <header className="sticky top-0 z-30 h-14 px-2 sm:px-4 border-b border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/95 dark:bg-[#111317]/95 backdrop-blur-sm flex items-center justify-between gap-4 sm:gap-8">
@@ -197,6 +453,20 @@ export default function App() {
                   </>
                 )}
               </span>
+            </button>
+          )}
+
+          {authStatus?.unlocked && (
+            <button
+              type="button"
+              onClick={handleExportReport}
+              disabled={exportingReport}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#171A21] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0 min-h-[40px] disabled:opacity-50"
+              aria-label="Save Sync Console report to disk"
+              title="Save entire visible Sync Console state to a shareable Markdown + JSON report file"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{exportingReport ? 'Saving...' : 'Report'}</span>
             </button>
           )}
 
@@ -252,6 +522,7 @@ export default function App() {
             refreshTrigger={refreshTrigger}
             onLoadingChange={setDiffRefreshing}
             onUnauthorized={handleUnauthorized}
+            onRegisterReport={handleRegisterReport}
           />
         ) : (
           <div className="max-w-md mx-auto mt-10 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3 sm:p-4">

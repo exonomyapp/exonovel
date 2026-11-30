@@ -43,6 +43,17 @@ pub struct ScratchpadCollaboratorView {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScratchpadReaderView {
+    pub did_peer: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_thumb_url: String,
+    pub status: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CollaboratorCandidate {
     pub did_peer: String,
     pub display_name: String,
@@ -65,6 +76,8 @@ pub struct ScratchpadStateView {
     pub promoted_work_id: Option<String>,
     pub promoted_work_title: Option<String>,
     pub collaborators: Vec<ScratchpadCollaboratorView>,
+    #[serde(default)]
+    pub readers: Vec<ScratchpadReaderView>,
     pub candidates: Vec<CollaboratorCandidate>,
     pub updated_at: String,
 }
@@ -137,6 +150,7 @@ pub async fn ensure_scratchpad_schema(pool: &PgPool) -> Result<(), sqlx::Error> 
             scratchpad_id TEXT NOT NULL REFERENCES scratchpads(scratchpad_id) ON DELETE CASCADE,
             collaborator_did TEXT NOT NULL REFERENCES user_identities(did_peer) ON DELETE CASCADE,
             collaborator_persona_did TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'collaborator',
             status TEXT NOT NULL DEFAULT 'invited',
             invite_note TEXT NOT NULL DEFAULT '',
             invited_by_did TEXT NOT NULL DEFAULT '',
@@ -150,6 +164,12 @@ pub async fn ensure_scratchpad_schema(pool: &PgPool) -> Result<(), sqlx::Error> 
             PRIMARY KEY (scratchpad_id, collaborator_did)
         );
         "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "ALTER TABLE scratchpad_collaborators ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'collaborator';",
     )
     .execute(pool)
     .await?;
@@ -318,10 +338,13 @@ async fn user_can_read_or_edit_scratchpad(
     pool: &PgPool,
     scratchpad_id: &str,
     caller_did: &str,
-) -> Result<(bool, String), String> {
+) -> Result<(bool, bool, String), String> {
     let row = sqlx::query(
         r#"
-        SELECT s.owner_did, sc.status AS member_status
+        SELECT
+            s.owner_did,
+            sc.status AS member_status,
+            COALESCE(sc.role, 'collaborator') AS member_role
         FROM scratchpads s
         LEFT JOIN scratchpad_collaborators sc
             ON sc.scratchpad_id = s.scratchpad_id AND sc.collaborator_did = $2
@@ -340,13 +363,17 @@ async fn user_can_read_or_edit_scratchpad(
     };
     let owner_did: String = r.try_get("owner_did").unwrap_or_default();
     let member_status: Option<String> = r.try_get("member_status").unwrap_or(None);
+    let member_role: String = r
+        .try_get("member_role")
+        .unwrap_or_else(|_| "collaborator".to_string());
     if owner_did == caller_did {
-        return Ok((true, owner_did));
+        return Ok((true, true, owner_did));
     }
     if member_status.as_deref() == Some("active") {
-        return Ok((true, owner_did));
+        let can_edit = member_role != "reader";
+        return Ok((true, can_edit, owner_did));
     }
-    Ok((false, owner_did))
+    Ok((false, false, owner_did))
 }
 
 async fn active_recipient_dids_for_scratchpad(pool: &PgPool, scratchpad_id: &str) -> Vec<String> {
@@ -413,6 +440,7 @@ async fn list_scratchpads_for_user(
             (s.owner_did = $1) AS is_owner,
             CASE
                 WHEN s.owner_did = $1 THEN 'owner'
+                WHEN sc.status = 'active' AND COALESCE(sc.role, 'collaborator') = 'reader' THEN 'reader'
                 ELSE COALESCE(sc.status, 'invited')
             END AS my_status,
             to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
@@ -512,6 +540,7 @@ async fn load_scratchpad_state(
     .flatten();
 
     let mut collaborators = Vec::new();
+    let mut readers = Vec::new();
     if let Some(op) = owner_profile {
         collaborators.push(ScratchpadCollaboratorView {
             did_peer: owner_did.clone(),
@@ -532,6 +561,7 @@ async fn load_scratchpad_state(
             COALESCE(NULLIF(up_p.display_name, ''), NULLIF(up.display_name, ''), sc.collaborator_did) AS display_name,
             COALESCE(up_p.handle, '') AS handle,
             COALESCE(NULLIF(up_p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS avatar_thumb_url,
+            COALESCE(sc.role, 'collaborator') AS role,
             sc.status,
             sc.invite_note
         FROM scratchpad_collaborators sc
@@ -548,15 +578,29 @@ async fn load_scratchpad_state(
     .map_err(|e| e.to_string())?;
 
     for r in collab_rows {
-        collaborators.push(ScratchpadCollaboratorView {
-            did_peer: r.try_get("collaborator_did").unwrap_or_default(),
-            persona_did: r.try_get("collaborator_persona_did").unwrap_or_default(),
-            display_name: r.try_get("display_name").unwrap_or_default(),
-            handle: r.try_get("handle").unwrap_or_default(),
-            avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
-            status: r.try_get("status").unwrap_or_else(|_| "invited".to_string()),
-            note: r.try_get("invite_note").unwrap_or_default(),
-        });
+        let role: String = r
+            .try_get("role")
+            .unwrap_or_else(|_| "collaborator".to_string());
+        if role == "reader" {
+            readers.push(ScratchpadReaderView {
+                did_peer: r.try_get("collaborator_did").unwrap_or_default(),
+                display_name: r.try_get("display_name").unwrap_or_default(),
+                handle: r.try_get("handle").unwrap_or_default(),
+                avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
+                status: r.try_get("status").unwrap_or_else(|_| "invited".to_string()),
+                note: r.try_get("invite_note").unwrap_or_default(),
+            });
+        } else {
+            collaborators.push(ScratchpadCollaboratorView {
+                did_peer: r.try_get("collaborator_did").unwrap_or_default(),
+                persona_did: r.try_get("collaborator_persona_did").unwrap_or_default(),
+                display_name: r.try_get("display_name").unwrap_or_default(),
+                handle: r.try_get("handle").unwrap_or_default(),
+                avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
+                status: r.try_get("status").unwrap_or_else(|_| "invited".to_string()),
+                note: r.try_get("invite_note").unwrap_or_default(),
+            });
+        }
     }
 
     // List candidates cleanly (Collaborators group members first, then registered writers — public display/did fields only)
@@ -618,6 +662,7 @@ async fn load_scratchpad_state(
         promoted_work_id: row.try_get("promoted_work_id").unwrap_or(None),
         promoted_work_title: row.try_get("promoted_work_title").unwrap_or(None),
         collaborators,
+        readers,
         candidates,
         updated_at: row.try_get("updated_at").unwrap_or_default(),
     })
@@ -730,13 +775,13 @@ pub async fn api_loro_sync_scratchpad(
         ));
     }
 
-    let (allowed, _owner) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
+    let (_can_read, can_edit, _owner) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e }))))?;
-    if !allowed {
+    if !can_edit {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "You do not have active access to this Scratchpad." })),
+            Json(serde_json::json!({ "error": "You do not have active collaborator edit access to this Scratchpad." })),
         ));
     }
 
@@ -935,10 +980,10 @@ pub async fn api_invite_scratchpad_collaborator(
         ));
     }
 
-    let (allowed, _owner_did) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
+    let (_can_read, can_edit, _owner_did) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e }))))?;
-    if !allowed {
+    if !can_edit {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "You cannot invite participants to this Scratchpad." })),
@@ -1023,19 +1068,20 @@ pub async fn api_invite_scratchpad_collaborator(
     .flatten()
     .unwrap_or_else(|| "Shared Scratchpad".to_string());
 
+    let ts_us = now_timestamp_us();
     if grant_collab {
-        let ts_us = now_timestamp_us();
         let willow_path = format!("/scratchpads/{pad_id}/collaborators/{target_did}");
         sqlx::query(
             r#"
             INSERT INTO scratchpad_collaborators (
                 scratchpad_id, collaborator_did, collaborator_persona_did,
-                status, invite_note, invited_by_did,
+                role, status, invite_note, invited_by_did,
                 willow_namespace, willow_subspace, willow_path, willow_timestamp_us
             )
-            VALUES ($1, $2, $3, 'invited', $4, $5, 'exonovel', $5, $6, $7)
+            VALUES ($1, $2, $3, 'collaborator', 'invited', $4, $5, 'exonovel', $5, $6, $7)
             ON CONFLICT (scratchpad_id, collaborator_did) DO UPDATE
-            SET status = CASE WHEN scratchpad_collaborators.status = 'active' THEN 'active' ELSE 'invited' END,
+            SET role = 'collaborator',
+                status = CASE WHEN scratchpad_collaborators.status = 'active' THEN 'active' ELSE 'invited' END,
                 invite_note = EXCLUDED.invite_note,
                 invited_by_did = EXCLUDED.invited_by_did,
                 willow_timestamp_us = EXCLUDED.willow_timestamp_us,
@@ -1096,46 +1142,92 @@ pub async fn api_invite_scratchpad_collaborator(
             .execute(pool)
             .await;
         }
-
-        emit_scratchpad_live_patch(
-            pool,
-            &state.live_bus,
-            pad_id,
-            "collaborator_invited",
-            serde_json::json!({
-                "scratchpadId": pad_id,
-                "targetDid": target_did,
-            }),
-        )
-        .await;
     } else {
-        let notif_title = format!("{inviter_name} added you to Readers");
+        let willow_path = format!("/scratchpads/{pad_id}/readers/{target_did}");
+        sqlx::query(
+            r#"
+            INSERT INTO scratchpad_collaborators (
+                scratchpad_id, collaborator_did, collaborator_persona_did,
+                role, status, invite_note, invited_by_did,
+                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+            )
+            VALUES ($1, $2, $3, 'reader', 'invited', $4, $5, 'exonovel', $5, $6, $7)
+            ON CONFLICT (scratchpad_id, collaborator_did) DO UPDATE
+            SET role = CASE WHEN scratchpad_collaborators.role = 'collaborator' THEN 'collaborator' ELSE 'reader' END,
+                status = CASE WHEN scratchpad_collaborators.status = 'active' THEN 'active' ELSE 'invited' END,
+                invite_note = EXCLUDED.invite_note,
+                invited_by_did = EXCLUDED.invited_by_did,
+                willow_timestamp_us = EXCLUDED.willow_timestamp_us,
+                invited_at = NOW()
+            "#,
+        )
+        .bind(pad_id)
+        .bind(target_did)
+        .bind(&target_persona)
+        .bind(&note)
+        .bind(caller_did)
+        .bind(&willow_path)
+        .bind(ts_us)
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
+        let notif_title = format!("{inviter_name} invited you to follow Scratchpad as Reader");
         let notif_body = if note.is_empty() {
-            format!("You were invited as a Reader by {inviter_name}.")
+            format!("Accept to read live Scratchpad \"{pad_title}\".")
         } else {
-            format!("\"{note}\" — Invited to Readers")
+            format!("\"{note}\" — {pad_title}")
         };
 
-        let _ = dispatch_notification_full(
+        if let Ok(ntf) = dispatch_notification_full(
             pool,
             &state.live_bus,
             target_did,
             "reader_invite",
             &notif_title,
             &notif_body,
-            "/?tab=profile",
+            "/",
             serde_json::json!({
                 "scratchpadId": pad_id,
                 "inviterDid": caller_did,
                 "inviterName": inviter_name,
+                "scratchpadTitle": pad_title,
                 "note": note,
+                "inviteStatus": "pending",
                 "asReader": true,
                 "asCollaborator": false,
             }),
             Some(inviter_wants_email),
         )
-        .await;
+        .await
+        {
+            let _ = sqlx::query(
+                "UPDATE scratchpad_collaborators SET notification_id = $3 WHERE scratchpad_id = $1 AND collaborator_did = $2",
+            )
+            .bind(pad_id)
+            .bind(target_did)
+            .bind(&ntf.id)
+            .execute(pool)
+            .await;
+        }
     }
+
+    emit_scratchpad_live_patch(
+        pool,
+        &state.live_bus,
+        pad_id,
+        "collaborator_invited",
+        serde_json::json!({
+            "scratchpadId": pad_id,
+            "targetDid": target_did,
+        }),
+    )
+    .await;
 
     for scope_did in [caller_did, target_did] {
         emit_live_patch(
@@ -1231,7 +1323,7 @@ pub async fn api_accept_scratchpad_invite(
             accepted_at = COALESCE(accepted_at, NOW()),
             willow_timestamp_us = $4
         WHERE scratchpad_id = $1 AND collaborator_did = $2
-        RETURNING invited_by_did
+        RETURNING invited_by_did, COALESCE(role, 'collaborator') AS role
         "#,
     )
     .bind(pad_id)
@@ -1254,11 +1346,16 @@ pub async fn api_accept_scratchpad_invite(
         ));
     }
 
+    let accepted_role = updated
+        .as_ref()
+        .and_then(|r| r.try_get::<String, _>("role").ok())
+        .unwrap_or_else(|| "collaborator".to_string());
+
     // Ensure host Collaborators & Readers group membership is recorded upon acceptance as well
     if let Ok((collab_gid, readers_gid)) =
         ensure_system_groups_for_user(pool, &owner_did, &owner_persona).await
     {
-        if !collab_gid.is_empty() {
+        if accepted_role != "reader" && !collab_gid.is_empty() {
             let _ = add_member_to_group(pool, &collab_gid, caller_did, caller_persona, &owner_did, "member").await;
         }
         if !readers_gid.is_empty() {
@@ -1281,14 +1378,14 @@ pub async fn api_accept_scratchpad_invite(
         .await;
     }
 
-    // Also mark any matching pending scratchpad invite notifications for this user/scratchpad as read + accepted
+    // Also mark any matching pending scratchpad/reader invite notifications for this user/scratchpad as read + accepted
     let _ = sqlx::query(
         r#"
         UPDATE notifications
         SET is_read = TRUE,
             meta_json = jsonb_set(COALESCE(meta_json, '{}'::jsonb), '{inviteStatus}', '"accepted"'::jsonb)
         WHERE recipient_did = $1
-          AND kind = 'scratchpad_invite'
+          AND kind IN ('scratchpad_invite', 'reader_invite')
           AND meta_json->>'scratchpadId' = $2
         "#,
     )
@@ -1496,7 +1593,7 @@ pub async fn api_create_work_from_scratchpad(
     .await;
 
     let active_collabs: Vec<String> = sqlx::query_scalar(
-        "SELECT collaborator_did FROM scratchpad_collaborators WHERE scratchpad_id = $1 AND status = 'active' AND collaborator_did <> $2",
+        "SELECT collaborator_did FROM scratchpad_collaborators WHERE scratchpad_id = $1 AND status = 'active' AND COALESCE(role, 'collaborator') <> 'reader' AND collaborator_did <> $2",
     )
     .bind(pad_id)
     .bind(&owner_did)

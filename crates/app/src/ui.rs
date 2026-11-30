@@ -832,5 +832,28 @@ pub fn ChevronToggleIcon(#[prop(into)] expanded: Signal<bool>) -> impl IntoView 
     }
 }
 
+#[component]
+pub fn UsersIcon() -> impl IntoView {
+    view! {
+        <svg
+            class="exo-users-icon"
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+        >
+            <circle cx="6" cy="5.5" r="2.25" />
+            <path d="M1.75 13.5c0-2.1 1.9-3.5 4.25-3.5s4.25 1.4 4.25 3.5" />
+            <circle cx="11.5" cy="6.25" r="1.75" />
+            <path d="M11.25 10.25c1.75.2 3 1.3 3 3.25" />
+        </svg>
+    }
+}
+
 
 

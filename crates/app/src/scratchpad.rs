@@ -12,6 +12,7 @@ use crate::{
     },
     ui::{
         select_opt, CertificateOwnerIcon, ChevronToggleIcon, EnvelopeClosedIcon, ExoSelect,
+        UsersIcon,
     },
 };
 
@@ -142,6 +143,8 @@ pub fn ScratchpadEditor(
     let (snapshot_bytes, set_snapshot_bytes) = signal::<Vec<u8>>(Vec::new());
     let (sync_base_snapshot, set_sync_base_snapshot) = signal::<Option<Vec<u8>>>(None);
     let (syncing, set_syncing) = signal(false);
+    let (local_typing_active, set_local_typing_active) = signal(false);
+    let (local_typing_seq, set_local_typing_seq) = signal(0_u64);
     let (flush_seq, set_flush_seq) = signal(0_u64);
     let (remote_typing_active, set_remote_typing_active) = signal(false);
     let (remote_typing_did, set_remote_typing_did) = signal::<Option<String>>(None);
@@ -379,7 +382,19 @@ pub fn ScratchpadEditor(
                     "inputLocale": loc,
                 }))
             {
-                let _ = req.send().await;
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        set_local_typing_active.set(true);
+                        let next_lseq = local_typing_seq.get_untracked() + 1;
+                        set_local_typing_seq.set(next_lseq);
+                        leptos::task::spawn_local(async move {
+                            sleep_ms(1200).await;
+                            if local_typing_seq.get_untracked() == next_lseq {
+                                set_local_typing_active.set(false);
+                            }
+                        });
+                    }
+                }
             }
             set_syncing.set(false);
         });
@@ -596,7 +611,7 @@ pub fn ScratchpadEditor(
 
                                     <span
                                         class=move || {
-                                            if syncing.get() || remote_typing_active.get() {
+                                            if syncing.get() || local_typing_active.get() || remote_typing_active.get() {
                                                 "exo-sync-led exo-sync-led-active"
                                             } else {
                                                 "exo-sync-led"
@@ -604,14 +619,14 @@ pub fn ScratchpadEditor(
                                         }
                                         role="status"
                                         aria-label=move || {
-                                            if syncing.get() || remote_typing_active.get() {
+                                            if syncing.get() || local_typing_active.get() || remote_typing_active.get() {
                                                 i18n.tr("scratchpad_sync_active_aria", "Synchronizing changes")
                                             } else {
                                                 i18n.tr("scratchpad_sync_idle_aria", "Synchronized")
                                             }
                                         }
                                         title=move || {
-                                            if syncing.get() || remote_typing_active.get() {
+                                            if syncing.get() || local_typing_active.get() || remote_typing_active.get() {
                                                 i18n.tr("scratchpad_sync_active_aria", "Synchronizing changes")
                                             } else {
                                                 i18n.tr("scratchpad_sync_idle_aria", "Synchronized")
@@ -652,7 +667,7 @@ pub fn ScratchpadEditor(
                                         class="exo-collab-panel-toggle"
                                         aria-expanded=move || if !collab_panel_collapsed.get() { "true" } else { "false" }
                                         aria-controls="exo-scratch-collabs-panel"
-                                        aria-label=move || i18n.tr("scratchpad_collabs_toggle_aria", "Toggle collaborators panel")
+                                        aria-label=move || i18n.tr("scratchpad_collabs_toggle_aria", "Toggle members panel")
                                         on:click=move |_| {
                                             let next = !collab_panel_collapsed.get_untracked();
                                             set_collab_panel_collapsed.set(next);
@@ -665,9 +680,18 @@ pub fn ScratchpadEditor(
                                             }
                                         }
                                     >
-                                        <span>{move || i18n.tr("scratchpad_collab_chip", "Collaborators")}</span>
+                                        <img
+                                            src="/exonovel-symbol.png"
+                                            alt=""
+                                            aria-hidden="true"
+                                            class="exo-brand-mark-icon"
+                                        />
+                                        <span>{move || i18n.tr("scratchpad_collab_chip", "Members")}</span>
                                         <span class="exo-collab-chip-count tabular-nums">
-                                            {move || state_view.get().collaborators.len()}
+                                            {move || {
+                                                let sp = state_view.get();
+                                                sp.collaborators.len() + sp.readers.len()
+                                            }}
                                         </span>
                                         <ChevronToggleIcon expanded=Signal::derive(move || !collab_panel_collapsed.get()) />
                                     </button>
@@ -676,71 +700,135 @@ pub fn ScratchpadEditor(
 
                             <Show when=move || !collab_panel_collapsed.get()>
                                 <div id="exo-scratch-collabs-panel" class="exo-collab-panel">
-                                    <div class="exo-scratch-footer-collabs">
-                                        {move || {
-                                            state_view
-                                                .get()
-                                                .collaborators
-                                                .into_iter()
-                                                .map(|c| {
-                                                    let c_did = c.did_peer.clone();
-                                                    let c_init = c
-                                                        .display_name
-                                                        .chars()
-                                                        .next()
-                                                        .unwrap_or('W')
-                                                        .to_uppercase()
-                                                        .to_string();
-                                                    let is_owner_role = c.status == "owner";
-                                                    let is_invited = c.status == "invited";
-                                                    view! {
-                                                        <span class="exo-scratch-collab-pill">
-                                                            {if is_safe_avatar_url(&c.avatar_thumb_url) {
-                                                                view! { <img src=c.avatar_thumb_url alt=c.display_name.clone() class="exo-avatar-inline" /> }.into_any()
-                                                            } else {
-                                                                view! { <span class="exo-avatar-inline">{c_init}</span> }.into_any()
-                                                            }}
-                                                            <span>{c.display_name}</span>
-                                                            {is_owner_role.then(|| view! {
-                                                                <span
-                                                                    class="exo-role-icon"
-                                                                    title=move || i18n.tr("scratchpad_owner_title", "Owner / Manager")
-                                                                    aria-label=move || i18n.tr("scratchpad_owner_title", "Owner / Manager")
-                                                                >
-                                                                    <CertificateOwnerIcon />
-                                                                </span>
-                                                            })}
-                                                            {if is_invited {
-                                                                view! {
+                                    <div class="exo-collab-panel-lists">
+                                        <p class="exo-scratch-footer-collabs">
+                                            {move || {
+                                                state_view
+                                                    .get()
+                                                    .collaborators
+                                                    .into_iter()
+                                                    .map(|c| {
+                                                        let c_did = c.did_peer.clone();
+                                                        let c_init = c
+                                                            .display_name
+                                                            .chars()
+                                                            .next()
+                                                            .unwrap_or('W')
+                                                            .to_uppercase()
+                                                            .to_string();
+                                                        let is_owner_role = c.status == "owner";
+                                                        let is_invited = c.status == "invited";
+                                                        view! {
+                                                            <span class="exo-scratch-collab-pill">
+                                                                {if is_safe_avatar_url(&c.avatar_thumb_url) {
+                                                                    view! { <img src=c.avatar_thumb_url alt=c.display_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                                } else {
+                                                                    view! { <span class="exo-avatar-inline">{c_init}</span> }.into_any()
+                                                                }}
+                                                                <span>{c.display_name}</span>
+                                                                {is_owner_role.then(|| view! {
                                                                     <span
-                                                                        class="exo-invite-icon"
-                                                                        title=move || i18n.tr("scratchpad_invited_title", "Invited")
-                                                                        aria-label=move || i18n.tr("scratchpad_invited_title", "Invited")
+                                                                        class="exo-role-icon"
+                                                                        title=move || i18n.tr("scratchpad_owner_title", "Owner / Manager")
+                                                                        aria-label=move || i18n.tr("scratchpad_owner_title", "Owner / Manager")
                                                                     >
-                                                                        <EnvelopeClosedIcon />
+                                                                        <CertificateOwnerIcon />
                                                                     </span>
-                                                                }.into_any()
-                                                            } else {
-                                                                view! {
-                                                                    <span
-                                                                        class=move || {
-                                                                            let is_self_sync = self_did_sv.with_value(|sd| sd == &c_did) && syncing.get();
-                                                                            let is_remote_sync = remote_typing_did.get().as_deref() == Some(c_did.as_str());
-                                                                            if is_self_sync || is_remote_sync {
-                                                                                "exo-sync-led exo-sync-led-active"
-                                                                            } else {
-                                                                                "exo-sync-led"
+                                                                })}
+                                                                {if is_invited {
+                                                                    view! {
+                                                                        <span
+                                                                            class="exo-invite-icon"
+                                                                            title=move || i18n.tr("scratchpad_invited_title", "Invited")
+                                                                            aria-label=move || i18n.tr("scratchpad_invited_title", "Invited")
+                                                                        >
+                                                                            <EnvelopeClosedIcon />
+                                                                        </span>
+                                                                    }.into_any()
+                                                                } else {
+                                                                    view! {
+                                                                        <span
+                                                                            class=move || {
+                                                                                let is_self_sync = self_did_sv.with_value(|sd| sd == &c_did)
+                                                                                    && (syncing.get() || local_typing_active.get());
+                                                                                let is_remote_sync = remote_typing_did.get().as_deref() == Some(c_did.as_str());
+                                                                                if is_self_sync || is_remote_sync {
+                                                                                    "exo-sync-led exo-sync-led-active"
+                                                                                } else {
+                                                                                    "exo-sync-led"
+                                                                                }
                                                                             }
-                                                                        }
-                                                                        aria-hidden="true"
+                                                                            aria-hidden="true"
+                                                                        />
+                                                                    }.into_any()
+                                                                }}
+                                                            </span>
+                                                        }
+                                                    })
+                                                    .collect_view()
+                                            }}
+                                        </p>
+
+                                        <Show when=move || !state_view.get().readers.is_empty()>
+                                            <p
+                                                class="exo-scratch-footer-readers"
+                                                aria-label=move || i18n.tr("scratchpad_readers_label", "Readers")
+                                            >
+                                                <span class="exo-scratch-readers-label">
+                                                    {move || i18n.tr("scratchpad_readers_label", "Readers")}
+                                                </span>
+                                                {move || {
+                                                    state_view
+                                                        .get()
+                                                        .readers
+                                                        .into_iter()
+                                                        .map(|r| {
+                                                            let r_init = r
+                                                                .display_name
+                                                                .chars()
+                                                                .next()
+                                                                .unwrap_or('R')
+                                                                .to_uppercase()
+                                                                .to_string();
+                                                            let r_title = if r.status == "invited" {
+                                                                format!(
+                                                                    "{} ({})",
+                                                                    r.display_name,
+                                                                    i18n.tr_untracked("scratchpad_status_invited", "invited")
+                                                                )
+                                                            } else {
+                                                                r.display_name.clone()
+                                                            };
+                                                            let av_cls = if r.status == "invited" {
+                                                                "exo-avatar-inline exo-reader-avatar-invited"
+                                                            } else {
+                                                                "exo-avatar-inline"
+                                                            };
+                                                            if is_safe_avatar_url(&r.avatar_thumb_url) {
+                                                                view! {
+                                                                    <img
+                                                                        src=r.avatar_thumb_url
+                                                                        alt=r.display_name
+                                                                        title=r_title
+                                                                        class=av_cls
                                                                     />
                                                                 }.into_any()
-                                                            }}
-                                                        </span>
-                                                    }
-                                                })
-                                                .collect_view()
-                                        }}
+                                                            } else {
+                                                                view! {
+                                                                    <span
+                                                                        class=av_cls
+                                                                        title=r_title.clone()
+                                                                        aria-label=r_title
+                                                                    >
+                                                                        {r_init}
+                                                                    </span>
+                                                                }.into_any()
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                }}
+                                            </p>
+                                        </Show>
                                     </div>
 
                                     <div class="exo-collab-chip-wrap">
@@ -755,8 +843,8 @@ pub fn ScratchpadEditor(
                                                 }
                                             }
                                         >
-                                            <span class="exo-collab-chip-dot" />
-                                            <span>{move || i18n.tr("scratchpad_collab_chip", "Collaborators")}</span>
+                                            <UsersIcon />
+                                            <span>{move || i18n.tr("scratchpad_invite_trigger", "Invite...")}</span>
                                             <span class="exo-collab-chip-count tabular-nums">
                                                 {move || state_view.get().candidates.len()}
                                             </span>

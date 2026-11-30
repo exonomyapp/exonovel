@@ -521,6 +521,17 @@ pub struct ScratchpadCollaboratorView {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScratchpadReaderView {
+    pub did_peer: String,
+    pub display_name: String,
+    pub handle: String,
+    pub avatar_thumb_url: String,
+    pub status: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CollaboratorCandidate {
     pub did_peer: String,
     pub display_name: String,
@@ -543,6 +554,8 @@ pub struct ScratchpadStateView {
     pub promoted_work_id: Option<String>,
     pub promoted_work_title: Option<String>,
     pub collaborators: Vec<ScratchpadCollaboratorView>,
+    #[serde(default)]
+    pub readers: Vec<ScratchpadReaderView>,
     pub candidates: Vec<CollaboratorCandidate>,
     pub updated_at: String,
 }

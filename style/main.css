@@ -2927,12 +2927,16 @@ html[data-appearance="dark"] .exo-btn-google {
   background: var(--surface);
 }
 
-.exo-collab-chip-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok-text);
+.exo-brand-mark-icon {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
   flex-shrink: 0;
+}
+
+.exo-users-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
 }
 
 .exo-collab-chip-count {
@@ -3174,14 +3178,16 @@ html[data-appearance="dark"] .exo-btn-google {
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: var(--ok-text);
-  border: 1.5px solid var(--ok-border);
-  opacity: 0.72;
+  background: var(--text-muted);
+  border: 1.5px solid var(--border);
+  opacity: 0.35;
   flex-shrink: 0;
-  transition: opacity 0.2s ease, box-shadow 0.2s ease;
+  transition: opacity 0.2s ease, background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .exo-sync-led-active {
+  background: var(--ok-text);
+  border-color: var(--ok-border);
   opacity: 1;
   box-shadow: 0 0 0 3px var(--ok-bg);
   animation: exoSyncBlink 0.72s ease-in-out infinite;
@@ -3190,27 +3196,63 @@ html[data-appearance="dark"] .exo-btn-google {
 @media (prefers-reduced-motion: reduce) {
   .exo-sync-led-active {
     animation: none;
+    background: var(--ok-text);
+    border-color: var(--ok-border);
     opacity: 1;
     box-shadow: 0 0 0 3px var(--ok-bg);
   }
 }
 
 .exo-collab-panel {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px 14px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 
+.exo-collab-panel > .exo-collab-chip-wrap {
+  justify-self: end;
+  align-self: end;
+}
+
+.exo-collab-panel-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
 .exo-scratch-footer-collabs {
+  margin: 0;
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.exo-scratch-footer-readers {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.exo-scratch-readers-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-inline-end: 2px;
+}
+
+.exo-reader-avatar-invited {
+  opacity: 0.72;
+  outline: 1.5px dashed var(--text-muted);
+  outline-offset: 1px;
 }
 
 .exo-scratch-collab-pill {
@@ -3290,6 +3332,9 @@ html[data-appearance="dark"] .exo-btn-google {
     max-width: none;
     max-height: calc(100dvh - 140px);
     z-index: 95;
+  }
+  .exo-collab-panel {
+    grid-template-columns: minmax(0, 1fr);
   }
   .exo-scratch-util-right {
     margin-inline-start: 0;
