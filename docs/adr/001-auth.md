@@ -52,3 +52,4 @@ Ownership must be cryptographically grounded, portable across platforms, and ind
 - [002-ng-flow](001-auth/002-ng-flow.md) — Itemized NextGraph auth flow & technologies (Keep / Modify / Drop checklist)
 - [003-wallets](001-auth/003-wallets.md) — NextGraph `ng-wallet` vs MetaMask vs Reown AppKit / Privy / Passkeys
 - [004-vault-kms](001-auth/004-vault-kms.md) — HashiCorp Vault Transit KMS vs Neon Better Auth boundaries
+- [005-device-switch](001-auth/005-device-switch.md) — Multi-account remembered device switching & Profile email alias editing

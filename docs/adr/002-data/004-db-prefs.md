@@ -23,15 +23,16 @@ ExoNovel already authenticates users via Managed Better Auth and stores preferen
   - `locale`, `preferred_ui_locales`, `default_input_locale`, `preferred_input_locales`
   - `preferred_format`, `timezone`, `active_persona_did`
   - `last_active_tab`, `last_doc_path`
-  - **Invisible UI preferences** (`docs_sidebar_collapsed`, `docs_sidebar_width`, `profile_nav_width`, `profile_nav_collapsed`, `preferences_nav_width`, `preferences_nav_collapsed`, `guides_nav_width`, `guides_nav_collapsed`, and matching width/collapse columns for any future split-navigation page). Because **Dear World**, **Profile**, and **Preferences** present distinct navigation sets, each page persists its own width and collapsed boolean independently rather than sharing a single column.
+  - **Invisible UI preferences** (`docs_nav_width`, `docs_nav_collapsed`, `profile_nav_width`, `profile_nav_collapsed`, `preferences_nav_width`, `preferences_nav_collapsed`, `guides_nav_width`, `guides_nav_collapsed`, `scratchpad_collabs_collapsed`, and matching width/collapse columns for any future split-navigation page). Because **Docs & ADRs**, **Dear World**, **Profile**, and **Preferences** present distinct navigation sets, each page persists its own width and collapsed boolean independently rather than sharing a single column.
+  - **Presence status preferences** (`presence_status`, `show_presence_status`, `presence_statuses[]`, see [013-presence](../../013-presence.md))
   - Notification flags (`notify_prefs_json`)
 - Server-side rendering (`shell()` in `crates/server/src/main.rs`) injects `<html lang="..." dir="..." data-appearance="...">` directly without reading `localStorage`.
 
 ### 2. Modular Collapsible & Half-Page-Bounded Split Navigation Architecture (Required)
 - **Single Modular Split Component (`crates/app/src/ui.rs`)**:
-  - Replace duplicated static/reactive split layouts (`ExoSettingsSplit` and `ExoReactiveSettingsSplit`) and duplicated resizer handlers with **one shared modular split shell** (`ExoSettingsPage` + unified split sidebar/resizer component) consumed by **Dear World**, **Profile**, **Preferences**, and all upcoming split-navigation pages.
+  - **One shared modular split shell** (`ExoSplitPage`, `ExoSplitAsideShell`, `ExoSplitContentShell`, and `use_split_resize`) powers **Profile**, **Preferences**, **Dear World**, **Docs & ADRs** (`ltr_only=true`), and all upcoming split-navigation pages.
 - **Collapse-to-Zero Toggle Icon**:
-  - All shared split pages (**Dear World**, **Profile**, **Preferences**, and future split pages) **MUST** render a clean collapse/expand icon toggle controlling the left navigation bar.
+  - All shared split pages (**Docs & ADRs**, **Dear World**, **Profile**, **Preferences**, and future split pages) **MUST** render a clean collapse/expand icon toggle controlling the left navigation bar.
   - Collapsing sets the left navigation rail width to `0` (`collapsed = true`), letting the content pane reclaim the full layout width while keeping an accessible expand icon visible to restore the rail to its saved width.
   - This toggle operates purely as an **invisible preference** synced automatically to `user_profiles` on pointer/click interaction with zero form inputs in **Preferences**.
 - **Half-Page (`50%`) Maximum Width & Viewport Scope**:
@@ -46,7 +47,7 @@ ExoNovel already authenticates users via Managed Better Auth and stores preferen
 Do **not** store durable preferences in `localStorage`. The only client state permitted before an account session exists is:
 1. **Pending Invite Referral Code (`sessionStorage`)**: Temporary handshake value (`exo_pending_invite`) held only across the OAuth redirect from Sign-In back to ExoNovel, then immediately claimed to PostgreSQL (`POST /api/invites/claim`) and deleted.
 2. **Pre-Auth Sign-In Language / Theme Choice & Guest Dear World Toggle (Session-Free Memory)**: While unauthenticated, theme, language, and **Dear World** sidebar collapse/resize operate in memory and sync to `user_profiles` once signed in.
-3. **Offline Mobile/Desktop Local Store (`willow25`)**: When native mobile/desktop clients gain offline editing (`002-iroh`), durable preferences and invisible UI settings replicate as **Willow Protocol** entries under `/personas/...` and `/profile`, replacing browser `localStorage` across all platforms.
+3. **Offline Mobile/Desktop Local Store (`willow25`)**: When native mobile/desktop clients gain offline editing (`002-iroh`), durable preferences and invisible UI preferences replicate as **Willow Protocol** entries under `/personas/...` and `/profile`, replacing browser `localStorage` across all platforms.
 
 ## Consequences
 

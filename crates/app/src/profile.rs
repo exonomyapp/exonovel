@@ -14,9 +14,9 @@ use crate::{
         ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView, WorksResponse,
     },
     ui::{
-        normalize_settings_nav_width, select_opt, use_settings_resize, CertificateOwnerIcon,
-        ExoFileButton, ExoSelect, ExoSettingsPage, ExoSettingsSplit, SettingsNavGroup,
-        SettingsNavIcon, SettingsNavItem,
+        normalize_split_nav_width, select_opt, use_split_resize, CertificateOwnerIcon,
+        ExoFileButton, ExoSelect, ExoSplitPage, ExoSplitNav, SplitNavGroup,
+        SplitNavIcon, SplitNavItem,
     },
 };
 
@@ -618,7 +618,7 @@ pub fn ProfileView(
         .and_then(|u| u.profile.as_ref().map(|p| p.profile_nav_collapsed))
         .unwrap_or(false);
 
-    let resize = use_settings_resize(
+    let resize = use_split_resize(
         initial_nav_w,
         initial_nav_collapsed,
         Callback::new(move |new_w: i32| {
@@ -668,19 +668,19 @@ pub fn ProfileView(
     Effect::new(move |_| {
         if !resize.dragging.get_untracked() {
             if let Some(p) = current_user.get().and_then(|u| u.profile) {
-                resize.width.set(normalize_settings_nav_width(p.profile_nav_width));
+                resize.width.set(normalize_split_nav_width(p.profile_nav_width));
                 resize.collapsed.set(p.profile_nav_collapsed);
             }
         }
     });
 
     let nav_groups = vec![
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: false,
             heading: None,
             visible: true,
-            items: vec![SettingsNavItem {
-                icon: SettingsNavIcon::Overview,
+            items: vec![SplitNavItem {
+                icon: SplitNavIcon::Overview,
                 label_key: "tab_overview",
                 label_fallback: "Overview",
                 is_active: Signal::derive(move || {
@@ -689,13 +689,13 @@ pub fn ProfileView(
                 on_click: Callback::new(move |_| set_active_profile_tab.set(ProfileTab::Overview)),
             }],
         },
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: true,
             heading: Some(("nav_group_writing", "Writing & Collaboration")),
             visible: true,
             items: vec![
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Book,
+                SplitNavItem {
+                    icon: SplitNavIcon::Book,
                     label_key: "tab_works",
                     label_fallback: "Works",
                     is_active: Signal::derive(move || {
@@ -703,8 +703,8 @@ pub fn ProfileView(
                     }),
                     on_click: Callback::new(move |_| set_active_profile_tab.set(ProfileTab::Works)),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Users,
+                SplitNavItem {
+                    icon: SplitNavIcon::Users,
                     label_key: "tab_groups",
                     label_fallback: "Groups & Invites",
                     is_active: Signal::derive(move || {
@@ -714,8 +714,8 @@ pub fn ProfileView(
                         set_active_profile_tab.set(ProfileTab::Groups)
                     }),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Personas,
+                SplitNavItem {
+                    icon: SplitNavIcon::Personas,
                     label_key: "tab_personas",
                     label_fallback: "Personas",
                     is_active: Signal::derive(move || {
@@ -727,13 +727,13 @@ pub fn ProfileView(
                 },
             ],
         },
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: true,
             heading: Some(("nav_group_commerce", "Billing & Reader Access")),
             visible: true,
             items: vec![
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Wallet,
+                SplitNavItem {
+                    icon: SplitNavIcon::Wallet,
                     label_key: "tab_wallet",
                     label_fallback: "Wallet",
                     is_active: Signal::derive(move || {
@@ -743,8 +743,8 @@ pub fn ProfileView(
                         set_active_profile_tab.set(ProfileTab::Wallet)
                     }),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Lock,
+                SplitNavItem {
+                    icon: SplitNavIcon::Lock,
                     label_key: "tab_paywalls",
                     label_fallback: "Paywalls",
                     is_active: Signal::derive(move || {
@@ -754,8 +754,8 @@ pub fn ProfileView(
                         set_active_profile_tab.set(ProfileTab::Paywalls)
                     }),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Layers,
+                SplitNavItem {
+                    icon: SplitNavIcon::Layers,
                     label_key: "tab_plans",
                     label_fallback: "Plans",
                     is_active: Signal::derive(move || {
@@ -765,12 +765,12 @@ pub fn ProfileView(
                 },
             ],
         },
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: true,
             heading: Some(("nav_group_personalization", "Personalization")),
             visible: true,
-            items: vec![SettingsNavItem {
-                icon: SettingsNavIcon::Globe,
+            items: vec![SplitNavItem {
+                icon: SplitNavIcon::Globe,
                 label_key: "tab_langs_alerts",
                 label_fallback: "Languages & Notifications",
                 is_active: Signal::derive(move || {
@@ -784,7 +784,7 @@ pub fn ProfileView(
     ];
 
     view! {
-        <ExoSettingsPage resize=resize>
+        <ExoSplitPage resize=resize>
             <div class="exo-gh-header">
                 <div class="exo-home-hero">
                     {move || {
@@ -857,7 +857,7 @@ pub fn ProfileView(
                 <div class="exo-alert-error">{m}</div>
             })}
 
-            <ExoSettingsSplit
+            <ExoSplitNav
                 resize=resize
                 nav_aria_label=Signal::derive(move || i18n.tr("profile_tabs_aria", "Profile sections"))
                 groups=nav_groups
@@ -1986,7 +1986,7 @@ pub fn ProfileView(
                     </div>
                 }.into_any(),
             }}
-            </ExoSettingsSplit>
-        </ExoSettingsPage>
+            </ExoSplitNav>
+        </ExoSplitPage>
     }
 }

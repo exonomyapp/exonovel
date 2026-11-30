@@ -238,7 +238,7 @@ pub fn ExoFileButton(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsNavIcon {
+pub enum SplitNavIcon {
     User,
     Apps,
     Globe,
@@ -255,15 +255,15 @@ pub enum SettingsNavIcon {
 }
 
 #[component]
-fn SettingsNavSvg(icon: SettingsNavIcon) -> impl IntoView {
+fn SplitNavSvg(icon: SplitNavIcon) -> impl IntoView {
     match icon {
-        SettingsNavIcon::User => view! {
+        SplitNavIcon::User => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="8" cy="5.25" r="2.75"/>
                 <path d="M2.75 13.75c0-2.6 2.35-4.25 5.25-4.25s5.25 1.65 5.25 4.25"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Apps => view! {
+        SplitNavIcon::Apps => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="2" width="4.75" height="4.75" rx="1"/>
                 <rect x="9.25" y="2" width="4.75" height="4.75" rx="1"/>
@@ -271,43 +271,43 @@ fn SettingsNavSvg(icon: SettingsNavIcon) -> impl IntoView {
                 <path d="M11.6 9.25V14M9.25 11.6H14"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Globe => view! {
+        SplitNavIcon::Globe => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="8" cy="8" r="6"/>
                 <path d="M2.4 8h11.2M8 2a9.2 9.2 0 0 1 2.5 6A9.2 9.2 0 0 1 8 14a9.2 9.2 0 0 1-2.5-6A9.2 9.2 0 0 1 8 2z"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Sync => view! {
+        SplitNavIcon::Sync => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M13.25 4.75A5.75 5.75 0 0 0 3.5 4.5M2.75 2.25v2.75h2.75"/>
                 <path d="M2.75 11.25A5.75 5.75 0 0 0 12.5 11.5M13.25 13.75V11h-2.75"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Bell => view! {
+        SplitNavIcon::Bell => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4.25 6.5a3.75 3.75 0 0 1 7.5 0c0 4 1.75 5 1.75 5H2.5s1.75-1 1.75-5"/>
                 <path d="M6.75 13.5a1.35 1.35 0 0 0 2.5 0"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Shield => view! {
+        SplitNavIcon::Shield => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 1.75 13.25 4v3.8c0 3.25-2.2 5.45-5.25 6.45-3.05-1-5.25-3.2-5.25-6.45V4L8 1.75z"/>
                 <path d="m6 8.2 1.35 1.35 2.75-2.8"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Overview => view! {
+        SplitNavIcon::Overview => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="8" cy="8" r="2.25"/>
                 <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Book => view! {
+        SplitNavIcon::Book => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 2.5h8.25a1.5 1.5 0 0 1 1.5 1.5v9.5a1.5 1.5 0 0 1-1.5 1.5H3a1.25 1.25 0 0 1-1.25-1.25V3.75A1.25 1.25 0 0 1 3 2.5z"/>
                 <path d="M5.25 2.5v12.5M7.75 6h3M7.75 8.75h2.25"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Users => view! {
+        SplitNavIcon::Users => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="6" cy="5.5" r="2.25"/>
                 <path d="M1.75 13.5c0-2.1 1.9-3.5 4.25-3.5s4.25 1.4 4.25 3.5"/>
@@ -315,7 +315,7 @@ fn SettingsNavSvg(icon: SettingsNavIcon) -> impl IntoView {
                 <path d="M11.25 10.25c1.75.2 3 1.3 3 3.25"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Personas => view! {
+        SplitNavIcon::Personas => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="3" width="12" height="10" rx="1.75"/>
                 <circle cx="6" cy="7.25" r="1.5"/>
@@ -323,20 +323,20 @@ fn SettingsNavSvg(icon: SettingsNavIcon) -> impl IntoView {
                 <path d="M9.75 6.5h2.5M9.75 9.25h2"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Wallet => view! {
+        SplitNavIcon::Wallet => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.25 4.25A1.5 1.5 0 0 1 3.75 2.75h8.5a1 1 0 0 1 1 1V5.5"/>
                 <rect x="2.25" y="5" width="11.5" height="8.25" rx="1.5"/>
                 <circle cx="10.75" cy="9.1" r="0.9" fill="currentColor" stroke="none"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Lock => view! {
+        SplitNavIcon::Lock => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="7" width="10" height="7" rx="1.5"/>
                 <path d="M5.25 7V5a2.75 2.75 0 1 1 5.5 0v2"/>
             </svg>
         }.into_any(),
-        SettingsNavIcon::Layers => view! {
+        SplitNavIcon::Layers => view! {
             <svg class="exo-gh-nav-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m8 2 6 3.25L8 8.5 2 5.25 8 2z"/>
                 <path d="m2 8.25 6 3.25 6-3.25"/>
@@ -369,8 +369,8 @@ fn SidebarExpandIcon() -> impl IntoView {
 }
 
 #[derive(Clone)]
-pub struct SettingsNavItem {
-    pub icon: SettingsNavIcon,
+pub struct SplitNavItem {
+    pub icon: SplitNavIcon,
     pub label_key: &'static str,
     pub label_fallback: &'static str,
     pub is_active: Signal<bool>,
@@ -378,15 +378,15 @@ pub struct SettingsNavItem {
 }
 
 #[derive(Clone)]
-pub struct SettingsNavGroup {
+pub struct SplitNavGroup {
     pub divider_before: bool,
     pub heading: Option<(&'static str, &'static str)>,
     pub visible: bool,
-    pub items: Vec<SettingsNavItem>,
+    pub items: Vec<SplitNavItem>,
 }
 
 #[derive(Clone, Copy)]
-pub struct SettingsResizeCtl {
+pub struct SplitResizeCtl {
     pub width: RwSignal<i32>,
     pub collapsed: RwSignal<bool>,
     pub max_width: RwSignal<i32>,
@@ -398,7 +398,7 @@ pub struct SettingsResizeCtl {
     pub on_toggle_collapsed: Callback<bool>,
 }
 
-pub fn normalize_settings_nav_width(raw: i32) -> i32 {
+pub fn normalize_split_nav_width(raw: i32) -> i32 {
     if raw <= 0 {
         260
     } else {
@@ -407,7 +407,7 @@ pub fn normalize_settings_nav_width(raw: i32) -> i32 {
 }
 
 #[cfg(not(feature = "ssr"))]
-pub fn sync_settings_max_width(resize: SettingsResizeCtl) {
+pub fn sync_split_max_width(resize: SplitResizeCtl) {
     if let Some(el) = resize.layout_ref.get_untracked() {
         let layout_w = el.client_width();
         if layout_w > 0 {
@@ -418,16 +418,16 @@ pub fn sync_settings_max_width(resize: SettingsResizeCtl) {
 }
 
 #[cfg(feature = "ssr")]
-pub fn sync_settings_max_width(_resize: SettingsResizeCtl) {}
+pub fn sync_split_max_width(_resize: SplitResizeCtl) {}
 
-pub fn use_settings_resize(
+pub fn use_split_resize(
     initial_width: i32,
     initial_collapsed: bool,
     on_commit: Callback<i32>,
     on_toggle_collapsed: Callback<bool>,
-) -> SettingsResizeCtl {
-    let clamped = normalize_settings_nav_width(initial_width);
-    SettingsResizeCtl {
+) -> SplitResizeCtl {
+    let clamped = normalize_split_nav_width(initial_width);
+    SplitResizeCtl {
         width: RwSignal::new(clamped),
         collapsed: RwSignal::new(initial_collapsed),
         max_width: RwSignal::new(640),
@@ -441,8 +441,8 @@ pub fn use_settings_resize(
 }
 
 #[component]
-pub fn ExoSettingsPage(
-    resize: SettingsResizeCtl,
+pub fn ExoSplitPage(
+    resize: SplitResizeCtl,
     #[prop(optional)] ltr_only: bool,
     children: Children,
 ) -> impl IntoView {
@@ -470,7 +470,7 @@ pub fn ExoSettingsPage(
             }
             on:pointermove=move |ev: web_sys::PointerEvent| {
                 if resize.dragging.get_untracked() {
-                    sync_settings_max_width(resize);
+                    sync_split_max_width(resize);
                     let delta_raw = ev.client_x() - resize.start_x.get_untracked();
                     let delta = if !ltr_only && i18n.ui_dir() == "rtl" {
                         -delta_raw
@@ -494,8 +494,8 @@ pub fn ExoSettingsPage(
 }
 
 #[component]
-pub fn ExoSettingsAsideShell(
-    resize: SettingsResizeCtl,
+pub fn ExoSplitAsideShell(
+    resize: SplitResizeCtl,
     #[prop(into)] nav_aria_label: Signal<String>,
     #[prop(optional)] ltr_only: bool,
     children: Children,
@@ -512,7 +512,7 @@ pub fn ExoSettingsAsideShell(
         if ltr_only {
             "Resize navigation sidebar".to_string()
         } else {
-            i18n.tr("settings_resize_aria", "Resize settings navigation sidebar")
+            i18n.tr("split_resize_aria", "Resize navigation sidebar")
         }
     };
 
@@ -569,7 +569,7 @@ pub fn ExoSettingsAsideShell(
                         return;
                     }
                     ev.prevent_default();
-                    sync_settings_max_width(resize);
+                    sync_split_max_width(resize);
                     let max_w = resize.max_width.get_untracked().max(200);
                     let cur = resize.width.get_untracked().clamp(200, max_w);
                     resize.width.set(cur);
@@ -578,7 +578,7 @@ pub fn ExoSettingsAsideShell(
                     resize.dragging.set(true);
                 }
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
-                    sync_settings_max_width(resize);
+                    sync_split_max_width(resize);
                     let max_w = resize.max_width.get_untracked().max(200);
                     let cur = resize.width.get_untracked().clamp(200, max_w);
                     let is_rtl = !ltr_only && i18n.ui_dir() == "rtl";
@@ -604,8 +604,8 @@ pub fn ExoSettingsAsideShell(
 }
 
 #[component]
-pub fn ExoSettingsContentShell(
-    resize: SettingsResizeCtl,
+pub fn ExoSplitContentShell(
+    resize: SplitResizeCtl,
     #[prop(optional)] ltr_only: bool,
     children: Children,
 ) -> impl IntoView {
@@ -642,17 +642,17 @@ pub fn ExoSettingsContentShell(
 }
 
 #[component]
-pub fn ExoSettingsSplit(
-    resize: SettingsResizeCtl,
+pub fn ExoSplitNav(
+    resize: SplitResizeCtl,
     #[prop(into)] nav_aria_label: Signal<String>,
-    groups: Vec<SettingsNavGroup>,
+    groups: Vec<SplitNavGroup>,
     children: Children,
 ) -> impl IntoView {
     let i18n = use_i18n();
 
     view! {
         <div class="exo-gh-layout" node_ref=resize.layout_ref>
-            <ExoSettingsAsideShell resize=resize nav_aria_label=nav_aria_label>
+            <ExoSplitAsideShell resize=resize nav_aria_label=nav_aria_label>
                 {groups
                     .into_iter()
                     .filter(|g| g.visible)
@@ -688,7 +688,7 @@ pub fn ExoSettingsSplit(
                                                 aria-current=move || if active_sig.get() { Some("page") } else { None }
                                                 on:click=move |_| on_clk.run(())
                                             >
-                                                <SettingsNavSvg icon=item.icon />
+                                                <SplitNavSvg icon=item.icon />
                                                 <span class="exo-gh-nav-label">
                                                     {move || i18n.tr(key, fallback)}
                                                 </span>
@@ -700,18 +700,18 @@ pub fn ExoSettingsSplit(
                         }
                     })
                     .collect_view()}
-            </ExoSettingsAsideShell>
+            </ExoSplitAsideShell>
 
-            <ExoSettingsContentShell resize=resize>
+            <ExoSplitContentShell resize=resize>
                 {children()}
-            </ExoSettingsContentShell>
+            </ExoSplitContentShell>
         </div>
     }
 }
 
 #[derive(Clone)]
 pub struct DynamicNavItem {
-    pub icon: SettingsNavIcon,
+    pub icon: SplitNavIcon,
     pub label: String,
     pub meta: String,
     pub is_active: bool,
@@ -726,15 +726,15 @@ pub struct DynamicNavGroup {
 }
 
 #[component]
-pub fn ExoReactiveSettingsSplit(
-    resize: SettingsResizeCtl,
+pub fn ExoReactiveSplitNav(
+    resize: SplitResizeCtl,
     #[prop(into)] nav_aria_label: Signal<String>,
     #[prop(into)] groups: Signal<Vec<DynamicNavGroup>>,
     children: Children,
 ) -> impl IntoView {
     view! {
         <div class="exo-gh-layout" node_ref=resize.layout_ref>
-            <ExoSettingsAsideShell resize=resize nav_aria_label=nav_aria_label>
+            <ExoSplitAsideShell resize=resize nav_aria_label=nav_aria_label>
                 {move || {
                     groups
                         .get()
@@ -768,7 +768,7 @@ pub fn ExoReactiveSettingsSplit(
                                                     aria-current=if is_active { Some("page") } else { None }
                                                     on:click=move |_| on_clk.run(())
                                                 >
-                                                    <SettingsNavSvg icon=item.icon />
+                                                    <SplitNavSvg icon=item.icon />
                                                     <span class="exo-gh-nav-label">{item.label}</span>
                                                     {(!meta.is_empty()).then(|| view! {
                                                         <span style="font-size: 12px; color: var(--text-muted); flex-shrink: 0;">{meta}</span>
@@ -782,11 +782,11 @@ pub fn ExoReactiveSettingsSplit(
                         })
                         .collect_view()
                 }}
-            </ExoSettingsAsideShell>
+            </ExoSplitAsideShell>
 
-            <ExoSettingsContentShell resize=resize>
+            <ExoSplitContentShell resize=resize>
                 {children()}
-            </ExoSettingsContentShell>
+            </ExoSplitContentShell>
         </div>
     }
 }

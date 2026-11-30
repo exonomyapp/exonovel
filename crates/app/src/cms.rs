@@ -13,8 +13,8 @@ use crate::{
         VerifiedUser,
     },
     ui::{
-        normalize_settings_nav_width, select_opt, use_settings_resize, ExoSelect,
-        ExoSettingsAsideShell, ExoSettingsContentShell, ExoSettingsPage,
+        normalize_split_nav_width, select_opt, use_split_resize, ExoSelect,
+        ExoSplitAsideShell, ExoSplitContentShell, ExoSplitPage,
     },
 };
 
@@ -118,14 +118,14 @@ pub fn DocsCmsView(
     let initial_docs_w = current_user
         .get_untracked()
         .and_then(|u| u.profile.as_ref().map(|p| p.docs_nav_width))
-        .map(normalize_settings_nav_width)
+        .map(normalize_split_nav_width)
         .unwrap_or(300);
     let initial_docs_collapsed = current_user
         .get_untracked()
         .and_then(|u| u.profile.as_ref().map(|p| p.docs_nav_collapsed))
         .unwrap_or(false);
 
-    let resize = use_settings_resize(
+    let resize = use_split_resize(
         initial_docs_w,
         initial_docs_collapsed,
         Callback::new(move |next_w: i32| {
@@ -177,7 +177,7 @@ pub fn DocsCmsView(
             if !resize.dragging.get_untracked() {
                 resize
                     .width
-                    .set(normalize_settings_nav_width(prof.docs_nav_width));
+                    .set(normalize_split_nav_width(prof.docs_nav_width));
                 resize.collapsed.set(prof.docs_nav_collapsed);
             }
         }
@@ -753,7 +753,7 @@ pub fn DocsCmsView(
     let is_admin = move || current_user.get().is_some_and(|u| u.is_admin);
 
     view! {
-        <ExoSettingsPage resize=resize ltr_only=true>
+        <ExoSplitPage resize=resize ltr_only=true>
             <header class="exo-gh-header">
                 <div style="min-width: 0;">
                     <h1 class="exo-h1">"Docs & ADRs"</h1>
@@ -767,7 +767,7 @@ pub fn DocsCmsView(
             </header>
 
             <div class="exo-gh-layout" node_ref=resize.layout_ref>
-                <ExoSettingsAsideShell
+                <ExoSplitAsideShell
                     resize=resize
                     nav_aria_label=Signal::derive(|| "Documentation explorer".to_string())
                     ltr_only=true
@@ -912,9 +912,9 @@ pub fn DocsCmsView(
                             }
                         />
                     </div>
-                </ExoSettingsAsideShell>
+                </ExoSplitAsideShell>
 
-                <ExoSettingsContentShell resize=resize ltr_only=true>
+                <ExoSplitContentShell resize=resize ltr_only=true>
                     <div class="exo-docs-workbench">
                         <div class="exo-docs-workbench-body">
                             <div class="exo-docs-toolbar">
@@ -1794,8 +1794,8 @@ pub fn DocsCmsView(
                             }
                         })}
                     </div>
-                </ExoSettingsContentShell>
+                </ExoSplitContentShell>
             </div>
-        </ExoSettingsPage>
+        </ExoSplitPage>
     }
 }

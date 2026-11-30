@@ -14,8 +14,8 @@ use crate::{
         ProfilePatchResponse, VerifiedUser,
     },
     ui::{
-        select_opt, ExoFileButton, ExoSelect, ExoSettingsPage, ExoSettingsSplit, SettingsNavGroup,
-        SettingsNavIcon, SettingsNavItem, use_settings_resize,
+        select_opt, ExoFileButton, ExoSelect, ExoSplitPage, ExoSplitNav, SplitNavGroup,
+        SplitNavIcon, SplitNavItem, use_split_resize,
     },
 };
 
@@ -674,7 +674,7 @@ pub fn PreferencesView(
         ]
     });
 
-    let resize = use_settings_resize(
+    let resize = use_split_resize(
         prof.preferences_nav_width,
         prof.preferences_nav_collapsed,
         Callback::new(move |new_w: i32| {
@@ -710,13 +710,13 @@ pub fn PreferencesView(
     );
 
     let nav_groups = vec![
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: false,
             heading: Some(("nav_group_account", "Account")),
             visible: true,
             items: vec![
-                SettingsNavItem {
-                    icon: SettingsNavIcon::User,
+                SplitNavItem {
+                    icon: SplitNavIcon::User,
                     label_key: "sec_account",
                     label_fallback: "Account & Sovereign Identity",
                     is_active: Signal::derive(move || {
@@ -726,8 +726,8 @@ pub fn PreferencesView(
                         set_active_section.set(PreferencesSection::Account)
                     }),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Apps,
+                SplitNavItem {
+                    icon: SplitNavIcon::Apps,
                     label_key: "sec_connected_apps",
                     label_fallback: "Connected Apps & Google Docs",
                     is_active: Signal::derive(move || {
@@ -739,13 +739,13 @@ pub fn PreferencesView(
                 },
             ],
         },
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: true,
             heading: Some(("nav_group_workspace", "Workspace & Delivery")),
             visible: true,
             items: vec![
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Globe,
+                SplitNavItem {
+                    icon: SplitNavIcon::Globe,
                     label_key: "sec_appearance_langs",
                     label_fallback: "Languages (29)",
                     is_active: Signal::derive(move || {
@@ -755,8 +755,8 @@ pub fn PreferencesView(
                         set_active_section.set(PreferencesSection::AppearanceAndLanguages)
                     }),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Sync,
+                SplitNavItem {
+                    icon: SplitNavIcon::Sync,
                     label_key: "sec_sync_storage",
                     label_fallback: "Web, Device & Collaboration Sync",
                     is_active: Signal::derive(move || {
@@ -766,8 +766,8 @@ pub fn PreferencesView(
                         set_active_section.set(PreferencesSection::SyncAndStorage)
                     }),
                 },
-                SettingsNavItem {
-                    icon: SettingsNavIcon::Bell,
+                SplitNavItem {
+                    icon: SplitNavIcon::Bell,
                     label_key: "sec_notifications",
                     label_fallback: "Notification Channels",
                     is_active: Signal::derive(move || {
@@ -779,12 +779,12 @@ pub fn PreferencesView(
                 },
             ],
         },
-        SettingsNavGroup {
+        SplitNavGroup {
             divider_before: true,
             heading: Some(("nav_group_admin", "Administration")),
             visible: is_admin,
-            items: vec![SettingsNavItem {
-                icon: SettingsNavIcon::Shield,
+            items: vec![SplitNavItem {
+                icon: SplitNavIcon::Shield,
                 label_key: "sec_admin_allowlist",
                 label_fallback: "Docs Allowlist & Accounts",
                 is_active: Signal::derive(move || {
@@ -798,7 +798,7 @@ pub fn PreferencesView(
     ];
 
     view! {
-        <ExoSettingsPage resize=resize>
+        <ExoSplitPage resize=resize>
             <div class="exo-gh-header">
                 <div>
                     <h1 class="exo-h1">{move || i18n.tr("preferences_title", "Preferences")}</h1>
@@ -821,7 +821,7 @@ pub fn PreferencesView(
                 </button>
             </div>
 
-            <ExoSettingsSplit
+            <ExoSplitNav
                 resize=resize
                 nav_aria_label=Signal::derive(move || i18n.tr("preferences_nav_aria", "Preferences sections"))
                 groups=nav_groups
@@ -1661,7 +1661,7 @@ pub fn PreferencesView(
                             </div>
                         }.into_any(),
                     }}
-            </ExoSettingsSplit>
-        </ExoSettingsPage>
+            </ExoSplitNav>
+        </ExoSplitPage>
     }
 }

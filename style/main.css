@@ -633,7 +633,7 @@ html[data-appearance="dark"] .navbar-logo-dark {
   font-weight: 600;
 }
 
-/* Unified Non-Floating Settings & Profile Split Layout (GitHub Settings style) */
+/* Unified Non-Floating Split Navigation Layout (Preferences, Profile, Dear World & Docs) */
 .exo-gh-page {
   flex: 1;
   background: var(--surface);
@@ -2700,7 +2700,7 @@ html[data-appearance="dark"] .exo-btn-google {
   }
 }
 
-/* Dear World Prose & Split Settings Parity */
+/* Dear World Prose & Split Layout Parity */
 .exo-guides-doc {
   max-width: 78ch;
 }

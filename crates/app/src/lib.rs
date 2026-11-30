@@ -38,8 +38,8 @@ use crate::{
     profile::ProfileView,
     scratchpad::ScratchpadEditor,
     ui::{
-        normalize_settings_nav_width, select_opt, use_settings_resize, DynamicNavGroup,
-        DynamicNavItem, ExoReactiveSettingsSplit, ExoSelect, ExoSettingsPage, SettingsNavIcon,
+        normalize_split_nav_width, select_opt, use_split_resize, DynamicNavGroup,
+        DynamicNavItem, ExoReactiveSplitNav, ExoSelect, ExoSplitPage, SplitNavIcon,
     },
 };
 
@@ -1739,7 +1739,7 @@ fn DearWorldGuidesView(
         .and_then(|u| u.profile)
         .map(|p| (p.guides_nav_width, p.guides_nav_collapsed))
         .unwrap_or((260, false));
-    let resize = use_settings_resize(
+    let resize = use_split_resize(
         initial_guides_w,
         initial_guides_collapsed,
         Callback::new(move |new_w: i32| {
@@ -1793,7 +1793,7 @@ fn DearWorldGuidesView(
             if !resize.dragging.get_untracked() {
                 resize
                     .width
-                    .set(normalize_settings_nav_width(prof.guides_nav_width));
+                    .set(normalize_split_nav_width(prof.guides_nav_width));
                 resize.collapsed.set(prof.guides_nav_collapsed);
             }
         }
@@ -1847,9 +1847,9 @@ fn DearWorldGuidesView(
             let meta = format!("{}m", g.reading_minutes);
             let item = DynamicNavItem {
                 icon: if g.chapter_order == 1 {
-                    SettingsNavIcon::Overview
+                    SplitNavIcon::Overview
                 } else {
-                    SettingsNavIcon::Book
+                    SplitNavIcon::Book
                 },
                 label: format!("{}. {}", g.chapter_order, g.title),
                 meta,
@@ -1882,7 +1882,7 @@ fn DearWorldGuidesView(
     });
 
     view! {
-        <ExoSettingsPage resize=resize>
+        <ExoSplitPage resize=resize>
             <header class="exo-gh-header">
                 <div style="min-width: 0;">
                     <h1 class="exo-h1">
@@ -1918,7 +1918,7 @@ fn DearWorldGuidesView(
                 }}
             </header>
 
-            <ExoReactiveSettingsSplit
+            <ExoReactiveSplitNav
                 resize=resize
                 nav_aria_label=Signal::derive(move || i18n.tr("nav_dear_world", "Dear World"))
                 groups=nav_groups
@@ -1998,8 +1998,8 @@ fn DearWorldGuidesView(
                         }.into_any()
                     }}
                 </article>
-            </ExoReactiveSettingsSplit>
-        </ExoSettingsPage>
+            </ExoReactiveSplitNav>
+        </ExoSplitPage>
     }
 }
 
