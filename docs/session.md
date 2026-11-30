@@ -120,6 +120,8 @@
    - Added `persona-current-badge` and `profile-email-save-failed` FTL keys across all 6 `extended_ui_block` match arms in `crates/server/src/i18n.rs` and passed `.agents/skills/exonovel-rust-audit/scripts/audit.py` cleanly with zero `target/` artifacts.
 12. **Sync Console Merge PR Baseline Synchronization (`sync-console/server/githubSync.ts`)**:
    - Updated `mergeGitHubPullRequest` to fetch merged PR file entries (`GET /pulls/{pull_number}/files`), reconcile `.aistudio/sync-base/` snapshots against the post-merge `main` tree (`saveSyncBaseSnapshot(..., 'push')` for matched/post-PR blobs and `removeSyncBaseSnapshot` for deleted/renamed files), and keep PR-based multi-account workflows synchronized automatically alongside Direct Push.
+13. **`db99b022` CI Build Fix (`crates/server/src/main.rs`)**:
+   - Inspected `ExoNovel CI Failure Diagnostic` on `db99b022`: `exonovel-app` compiled with zero errors; `exonovel-server` failed with `error[E0603]` at `crates/server/src/main.rs:35` because `verify_device_slot` was imported from `crate::auth` (where it was a private `use crate::db::...` import) instead of directly from `crate::db`. Moved `verify_device_slot` to the `crate::db` import block and verified cross-module visibility across all `crates/server/src/*.rs` modules.
 
 ### Author Session: `thalperi@gmail.com` (AI Studio Workspace)
 *Scope: Both `exonomyapp/exonovel` product changes and shared `Sync Console` tooling authored from that account.*

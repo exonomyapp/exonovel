@@ -32,7 +32,7 @@ use sqlx::PgPool;
 use crate::{
     auth::{
         build_cookie_header, encode_active_slot, encode_device_slots, is_https_request,
-        parse_device_slots, verify_device_slot, verify_same_origin, AuthUser, PrimaryAuthUser,
+        parse_device_slots, verify_same_origin, AuthUser, PrimaryAuthUser,
         ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
     },
     cms::{
@@ -54,7 +54,7 @@ use crate::{
         list_invites_and_referrals, list_personas, load_media_variant, preview_invite,
         remember_device_session, save_avatar_asset, set_group_member_role, touch_device_slot,
         update_identity_account_role, update_persona, update_user_email, update_user_profile,
-        upsert_allowlist_entry, PersonaUpdateInput, ProfileUpdateInput,
+        upsert_allowlist_entry, verify_device_slot, PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
