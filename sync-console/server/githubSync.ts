@@ -2028,6 +2028,37 @@ export async function mergeGitHubPullRequest(params: {
     throw new Error('Valid pull request number is required.');
   }
 
+  const prFiles: Array<{
+    filename: string;
+    status: string;
+    sha?: string | null;
+    previous_filename?: string;
+  }> = [];
+  try {
+    for (let page = 1; page <= 3; page += 1) {
+      const filesRes = await githubRequest<
+        Array<{
+          filename: string;
+          status: string;
+          sha?: string | null;
+          previous_filename?: string;
+        }>
+      >(
+        `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/pulls/${pullNumber}/files?per_page=100&page=${page}`,
+        { token }
+      );
+      if (!Array.isArray(filesRes.data) || filesRes.data.length === 0) {
+        break;
+      }
+      prFiles.push(...filesRes.data);
+      if (filesRes.data.length < 100) {
+        break;
+      }
+    }
+  } catch {
+    // Non-fatal: proceed with PR merge even if pre-merge file listing fails
+  }
+
   const res = await githubRequest<{
     merged?: boolean;
     sha?: string;
@@ -2037,6 +2068,62 @@ export async function mergeGitHubPullRequest(params: {
     token,
     body: { merge_method: 'merge' },
   });
+
+  if (res.data.merged && prFiles.length > 0) {
+    try {
+      const { remoteBlobs } = await fetchMainTreeSnapshot(token);
+      await runWithConcurrency(prFiles, 6, async (prFile) => {
+        if (prFile.previous_filename) {
+          const prevResolved = resolveSafeSyncPath(prFile.previous_filename);
+          if (prevResolved && !remoteBlobs.has(prevResolved.relPath)) {
+            removeSyncBaseSnapshot(prevResolved.relPath);
+          }
+        }
+
+        const resolved = resolveSafeSyncPath(prFile.filename);
+        if (!resolved || isLocalUploadSkipped(resolved.relPath)) {
+          return;
+        }
+
+        const remoteMeta = remoteBlobs.get(resolved.relPath);
+        if (!remoteMeta) {
+          if (prFile.status === 'removed' && !fs.existsSync(resolved.absPath)) {
+            removeSyncBaseSnapshot(resolved.relPath);
+          }
+          return;
+        }
+
+        const existsLocal =
+          fs.existsSync(resolved.absPath) && fs.statSync(resolved.absPath).isFile();
+        if (existsLocal) {
+          const localBuf = fs.readFileSync(resolved.absPath);
+          const localSha = computeGitBlobSha(localBuf);
+          if (localSha === remoteMeta.sha) {
+            saveSyncBaseSnapshot(resolved.relPath, remoteMeta.sha, localBuf, 'push');
+            return;
+          }
+          if (prFile.sha && localSha === prFile.sha) {
+            saveSyncBaseSnapshot(resolved.relPath, prFile.sha, localBuf, 'push');
+            return;
+          }
+        }
+
+        if (prFile.sha && prFile.sha === remoteMeta.sha) {
+          const blobRes = await githubRequest<{ content: string; encoding: string }>(
+            `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/blobs/${remoteMeta.sha}`,
+            { token }
+          );
+          const remoteBuf = Buffer.from(
+            blobRes.data.content.replace(/\n/g, ''),
+            blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
+          );
+          saveSyncBaseSnapshot(resolved.relPath, remoteMeta.sha, remoteBuf, 'push');
+        }
+      });
+    } catch {
+      // Non-fatal: the PR already merged on GitHub; baseline refreshes on next diff/pull
+    }
+  }
 
   return {
     merged: Boolean(res.data.merged),

@@ -120,6 +120,16 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+html[lang="fa"],
+html[lang="fa"] body,
+[lang="fa"] {
+  font-family: "Vazirmatn", var(--font-sans);
+}
+
+[lang="en"] {
+  font-family: var(--font-sans);
+}
+
 h1, h2, h3, h4, .exo-h1, .exo-h2 {
   font-family: var(--font-display);
 }
@@ -662,6 +672,54 @@ html[data-appearance="dark"] .navbar-logo-dark {
   width: var(--exo-gh-nav-w, 260px);
   flex-shrink: 0;
   padding-inline: 8px 8px;
+}
+
+@media (min-width: 901px) {
+  .exo-gh-nav-col {
+    width: min(var(--exo-gh-nav-w, 260px), 50%);
+    max-width: 50%;
+  }
+}
+
+.exo-gh-nav-col-collapsed,
+.exo-gh-resizer-collapsed {
+  display: none !important;
+}
+
+.exo-gh-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+
+.exo-gh-collapse-btn,
+.exo-gh-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.exo-gh-collapse-btn:hover,
+.exo-gh-expand-btn:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.exo-gh-expand-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .exo-gh-nav {
@@ -3237,3 +3295,79 @@ html[data-appearance="dark"] .exo-btn-google {
     margin-inline-start: 0;
   }
 }
+
+/* Unified Docs & ADRs workbench inside .exo-gh-content */
+.exo-docs-workbench {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  min-width: 0;
+}
+
+.exo-docs-workbench-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.exo-presence-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.exo-chip-menu-presence {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.exo-chip-menu-acct-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.exo-chip-menu-acct-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  text-align: start;
+}
+
+.exo-chip-menu-acct-btn:hover {
+  background: var(--surface-muted);
+}
+
+.exo-chip-menu-acct-forget {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.exo-chip-menu-acct-forget:hover {
+  border-color: var(--border);
+  background: var(--surface-muted);
+  color: var(--danger-text);
+}
+

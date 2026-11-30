@@ -346,6 +346,28 @@ fn SettingsNavSvg(icon: SettingsNavIcon) -> impl IntoView {
     }
 }
 
+#[component]
+fn SidebarCollapseIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+            <path d="M6.25 2.5v11" />
+            <path d="M11.25 6.25 9.25 8l2 1.75" />
+        </svg>
+    }
+}
+
+#[component]
+fn SidebarExpandIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+            <path d="M6.25 2.5v11" />
+            <path d="M9.5 6.25 11.5 8l-2 1.75" />
+        </svg>
+    }
+}
+
 #[derive(Clone)]
 pub struct SettingsNavItem {
     pub icon: SettingsNavIcon,
@@ -366,44 +388,79 @@ pub struct SettingsNavGroup {
 #[derive(Clone, Copy)]
 pub struct SettingsResizeCtl {
     pub width: RwSignal<i32>,
+    pub collapsed: RwSignal<bool>,
+    pub max_width: RwSignal<i32>,
     pub dragging: RwSignal<bool>,
     pub start_x: RwSignal<i32>,
     pub start_width: RwSignal<i32>,
+    pub layout_ref: NodeRef<leptos::html::Div>,
     pub on_commit: Callback<i32>,
+    pub on_toggle_collapsed: Callback<bool>,
 }
 
 pub fn normalize_settings_nav_width(raw: i32) -> i32 {
     if raw <= 0 {
         260
     } else {
-        raw.clamp(200, 420)
+        raw.clamp(200, 1200)
     }
 }
 
-pub fn use_settings_resize(initial_width: i32, on_commit: Callback<i32>) -> SettingsResizeCtl {
+#[cfg(not(feature = "ssr"))]
+pub fn sync_settings_max_width(resize: SettingsResizeCtl) {
+    if let Some(el) = resize.layout_ref.get_untracked() {
+        let layout_w = el.client_width();
+        if layout_w > 0 {
+            let half = (layout_w / 2).clamp(200, 1200);
+            resize.max_width.set(half);
+        }
+    }
+}
+
+#[cfg(feature = "ssr")]
+pub fn sync_settings_max_width(_resize: SettingsResizeCtl) {}
+
+pub fn use_settings_resize(
+    initial_width: i32,
+    initial_collapsed: bool,
+    on_commit: Callback<i32>,
+    on_toggle_collapsed: Callback<bool>,
+) -> SettingsResizeCtl {
     let clamped = normalize_settings_nav_width(initial_width);
     SettingsResizeCtl {
         width: RwSignal::new(clamped),
+        collapsed: RwSignal::new(initial_collapsed),
+        max_width: RwSignal::new(640),
         dragging: RwSignal::new(false),
         start_x: RwSignal::new(0),
         start_width: RwSignal::new(clamped),
+        layout_ref: NodeRef::new(),
         on_commit,
+        on_toggle_collapsed,
     }
 }
 
 #[component]
-pub fn ExoSettingsPage(resize: SettingsResizeCtl, children: Children) -> impl IntoView {
+pub fn ExoSettingsPage(
+    resize: SettingsResizeCtl,
+    #[prop(optional)] ltr_only: bool,
+    children: Children,
+) -> impl IntoView {
     let i18n = use_i18n();
     let finish_drag = move || {
         if resize.dragging.get_untracked() {
             resize.dragging.set(false);
-            let committed = resize.width.get_untracked().clamp(200, 420);
+            let max_w = resize.max_width.get_untracked().max(200);
+            let committed = resize.width.get_untracked().clamp(200, max_w);
+            resize.width.set(committed);
             resize.on_commit.run(committed);
         }
     };
 
     view! {
         <main
+            lang=ltr_only.then_some("en")
+            dir=ltr_only.then_some("ltr")
             class=move || {
                 if resize.dragging.get() {
                     "exo-gh-page exo-gh-page-resizing"
@@ -413,13 +470,15 @@ pub fn ExoSettingsPage(resize: SettingsResizeCtl, children: Children) -> impl In
             }
             on:pointermove=move |ev: web_sys::PointerEvent| {
                 if resize.dragging.get_untracked() {
+                    sync_settings_max_width(resize);
                     let delta_raw = ev.client_x() - resize.start_x.get_untracked();
-                    let delta = if i18n.ui_dir() == "rtl" {
+                    let delta = if !ltr_only && i18n.ui_dir() == "rtl" {
                         -delta_raw
                     } else {
                         delta_raw
                     };
-                    let next = (resize.start_width.get_untracked() + delta).clamp(200, 420);
+                    let max_w = resize.max_width.get_untracked().max(200);
+                    let next = (resize.start_width.get_untracked() + delta).clamp(200, max_w);
                     resize.width.set(next);
                 }
             }
@@ -435,6 +494,154 @@ pub fn ExoSettingsPage(resize: SettingsResizeCtl, children: Children) -> impl In
 }
 
 #[component]
+pub fn ExoSettingsAsideShell(
+    resize: SettingsResizeCtl,
+    #[prop(into)] nav_aria_label: Signal<String>,
+    #[prop(optional)] ltr_only: bool,
+    children: Children,
+) -> impl IntoView {
+    let i18n = use_i18n();
+    let collapse_title = move || {
+        if ltr_only {
+            "Collapse navigation sidebar".to_string()
+        } else {
+            i18n.tr("nav_collapse_sidebar", "Collapse navigation sidebar")
+        }
+    };
+    let resize_aria = move || {
+        if ltr_only {
+            "Resize navigation sidebar".to_string()
+        } else {
+            i18n.tr("settings_resize_aria", "Resize settings navigation sidebar")
+        }
+    };
+
+    view! {
+        <>
+            <aside
+                class=move || if resize.collapsed.get() {
+                    "exo-gh-nav-col exo-gh-nav-col-collapsed"
+                } else {
+                    "exo-gh-nav-col"
+                }
+                aria-hidden=move || if resize.collapsed.get() { Some("true") } else { None }
+                style=move || format!("--exo-gh-nav-w: {}px;", resize.width.get())
+            >
+                <div class="exo-gh-sidebar-head">
+                    <button
+                        type="button"
+                        class="exo-gh-collapse-btn"
+                        title=collapse_title
+                        aria-label=collapse_title
+                        on:click=move |_| {
+                            resize.collapsed.set(true);
+                            resize.on_toggle_collapsed.run(true);
+                        }
+                    >
+                        <SidebarCollapseIcon />
+                    </button>
+                </div>
+                <nav class="exo-gh-nav" aria-label=move || nav_aria_label.get()>
+                    {children()}
+                </nav>
+            </aside>
+
+            <div
+                class=move || {
+                    if resize.collapsed.get() {
+                        "exo-gh-resizer exo-gh-resizer-collapsed"
+                    } else if resize.dragging.get() {
+                        "exo-gh-resizer exo-gh-resizer-dragging"
+                    } else {
+                        "exo-gh-resizer"
+                    }
+                }
+                aria-hidden=move || if resize.collapsed.get() { Some("true") } else { None }
+                role="separator"
+                tabindex=move || if resize.collapsed.get() { "-1" } else { "0" }
+                aria-orientation="vertical"
+                aria-valuemin="200"
+                aria-valuemax=move || resize.max_width.get().to_string()
+                aria-valuenow=move || resize.width.get().to_string()
+                aria-label=resize_aria
+                on:pointerdown=move |ev: web_sys::PointerEvent| {
+                    if ev.button() != 0 {
+                        return;
+                    }
+                    ev.prevent_default();
+                    sync_settings_max_width(resize);
+                    let max_w = resize.max_width.get_untracked().max(200);
+                    let cur = resize.width.get_untracked().clamp(200, max_w);
+                    resize.width.set(cur);
+                    resize.start_x.set(ev.client_x());
+                    resize.start_width.set(cur);
+                    resize.dragging.set(true);
+                }
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    sync_settings_max_width(resize);
+                    let max_w = resize.max_width.get_untracked().max(200);
+                    let cur = resize.width.get_untracked().clamp(200, max_w);
+                    let is_rtl = !ltr_only && i18n.ui_dir() == "rtl";
+                    let next_opt = match ev.key().as_str() {
+                        "ArrowLeft" => Some(if is_rtl { cur + 16 } else { cur - 16 }),
+                        "ArrowRight" => Some(if is_rtl { cur - 16 } else { cur + 16 }),
+                        "Home" => Some(200),
+                        "End" => Some(max_w),
+                        _ => None,
+                    };
+                    if let Some(raw_next) = next_opt {
+                        ev.prevent_default();
+                        let clamped = raw_next.clamp(200, max_w);
+                        if clamped != cur {
+                            resize.width.set(clamped);
+                            resize.on_commit.run(clamped);
+                        }
+                    }
+                }
+            />
+        </>
+    }
+}
+
+#[component]
+pub fn ExoSettingsContentShell(
+    resize: SettingsResizeCtl,
+    #[prop(optional)] ltr_only: bool,
+    children: Children,
+) -> impl IntoView {
+    let i18n = use_i18n();
+    let expand_title = move || {
+        if ltr_only {
+            "Show navigation sidebar".to_string()
+        } else {
+            i18n.tr("nav_expand_sidebar", "Show navigation sidebar")
+        }
+    };
+
+    view! {
+        <div class="exo-gh-content">
+            <Show when=move || resize.collapsed.get()>
+                <div class="exo-gh-expand-bar">
+                    <button
+                        type="button"
+                        class="exo-gh-expand-btn"
+                        title=expand_title
+                        aria-label=expand_title
+                        on:click=move |_| {
+                            resize.collapsed.set(false);
+                            resize.on_toggle_collapsed.run(false);
+                        }
+                    >
+                        <SidebarExpandIcon />
+                    </button>
+                </div>
+            </Show>
+            {children()}
+        </div>
+    }
+}
+
+#[component]
 pub fn ExoSettingsSplit(
     resize: SettingsResizeCtl,
     #[prop(into)] nav_aria_label: Signal<String>,
@@ -444,110 +651,60 @@ pub fn ExoSettingsSplit(
     let i18n = use_i18n();
 
     view! {
-        <div class="exo-gh-layout">
-            <aside
-                class="exo-gh-nav-col"
-                style=move || format!("--exo-gh-nav-w: {}px;", resize.width.get())
-            >
-                <nav class="exo-gh-nav" aria-label=move || nav_aria_label.get()>
-                    {groups
-                        .into_iter()
-                        .filter(|g| g.visible)
-                        .map(|group| {
-                            let heading = group.heading;
-                            let divider_before = group.divider_before;
-                            view! {
-                                <div class="exo-gh-nav-group">
-                                    {divider_before.then(|| view! {
-                                        <div class="exo-gh-nav-divider" role="separator" />
-                                    })}
-                                    {heading.map(|(h_key, h_fallback)| view! {
-                                        <div class="exo-gh-nav-group-title">
-                                            {move || i18n.tr(h_key, h_fallback)}
-                                        </div>
-                                    })}
-                                    {group
-                                        .items
-                                        .into_iter()
-                                        .map(|item| {
-                                            let active_sig = item.is_active;
-                                            let on_clk = item.on_click;
-                                            let key = item.label_key;
-                                            let fallback = item.label_fallback;
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class=move || if active_sig.get() {
-                                                        "exo-gh-nav-item exo-gh-nav-item-active"
-                                                    } else {
-                                                        "exo-gh-nav-item"
-                                                    }
-                                                    aria-current=move || if active_sig.get() { Some("page") } else { None }
-                                                    on:click=move |_| on_clk.run(())
-                                                >
-                                                    <SettingsNavSvg icon=item.icon />
-                                                    <span class="exo-gh-nav-label">
-                                                        {move || i18n.tr(key, fallback)}
-                                                    </span>
-                                                </button>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </div>
-                            }
-                        })
-                        .collect_view()}
-                </nav>
-            </aside>
-
-            <div
-                class=move || {
-                    if resize.dragging.get() {
-                        "exo-gh-resizer exo-gh-resizer-dragging"
-                    } else {
-                        "exo-gh-resizer"
-                    }
-                }
-                role="separator"
-                tabindex="0"
-                aria-orientation="vertical"
-                aria-valuemin="200"
-                aria-valuemax="420"
-                aria-valuenow=move || resize.width.get().to_string()
-                aria-label=move || i18n.tr("settings_resize_aria", "Resize settings navigation sidebar")
-                on:pointerdown=move |ev: web_sys::PointerEvent| {
-                    if ev.button() != 0 {
-                        return;
-                    }
-                    ev.prevent_default();
-                    resize.start_x.set(ev.client_x());
-                    resize.start_width.set(resize.width.get_untracked());
-                    resize.dragging.set(true);
-                }
-                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                    let cur = resize.width.get_untracked();
-                    let is_rtl = i18n.ui_dir() == "rtl";
-                    let next_opt = match ev.key().as_str() {
-                        "ArrowLeft" => Some(if is_rtl { cur + 16 } else { cur - 16 }),
-                        "ArrowRight" => Some(if is_rtl { cur - 16 } else { cur + 16 }),
-                        "Home" => Some(200),
-                        "End" => Some(420),
-                        _ => None,
-                    };
-                    if let Some(raw_next) = next_opt {
-                        ev.prevent_default();
-                        let clamped = raw_next.clamp(200, 420);
-                        if clamped != cur {
-                            resize.width.set(clamped);
-                            resize.on_commit.run(clamped);
+        <div class="exo-gh-layout" node_ref=resize.layout_ref>
+            <ExoSettingsAsideShell resize=resize nav_aria_label=nav_aria_label>
+                {groups
+                    .into_iter()
+                    .filter(|g| g.visible)
+                    .map(|group| {
+                        let heading = group.heading;
+                        let divider_before = group.divider_before;
+                        view! {
+                            <div class="exo-gh-nav-group">
+                                {divider_before.then(|| view! {
+                                    <div class="exo-gh-nav-divider" role="separator" />
+                                })}
+                                {heading.map(|(h_key, h_fallback)| view! {
+                                    <div class="exo-gh-nav-group-title">
+                                        {move || i18n.tr(h_key, h_fallback)}
+                                    </div>
+                                })}
+                                {group
+                                    .items
+                                    .into_iter()
+                                    .map(|item| {
+                                        let active_sig = item.is_active;
+                                        let on_clk = item.on_click;
+                                        let key = item.label_key;
+                                        let fallback = item.label_fallback;
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=move || if active_sig.get() {
+                                                    "exo-gh-nav-item exo-gh-nav-item-active"
+                                                } else {
+                                                    "exo-gh-nav-item"
+                                                }
+                                                aria-current=move || if active_sig.get() { Some("page") } else { None }
+                                                on:click=move |_| on_clk.run(())
+                                            >
+                                                <SettingsNavSvg icon=item.icon />
+                                                <span class="exo-gh-nav-label">
+                                                    {move || i18n.tr(key, fallback)}
+                                                </span>
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
                         }
-                    }
-                }
-            />
+                    })
+                    .collect_view()}
+            </ExoSettingsAsideShell>
 
-            <div class="exo-gh-content">
+            <ExoSettingsContentShell resize=resize>
                 {children()}
-            </div>
+            </ExoSettingsContentShell>
         </div>
     }
 }
@@ -575,113 +732,61 @@ pub fn ExoReactiveSettingsSplit(
     #[prop(into)] groups: Signal<Vec<DynamicNavGroup>>,
     children: Children,
 ) -> impl IntoView {
-    let i18n = use_i18n();
-
     view! {
-        <div class="exo-gh-layout">
-            <aside
-                class="exo-gh-nav-col"
-                style=move || format!("--exo-gh-nav-w: {}px;", resize.width.get())
-            >
-                <nav class="exo-gh-nav" aria-label=move || nav_aria_label.get()>
-                    {move || {
-                        groups
-                            .get()
-                            .into_iter()
-                            .map(|group| {
-                                let heading = group.heading;
-                                let divider_before = group.divider_before;
-                                view! {
-                                    <div class="exo-gh-nav-group">
-                                        {divider_before.then(|| view! {
-                                            <div class="exo-gh-nav-divider" role="separator" />
-                                        })}
-                                        {heading.map(|h| view! {
-                                            <div class="exo-gh-nav-group-title">{h}</div>
-                                        })}
-                                        {group
-                                            .items
-                                            .into_iter()
-                                            .map(|item| {
-                                                let is_active = item.is_active;
-                                                let on_clk = item.on_click;
-                                                let meta = item.meta;
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class=if is_active {
-                                                            "exo-gh-nav-item exo-gh-nav-item-active"
-                                                        } else {
-                                                            "exo-gh-nav-item"
-                                                        }
-                                                        aria-current=if is_active { Some("page") } else { None }
-                                                        on:click=move |_| on_clk.run(())
-                                                    >
-                                                        <SettingsNavSvg icon=item.icon />
-                                                        <span class="exo-gh-nav-label">{item.label}</span>
-                                                        {(!meta.is_empty()).then(|| view! {
-                                                            <span style="font-size: 12px; color: var(--text-muted); flex-shrink: 0;">{meta}</span>
-                                                        })}
-                                                    </button>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </div>
-                                }
-                            })
-                            .collect_view()
-                    }}
-                </nav>
-            </aside>
+        <div class="exo-gh-layout" node_ref=resize.layout_ref>
+            <ExoSettingsAsideShell resize=resize nav_aria_label=nav_aria_label>
+                {move || {
+                    groups
+                        .get()
+                        .into_iter()
+                        .map(|group| {
+                            let heading = group.heading;
+                            let divider_before = group.divider_before;
+                            view! {
+                                <div class="exo-gh-nav-group">
+                                    {divider_before.then(|| view! {
+                                        <div class="exo-gh-nav-divider" role="separator" />
+                                    })}
+                                    {heading.map(|h| view! {
+                                        <div class="exo-gh-nav-group-title">{h}</div>
+                                    })}
+                                    {group
+                                        .items
+                                        .into_iter()
+                                        .map(|item| {
+                                            let is_active = item.is_active;
+                                            let on_clk = item.on_click;
+                                            let meta = item.meta;
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=if is_active {
+                                                        "exo-gh-nav-item exo-gh-nav-item-active"
+                                                    } else {
+                                                        "exo-gh-nav-item"
+                                                    }
+                                                    aria-current=if is_active { Some("page") } else { None }
+                                                    on:click=move |_| on_clk.run(())
+                                                >
+                                                    <SettingsNavSvg icon=item.icon />
+                                                    <span class="exo-gh-nav-label">{item.label}</span>
+                                                    {(!meta.is_empty()).then(|| view! {
+                                                        <span style="font-size: 12px; color: var(--text-muted); flex-shrink: 0;">{meta}</span>
+                                                    })}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            }
+                        })
+                        .collect_view()
+                }}
+            </ExoSettingsAsideShell>
 
-            <div
-                class=move || {
-                    if resize.dragging.get() {
-                        "exo-gh-resizer exo-gh-resizer-dragging"
-                    } else {
-                        "exo-gh-resizer"
-                    }
-                }
-                role="separator"
-                tabindex="0"
-                aria-orientation="vertical"
-                aria-valuemin="200"
-                aria-valuemax="420"
-                aria-valuenow=move || resize.width.get().to_string()
-                aria-label=move || i18n.tr("settings_resize_aria", "Resize settings navigation sidebar")
-                on:pointerdown=move |ev: web_sys::PointerEvent| {
-                    if ev.button() != 0 {
-                        return;
-                    }
-                    ev.prevent_default();
-                    resize.start_x.set(ev.client_x());
-                    resize.start_width.set(resize.width.get_untracked());
-                    resize.dragging.set(true);
-                }
-                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                    let cur = resize.width.get_untracked();
-                    let is_rtl = i18n.ui_dir() == "rtl";
-                    let next_opt = match ev.key().as_str() {
-                        "ArrowLeft" => Some(if is_rtl { cur + 16 } else { cur - 16 }),
-                        "ArrowRight" => Some(if is_rtl { cur - 16 } else { cur + 16 }),
-                        "Home" => Some(200),
-                        "End" => Some(420),
-                        _ => None,
-                    };
-                    if let Some(raw_next) = next_opt {
-                        ev.prevent_default();
-                        let clamped = raw_next.clamp(200, 420);
-                        if clamped != cur {
-                            resize.width.set(clamped);
-                            resize.on_commit.run(clamped);
-                        }
-                    }
-                }
-            />
-
-            <div class="exo-gh-content">
+            <ExoSettingsContentShell resize=resize>
                 {children()}
-            </div>
+            </ExoSettingsContentShell>
         </div>
     }
 }

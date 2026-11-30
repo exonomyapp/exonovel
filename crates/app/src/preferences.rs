@@ -110,6 +110,23 @@ pub fn PreferencesView(
     });
     let (pinned_ui_locs, set_pinned_ui_locs) = signal(prof.preferred_ui_locales.clone());
     let (pinned_in_locs, set_pinned_in_locs) = signal(prof.preferred_input_locales.clone());
+    let (presence_status, set_presence_status) = signal(if prof.presence_status.trim().is_empty() {
+        "Writing".to_string()
+    } else {
+        prof.presence_status.clone()
+    });
+    let (show_presence_status, set_show_presence_status) = signal(prof.show_presence_status);
+    let (presence_statuses, set_presence_statuses) = signal(if prof.presence_statuses.is_empty() {
+        vec![
+            "Writing".to_string(),
+            "Working".to_string(),
+            "Away".to_string(),
+            "Offline".to_string(),
+        ]
+    } else {
+        prof.presence_statuses.clone()
+    });
+    let (new_presence_status, set_new_presence_status) = signal(String::new());
     let (profile_msg, set_profile_msg) = signal::<Option<String>>(None);
     let (saving_profile, set_saving_profile) = signal(false);
 
@@ -265,6 +282,9 @@ pub fn PreferencesView(
             "defaultInputLocale": next_in,
             "preferredUiLocales": next_pinned_ui,
             "preferredInputLocales": next_pinned_in,
+            "presenceStatus": presence_status.get_untracked(),
+            "showPresenceStatus": show_presence_status.get_untracked(),
+            "presenceStatuses": presence_statuses.get_untracked(),
         });
         i18n.ui_locale.set(next_ui);
         i18n.input_locale.set(next_in);
@@ -498,11 +518,22 @@ pub fn PreferencesView(
         });
     };
 
-    let back_label = move || match return_tab.get() {
-        ActiveTab::Docs => format!("← {}", i18n.tr("nav_docs", "Docs & ADRs")),
-        ActiveTab::Guides => format!("← {}", i18n.tr("nav_dear_world", "Dear World")),
-        _ => i18n.tr("back_to_desk", "← Back to Desk"),
-    };
+    let presence_options = Signal::derive(move || {
+        presence_statuses
+            .get()
+            .into_iter()
+            .map(|st| {
+                let lbl = match st.as_str() {
+                    "Away" => i18n.tr("status_away", "Away"),
+                    "Working" => i18n.tr("status_working", "Working"),
+                    "Writing" => i18n.tr("status_writing", "Writing"),
+                    "Offline" => i18n.tr("status_offline", "Offline"),
+                    other => other.to_string(),
+                };
+                select_opt(st, lbl)
+            })
+            .collect::<Vec<_>>()
+    });
 
     let format_options = Signal::derive(move || {
         vec![
@@ -645,6 +676,7 @@ pub fn PreferencesView(
 
     let resize = use_settings_resize(
         prof.preferences_nav_width,
+        prof.preferences_nav_collapsed,
         Callback::new(move |new_w: i32| {
             let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
             let fallback_jwt = initial_jwt.get_untracked();
@@ -653,6 +685,21 @@ pub fn PreferencesView(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
                     serde_json::json!({ "preferencesNavWidth": new_w }),
+                )
+                .await
+                {
+                    on_profile_updated(updated);
+                }
+            });
+        }),
+        Callback::new(move |collapsed: bool| {
+            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.get_untracked();
+            leptos::task::spawn_local(async move {
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "preferencesNavCollapsed": collapsed }),
                 )
                 .await
                 {
@@ -760,7 +807,17 @@ pub fn PreferencesView(
                     </p>
                 </div>
                 <button type="button" class="exo-btn" on:click=move |_| on_back()>
-                    {back_label}
+                    {move || match return_tab.get() {
+                        ActiveTab::Docs => view! {
+                            <span lang="en" dir="ltr">"← Docs & ADRs"</span>
+                        }.into_any(),
+                        ActiveTab::Guides => view! {
+                            <span>{format!("← {}", i18n.tr("nav_dear_world", "Dear World"))}</span>
+                        }.into_any(),
+                        _ => view! {
+                            <span>{i18n.tr("back_to_desk", "← Back to Desk")}</span>
+                        }.into_any(),
+                    }}
                 </button>
             </div>
 
@@ -870,6 +927,101 @@ pub fn PreferencesView(
                                         />
                                     </div>
 
+                                    <div style="margin: 18px 0; padding-top: 16px; border-top: 1px solid var(--border);">
+                                        <div class="exo-label">{move || i18n.tr("presence_section_title", "Presence Statuses")}</div>
+                                        <label class="exo-check-row" style="margin-bottom: 12px;">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || show_presence_status.get()
+                                                on:change=move |ev| set_show_presence_status.set(event_target_checked(&ev))
+                                            />
+                                            <span>{move || i18n.tr("presence_show_profile", "Show my status on my Profile")}</span>
+                                        </label>
+
+                                        <div class="exo-grid-2">
+                                            <div class="exo-field">
+                                                <label class="exo-label">{move || i18n.tr("presence_current_label", "Current Status")}</label>
+                                                <ExoSelect
+                                                    value=Signal::derive(move || presence_status.get())
+                                                    options=presence_options
+                                                    aria_label=Signal::derive(move || i18n.tr("presence_current_label", "Current Status"))
+                                                    on_change=Callback::new(move |val| set_presence_status.set(val))
+                                                />
+                                            </div>
+                                            <div class="exo-field">
+                                                <label class="exo-label">{move || i18n.tr("presence_manage_label", "Custom Status List")}</label>
+                                                <div style="display: flex; gap: 8px;">
+                                                    <input
+                                                        type="text"
+                                                        class="exo-input"
+                                                        placeholder=move || i18n.tr("presence_add_ph", "Add status (e.g. Brainstorming)...")
+                                                        prop:value=move || new_presence_status.get()
+                                                        on:input=move |ev| set_new_presence_status.set(event_target_value(&ev))
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        on:click=move |_| {
+                                                            let raw = new_presence_status.get_untracked().trim().to_string();
+                                                            if !raw.is_empty() {
+                                                                set_presence_statuses.update(|list| {
+                                                                    if !list.iter().any(|item| item.eq_ignore_ascii_case(&raw)) {
+                                                                        list.push(raw.clone());
+                                                                    }
+                                                                });
+                                                                set_new_presence_status.set(String::new());
+                                                            }
+                                                        }
+                                                    >
+                                                        {move || i18n.tr("presence_add_btn", "Add Status")}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div class="exo-filter-bar" style="margin-top: 8px;">
+                                            {move || {
+                                                let list = presence_statuses.get();
+                                                let can_remove = list.len() > 1;
+                                                list.into_iter().map(|st| {
+                                                    let st_cmp = st.clone();
+                                                    let st_rm = st.clone();
+                                                    let label = match st.as_str() {
+                                                        "Away" => i18n.tr("status_away", "Away"),
+                                                        "Working" => i18n.tr("status_working", "Working"),
+                                                        "Writing" => i18n.tr("status_writing", "Writing"),
+                                                        "Offline" => i18n.tr("status_offline", "Offline"),
+                                                        other => other.to_string(),
+                                                    };
+                                                    view! {
+                                                        <span class=move || if presence_status.get() == st_cmp { "exo-filter-chip exo-filter-chip-active" } else { "exo-filter-chip" }>
+                                                            <span>{label}</span>
+                                                            {can_remove.then(|| view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="exo-copy-btn"
+                                                                    style="padding: 0 2px; min-height: 0; border: 0;"
+                                                                    aria-label="Remove status"
+                                                                    on:click=move |_| {
+                                                                        let rm = st_rm.clone();
+                                                                        set_presence_statuses.update(|vec| vec.retain(|x| x != &rm));
+                                                                        if presence_status.get_untracked() == rm {
+                                                                            if let Some(first) = presence_statuses.get_untracked().first().cloned() {
+                                                                                set_presence_status.set(first);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                >
+                                                                    "×"
+                                                                </button>
+                                                            })}
+                                                        </span>
+                                                    }
+                                                }).collect_view()
+                                            }}
+                                        </div>
+                                    </div>
+
                                     {move || profile_msg.get().map(|m| view! { <p class="exo-sub">{m}</p> })}
                                     <button
                                         type="button"
@@ -895,7 +1047,7 @@ pub fn PreferencesView(
                             <div class="exo-card">
                                 <h2 class="exo-h2">{move || i18n.tr("appearance_title", "Dual Language Architecture (29 Languages)")}</h2>
                                 <p class="exo-sub">
-                                    {move || i18n.tr("appearance_desc", "App Language controls menus, navigation, and layout direction (automatic right-to-left for Arabic and Hebrew). Writing Input controls composers independently and saves directly to your account.")}
+                                    {move || i18n.tr("appearance_desc", "App Language controls menus, navigation, and layout direction (automatic right-to-left for Arabic, Hebrew, and Persian). Writing Input controls composers independently and saves directly to your account.")}
                                 </p>
 
                                 <div class="exo-grid-2" style="margin-top: 16px;">
@@ -1328,6 +1480,9 @@ pub fn PreferencesView(
                                                         let cur_status = entry.status.clone();
                                                         let cur_status_lbl = cur_status.clone();
                                                         let anim_key = entry.email.clone();
+                                                        let entry_av = entry.avatar_thumb_url.clone();
+                                                        let entry_name = entry.display_name.clone();
+                                                        let entry_init = entry_name.chars().next().unwrap_or('W').to_uppercase().to_string();
                                                         view! {
                                                             <tr class=move || live.anim_class("allowlist", &anim_key)>
                                                                 <td>
@@ -1335,7 +1490,12 @@ pub fn PreferencesView(
                                                                         <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(did_copy.clone())>
                                                                             <CopyIcon />
                                                                         </button>
-                                                                        <span>{entry.display_name}</span>
+                                                                        {if is_safe_avatar_url(&entry_av) {
+                                                                            view! { <img src=entry_av alt=entry_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                                        } else {
+                                                                            view! { <span class="exo-avatar-inline">{entry_init}</span> }.into_any()
+                                                                        }}
+                                                                        <span>{entry_name}</span>
                                                                     </div>
                                                                 </td>
                                                                 <td>{entry.email}</td>
@@ -1405,6 +1565,17 @@ pub fn PreferencesView(
                                                         let st_pop = id.account_status.clone();
                                                         let role_lbl = role_pop.clone();
                                                         let st_lbl = st_pop.clone();
+                                                        let row_av = if !prof_pop.avatar_thumb_url.is_empty() {
+                                                            prof_pop.avatar_thumb_url.clone()
+                                                        } else {
+                                                            prof_pop.avatar_url.clone()
+                                                        };
+                                                        let row_alt = if prof_pop.display_name.trim().is_empty() {
+                                                            email_label.clone()
+                                                        } else {
+                                                            prof_pop.display_name.clone()
+                                                        };
+                                                        let row_init = row_alt.chars().next().unwrap_or('W').to_uppercase().to_string();
                                                         view! {
                                                             <>
                                                                 <tr class=move || live.anim_class("identity", &did_anim)>
@@ -1412,6 +1583,7 @@ pub fn PreferencesView(
                                                                         <button
                                                                             type="button"
                                                                             class="exo-email-trigger"
+                                                                            style="display: inline-flex; align-items: center; gap: 8px;"
                                                                             on:click=move |_| {
                                                                                 if expanded_did.get_untracked().as_deref() == Some(did_toggle.as_str()) {
                                                                                     set_expanded_did.set(None);
@@ -1429,6 +1601,11 @@ pub fn PreferencesView(
                                                                                 }
                                                                             }
                                                                         >
+                                                                            {if is_safe_avatar_url(&row_av) {
+                                                                                view! { <img src=row_av alt=row_alt class="exo-avatar-inline" /> }.into_any()
+                                                                            } else {
+                                                                                view! { <span class="exo-avatar-inline">{row_init}</span> }.into_any()
+                                                                            }}
                                                                             <span>{email_label}</span>
                                                                         </button>
                                                                     </td>

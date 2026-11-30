@@ -6,11 +6,12 @@ use crate::{
     live::use_live_sync,
     models::{
         active_persona_for_user, copy_text_to_clipboard, display_name_for_user,
-        invite_url_for_code, is_safe_avatar_url, load_authenticated_user, resolve_fresh_jwt,
-        save_profile_patch, upload_avatar_file, ActiveTab, AuthConfigResponse, BillingLedgerItem,
-        BillingResponse, CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView,
-        InvitesResponse, LocaleFlag, NotificationPreferences, NotificationPrefsResponse,
-        PersonasResponse, ProfileTab, ReferralView, VerifiedUser, WorkSummaryView, WorksResponse,
+        extract_api_error_message, invite_url_for_code, is_safe_avatar_url,
+        load_authenticated_user, resolve_fresh_jwt, save_profile_patch, upload_avatar_file,
+        ActiveTab, AuthConfigResponse, BillingLedgerItem, BillingResponse, CopyIcon,
+        CreateInviteResponse, GroupView, GroupsResponse, InviteView, InvitesResponse, LocaleFlag,
+        NotificationPreferences, NotificationPrefsResponse, PersonasResponse, ProfileTab,
+        ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView, WorksResponse,
     },
     ui::{
         normalize_settings_nav_width, select_opt, use_settings_resize, CertificateOwnerIcon,
@@ -51,7 +52,7 @@ pub fn ProfileView(
     let (works, set_works) = signal::<Vec<WorkSummaryView>>(Vec::new());
     let (invites, set_invites) = signal::<Vec<InviteView>>(Vec::new());
     let (referrals, set_referrals) = signal::<Vec<ReferralView>>(Vec::new());
-    let (referred_by, set_referred_by) = signal::<Option<String>>(None);
+    let (referred_by, set_referred_by) = signal::<Option<ReferrerInfo>>(None);
     let (readers_invite_group_id, set_readers_invite_group_id) = signal::<Option<String>>(None);
     let (readers_extra_group_ids, set_readers_extra_group_ids) = signal::<Vec<String>>(Vec::new());
     let (billing_entries, set_billing_entries) = signal::<Vec<BillingLedgerItem>>(Vec::new());
@@ -59,6 +60,9 @@ pub fn ProfileView(
         signal("did:peer:0zExoNovelRelaySyncService".to_string());
     let (notif_prefs, set_notif_prefs) = signal(NotificationPreferences::default());
     let (profile_notice, set_profile_notice) = signal::<Option<String>>(None);
+    let (editing_email, set_editing_email) = signal(false);
+    let (email_draft, set_email_draft) = signal(String::new());
+    let (saving_email, set_saving_email) = signal(false);
 
     // Personal Web <-> Device Sync Plan form (100% Commercial on Profile -> Plans per ADR 004 / 008)
     let (billing_currency, set_billing_currency) = signal("USD".to_string());
@@ -525,10 +529,53 @@ pub fn ProfileView(
         });
     };
 
-    let back_label = move || match return_tab.get() {
-        ActiveTab::Docs => format!("← {}", i18n.tr("nav_docs", "Docs & ADRs")),
-        ActiveTab::Guides => format!("← {}", i18n.tr("nav_dear_world", "Dear World")),
-        _ => i18n.tr("back_to_desk", "← Back to Desk"),
+    let save_account_email = move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        if saving_email.get_untracked() {
+            return;
+        }
+        let next_email = email_draft.get_untracked().trim().to_string();
+        if next_email.is_empty() {
+            return;
+        }
+        set_saving_email.set(true);
+        set_profile_notice.set(None);
+        let saved_toast = i18n.tr_untracked("profile_email_toast_saved", "Email updated");
+        let fail_fallback = i18n.tr_untracked("profile_email_save_failed", "Failed to update email.");
+        leptos::task::spawn_local(async move {
+            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                set_saving_email.set(false);
+                return;
+            };
+            if let Ok(req) = Request::put("/api/account/email")
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .json(&serde_json::json!({ "email": next_email }))
+            {
+                match req.send().await {
+                    Ok(resp) if resp.ok() => {
+                        #[derive(serde::Deserialize)]
+                        struct EmailUpdatedResp {
+                            email: String,
+                        }
+                        if let Ok(body) = resp.json::<EmailUpdatedResp>().await {
+                            set_current_user.update(|u_opt| {
+                                if let Some(u) = u_opt {
+                                    u.email = Some(body.email);
+                                }
+                            });
+                        }
+                        set_editing_email.set(false);
+                        on_toast(saved_toast);
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        set_profile_notice.set(Some(extract_api_error_message(&txt, &fail_fallback)));
+                    }
+                    Err(e) => set_profile_notice.set(Some(e.to_string())),
+                }
+            }
+            set_saving_email.set(false);
+        });
     };
 
     let plan_badge = move || {
@@ -564,12 +611,16 @@ pub fn ProfileView(
 
     let initial_nav_w = current_user
         .get_untracked()
-        .and_then(|u| u.profile)
-        .map(|p| p.profile_nav_width)
+        .and_then(|u| u.profile.as_ref().map(|p| p.profile_nav_width))
         .unwrap_or(260);
+    let initial_nav_collapsed = current_user
+        .get_untracked()
+        .and_then(|u| u.profile.as_ref().map(|p| p.profile_nav_collapsed))
+        .unwrap_or(false);
 
     let resize = use_settings_resize(
         initial_nav_w,
+        initial_nav_collapsed,
         Callback::new(move |new_w: i32| {
             let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
             let fallback_jwt = initial_jwt.get_untracked();
@@ -591,16 +642,34 @@ pub fn ProfileView(
                 }
             });
         }),
+        Callback::new(move |collapsed: bool| {
+            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.get_untracked();
+            leptos::task::spawn_local(async move {
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "profileNavCollapsed": collapsed }),
+                )
+                .await
+                {
+                    set_current_user.update(|u_opt| {
+                        if let Some(u) = u_opt {
+                            u.profile = Some(updated.profile);
+                            u.personas = updated.personas;
+                            u.active_persona = updated.active_persona;
+                        }
+                    });
+                }
+            });
+        }),
     );
 
     Effect::new(move |_| {
         if !resize.dragging.get_untracked() {
-            if let Some(w) = current_user
-                .get()
-                .and_then(|u| u.profile)
-                .map(|p| normalize_settings_nav_width(p.profile_nav_width))
-            {
-                resize.width.set(w);
+            if let Some(p) = current_user.get().and_then(|u| u.profile) {
+                resize.width.set(normalize_settings_nav_width(p.profile_nav_width));
+                resize.collapsed.set(p.profile_nav_collapsed);
             }
         }
     });
@@ -727,6 +796,11 @@ pub fn ProfileView(
                         let init = name.chars().next().unwrap_or('W').to_uppercase().to_string();
                         let av = if !ap.avatar_url.is_empty() { ap.avatar_url } else { ap.avatar_thumb_url };
                         let root_did = user.did_peer.clone().unwrap_or_default();
+                        let presence_badge = user
+                            .profile
+                            .as_ref()
+                            .filter(|p| p.show_presence_status && !p.presence_status.trim().is_empty())
+                            .map(|p| p.presence_status.trim().to_string());
                         view! {
                             <>
                                 {if is_safe_avatar_url(&av) {
@@ -735,7 +809,21 @@ pub fn ProfileView(
                                     view! { <div class="exo-avatar">{init}</div> }.into_any()
                                 }}
                                 <div>
-                                    <h1 class="exo-h1">{name}</h1>
+                                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                                        <h1 class="exo-h1" style="margin: 0;">{name}</h1>
+                                        {presence_badge.map(|status_raw| {
+                                            let label = move || match status_raw.as_str() {
+                                                "Away" => i18n.tr("status_away", "Away"),
+                                                "Working" => i18n.tr("status_working", "Working"),
+                                                "Writing" => i18n.tr("status_writing", "Writing"),
+                                                "Offline" => i18n.tr("status_offline", "Offline"),
+                                                other => other.to_string(),
+                                            };
+                                            view! {
+                                                <span class="exo-tag exo-presence-badge">{label}</span>
+                                            }
+                                        })}
+                                    </div>
                                     <div class="exo-sub" style="margin-top: 4px;">
                                         {move || i18n.tr("active_persona_label", "Active persona")} " "
                                         <strong>{ap.handle}</strong>
@@ -751,7 +839,17 @@ pub fn ProfileView(
                     }}
                 </div>
                 <button type="button" class="exo-btn" on:click=move |_| on_back()>
-                    {back_label}
+                    {move || match return_tab.get() {
+                        ActiveTab::Docs => view! {
+                            <span lang="en" dir="ltr">"← Docs & ADRs"</span>
+                        }.into_any(),
+                        ActiveTab::Guides => view! {
+                            <span>{format!("← {}", i18n.tr("nav_dear_world", "Dear World"))}</span>
+                        }.into_any(),
+                        _ => view! {
+                            <span>{i18n.tr("back_to_desk", "← Back to Desk")}</span>
+                        }.into_any(),
+                    }}
                 </button>
             </div>
 
@@ -774,10 +872,85 @@ pub fn ProfileView(
                             <p class="exo-sub">
                                 {move || i18n.tr("profile_overview_desc", "Your sovereign root identity anchors your works, personas, group invitations, paywall payouts, and reader purchases.")}
                             </p>
-                            {referred_by.get().map(|inviter| view! {
-                                <div class="exo-invite-banner" style="margin-top: 16px;">
-                                    <span>{move || i18n.tr("profile_referred_by", "Referred to ExoNovel by:")} " " <strong>{inviter}</strong></span>
-                                </div>
+
+                            <div class="exo-invite-banner" style="margin-top: 16px; justify-content: space-between; flex-wrap: wrap;">
+                                {move || {
+                                    let current_email = current_user.get().and_then(|u| u.email).unwrap_or_default();
+                                    let draft_init = current_email.clone();
+                                    if editing_email.get() {
+                                        view! {
+                                            <form on:submit=save_account_email style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%;">
+                                                <label class="exo-label" style="margin: 0;">{move || i18n.tr("profile_email_label", "Account Email")}</label>
+                                                <input
+                                                    type="email"
+                                                    class="exo-input"
+                                                    style="flex: 1; min-width: 210px;"
+                                                    required=true
+                                                    placeholder=move || i18n.tr("profile_email_ph", "you@example.com")
+                                                    prop:value=move || email_draft.get()
+                                                    on:input=move |ev| set_email_draft.set(event_target_value(&ev))
+                                                />
+                                                <button type="submit" class="exo-btn exo-btn-primary" style="min-height: 36px; font-size: 14px;" disabled=move || saving_email.get()>
+                                                    {move || i18n.tr("profile_email_save", "Save Email")}
+                                                </button>
+                                                <button type="button" class="exo-btn" style="min-height: 36px; font-size: 14px;" on:click=move |_| set_editing_email.set(false)>
+                                                    {move || i18n.tr("cancel_label", "Cancel")}
+                                                </button>
+                                            </form>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <>
+                                                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                                                    <span class="exo-label" style="margin: 0;">{move || i18n.tr("profile_email_label", "Account Email")}":"</span>
+                                                    <span class="exo-mono" style="font-size: 14px;">
+                                                        {if current_email.trim().is_empty() {
+                                                            i18n.tr("profile_email_unset", "No email set")
+                                                        } else {
+                                                            current_email
+                                                        }}
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class="exo-btn"
+                                                    style="min-height: 34px; font-size: 14px;"
+                                                    on:click=move |_| {
+                                                        set_email_draft.set(draft_init.clone());
+                                                        set_editing_email.set(true);
+                                                    }
+                                                >
+                                                    {move || i18n.tr("profile_email_edit", "Edit Email")}
+                                                </button>
+                                            </>
+                                        }.into_any()
+                                    }
+                                }}
+                            </div>
+
+                            {referred_by.get().map(|inviter| {
+                                let inv_init = inviter.display_name.chars().next().unwrap_or('W').to_uppercase().to_string();
+                                let inv_av = inviter.avatar_thumb_url.clone();
+                                let inv_name = inviter.display_name.clone();
+                                let inv_email = inviter.email.clone().filter(|e| !e.trim().is_empty());
+                                view! {
+                                    <div class="exo-invite-banner" style="margin-top: 12px;">
+                                        <span>{move || i18n.tr("profile_referred_by", "Referred to ExoNovel by:")}</span>
+                                        <span style="display: inline-flex; align-items: center; gap: 6px;">
+                                            {if is_safe_avatar_url(&inv_av) {
+                                                view! { <img src=inv_av alt=inv_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                            } else {
+                                                view! { <span class="exo-avatar-inline">{inv_init}</span> }.into_any()
+                                            }}
+                                            <strong>{inv_name}</strong>
+                                            {inv_email.map(|em| view! {
+                                                <span class="exo-sub" style="margin: 0;">
+                                                    {move || format!(" ({} {em})", i18n.tr("profile_referred_as", "as"))}
+                                                </span>
+                                            })}
+                                        </span>
+                                    </div>
+                                }
                             })}
                             <div class="exo-grid-3" style="margin-top: 18px;">
                                 <div class="exo-format-tile">
@@ -1187,6 +1360,34 @@ pub fn ProfileView(
                                     </tbody>
                                 </table>
                             </div>
+
+                            {move || {
+                                let refs = referrals.get();
+                                (!refs.is_empty()).then(|| view! {
+                                    <div style="margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);">
+                                        <div class="exo-label">{move || i18n.tr("referrals_label", "Referrals")}</div>
+                                        <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px;">
+                                            {refs.into_iter().map(|r| {
+                                                let r_init = r.display_name.chars().next().unwrap_or('W').to_uppercase().to_string();
+                                                view! {
+                                                    <div class="exo-member-pill">
+                                                        {if is_safe_avatar_url(&r.avatar_thumb_url) {
+                                                            view! { <img src=r.avatar_thumb_url alt=r.display_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                        } else {
+                                                            view! { <span class="exo-avatar-inline">{r_init}</span> }.into_any()
+                                                        }}
+                                                        <strong>{r.display_name}</strong>
+                                                        {r.group_name.map(|gn| view! {
+                                                            <span class="exo-tag">{gn}</span>
+                                                        })}
+                                                        <span class="exo-sub" style="margin: 0; font-size: 12px;">{r.created_at}</span>
+                                                    </div>
+                                                }
+                                            }).collect_view()}
+                                        </div>
+                                    </div>
+                                })
+                            }}
                         </div>
                     </div>
                 }.into_any(),
@@ -1494,7 +1695,7 @@ pub fn ProfileView(
                                                     </div>
                                                 </div>
                                                 {if is_act {
-                                                    view! { <span class="exo-tag exo-tag-accent">{move || i18n.tr("active_badge", "Active")}</span> }.into_any()
+                                                    view! { <span class="exo-tag exo-tag-accent">{move || i18n.tr("persona_current_badge", "Current")}</span> }.into_any()
                                                 } else {
                                                     view! {
                                                         <button

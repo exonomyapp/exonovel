@@ -4,16 +4,18 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 
 use crate::{
-    i18n::{use_i18n, InputLocaleBar},
     live::use_live_sync,
     models::{
-        copy_text_to_clipboard, extract_api_error_message, resolve_fresh_jwt,
+        copy_text_to_clipboard, extract_api_error_message, resolve_fresh_jwt, save_profile_patch,
         start_google_connect_flow, AdrRecord, AuthConfigResponse, CmsAdrsResponse,
         CmsTasksResponse, CmsToolingResponse, ConnectedAppsResponse, DriveBackupResponse,
         DriveSaveResponse, MaturityNoteItem, OwnerExternalTask, ProviderModelInfo, ToolCatalogItem,
         VerifiedUser,
     },
-    ui::{select_opt, ExoSelect},
+    ui::{
+        normalize_settings_nav_width, select_opt, use_settings_resize, ExoSelect,
+        ExoSettingsAsideShell, ExoSettingsContentShell, ExoSettingsPage,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,12 +108,80 @@ pub fn DocsCmsView(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
     current_user: ReadSignal<Option<VerifiedUser>>,
+    set_current_user: WriteSignal<Option<VerifiedUser>>,
     active_doc_path: ReadSignal<String>,
     set_active_doc_path: WriteSignal<String>,
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let live = use_live_sync();
-    let i18n = use_i18n();
+
+    let initial_docs_w = current_user
+        .get_untracked()
+        .and_then(|u| u.profile.as_ref().map(|p| p.docs_nav_width))
+        .map(normalize_settings_nav_width)
+        .unwrap_or(300);
+    let initial_docs_collapsed = current_user
+        .get_untracked()
+        .and_then(|u| u.profile.as_ref().map(|p| p.docs_nav_collapsed))
+        .unwrap_or(false);
+
+    let resize = use_settings_resize(
+        initial_docs_w,
+        initial_docs_collapsed,
+        Callback::new(move |next_w: i32| {
+            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+            let jwt = initial_jwt.get_untracked();
+            leptos::task::spawn_local(async move {
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    jwt.as_deref(),
+                    serde_json::json!({ "docsNavWidth": next_w }),
+                )
+                .await
+                {
+                    set_current_user.update(|u_opt| {
+                        if let Some(u) = u_opt {
+                            u.profile = Some(updated.profile);
+                            u.personas = updated.personas;
+                            u.active_persona = updated.active_persona;
+                        }
+                    });
+                }
+            });
+        }),
+        Callback::new(move |next_collapsed: bool| {
+            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+            let jwt = initial_jwt.get_untracked();
+            leptos::task::spawn_local(async move {
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    jwt.as_deref(),
+                    serde_json::json!({ "docsNavCollapsed": next_collapsed }),
+                )
+                .await
+                {
+                    set_current_user.update(|u_opt| {
+                        if let Some(u) = u_opt {
+                            u.profile = Some(updated.profile);
+                            u.personas = updated.personas;
+                            u.active_persona = updated.active_persona;
+                        }
+                    });
+                }
+            });
+        }),
+    );
+
+    Effect::new(move |_| {
+        if let Some(prof) = current_user.get().and_then(|u| u.profile) {
+            if !resize.dragging.get_untracked() {
+                resize
+                    .width
+                    .set(normalize_settings_nav_width(prof.docs_nav_width));
+                resize.collapsed.set(prof.docs_nav_collapsed);
+            }
+        }
+    });
 
     let (adrs, set_adrs) = signal::<Vec<AdrRecord>>(Vec::new());
     let (tools, set_tools) = signal::<Vec<ToolCatalogItem>>(Vec::new());
@@ -127,9 +197,6 @@ pub fn DocsCmsView(
         "docs/adr".to_string(),
     ]));
     let (cms_mode, set_cms_mode) = signal(CmsMode::ReadAdr);
-    let (sidebar_collapsed, set_sidebar_collapsed) = signal(false);
-    let (sidebar_width, set_sidebar_width) = signal(320_i32);
-    let (dragging, set_dragging) = signal(false);
     let (busy_msg, set_busy_msg) = signal::<Option<String>>(None);
 
     // MADR 4.0.0 ADR Form State (Admin Create/Edit)
@@ -199,18 +266,13 @@ pub fn DocsCmsView(
         });
     };
 
-    let reload_cms_for_locale = move |loc: String| {
+    let reload_cms = move || {
         reload_google_status();
-        let encoded_loc = js_sys::encode_uri_component(loc.trim())
-            .as_string()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "en".to_string());
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
             };
-            let adrs_url = format!("/api/cms/adrs?locale={encoded_loc}");
-            if let Ok(resp) = Request::get(&adrs_url)
+            if let Ok(resp) = Request::get("/api/cms/adrs?locale=en")
                 .header("Authorization", &format!("Bearer {jwt}"))
                 .send()
                 .await
@@ -260,8 +322,7 @@ pub fn DocsCmsView(
     };
 
     Effect::new(move |_| {
-        let loc = i18n.ui_locale.get();
-        reload_cms_for_locale(loc);
+        reload_cms();
     });
 
     // Global Live UI reaction for ADR / Tooling / Maturity Notes / Owner Task / Connected Apps mutations
@@ -269,16 +330,13 @@ pub fn DocsCmsView(
         let _seq = live.pulse_seq.get();
         if live.matches_kind(&["adr", "tooling", "maturity_note", "task", "connected_app", "system"])
         {
-            reload_cms_for_locale(i18n.ui_locale.get_untracked());
+            reload_cms();
         }
     });
 
     let connect_google_from_docs = move |_| {
         let cur_doc = active_doc_path.get_untracked();
-        set_busy_msg.set(Some(i18n.tr_untracked(
-            "cms_msg_redirecting_google",
-            "Redirecting to Google consent screen...",
-        )));
+        set_busy_msg.set(Some("Redirecting to Google consent screen...".to_string()));
         leptos::task::spawn_local(async move {
             let doc_opt = if cur_doc.trim().is_empty() {
                 None
@@ -296,18 +354,10 @@ pub fn DocsCmsView(
     let save_active_doc_to_drive = move |rel_path: String, format: &'static str| {
         set_drive_busy.set(true);
         set_busy_msg.set(Some(if format == "google-doc" {
-            i18n.tr_untracked(
-                "cms_msg_saving_gdoc",
-                "Saving active ADR to Google Docs...",
-            )
+            "Saving active ADR to Google Docs...".to_string()
         } else {
-            i18n.tr_untracked(
-                "cms_msg_saving_md",
-                "Backing up active ADR as .md to Google Drive...",
-            )
+            "Backing up active ADR as .md to Google Drive...".to_string()
         }));
-        let fail_fallback = i18n.tr_untracked("cms_msg_save_failed", "Save failed.");
-        let saved_toast = i18n.tr_untracked("cms_toast_saved_drive", "Saved to Google Docs / Drive");
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 set_drive_busy.set(false);
@@ -329,15 +379,15 @@ pub fn DocsCmsView(
                                 set_drive_link.set(Some((saved.file.name.clone(), link)));
                             }
                             set_busy_msg.set(Some(format!(
-                                "{}: {} ({})",
-                                saved_toast, saved.file.name, saved.action
+                                "Saved to Google Docs / Drive: {} ({})",
+                                saved.file.name, saved.action
                             )));
-                            on_toast(saved_toast);
+                            on_toast("Saved to Google Docs / Drive".to_string());
                         }
                     }
                     Ok(resp) => {
                         let txt = resp.text().await.unwrap_or_default();
-                        set_busy_msg.set(Some(extract_api_error_message(&txt, &fail_fallback)));
+                        set_busy_msg.set(Some(extract_api_error_message(&txt, "Save failed.")));
                     }
                     Err(e) => set_busy_msg.set(Some(e.to_string())),
                 }
@@ -350,15 +400,10 @@ pub fn DocsCmsView(
         let fmt = backup_format.get_untracked();
         set_backup_panel_open.set(false);
         set_drive_busy.set(true);
-        set_busy_msg.set(Some(i18n.tr_untracked(
-            "cms_msg_backing_up_archive",
-            "Backing up full ExoNovel Docs & ADR archive to Google Drive (this may take a moment)...",
-        )));
-        let fail_fallback = i18n.tr_untracked("cms_msg_archive_failed", "Archive backup failed.");
-        let ok_toast = i18n.tr_untracked(
-            "cms_toast_archive_backed_up",
-            "Archive backed up to Google Drive",
-        );
+        set_busy_msg.set(Some(
+            "Backing up full ExoNovel Docs & ADR archive to Google Drive (this may take a moment)..."
+                .to_string(),
+        ));
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 set_drive_busy.set(false);
@@ -380,21 +425,20 @@ pub fn DocsCmsView(
                                     .set(Some((res.archive_folder.name.clone(), link)));
                             }
                             set_busy_msg.set(Some(format!(
-                                "{}: {} ({}/{} · +{}/~{})",
-                                ok_toast,
+                                "Archive backed up to Google Drive: {} ({}/{} · +{}/~{})",
                                 res.archive_folder.name,
                                 res.total,
                                 res.total,
                                 res.created_count,
                                 res.updated_count
                             )));
-                            on_toast(ok_toast);
+                            on_toast("Archive backed up to Google Drive".to_string());
                         }
                     }
                     Ok(resp) => {
                         let txt = resp.text().await.unwrap_or_default();
                         set_busy_msg
-                            .set(Some(extract_api_error_message(&txt, &fail_fallback)));
+                            .set(Some(extract_api_error_message(&txt, "Archive backup failed.")));
                     }
                     Err(e) => set_busy_msg.set(Some(e.to_string())),
                 }
@@ -404,10 +448,6 @@ pub fn DocsCmsView(
     };
 
     let toggle_owner_task = move |task_key: String, next_done: bool| {
-        let done_toast = i18n.tr_untracked("cms_toast_task_done", "Task marked complete");
-        let reopened_toast = i18n.tr_untracked("cms_toast_task_reopened", "Task reopened");
-        let failed_toast = i18n.tr_untracked("cms_toast_task_failed", "Failed to update task");
-        let loc = i18n.ui_locale.get_untracked();
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -419,10 +459,14 @@ pub fn DocsCmsView(
             {
                 if let Ok(resp) = req.send().await {
                     if resp.ok() {
-                        reload_cms_for_locale(loc);
-                        on_toast(if next_done { done_toast } else { reopened_toast });
+                        reload_cms();
+                        on_toast(if next_done {
+                            "Task marked complete".to_string()
+                        } else {
+                            "Task reopened".to_string()
+                        });
                     } else {
-                        on_toast(failed_toast);
+                        on_toast("Failed to update task".to_string());
                     }
                 }
             }
@@ -465,14 +509,7 @@ pub fn DocsCmsView(
 
     let submit_adr_form = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
-        let active_locale = i18n.ui_locale.get_untracked();
-        set_busy_msg.set(Some(i18n.tr_untracked(
-            "cms_msg_saving_adr",
-            "Saving MADR 4.0.0 record...",
-        )));
-        let missing_tok = i18n.tr_untracked("cms_msg_missing_token", "Missing session token.");
-        let saved_toast = i18n.tr_untracked("cms_toast_adr_saved", "ADR saved to CMS");
-        let save_failed = i18n.tr_untracked("cms_msg_save_failed", "Save failed.");
+        set_busy_msg.set(Some("Saving MADR 4.0.0 record...".to_string()));
         let payload = serde_json::json!({
             "id": form_id.get_untracked(),
             "adrNumber": if form_adr_num.get_untracked().trim().is_empty() { None } else { Some(form_adr_num.get_untracked()) },
@@ -487,12 +524,12 @@ pub fn DocsCmsView(
             "confirmationCriteria": form_confirmation.get_untracked(),
             "decisionMakers": form_makers.get_untracked(),
             "rawMarkdown": if form_raw_md.get_untracked().trim().is_empty() { None } else { Some(form_raw_md.get_untracked()) },
-            "locale": active_locale,
+            "locale": "en",
         });
         let saved_path = form_rel_path.get_untracked();
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_busy_msg.set(Some(missing_tok));
+                set_busy_msg.set(Some("Missing session token.".to_string()));
                 return;
             };
             if let Ok(req) = Request::post("/api/cms/adrs")
@@ -504,10 +541,10 @@ pub fn DocsCmsView(
                         set_active_doc_path.set(saved_path);
                         set_cms_mode.set(CmsMode::ReadAdr);
                         set_busy_msg.set(None);
-                        reload_cms_for_locale(active_locale);
-                        on_toast(saved_toast);
+                        reload_cms();
+                        on_toast("ADR saved to CMS".to_string());
                     } else {
-                        let msg = resp.text().await.unwrap_or(save_failed);
+                        let msg = resp.text().await.unwrap_or_else(|_| "Save failed.".to_string());
                         set_busy_msg.set(Some(msg));
                     }
                 }
@@ -520,11 +557,6 @@ pub fn DocsCmsView(
         let constraint = dep_constraint.get_untracked();
         let capability = dep_capability.get_untracked();
         let satisfied = dep_satisfied.get_untracked();
-        let linked_toast = i18n.tr_untracked(
-            "cms_toast_dep_linked",
-            "Tooling dependency linked to ADR",
-        );
-        let loc = i18n.ui_locale.get_untracked();
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -542,8 +574,8 @@ pub fn DocsCmsView(
                 if let Ok(resp) = req.send().await {
                     if resp.ok() {
                         set_dep_capability.set(String::new());
-                        reload_cms_for_locale(loc);
-                        on_toast(linked_toast);
+                        reload_cms();
+                        on_toast("Tooling dependency linked to ADR".to_string());
                     }
                 }
             }
@@ -551,16 +583,7 @@ pub fn DocsCmsView(
     };
 
     let run_crates_scan = move |_| {
-        set_busy_msg.set(Some(i18n.tr_untracked(
-            "cms_msg_scanning_crates",
-            "Running deterministic crates.io release scan...",
-        )));
-        let scan_done = i18n.tr_untracked(
-            "cms_toast_scan_done",
-            "crates.io release catalog updated",
-        );
-        let scan_failed = i18n.tr_untracked("cms_msg_scan_failed", "Scan failed.");
-        let loc = i18n.ui_locale.get_untracked();
+        set_busy_msg.set(Some("Running deterministic crates.io release scan...".to_string()));
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -572,25 +595,19 @@ pub fn DocsCmsView(
             {
                 set_busy_msg.set(None);
                 if resp.ok() {
-                    reload_cms_for_locale(loc);
-                    on_toast(scan_done);
+                    reload_cms();
+                    on_toast("crates.io release catalog updated".to_string());
                 } else {
-                    set_busy_msg.set(Some(scan_failed));
+                    set_busy_msg.set(Some("Scan failed.".to_string()));
                 }
             }
         });
     };
 
     let refresh_models = move |_| {
-        set_busy_msg.set(Some(i18n.tr_untracked(
-            "cms_msg_refreshing_models",
-            "Refreshing live /v1/models across configured inference runtimes...",
-        )));
-        let ok_toast = i18n.tr_untracked(
-            "cms_toast_models_refreshed",
-            "Live provider models refreshed",
-        );
-        let loc = i18n.ui_locale.get_untracked();
+        set_busy_msg.set(Some(
+            "Refreshing live /v1/models across configured inference runtimes...".to_string(),
+        ));
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -602,8 +619,8 @@ pub fn DocsCmsView(
             {
                 set_busy_msg.set(None);
                 if resp.ok() {
-                    reload_cms_for_locale(loc);
-                    on_toast(ok_toast);
+                    reload_cms();
+                    on_toast("Live provider models refreshed".to_string());
                 }
             }
         });
@@ -611,16 +628,9 @@ pub fn DocsCmsView(
 
     let generate_proposal = move |_| {
         let tool_key = selected_scan_tool.get_untracked();
-        let gen_prefix = i18n.tr_untracked(
-            "cms_msg_generating_proposal",
-            "Running active inference proposal analysis...",
-        );
-        set_busy_msg.set(Some(format!("{gen_prefix} ({tool_key})")));
-        let gen_toast = i18n.tr_untracked(
-            "cms_toast_proposal_generated",
-            "Maturity proposal note generated",
-        );
-        let loc = i18n.ui_locale.get_untracked();
+        set_busy_msg.set(Some(format!(
+            "Running active inference proposal analysis... ({tool_key})"
+        )));
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -632,8 +642,8 @@ pub fn DocsCmsView(
                 if let Ok(resp) = req.send().await {
                     set_busy_msg.set(None);
                     if resp.ok() {
-                        reload_cms_for_locale(loc);
-                        on_toast(gen_toast);
+                        reload_cms();
+                        on_toast("Maturity proposal note generated".to_string());
                     } else {
                         let msg = resp.text().await.unwrap_or_default();
                         set_busy_msg.set(Some(msg));
@@ -644,8 +654,6 @@ pub fn DocsCmsView(
     };
 
     let update_note_status = move |note_id: i32, status: &'static str| {
-        let upd_toast = i18n.tr_untracked("cms_toast_proposal_updated", "Proposal status updated");
-        let loc = i18n.ui_locale.get_untracked();
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -657,8 +665,8 @@ pub fn DocsCmsView(
             {
                 if let Ok(resp) = req.send().await {
                     if resp.ok() {
-                        reload_cms_for_locale(loc);
-                        on_toast(upd_toast);
+                        reload_cms();
+                        on_toast("Proposal status updated".to_string());
                     }
                 }
             }
@@ -672,11 +680,6 @@ pub fn DocsCmsView(
         let pkg = new_tool_pkg.get_untracked();
         let ver = new_tool_ver.get_untracked();
         let purpose = new_tool_purpose.get_untracked();
-        let added_toast = i18n.tr_untracked(
-            "cms_toast_tool_added",
-            "Tool added to Maturity Catalog",
-        );
-        let loc = i18n.ui_locale.get_untracked();
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 return;
@@ -698,8 +701,8 @@ pub fn DocsCmsView(
                         set_new_tool_name.set(String::new());
                         set_new_tool_pkg.set(String::new());
                         set_new_tool_purpose.set(String::new());
-                        reload_cms_for_locale(loc);
-                        on_toast(added_toast);
+                        reload_cms();
+                        on_toast("Tool added to Maturity Catalog".to_string());
                     }
                 }
             }
@@ -748,57 +751,42 @@ pub fn DocsCmsView(
     };
 
     let is_admin = move || current_user.get().is_some_and(|u| u.is_admin);
-    let pinned_input = move || {
-        current_user
-            .get()
-            .and_then(|u| u.profile)
-            .map(|p| p.preferred_input_locales)
-            .unwrap_or_default()
-    };
 
     view! {
-        <div
-            class="exo-docs-layout"
-            on:pointermove=move |ev: web_sys::PointerEvent| {
-                if dragging.get_untracked() {
-                    let next = ev.client_x().max(240).min(520);
-                    set_sidebar_width.set(next);
-                }
-            }
-            on:pointerup=move |_| set_dragging.set(false)
-        >
-            <Show when=move || !sidebar_collapsed.get()>
-                <aside
-                    class="exo-sidebar"
-                    style=move || format!("width: {}px;", sidebar_width.get())
+        <ExoSettingsPage resize=resize ltr_only=true>
+            <header class="exo-gh-header">
+                <div style="min-width: 0;">
+                    <h1 class="exo-h1">"Docs & ADRs"</h1>
+                    <p class="exo-sub" style="margin: 4px 0 0;">
+                        {move || format!(
+                            "MADR 4.0.0 architecture decision records, tooling dependencies, and ops tasks · {} records",
+                            adrs.get().len()
+                        )}
+                    </p>
+                </div>
+            </header>
+
+            <div class="exo-gh-layout" node_ref=resize.layout_ref>
+                <ExoSettingsAsideShell
+                    resize=resize
+                    nav_aria_label=Signal::derive(|| "Documentation explorer".to_string())
+                    ltr_only=true
                 >
-                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-                        <div>
-                            <div class="exo-label" style="margin: 0;">
-                                {move || i18n.tr("cms_sidebar_title", "MADR 4.0.0 CMS")}
-                            </div>
-                            <div class="exo-eyebrow tabular-nums" style="margin: 2px 0 0;">
-                                {move || format!(
-                                    "{} {}",
-                                    adrs.get().len(),
-                                    i18n.tr("cms_records_count_suffix", "records")
-                                )}
-                            </div>
-                        </div>
-                        <button
-                            type="button"
-                            class="exo-btn"
-                            style="min-height: 34px; padding: 0 10px; font-size: 14px;"
-                            on:click=move |_| set_sidebar_collapsed.set(true)
-                        >
-                            {move || i18n.tr("cms_hide", "Hide")}
-                        </button>
+                    <div class="exo-gh-nav-group-title" style="padding-top: 0;">
+                        "MADR 4.0.0 CMS"
                     </div>
 
-                    <div class="exo-filter-bar">
+                    <div class="exo-filter-bar" style="margin-bottom: 10px;">
                         {["all", "on-hold", "ready-to-build", "accepted", "proposed"]
                             .into_iter()
                             .map(|st| {
+                                let label = match st {
+                                    "all" => "All",
+                                    "on-hold" => "On Hold",
+                                    "ready-to-build" => "Ready",
+                                    "accepted" => "Accepted",
+                                    _ => "Proposed",
+                                };
                                 view! {
                                     <button
                                         type="button"
@@ -809,13 +797,7 @@ pub fn DocsCmsView(
                                         }
                                         on:click=move |_| set_status_filter.set(st.to_string())
                                     >
-                                        {move || match st {
-                                            "all" => i18n.tr("cms_all", "All"),
-                                            "on-hold" => i18n.tr("cms_on_hold", "On Hold"),
-                                            "ready-to-build" => i18n.tr("cms_ready", "Ready"),
-                                            "accepted" => i18n.tr("cms_accepted", "Accepted"),
-                                            _ => i18n.tr("cms_proposed", "Proposed"),
-                                        }}
+                                        {label}
                                     </button>
                                 }
                             })
@@ -825,12 +807,13 @@ pub fn DocsCmsView(
                     <input
                         type="search"
                         class="exo-input"
-                        placeholder=move || i18n.tr("cms_search_placeholder", "Search ADRs...")
+                        style="margin-bottom: 10px; min-height: 36px; font-size: 14px;"
+                        placeholder="Search ADRs..."
                         prop:value=move || search_query.get()
                         on:input=move |ev| set_search_query.set(event_target_value(&ev))
                     />
 
-                    <nav>
+                    <div>
                         <For
                             each=visible_tree_rows
                             key=|row| match row {
@@ -891,6 +874,13 @@ pub fn DocsCmsView(
                                     } else {
                                         "exo-tag"
                                     };
+                                    let status_lbl = match status_str.as_str() {
+                                        "on-hold" => "On Hold".to_string(),
+                                        "ready-to-build" => "Ready".to_string(),
+                                        "accepted" => "Accepted".to_string(),
+                                        "proposed" => "Proposed".to_string(),
+                                        other => other.to_string(),
+                                    };
                                     let indent_style = format!("padding-inline-start: {}px;", 12 + depth * 14);
                                     view! {
                                         <button
@@ -913,13 +903,7 @@ pub fn DocsCmsView(
                                                 {adr.title.clone()}
                                             </span>
                                             <span class=status_cls>
-                                                {move || match status_str.as_str() {
-                                                    "on-hold" => i18n.tr("cms_on_hold", "On Hold"),
-                                                    "ready-to-build" => i18n.tr("cms_ready", "Ready"),
-                                                    "accepted" => i18n.tr("cms_accepted", "Accepted"),
-                                                    "proposed" => i18n.tr("cms_proposed", "Proposed"),
-                                                    other => other.to_string(),
-                                                }}
+                                                {status_lbl}
                                             </span>
                                         </button>
                                     }
@@ -927,969 +911,891 @@ pub fn DocsCmsView(
                                 }
                             }
                         />
-                    </nav>
-                </aside>
-                <div
-                    class="exo-resizer"
-                    on:pointerdown=move |_| set_dragging.set(true)
-                />
-            </Show>
-
-            <main class="exo-docs-main">
-                <div style="flex: 1; min-width: 0;">
-                    <div class="exo-docs-toolbar">
-                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                            <Show when=move || sidebar_collapsed.get()>
-                                <button
-                                    type="button"
-                                    class="exo-btn"
-                                    style="min-height: 36px; padding: 0 12px; font-size: 15px;"
-                                    on:click=move |_| set_sidebar_collapsed.set(false)
-                                >
-                                    {move || i18n.tr("cms_show_explorer", "Show Explorer")}
-                                </button>
-                            </Show>
-                            <button
-                                type="button"
-                                class=move || if cms_mode.get() == CmsMode::ReadAdr {
-                                    "exo-btn exo-btn-primary"
-                                } else {
-                                    "exo-btn"
-                                }
-                                style="min-height: 36px; font-size: 15px;"
-                                on:click=move |_| set_cms_mode.set(CmsMode::ReadAdr)
-                            >
-                                {move || i18n.tr("cms_read_adr", "Read ADR")}
-                            </button>
-                            <Show when=is_admin>
-                                <button
-                                    type="button"
-                                    class=move || if cms_mode.get() == CmsMode::CreateOrEditAdr {
-                                        "exo-btn exo-btn-primary"
-                                    } else {
-                                        "exo-btn"
-                                    }
-                                    style="min-height: 36px; font-size: 15px;"
-                                    on:click=move |_| start_blank_adr()
-                                >
-                                    {move || i18n.tr("cms_new_madr", "+ New MADR 4.0")}
-                                </button>
-                            </Show>
-                            <button
-                                type="button"
-                                class=move || if cms_mode.get() == CmsMode::ToolingAndProposals {
-                                    "exo-btn exo-btn-primary"
-                                } else {
-                                    "exo-btn"
-                                }
-                                style="min-height: 36px; font-size: 15px;"
-                                on:click=move |_| set_cms_mode.set(CmsMode::ToolingAndProposals)
-                            >
-                                {move || i18n.tr("cms_tooling_proposals", "Tooling & Proposals")}
-                            </button>
-                            <button
-                                type="button"
-                                class=move || if cms_mode.get() == CmsMode::InferenceRuntimes {
-                                    "exo-btn exo-btn-primary"
-                                } else {
-                                    "exo-btn"
-                                }
-                                style="min-height: 36px; font-size: 15px;"
-                                on:click=move |_| set_cms_mode.set(CmsMode::InferenceRuntimes)
-                            >
-                                {move || i18n.tr("cms_inference_runtimes", "Inference Runtimes")}
-                            </button>
-                            <button
-                                type="button"
-                                class=move || if cms_mode.get() == CmsMode::OwnerTasks {
-                                    "exo-btn exo-btn-primary"
-                                } else {
-                                    "exo-btn"
-                                }
-                                style="min-height: 36px; font-size: 15px;"
-                                on:click=move |_| set_cms_mode.set(CmsMode::OwnerTasks)
-                            >
-                                {move || i18n.tr("cms_owner_tasks", "Owner & Ops Tasks")}
-                                " ("
-                                {move || tasks.get().iter().filter(|t| !t.is_done).count()}
-                                ")"
-                            </button>
-                        </div>
-
-                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                            {move || if google_connected.get() {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="exo-btn"
-                                        style="min-height: 36px; font-size: 14px;"
-                                        disabled=move || drive_busy.get()
-                                        on:click=move |_| set_backup_panel_open.update(|v| *v = !*v)
-                                    >
-                                        {move || i18n.tr("cms_backup_drive", "Backup Archive to Drive")}
-                                    </button>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="exo-btn"
-                                        style="min-height: 36px; font-size: 14px;"
-                                        on:click=connect_google_from_docs
-                                    >
-                                        {move || i18n.tr("cms_connect_google_docs", "Connect Google Docs")}
-                                    </button>
-                                }.into_any()
-                            }}
-                            <button
-                                type="button"
-                                class="exo-btn"
-                                style="min-height: 36px; font-size: 15px;"
-                                on:click=move |_| reload_cms_for_locale(i18n.ui_locale.get_untracked())
-                            >
-                                {move || i18n.tr("refresh_label", "Refresh")}
-                            </button>
-                        </div>
                     </div>
+                </ExoSettingsAsideShell>
 
-                    <Show when=move || backup_panel_open.get()>
-                        <div class="exo-invite-banner" style="justify-content: space-between; flex-wrap: wrap;">
-                            <div>
-                                <strong>{move || i18n.tr("cms_backup_title", "Back up all ExoNovel Docs to Google Drive")}</strong>
-                                <div class="exo-sub" style="margin: 2px 0 0;">
-                                    {move || {
-                                        let acct = google_email.get();
-                                        if acct.is_empty() {
-                                            i18n.tr("cms_backup_dest_default", "Destination: ExoNovel Docs/")
+                <ExoSettingsContentShell resize=resize ltr_only=true>
+                    <div class="exo-docs-workbench">
+                        <div class="exo-docs-workbench-body">
+                            <div class="exo-docs-toolbar">
+                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                    <button
+                                        type="button"
+                                        class=move || if cms_mode.get() == CmsMode::ReadAdr {
+                                            "exo-btn exo-btn-primary"
                                         } else {
-                                            format!(
-                                                "{} {}",
-                                                i18n.tr("cms_backup_dest_prefix", "Destination: ExoNovel Docs/ on"),
-                                                acct
-                                            )
+                                            "exo-btn"
                                         }
-                                    }}
-                                </div>
-                            </div>
-                            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                                <ExoSelect
-                                    value=Signal::derive(move || backup_format.get())
-                                    options=Signal::derive(move || vec![
-                                        select_opt("google-doc", i18n.tr("cms_backup_fmt_gdoc", "Google Docs (Editable)")),
-                                        select_opt("markdown", i18n.tr("cms_backup_fmt_md", "Markdown (.md)")),
-                                    ])
-                                    style_extra="min-width: 190px;".to_string()
-                                    aria_label=Signal::derive(move || i18n.tr("drive_target_fmt_label", "Target Format"))
-                                    on_change=Callback::new(move |val| set_backup_format.set(val))
-                                />
-                                <button
-                                    type="button"
-                                    class="exo-btn exo-btn-primary"
-                                    disabled=move || drive_busy.get()
-                                    on:click=run_archive_backup
-                                >
-                                    {move || i18n.tr("cms_backup_start", "Start Backup")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="exo-btn"
-                                    on:click=move |_| set_backup_panel_open.set(false)
-                                >
-                                    {move || i18n.tr("cancel_label", "Cancel")}
-                                </button>
-                            </div>
-                        </div>
-                    </Show>
-
-                    {move || busy_msg.get().map(|m| view! {
-                        <div class="exo-invite-banner">
-                            <span>{m}</span>
-                        </div>
-                    })}
-
-                    {move || drive_link.get().map(|(label, url)| view! {
-                        <div class="exo-invite-banner" style="justify-content: space-between; flex-wrap: wrap;">
-                            <span>
-                                <strong>{label}</strong>
-                                " "
-                                {move || i18n.tr("cms_drive_synced_suffix", "is synced in Google Drive.")}
-                            </span>
-                            <div style="display: flex; gap: 8px; align-items: center;">
-                                <a href=url target="_blank" rel="noopener noreferrer" class="exo-btn exo-btn-primary">
-                                    {move || i18n.tr("cms_open_drive_btn", "Open in Google Docs / Drive ↗")}
-                                </a>
-                                <button
-                                    type="button"
-                                    class="exo-btn"
-                                    on:click=move |_| set_drive_link.set(None)
-                                >
-                                    {move || i18n.tr("dismiss_label", "Dismiss")}
-                                </button>
-                            </div>
-                        </div>
-                    })}
-
-                    {move || match cms_mode.get() {
-                        CmsMode::ReadAdr => {
-                            let Some(doc) = active_adr() else {
-                                return view! {
-                                    <p class="exo-sub">
-                                        {move || i18n.tr("cms_select_adr_prompt", "Select a record from the left explorer.")}
-                                    </p>
-                                }.into_any();
-                            };
-                            let doc_for_edit = StoredValue::new(doc.clone());
-                            let doc_path_gdoc = StoredValue::new(doc.rel_path.clone());
-                            let doc_path_md = StoredValue::new(doc.rel_path.clone());
-                            let doc_id_for_dep = doc.id;
-                            let doc_id_str = doc.id.to_string();
-                            let dep_list = doc.dependencies.clone();
-                            let trans_status = doc.translation_status.clone();
-                            let trans_badge_cls = match trans_status.as_str() {
-                                "canonical" => "exo-trans-badge exo-trans-canonical",
-                                "translated" => "exo-trans-badge exo-trans-translated",
-                                _ => "exo-trans-badge exo-trans-fallback",
-                            };
-
-                            view! {
-                                <div class=move || live.anim_class("adr", &doc_id_str)>
-                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px;">
-                                        <div class="exo-eyebrow tabular-nums" style="margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                                            <span>
-                                                {doc.rel_path.clone()}
-                                                " · "
-                                                {doc.status.clone()}
-                                                " · "
-                                                {doc.word_count} " " {move || i18n.tr("cms_words_suffix", "words")} " · "
-                                                {doc.reading_minutes} " " {move || i18n.tr("cms_min_read_suffix", "min read")}
-                                            </span>
-                                            <span class=trans_badge_cls>
-                                                {move || match trans_status.as_str() {
-                                                    "canonical" => i18n.tr("cms_trans_canonical", "Canonical (EN)"),
-                                                    "translated" => i18n.tr("cms_trans_translated", "Translated"),
-                                                    _ => i18n.tr("cms_trans_fallback_en", "English Fallback"),
-                                                }}
-                                            </span>
-                                        </div>
-                                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                                            {move || if google_connected.get() {
-                                                view! {
-                                                    <>
-                                                        <button
-                                                            type="button"
-                                                            class="exo-btn exo-btn-primary"
-                                                            style="min-height: 34px; font-size: 14px;"
-                                                            disabled=move || drive_busy.get()
-                                                            on:click=move |_| save_active_doc_to_drive(doc_path_gdoc.get_value(), "google-doc")
-                                                        >
-                                                            {move || i18n.tr("cms_save_gdoc_btn", "Save to Google Docs")}
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="exo-btn"
-                                                            style="min-height: 34px; font-size: 14px;"
-                                                            disabled=move || drive_busy.get()
-                                                            on:click=move |_| save_active_doc_to_drive(doc_path_md.get_value(), "markdown")
-                                                        >
-                                                            {move || i18n.tr("cms_save_md_btn", "Save .md to Drive")}
-                                                        </button>
-                                                    </>
-                                                }.into_any()
+                                        style="min-height: 36px; font-size: 15px;"
+                                        on:click=move |_| set_cms_mode.set(CmsMode::ReadAdr)
+                                    >
+                                        "Read ADR"
+                                    </button>
+                                    <Show when=is_admin>
+                                        <button
+                                            type="button"
+                                            class=move || if cms_mode.get() == CmsMode::CreateOrEditAdr {
+                                                "exo-btn exo-btn-primary"
                                             } else {
-                                                view! { <span /> }.into_any()
-                                            }}
-                                            <Show when=is_admin>
-                                                <button
-                                                    type="button"
-                                                    class="exo-btn"
-                                                    style="min-height: 34px; font-size: 14px;"
-                                                    on:click=move |_| doc_for_edit.with_value(|d| load_adr_into_form(d))
-                                                >
-                                                    {move || i18n.tr("cms_edit_adr_btn", "Edit in MADR CMS")}
-                                                </button>
-                                            </Show>
-                                        </div>
-                                    </div>
-
-                                    <div class="exo-card" style="margin-bottom: 22px; padding: 18px 20px;">
-                                        <div class="exo-label" style="margin-bottom: 4px;">
-                                            {move || i18n.tr("cms_deps_title", "Underlying Tooling Dependencies & Blockers")}
-                                        </div>
-                                        {if dep_list.is_empty() {
-                                            view! {
-                                                <p class="exo-sub" style="margin: 4px 0 0;">
-                                                    {move || i18n.tr("cms_deps_empty", "No blocking tooling dependencies attached to this ADR.")}
-                                                </p>
-                                            }.into_any()
+                                                "exo-btn"
+                                            }
+                                            style="min-height: 36px; font-size: 15px;"
+                                            on:click=move |_| start_blank_adr()
+                                        >
+                                            "+ New MADR 4.0"
+                                        </button>
+                                    </Show>
+                                    <button
+                                        type="button"
+                                        class=move || if cms_mode.get() == CmsMode::ToolingAndProposals {
+                                            "exo-btn exo-btn-primary"
                                         } else {
-                                            dep_list
-                                                .into_iter()
-                                                .map(|d| {
-                                                    let cls = if d.is_satisfied {
-                                                        "exo-dep-card exo-dep-satisfied"
-                                                    } else {
-                                                        "exo-dep-card exo-dep-blocked"
-                                                    };
-                                                    view! {
-                                                        <div class=cls>
-                                                            <div style="display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-                                                                <strong>{d.tool_name} " (" {d.tool_key} ")"</strong>
-                                                                <span class="exo-mono tabular-nums">
-                                                                    {move || i18n.tr("cms_deps_installed", "installed")} " " {d.installed_version}
-                                                                    " · "
-                                                                    {move || i18n.tr("cms_deps_latest", "latest")} " " {d.latest_version}
-                                                                    " · "
-                                                                    {move || i18n.tr("cms_deps_req", "req")} " " {d.required_constraint}
-                                                                </span>
-                                                            </div>
-                                                            <div class="exo-sub" style="margin-top: 4px;">
-                                                                {d.blocking_capability}
-                                                            </div>
-                                                        </div>
-                                                    }
-                                                })
-                                                .collect_view()
-                                                .into_any()
-                                        }}
-
-                                        <Show when=is_admin>
-                                            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
-                                                <ExoSelect
-                                                    value=Signal::derive(move || dep_tool_key.get())
-                                                    options=Signal::derive(move || {
-                                                        tools.get().into_iter().map(|t| select_opt(t.tool_key, t.name)).collect()
-                                                    })
-                                                    style_extra="flex: 1; min-width: 150px;".to_string()
-                                                    aria_label=Signal::derive(move || i18n.tr("cms_th_tool", "Tool"))
-                                                    on_change=Callback::new(move |val| set_dep_tool_key.set(val))
-                                                />
-                                                <input
-                                                    type="text"
-                                                    class="exo-input"
-                                                    style="flex: 1; min-width: 120px;"
-                                                    placeholder=move || i18n.tr("cms_deps_constraint_ph", ">=0.4.0")
-                                                    prop:value=move || dep_constraint.get()
-                                                    on:input=move |ev| set_dep_constraint.set(event_target_value(&ev))
-                                                />
-                                                <input
-                                                    type="text"
-                                                    class="exo-input"
-                                                    style="flex: 2; min-width: 200px;"
-                                                    placeholder=move || i18n.tr("cms_deps_cap_ph", "Blocking capability...")
-                                                    prop:value=move || dep_capability.get()
-                                                    on:input=move |ev| set_dep_capability.set(event_target_value(&ev))
-                                                />
-                                                <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 15px;">
-                                                    <input
-                                                        type="checkbox"
-                                                        prop:checked=move || dep_satisfied.get()
-                                                        on:change=move |ev| set_dep_satisfied.set(event_target_checked(&ev))
-                                                    />
-                                                    {move || i18n.tr("cms_deps_satisfied", "Satisfied")}
-                                                </label>
-                                                <button
-                                                    type="button"
-                                                    class="exo-btn"
-                                                    style="min-height: 40px;"
-                                                    on:click=move |_| link_dep_to_adr(doc_id_for_dep)
-                                                >
-                                                    {move || i18n.tr("cms_deps_link_btn", "Link Dependency")}
-                                                </button>
-                                            </div>
-                                        </Show>
-                                    </div>
-
-                                    <article class="exo-markdown" inner_html=doc.html.clone() />
+                                            "exo-btn"
+                                        }
+                                        style="min-height: 36px; font-size: 15px;"
+                                        on:click=move |_| set_cms_mode.set(CmsMode::ToolingAndProposals)
+                                    >
+                                        "Tooling & Proposals"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if cms_mode.get() == CmsMode::InferenceRuntimes {
+                                            "exo-btn exo-btn-primary"
+                                        } else {
+                                            "exo-btn"
+                                        }
+                                        style="min-height: 36px; font-size: 15px;"
+                                        on:click=move |_| set_cms_mode.set(CmsMode::InferenceRuntimes)
+                                    >
+                                        "Inference Runtimes"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if cms_mode.get() == CmsMode::OwnerTasks {
+                                            "exo-btn exo-btn-primary"
+                                        } else {
+                                            "exo-btn"
+                                        }
+                                        style="min-height: 36px; font-size: 15px;"
+                                        on:click=move |_| set_cms_mode.set(CmsMode::OwnerTasks)
+                                    >
+                                        "Owner & Ops Tasks ("
+                                        {move || tasks.get().iter().filter(|t| !t.is_done).count()}
+                                        ")"
+                                    </button>
                                 </div>
-                            }.into_any()
-                        }
-                        CmsMode::CreateOrEditAdr => {
-                            let ctx_lbl = i18n.tr_untracked("cms_editor_context_label", "MADR Editor");
-                            view! {
-                                <div class="exo-card">
-                                    <h2 class="exo-h2">
-                                        {move || if form_id.get().is_some() {
-                                            i18n.tr("cms_editor_title_edit", "Edit MADR 4.0.0 Record")
-                                        } else {
-                                            i18n.tr("cms_editor_title_new", "Create New MADR 4.0.0 ADR")
-                                        }}
-                                    </h2>
-                                    <InputLocaleBar
-                                        context_label=ctx_lbl
-                                        pinned_codes=pinned_input()
-                                    />
-                                    <form on:submit=submit_adr_form>
-                                        <div class="exo-grid-2">
-                                            <div class="exo-field">
-                                                <label class="exo-label">
-                                                    {move || i18n.tr("cms_field_title", "Title")}
-                                                </label>
-                                                <input
-                                                    type="text"
-                                                    class="exo-input"
-                                                    dir=move || i18n.input_dir()
-                                                    required=true
-                                                    prop:value=move || form_title.get()
-                                                    on:input=move |ev| set_form_title.set(event_target_value(&ev))
-                                                />
-                                            </div>
-                                            <div class="exo-field">
-                                                <label class="exo-label">
-                                                    {move || i18n.tr("cms_field_rel_path", "Relative Path (e.g. docs/adr/010-short.md)")}
-                                                </label>
-                                                <input
-                                                    type="text"
-                                                    class="exo-input exo-mono"
-                                                    required=true
-                                                    prop:value=move || form_rel_path.get()
-                                                    on:input=move |ev| set_form_rel_path.set(event_target_value(&ev))
-                                                />
-                                            </div>
-                                            <div class="exo-field">
-                                                <label class="exo-label">
-                                                    {move || i18n.tr("cms_field_status", "Status")}
-                                                </label>
-                                                <ExoSelect
-                                                    value=Signal::derive(move || form_status.get())
-                                                    options=Signal::derive(move || vec![
-                                                        select_opt("proposed", i18n.tr("cms_status_opt_proposed", "proposed")),
-                                                        select_opt("on-hold", i18n.tr("cms_status_opt_on_hold", "on-hold (awaiting tooling)")),
-                                                        select_opt("ready-to-build", i18n.tr("cms_status_opt_ready", "ready-to-build")),
-                                                        select_opt("accepted", i18n.tr("cms_status_opt_accepted", "accepted")),
-                                                        select_opt("deprecated", i18n.tr("cms_status_opt_deprecated", "deprecated")),
-                                                        select_opt("superseded", i18n.tr("cms_status_opt_superseded", "superseded")),
-                                                        select_opt("rejected", i18n.tr("cms_status_opt_rejected", "rejected")),
-                                                    ])
-                                                    aria_label=Signal::derive(move || i18n.tr("cms_field_status", "Status"))
-                                                    on_change=Callback::new(move |val| set_form_status.set(val))
-                                                />
-                                            </div>
-                                            <div class="exo-field">
-                                                <label class="exo-label">
-                                                    {move || i18n.tr("cms_field_makers", "Decision Makers")}
-                                                </label>
-                                                <input
-                                                    type="text"
-                                                    class="exo-input"
-                                                    dir=move || i18n.input_dir()
-                                                    prop:value=move || form_makers.get()
-                                                    on:input=move |ev| set_form_makers.set(event_target_value(&ev))
-                                                />
-                                            </div>
-                                        </div>
 
-                                        <div class="exo-field">
-                                            <label class="exo-label">
-                                                {move || i18n.tr("cms_field_context", "Context and Problem Statement")}
-                                            </label>
-                                            <textarea
-                                                class="exo-input exo-textarea"
-                                                dir=move || i18n.input_dir()
-                                                prop:value=move || form_context.get()
-                                                on:input=move |ev| set_form_context.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="exo-field">
-                                            <label class="exo-label">
-                                                {move || i18n.tr("cms_field_drivers", "Decision Drivers")}
-                                            </label>
-                                            <textarea
-                                                class="exo-input exo-textarea"
-                                                dir=move || i18n.input_dir()
-                                                prop:value=move || form_drivers.get()
-                                                on:input=move |ev| set_form_drivers.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="exo-field">
-                                            <label class="exo-label">
-                                                {move || i18n.tr("cms_field_outcome", "Decision Outcome")}
-                                            </label>
-                                            <textarea
-                                                class="exo-input exo-textarea"
-                                                dir=move || i18n.input_dir()
-                                                prop:value=move || form_outcome.get()
-                                                on:input=move |ev| set_form_outcome.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="exo-field">
-                                            <label class="exo-label">
-                                                {move || i18n.tr("cms_field_raw_md", "Full Markdown (optional override)")}
-                                            </label>
-                                            <textarea
-                                                class="exo-input exo-textarea exo-mono"
-                                                style="min-height: 180px;"
-                                                dir=move || i18n.input_dir()
-                                                prop:value=move || form_raw_md.get()
-                                                on:input=move |ev| set_form_raw_md.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                                            <button type="submit" class="exo-btn exo-btn-primary">
-                                                {move || i18n.tr("cms_save_adr_btn", "Save ADR")}
-                                            </button>
+                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                    {move || if google_connected.get() {
+                                        view! {
                                             <button
                                                 type="button"
                                                 class="exo-btn"
-                                                on:click=move |_| set_cms_mode.set(CmsMode::ReadAdr)
+                                                style="min-height: 36px; font-size: 14px;"
+                                                disabled=move || drive_busy.get()
+                                                on:click=move |_| set_backup_panel_open.update(|v| *v = !*v)
                                             >
-                                                {move || i18n.tr("cancel_label", "Cancel")}
+                                                "Backup Archive to Drive"
                                             </button>
-                                        </div>
-                                    </form>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="exo-btn"
+                                                style="min-height: 36px; font-size: 14px;"
+                                                on:click=connect_google_from_docs
+                                            >
+                                                "Connect Google Docs"
+                                            </button>
+                                        }.into_any()
+                                    }}
+                                    <button
+                                        type="button"
+                                        class="exo-btn"
+                                        style="min-height: 36px; font-size: 15px;"
+                                        on:click=move |_| reload_cms()
+                                    >
+                                        "Refresh"
+                                    </button>
                                 </div>
-                            }.into_any()
-                        }
-                        CmsMode::ToolingAndProposals => {
-                            let filtered_notes = move || {
-                                let pf = proposal_filter.get();
-                                notes
-                                    .get()
-                                    .into_iter()
-                                    .filter(|n| pf == "all" || n.status == pf)
-                                    .collect::<Vec<_>>()
-                            };
-                            view! {
-                                <div>
-                                    <div class="exo-card">
-                                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
-                                            <div>
-                                                <h2 class="exo-h2" style="margin: 0;">
-                                                    {move || i18n.tr("cms_tooling_catalog_title", "Tooling Catalog & Release Scanner")}
-                                                </h2>
-                                                <p class="exo-sub" style="margin: 4px 0 0;">
-                                                    {move || i18n.tr(
-                                                        "cms_tooling_catalog_sub",
-                                                        "Deterministic crates.io version monitoring linked to architectural decision records."
-                                                    )}
-                                                </p>
-                                            </div>
-                                            <Show when=is_admin>
-                                                <button type="button" class="exo-btn exo-btn-primary" on:click=run_crates_scan>
-                                                    {move || i18n.tr("cms_run_scan", "Run crates.io Scan")}
-                                                </button>
-                                            </Show>
-                                        </div>
+                            </div>
 
-                                        <div style="overflow-x: auto; margin-top: 16px;">
-                                            <table class="exo-table">
-                                                <thead>
-                                                    <tr>
-                                                        <th>{move || i18n.tr("cms_th_tool", "Tool")}</th>
-                                                        <th>{move || i18n.tr("cms_th_installed", "Installed")}</th>
-                                                        <th>{move || i18n.tr("cms_th_latest", "Latest")}</th>
-                                                        <th>{move || i18n.tr("cms_th_purpose", "Purpose")}</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody>
-                                                    <For
-                                                        each=move || tools.get()
-                                                        key=|t| format!("{}-{}-{}", t.tool_key, t.latest_version, t.last_checked_at)
-                                                        children=move |t| {
-                                                            let t_key = t.tool_key.clone();
-                                                            view! {
-                                                                <tr class=move || live.anim_class("tooling", &t_key)>
-                                                                    <td><strong>{t.name}</strong> " (" {t.package_name} ")"</td>
-                                                                    <td class="exo-mono tabular-nums">{t.installed_version}</td>
-                                                                    <td class="exo-mono tabular-nums">{t.latest_version}</td>
-                                                                    <td>{t.purpose}</td>
-                                                                </tr>
-                                                            }
-                                                        }
-                                                    />
-                                                </tbody>
-                                            </table>
-                                        </div>
-
-                                        <Show when=is_admin>
-                                            <form on:submit=add_tool_catalog style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
-                                                <div class="exo-label">
-                                                    {move || i18n.tr("cms_add_tool_heading", "Track Another Underlying Crate / Tool")}
-                                                </div>
-                                                <div class="exo-grid-3">
-                                                    <input
-                                                        type="text"
-                                                        class="exo-input"
-                                                        required=true
-                                                        placeholder=move || i18n.tr("cms_add_tool_key_ph", "Key (e.g. reqwest)")
-                                                        prop:value=move || new_tool_key.get()
-                                                        on:input=move |ev| set_new_tool_key.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="exo-input"
-                                                        required=true
-                                                        placeholder=move || i18n.tr("cms_add_tool_name_ph", "Display Name")
-                                                        prop:value=move || new_tool_name.get()
-                                                        on:input=move |ev| set_new_tool_name.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="exo-input"
-                                                        required=true
-                                                        placeholder=move || i18n.tr("cms_add_tool_pkg_ph", "crates.io package")
-                                                        prop:value=move || new_tool_pkg.get()
-                                                        on:input=move |ev| set_new_tool_pkg.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="exo-input"
-                                                        placeholder=move || i18n.tr("cms_add_tool_ver_ph", "Installed version")
-                                                        prop:value=move || new_tool_ver.get()
-                                                        on:input=move |ev| set_new_tool_ver.set(event_target_value(&ev))
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        class="exo-input"
-                                                        placeholder=move || i18n.tr("cms_add_tool_purpose_ph", "Why ExoNovel depends on it")
-                                                        prop:value=move || new_tool_purpose.get()
-                                                        on:input=move |ev| set_new_tool_purpose.set(event_target_value(&ev))
-                                                    />
-                                                    <button type="submit" class="exo-btn exo-btn-primary">
-                                                        {move || i18n.tr("cms_add_tool_btn", "Add Tool")}
-                                                    </button>
-                                                </div>
-                                            </form>
-                                        </Show>
-                                    </div>
-
-                                    <div class="exo-card">
-                                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
-                                            <div>
-                                                <h2 class="exo-h2" style="margin: 0;">
-                                                    {move || i18n.tr("cms_maturity_proposals_title", "Maturity Proposals")}
-                                                </h2>
-                                                <p class="exo-sub" style="margin: 4px 0 0;">
-                                                    {move || i18n.tr(
-                                                        "cms_maturity_proposals_sub",
-                                                        "Generate upgrade recommendations for tracked dependencies and accept or dismiss proposals."
-                                                    )}
-                                                </p>
-                                            </div>
-                                            <Show when=is_admin>
-                                                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                                                    <ExoSelect
-                                                        value=Signal::derive(move || selected_scan_tool.get())
-                                                        options=Signal::derive(move || {
-                                                            tools.get().into_iter().map(|t| select_opt(t.tool_key, t.name)).collect()
-                                                        })
-                                                        style_extra="width: auto; min-width: 170px;".to_string()
-                                                        aria_label=Signal::derive(move || i18n.tr("cms_th_tool", "Tool"))
-                                                        on_change=Callback::new(move |val| set_selected_scan_tool.set(val))
-                                                    />
-                                                    <button type="button" class="exo-btn exo-btn-primary" on:click=generate_proposal>
-                                                        {move || i18n.tr("cms_generate_proposal", "Generate Proposal Note")}
-                                                    </button>
-                                                </div>
-                                            </Show>
-                                        </div>
-
-                                        <div class="exo-filter-bar" style="margin-top: 14px;">
-                                            {["all", "open", "accepted", "dismissed"]
-                                                .into_iter()
-                                                .map(|pf| {
-                                                    view! {
-                                                        <button
-                                                            type="button"
-                                                            class=move || if proposal_filter.get() == pf {
-                                                                "exo-filter-chip exo-filter-chip-active"
-                                                            } else {
-                                                                "exo-filter-chip"
-                                                            }
-                                                            on:click=move |_| set_proposal_filter.set(pf.to_string())
-                                                        >
-                                                            {move || match pf {
-                                                                "all" => i18n.tr("cms_proposal_filter_all", "All"),
-                                                                "open" => i18n.tr("cms_proposal_filter_open", "Open"),
-                                                                "accepted" => i18n.tr("cms_proposal_filter_accepted", "Accepted"),
-                                                                _ => i18n.tr("cms_proposal_filter_dismissed", "Dismissed"),
-                                                            }}
-                                                        </button>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </div>
-
-                                        <div style="margin-top: 16px;">
-                                            {move || if filtered_notes().is_empty() {
-                                                view! {
-                                                    <p class="exo-sub">
-                                                        {move || i18n.tr(
-                                                            "cms_proposals_empty",
-                                                            "No proposal notes in this filter yet. Select a tool above and click Generate Proposal Note."
-                                                        )}
-                                                    </p>
-                                                }.into_any()
-                                            } else {
-                                                view! {
-                                                    <For
-                                                        each=filtered_notes
-                                                        key=|n| format!("{}-{}", n.id, n.status)
-                                                        children=move |n| {
-                                                            let n_id_str = n.id.to_string();
-                                                            let n_id = n.id;
-                                                            let cur_status = n.status.clone();
-                                                            let cur_status_lbl = cur_status.clone();
-                                                            let has_rationale = !n.rationale.trim().is_empty();
-                                                            let rationale_text = n.rationale.clone();
-                                                            view! {
-                                                                <div class=move || format!("exo-proposal-card {}", live.anim_class("maturity_note", &n_id_str))>
-                                                                    <div style="display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline;">
-                                                                        <strong>{n.title}</strong>
-                                                                        <span class="exo-eyebrow" style="margin: 0;">
-                                                                            {move || i18n.tr("cms_proposal_status_prefix", "Status:")}
-                                                                            " "
-                                                                            {move || match cur_status_lbl.as_str() {
-                                                                                "accepted" => i18n.tr("cms_proposal_filter_accepted", "Accepted"),
-                                                                                "dismissed" => i18n.tr("cms_proposal_filter_dismissed", "Dismissed"),
-                                                                                _ => i18n.tr("cms_proposal_filter_open", "Open"),
-                                                                            }}
-                                                                        </span>
-                                                                    </div>
-                                                                    <div class="exo-eyebrow" style="margin: 4px 0;">
-                                                                        {n.tool_key} " " {n.target_version} " · " {n.provider_used} " / " {n.model_used}
-                                                                    </div>
-                                                                    <p class="exo-sub" style="color: var(--text); white-space: pre-wrap;">
-                                                                        {n.proposed_feature_changes}
-                                                                    </p>
-                                                                    {has_rationale.then(|| view! {
-                                                                        <div class="exo-sub" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); white-space: pre-wrap;">
-                                                                            <strong>{move || i18n.tr("cms_proposal_rationale", "Diagnostics / Rationale:")}</strong>
-                                                                            " "
-                                                                            {rationale_text}
-                                                                        </div>
-                                                                    })}
-                                                                    <Show when=is_admin>
-                                                                        <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;">
-                                                                            {(cur_status != "accepted").then(|| view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="exo-btn"
-                                                                                    style="min-height: 36px; font-size: 15px;"
-                                                                                    on:click=move |_| update_note_status(n_id, "accepted")
-                                                                                >
-                                                                                    {move || i18n.tr("cms_proposal_accept", "Accept Proposal")}
-                                                                                </button>
-                                                                            })}
-                                                                            {(cur_status != "dismissed").then(|| view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="exo-btn"
-                                                                                    style="min-height: 36px; font-size: 15px;"
-                                                                                    on:click=move |_| update_note_status(n_id, "dismissed")
-                                                                                >
-                                                                                    {move || i18n.tr("cms_proposal_dismiss", "Dismiss")}
-                                                                                </button>
-                                                                            })}
-                                                                            {(cur_status != "open").then(|| view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="exo-btn"
-                                                                                    style="min-height: 36px; font-size: 15px;"
-                                                                                    on:click=move |_| update_note_status(n_id, "open")
-                                                                                >
-                                                                                    {move || i18n.tr("cms_proposal_reopen", "Reopen")}
-                                                                                </button>
-                                                                            })}
-                                                                        </div>
-                                                                    </Show>
-                                                                </div>
-                                                            }
-                                                        }
-                                                    />
-                                                }.into_any()
+                            <Show when=move || backup_panel_open.get()>
+                                <div class="exo-invite-banner" style="justify-content: space-between; flex-wrap: wrap;">
+                                    <div>
+                                        <strong>"Back up all ExoNovel Docs to Google Drive"</strong>
+                                        <div class="exo-sub" style="margin: 2px 0 0;">
+                                            {move || {
+                                                let acct = google_email.get();
+                                                if acct.is_empty() {
+                                                    "Destination: ExoNovel Docs/".to_string()
+                                                } else {
+                                                    format!("Destination: ExoNovel Docs/ on {acct}")
+                                                }
                                             }}
                                         </div>
                                     </div>
-                                </div>
-                            }.into_any()
-                        }
-
-                        CmsMode::InferenceRuntimes => {
-                            view! {
-                                <div class="exo-card">
-                                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
-                                        <div>
-                                            <h2 class="exo-h2" style="margin: 0;">
-                                                {move || i18n.tr("cms_ai_providers_title", "AI Inference Providers & Active Models")}
-                                            </h2>
-                                            <p class="exo-sub" style="margin: 4px 0 0;">
-                                                {move || i18n.tr(
-                                                    "cms_ai_providers_sub",
-                                                    "Configured local CLI runtime and verified active provider models available in this environment."
-                                                )}
-                                            </p>
-                                        </div>
-                                        <Show when=is_admin>
-                                            <button type="button" class="exo-btn" on:click=refresh_models>
-                                                {move || i18n.tr("cms_refresh_models", "Refresh Live Models")}
-                                            </button>
-                                        </Show>
+                                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                        <ExoSelect
+                                            value=Signal::derive(move || backup_format.get())
+                                            options=Signal::derive(|| vec![
+                                                select_opt("google-doc", "Google Docs (Editable)"),
+                                                select_opt("markdown", "Markdown (.md)"),
+                                            ])
+                                            style_extra="min-width: 190px;".to_string()
+                                            aria_label=Signal::derive(|| "Target Format".to_string())
+                                            on_change=Callback::new(move |val| set_backup_format.set(val))
+                                        />
+                                        <button
+                                            type="button"
+                                            class="exo-btn exo-btn-primary"
+                                            disabled=move || drive_busy.get()
+                                            on:click=run_archive_backup
+                                        >
+                                            "Start Backup"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="exo-btn"
+                                            on:click=move |_| set_backup_panel_open.set(false)
+                                        >
+                                            "Cancel"
+                                        </button>
                                     </div>
-
-                                    {move || {
-                                        let configured: Vec<_> = models
-                                            .get()
-                                            .into_iter()
-                                            .filter(|m| m.key_configured)
-                                            .collect();
-                                        if configured.is_empty() {
-                                            view! {
-                                                <p class="exo-sub" style="margin-top: 14px;">
-                                                    {move || i18n.tr(
-                                                        "cms_ai_empty",
-                                                        "No active inference providers configured in this environment."
-                                                    )}
-                                                </p>
-                                            }.into_any()
-                                        } else {
-                                            view! {
-                                                <div class="exo-grid-2" style="margin-top: 16px;">
-                                                    {configured.into_iter().map(|m| {
-                                                        let is_dep = m.deprecated_at.is_some();
-                                                        let is_cool = m.cooldown_until.is_some();
-                                                        view! {
-                                                            <div class="exo-dep-card">
-                                                                <div style="display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: baseline;">
-                                                                    <strong>{m.display_name}</strong>
-                                                                    <span class="exo-eyebrow" style="margin: 0;">
-                                                                        {move || if is_dep {
-                                                                            i18n.tr("cms_model_deprecated", "Deprecated")
-                                                                        } else if is_cool {
-                                                                            i18n.tr("cms_model_cooldown", "Cooldown")
-                                                                        } else {
-                                                                            i18n.tr("cms_model_active", "Active")
-                                                                        }}
-                                                                    </span>
-                                                                </div>
-                                                                <div class="exo-eyebrow exo-mono" style="margin: 4px 0 0;">
-                                                                    {m.provider} " · " {m.model_id}
-                                                                </div>
-                                                            </div>
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                            }.into_any()
-                                        }
-                                    }}
                                 </div>
-                            }.into_any()
-                        }
+                            </Show>
 
-                        CmsMode::OwnerTasks => {
-                            view! {
-                                <div class="exo-card">
-                                    <h2 class="exo-h2" style="margin: 0;">
-                                        {move || i18n.tr("cms_owner_tasks_title", "External Owner & Ops Checklist")}
-                                    </h2>
-                                    <p class="exo-sub" style="margin: 6px 0 18px;">
-                                        {move || i18n.tr(
-                                            "cms_owner_tasks_sub",
-                                            "Tasks requiring external consoles or production server configuration. Check a box when done to persist completion state in the database."
-                                        )}
-                                    </p>
+                            {move || busy_msg.get().map(|m| view! {
+                                <div class="exo-invite-banner">
+                                    <span>{m}</span>
+                                </div>
+                            })}
 
-                                    <For
-                                        each=move || tasks.get()
-                                        key=|t| format!("{}-{}", t.task_key, t.is_done)
-                                        children=move |t| {
-                                            let tk_anim = t.task_key.clone();
-                                            let tk_toggle = t.task_key.clone();
-                                            let has_snippet = !t.copy_snippet.trim().is_empty();
-                                            let snippet_sv = StoredValue::new(t.copy_snippet.clone());
-                                            let done_now = t.is_done;
-                                            let actor_badge = if t.owner_actor == "Production Server" || t.owner_actor.contains("Agent") {
-                                                "exo-tag exo-tag-warn"
-                                            } else {
-                                                "exo-tag"
-                                            };
+                            {move || drive_link.get().map(|(label, url)| view! {
+                                <div class="exo-invite-banner" style="justify-content: space-between; flex-wrap: wrap;">
+                                    <span>
+                                        <strong>{label}</strong>
+                                        " is synced in Google Drive."
+                                    </span>
+                                    <div style="display: flex; gap: 8px; align-items: center;">
+                                        <a href=url target="_blank" rel="noopener noreferrer" class="exo-btn exo-btn-primary">
+                                            "Open in Google Docs / Drive ↗"
+                                        </a>
+                                        <button
+                                            type="button"
+                                            class="exo-btn"
+                                            on:click=move |_| set_drive_link.set(None)
+                                        >
+                                            "Dismiss"
+                                        </button>
+                                    </div>
+                                </div>
+                            })}
 
-                                            view! {
-                                                <div
-                                                    class=move || format!("exo-proposal-card {}", live.anim_class("task", &tk_anim))
-                                                    style=if done_now { "opacity: 0.72;" } else { "" }
-                                                >
-                                                    <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-                                                        <label class="exo-check-row" style="margin: 0; flex: 1; min-width: 240px;">
-                                                            <input
-                                                                type="checkbox"
-                                                                prop:checked=done_now
-                                                                prop:disabled=move || !is_admin()
-                                                                on:change=move |ev| {
-                                                                    let checked = event_target_checked(&ev);
-                                                                    toggle_owner_task(tk_toggle.clone(), checked);
-                                                                }
-                                                            />
-                                                            <span style=if done_now { "text-decoration: line-through; font-weight: 600;" } else { "font-weight: 600;" }>
-                                                                {t.title.clone()}
-                                                            </span>
-                                                        </label>
-                                                        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-                                                            <span class=actor_badge>{t.owner_actor.clone()}</span>
-                                                            <span class="exo-tag">{t.category.clone()}</span>
-                                                            {if done_now {
-                                                                view! { <span class="exo-tag exo-tag-ok">{move || i18n.tr("cms_task_done", "Done")}</span> }.into_any()
-                                                            } else {
-                                                                view! { <span class="exo-tag exo-tag-warn">{move || i18n.tr("cms_task_pending", "Pending")}</span> }.into_any()
-                                                            }}
-                                                        </div>
-                                                    </div>
+                            {move || match cms_mode.get() {
+                                CmsMode::ReadAdr => {
+                                    let Some(doc) = active_adr() else {
+                                        return view! {
+                                            <p class="exo-sub">
+                                                "Select a record from the left explorer."
+                                            </p>
+                                        }.into_any();
+                                    };
+                                    let doc_for_edit = StoredValue::new(doc.clone());
+                                    let doc_path_gdoc = StoredValue::new(doc.rel_path.clone());
+                                    let doc_path_md = StoredValue::new(doc.rel_path.clone());
+                                    let doc_id_for_dep = doc.id;
+                                    let doc_id_str = doc.id.to_string();
+                                    let dep_list = doc.dependencies.clone();
 
-                                                    <p class="exo-sub" style="margin: 8px 0 0; color: var(--text); line-height: 1.55;">
-                                                        {t.step_by_step.clone()}
-                                                    </p>
-
-                                                    {if has_snippet {
+                                    view! {
+                                        <div class=move || live.anim_class("adr", &doc_id_str)>
+                                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px;">
+                                                <div class="exo-eyebrow tabular-nums" style="margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                                    <span>
+                                                        {doc.rel_path.clone()}
+                                                        " · "
+                                                        {doc.status.clone()}
+                                                        " · "
+                                                        {doc.word_count} " words · "
+                                                        {doc.reading_minutes} " min read"
+                                                    </span>
+                                                    <span class="exo-trans-badge exo-trans-canonical">
+                                                        "English (Canonical)"
+                                                    </span>
+                                                </div>
+                                                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                                    {move || if google_connected.get() {
                                                         view! {
-                                                            <div style="margin-top: 10px;">
-                                                                <pre style="white-space: pre-wrap; margin: 0 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2, rgba(127,127,127,0.08)); font-size: 13px;">
-                                                                    {t.copy_snippet.clone()}
-                                                                </pre>
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    class="exo-btn exo-btn-primary"
+                                                                    style="min-height: 34px; font-size: 14px;"
+                                                                    disabled=move || drive_busy.get()
+                                                                    on:click=move |_| save_active_doc_to_drive(doc_path_gdoc.get_value(), "google-doc")
+                                                                >
+                                                                    "Save to Google Docs"
+                                                                </button>
                                                                 <button
                                                                     type="button"
                                                                     class="exo-btn"
-                                                                    style="min-height: 32px; font-size: 13px; padding: 0 12px;"
-                                                                    on:click=move |_| {
-                                                                        snippet_sv.with_value(|s| copy_text_to_clipboard(s));
-                                                                        on_toast(i18n.tr_untracked("cms_toast_copied", "Copied text to clipboard"));
-                                                                    }
+                                                                    style="min-height: 34px; font-size: 14px;"
+                                                                    disabled=move || drive_busy.get()
+                                                                    on:click=move |_| save_active_doc_to_drive(doc_path_md.get_value(), "markdown")
                                                                 >
-                                                                    {move || i18n.tr("copy_text_label", "Copy Text")}
+                                                                    "Save .md to Drive"
                                                                 </button>
-                                                            </div>
+                                                            </>
                                                         }.into_any()
                                                     } else {
                                                         view! { <span /> }.into_any()
                                                     }}
+                                                    <Show when=is_admin>
+                                                        <button
+                                                            type="button"
+                                                            class="exo-btn"
+                                                            style="min-height: 34px; font-size: 14px;"
+                                                            on:click=move |_| doc_for_edit.with_value(|d| load_adr_into_form(d))
+                                                        >
+                                                            "Edit in MADR CMS"
+                                                        </button>
+                                                    </Show>
                                                 </div>
-                                            }
-                                        }
-                                    />
-                                </div>
-                            }.into_any()
-                        }
-                    }}
-                </div>
+                                            </div>
 
-                {move || active_adr().filter(|_| cms_mode.get() == CmsMode::ReadAdr).map(|doc| {
-                    if doc.headings.is_empty() {
-                        view! { <div /> }.into_any()
-                    } else {
-                        view! {
-                            <aside class="exo-toc">
-                                <div class="exo-toc-title">{move || i18n.tr("cms_on_this_page", "On this page")}</div>
-                                {doc.headings.into_iter().map(|h| {
-                                    let cls = if h.level >= 3 {
-                                        "exo-toc-link exo-toc-link-h3"
-                                    } else {
-                                        "exo-toc-link"
+                                            <div class="exo-card" style="margin-bottom: 22px; padding: 18px 20px;">
+                                                <div class="exo-label" style="margin-bottom: 4px;">
+                                                    "Underlying Tooling Dependencies & Blockers"
+                                                </div>
+                                                {if dep_list.is_empty() {
+                                                    view! {
+                                                        <p class="exo-sub" style="margin: 4px 0 0;">
+                                                            "No blocking tooling dependencies attached to this ADR."
+                                                        </p>
+                                                    }.into_any()
+                                                } else {
+                                                    dep_list
+                                                        .into_iter()
+                                                        .map(|d| {
+                                                            let cls = if d.is_satisfied {
+                                                                "exo-dep-card exo-dep-satisfied"
+                                                            } else {
+                                                                "exo-dep-card exo-dep-blocked"
+                                                            };
+                                                            view! {
+                                                                <div class=cls>
+                                                                    <div style="display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                                                                        <strong>{d.tool_name} " (" {d.tool_key} ")"</strong>
+                                                                        <span class="exo-mono tabular-nums">
+                                                                            "installed " {d.installed_version}
+                                                                            " · latest " {d.latest_version}
+                                                                            " · req " {d.required_constraint}
+                                                                        </span>
+                                                                    </div>
+                                                                    <div class="exo-sub" style="margin-top: 4px;">
+                                                                        {d.blocking_capability}
+                                                                    </div>
+                                                                </div>
+                                                            }
+                                                        })
+                                                        .collect_view()
+                                                        .into_any()
+                                                }}
+
+                                                <Show when=is_admin>
+                                                    <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+                                                        <ExoSelect
+                                                            value=Signal::derive(move || dep_tool_key.get())
+                                                            options=Signal::derive(move || {
+                                                                tools.get().into_iter().map(|t| select_opt(t.tool_key, t.name)).collect()
+                                                            })
+                                                            style_extra="flex: 1; min-width: 150px;".to_string()
+                                                            aria_label=Signal::derive(|| "Tool".to_string())
+                                                            on_change=Callback::new(move |val| set_dep_tool_key.set(val))
+                                                        />
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input"
+                                                            style="flex: 1; min-width: 120px;"
+                                                            placeholder=">=0.4.0"
+                                                            prop:value=move || dep_constraint.get()
+                                                            on:input=move |ev| set_dep_constraint.set(event_target_value(&ev))
+                                                        />
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input"
+                                                            style="flex: 2; min-width: 200px;"
+                                                            placeholder="Blocking capability..."
+                                                            prop:value=move || dep_capability.get()
+                                                            on:input=move |ev| set_dep_capability.set(event_target_value(&ev))
+                                                        />
+                                                        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 15px;">
+                                                            <input
+                                                                type="checkbox"
+                                                                prop:checked=move || dep_satisfied.get()
+                                                                on:change=move |ev| set_dep_satisfied.set(event_target_checked(&ev))
+                                                            />
+                                                            "Satisfied"
+                                                        </label>
+                                                        <button
+                                                            type="button"
+                                                            class="exo-btn"
+                                                            style="min-height: 40px;"
+                                                            on:click=move |_| link_dep_to_adr(doc_id_for_dep)
+                                                        >
+                                                            "Link Dependency"
+                                                        </button>
+                                                    </div>
+                                                </Show>
+                                            </div>
+
+                                            <article class="exo-markdown" inner_html=doc.html.clone() />
+                                        </div>
+                                    }.into_any()
+                                }
+                                CmsMode::CreateOrEditAdr => {
+                                    view! {
+                                        <div class="exo-card">
+                                            <h2 class="exo-h2">
+                                                {move || if form_id.get().is_some() {
+                                                    "Edit MADR 4.0.0 Record"
+                                                } else {
+                                                    "Create New MADR 4.0.0 ADR"
+                                                }}
+                                            </h2>
+                                            <form on:submit=submit_adr_form>
+                                                <div class="exo-grid-2">
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Title"</label>
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input"
+                                                            required=true
+                                                            prop:value=move || form_title.get()
+                                                            on:input=move |ev| set_form_title.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Relative Path (e.g. docs/adr/010-short.md)"</label>
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input exo-mono"
+                                                            required=true
+                                                            prop:value=move || form_rel_path.get()
+                                                            on:input=move |ev| set_form_rel_path.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Status"</label>
+                                                        <ExoSelect
+                                                            value=Signal::derive(move || form_status.get())
+                                                            options=Signal::derive(|| vec![
+                                                                select_opt("proposed", "proposed"),
+                                                                select_opt("on-hold", "on-hold (awaiting tooling)"),
+                                                                select_opt("ready-to-build", "ready-to-build"),
+                                                                select_opt("accepted", "accepted"),
+                                                                select_opt("deprecated", "deprecated"),
+                                                                select_opt("superseded", "superseded"),
+                                                                select_opt("rejected", "rejected"),
+                                                            ])
+                                                            aria_label=Signal::derive(|| "Status".to_string())
+                                                            on_change=Callback::new(move |val| set_form_status.set(val))
+                                                        />
+                                                    </div>
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Decision Makers"</label>
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input"
+                                                            prop:value=move || form_makers.get()
+                                                            on:input=move |ev| set_form_makers.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
+                                                </div>
+
+                                                <div class="exo-field">
+                                                    <label class="exo-label">"Context and Problem Statement"</label>
+                                                    <textarea
+                                                        class="exo-input exo-textarea"
+                                                        prop:value=move || form_context.get()
+                                                        on:input=move |ev| set_form_context.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div class="exo-field">
+                                                    <label class="exo-label">"Decision Drivers"</label>
+                                                    <textarea
+                                                        class="exo-input exo-textarea"
+                                                        prop:value=move || form_drivers.get()
+                                                        on:input=move |ev| set_form_drivers.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div class="exo-field">
+                                                    <label class="exo-label">"Decision Outcome"</label>
+                                                    <textarea
+                                                        class="exo-input exo-textarea"
+                                                        prop:value=move || form_outcome.get()
+                                                        on:input=move |ev| set_form_outcome.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div class="exo-field">
+                                                    <label class="exo-label">"Full Markdown (optional override)"</label>
+                                                    <textarea
+                                                        class="exo-input exo-textarea exo-mono"
+                                                        style="min-height: 180px;"
+                                                        prop:value=move || form_raw_md.get()
+                                                        on:input=move |ev| set_form_raw_md.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                                                    <button type="submit" class="exo-btn exo-btn-primary">
+                                                        "Save ADR"
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        on:click=move |_| set_cms_mode.set(CmsMode::ReadAdr)
+                                                    >
+                                                        "Cancel"
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        </div>
+                                    }.into_any()
+                                }
+                                CmsMode::ToolingAndProposals => {
+                                    let filtered_notes = move || {
+                                        let pf = proposal_filter.get();
+                                        notes
+                                            .get()
+                                            .into_iter()
+                                            .filter(|n| pf == "all" || n.status == pf)
+                                            .collect::<Vec<_>>()
                                     };
-                                    view! { <a href=format!("#{}", h.id) class=cls>{h.text}</a> }
-                                }).collect_view()}
-                            </aside>
-                        }.into_any()
-                    }
-                })}
-            </main>
-        </div>
+                                    view! {
+                                        <div>
+                                            <div class="exo-card">
+                                                <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+                                                    <div>
+                                                        <h2 class="exo-h2" style="margin: 0;">
+                                                            "Tooling Catalog & Release Scanner"
+                                                        </h2>
+                                                        <p class="exo-sub" style="margin: 4px 0 0;">
+                                                            "Deterministic crates.io version monitoring linked to architectural decision records."
+                                                        </p>
+                                                    </div>
+                                                    <Show when=is_admin>
+                                                        <button type="button" class="exo-btn exo-btn-primary" on:click=run_crates_scan>
+                                                            "Run crates.io Scan"
+                                                        </button>
+                                                    </Show>
+                                                </div>
+
+                                                <div style="overflow-x: auto; margin-top: 16px;">
+                                                    <table class="exo-table">
+                                                        <thead>
+                                                            <tr>
+                                                                <th>"Tool"</th>
+                                                                <th>"Installed"</th>
+                                                                <th>"Latest"</th>
+                                                                <th>"Purpose"</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                            <For
+                                                                each=move || tools.get()
+                                                                key=|t| format!("{}-{}-{}", t.tool_key, t.latest_version, t.last_checked_at)
+                                                                children=move |t| {
+                                                                    let t_key = t.tool_key.clone();
+                                                                    view! {
+                                                                        <tr class=move || live.anim_class("tooling", &t_key)>
+                                                                            <td><strong>{t.name}</strong> " (" {t.package_name} ")"</td>
+                                                                            <td class="exo-mono tabular-nums">{t.installed_version}</td>
+                                                                            <td class="exo-mono tabular-nums">{t.latest_version}</td>
+                                                                            <td>{t.purpose}</td>
+                                                                        </tr>
+                                                                    }
+                                                                }
+                                                            />
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+
+                                                <Show when=is_admin>
+                                                    <form on:submit=add_tool_catalog style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
+                                                        <div class="exo-label">
+                                                            "Track Another Underlying Crate / Tool"
+                                                        </div>
+                                                        <div class="exo-grid-3">
+                                                            <input
+                                                                type="text"
+                                                                class="exo-input"
+                                                                required=true
+                                                                placeholder="Key (e.g. reqwest)"
+                                                                prop:value=move || new_tool_key.get()
+                                                                on:input=move |ev| set_new_tool_key.set(event_target_value(&ev))
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                class="exo-input"
+                                                                required=true
+                                                                placeholder="Display Name"
+                                                                prop:value=move || new_tool_name.get()
+                                                                on:input=move |ev| set_new_tool_name.set(event_target_value(&ev))
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                class="exo-input"
+                                                                required=true
+                                                                placeholder="crates.io package"
+                                                                prop:value=move || new_tool_pkg.get()
+                                                                on:input=move |ev| set_new_tool_pkg.set(event_target_value(&ev))
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                class="exo-input"
+                                                                placeholder="Installed version"
+                                                                prop:value=move || new_tool_ver.get()
+                                                                on:input=move |ev| set_new_tool_ver.set(event_target_value(&ev))
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                class="exo-input"
+                                                                placeholder="Why ExoNovel depends on it"
+                                                                prop:value=move || new_tool_purpose.get()
+                                                                on:input=move |ev| set_new_tool_purpose.set(event_target_value(&ev))
+                                                            />
+                                                            <button type="submit" class="exo-btn">
+                                                                "Add to Catalog"
+                                                            </button>
+                                                        </div>
+                                                    </form>
+                                                </Show>
+                                            </div>
+
+                                            <div class="exo-card">
+                                                <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+                                                    <div>
+                                                        <h2 class="exo-h2" style="margin: 0;">
+                                                            "Maturity Proposals"
+                                                        </h2>
+                                                        <p class="exo-sub" style="margin: 4px 0 0;">
+                                                            "Generate upgrade recommendations for tracked dependencies and accept or dismiss proposals."
+                                                        </p>
+                                                    </div>
+                                                    <Show when=is_admin>
+                                                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                                            <ExoSelect
+                                                                value=Signal::derive(move || selected_scan_tool.get())
+                                                                options=Signal::derive(move || {
+                                                                    tools.get().into_iter().map(|t| select_opt(t.tool_key, t.name)).collect()
+                                                                })
+                                                                style_extra="width: auto; min-width: 170px;".to_string()
+                                                                aria_label=Signal::derive(|| "Tool".to_string())
+                                                                on_change=Callback::new(move |val| set_selected_scan_tool.set(val))
+                                                            />
+                                                            <button type="button" class="exo-btn exo-btn-primary" on:click=generate_proposal>
+                                                                "Generate Proposal Note"
+                                                            </button>
+                                                        </div>
+                                                    </Show>
+                                                </div>
+
+                                                <div class="exo-filter-bar" style="margin-top: 14px;">
+                                                    {["all", "open", "accepted", "dismissed"]
+                                                        .into_iter()
+                                                        .map(|pf| {
+                                                            let label = match pf {
+                                                                "all" => "All",
+                                                                "open" => "Open",
+                                                                "accepted" => "Accepted",
+                                                                _ => "Dismissed",
+                                                            };
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class=move || if proposal_filter.get() == pf {
+                                                                        "exo-filter-chip exo-filter-chip-active"
+                                                                    } else {
+                                                                        "exo-filter-chip"
+                                                                    }
+                                                                    on:click=move |_| set_proposal_filter.set(pf.to_string())
+                                                                >
+                                                                    {label}
+                                                                </button>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </div>
+
+                                                <div style="margin-top: 16px;">
+                                                    {move || if filtered_notes().is_empty() {
+                                                        view! {
+                                                            <p class="exo-sub">
+                                                                "No proposal notes in this filter yet. Select a tool above and click Generate Proposal Note."
+                                                            </p>
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <For
+                                                                each=filtered_notes
+                                                                key=|n| format!("{}-{}", n.id, n.status)
+                                                                children=move |n| {
+                                                                    let n_id_str = n.id.to_string();
+                                                                    let n_id = n.id;
+                                                                    let cur_status = n.status.clone();
+                                                                    let cur_status_lbl = match cur_status.as_str() {
+                                                                        "accepted" => "Accepted",
+                                                                        "dismissed" => "Dismissed",
+                                                                        _ => "Open",
+                                                                    };
+                                                                    let has_rationale = !n.rationale.trim().is_empty();
+                                                                    let rationale_text = n.rationale.clone();
+                                                                    view! {
+                                                                        <div class=move || format!("exo-proposal-card {}", live.anim_class("maturity_note", &n_id_str))>
+                                                                            <div style="display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline;">
+                                                                                <strong>{n.title}</strong>
+                                                                                <span class="exo-eyebrow" style="margin: 0;">
+                                                                                    "Status: " {cur_status_lbl}
+                                                                                </span>
+                                                                            </div>
+                                                                            <div class="exo-eyebrow" style="margin: 4px 0;">
+                                                                                {n.tool_key} " " {n.target_version} " · " {n.provider_used} " / " {n.model_used}
+                                                                            </div>
+                                                                            <p class="exo-sub" style="color: var(--text); white-space: pre-wrap;">
+                                                                                {n.proposed_feature_changes}
+                                                                            </p>
+                                                                            {has_rationale.then(|| view! {
+                                                                                <div class="exo-sub" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); white-space: pre-wrap;">
+                                                                                    <strong>"Diagnostics / Rationale: "</strong>
+                                                                                    {rationale_text}
+                                                                                </div>
+                                                                            })}
+                                                                            <Show when=is_admin>
+                                                                                <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;">
+                                                                                    {(cur_status != "accepted").then(|| view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="exo-btn"
+                                                                                            style="min-height: 36px; font-size: 15px;"
+                                                                                            on:click=move |_| update_note_status(n_id, "accepted")
+                                                                                        >
+                                                                                            "Accept Proposal"
+                                                                                        </button>
+                                                                                    })}
+                                                                                    {(cur_status != "dismissed").then(|| view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="exo-btn"
+                                                                                            style="min-height: 36px; font-size: 15px;"
+                                                                                            on:click=move |_| update_note_status(n_id, "dismissed")
+                                                                                        >
+                                                                                            "Dismiss"
+                                                                                        </button>
+                                                                                    })}
+                                                                                    {(cur_status != "open").then(|| view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="exo-btn"
+                                                                                            style="min-height: 36px; font-size: 15px;"
+                                                                                            on:click=move |_| update_note_status(n_id, "open")
+                                                                                        >
+                                                                                            "Reopen"
+                                                                                        </button>
+                                                                                    })}
+                                                                                </div>
+                                                                            </Show>
+                                                                        </div>
+                                                                    }
+                                                                }
+                                                            />
+                                                        }.into_any()
+                                                    }}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    }.into_any()
+                                }
+
+                                CmsMode::InferenceRuntimes => {
+                                    view! {
+                                        <div class="exo-card">
+                                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+                                                <div>
+                                                    <h2 class="exo-h2" style="margin: 0;">
+                                                        "AI Inference Providers & Active Models"
+                                                    </h2>
+                                                    <p class="exo-sub" style="margin: 4px 0 0;">
+                                                        "Configured local CLI runtime and verified active provider models available in this environment."
+                                                    </p>
+                                                </div>
+                                                <Show when=is_admin>
+                                                    <button type="button" class="exo-btn" on:click=refresh_models>
+                                                        "Refresh Live Models"
+                                                    </button>
+                                                </Show>
+                                            </div>
+
+                                            {move || {
+                                                let configured: Vec<_> = models
+                                                    .get()
+                                                    .into_iter()
+                                                    .filter(|m| m.key_configured)
+                                                    .collect();
+                                                if configured.is_empty() {
+                                                    view! {
+                                                        <p class="exo-sub" style="margin-top: 14px;">
+                                                            "No active inference providers configured in this environment."
+                                                        </p>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <div class="exo-grid-2" style="margin-top: 16px;">
+                                                            {configured.into_iter().map(|m| {
+                                                                let state_lbl = if m.deprecated_at.is_some() {
+                                                                    "Deprecated"
+                                                                } else if m.cooldown_until.is_some() {
+                                                                    "Cooldown"
+                                                                } else {
+                                                                    "Active"
+                                                                };
+                                                                view! {
+                                                                    <div class="exo-dep-card">
+                                                                        <div style="display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: baseline;">
+                                                                            <strong>{m.display_name}</strong>
+                                                                            <span class="exo-eyebrow" style="margin: 0;">
+                                                                                {state_lbl}
+                                                                            </span>
+                                                                        </div>
+                                                                        <div class="exo-eyebrow exo-mono" style="margin: 4px 0 0;">
+                                                                            {m.provider} " · " {m.model_id}
+                                                                        </div>
+                                                                    </div>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    }.into_any()
+                                                }
+                                            }}
+                                        </div>
+                                    }.into_any()
+                                }
+
+                                CmsMode::OwnerTasks => {
+                                    view! {
+                                        <div class="exo-card">
+                                            <h2 class="exo-h2" style="margin: 0;">
+                                                "External Owner & Ops Checklist"
+                                            </h2>
+                                            <p class="exo-sub" style="margin: 6px 0 18px;">
+                                                "Tasks requiring external consoles or production server configuration. Check a box when done to persist completion state in the database."
+                                            </p>
+
+                                            <For
+                                                each=move || tasks.get()
+                                                key=|t| format!("{}-{}", t.task_key, t.is_done)
+                                                children=move |t| {
+                                                    let tk_anim = t.task_key.clone();
+                                                    let tk_toggle = t.task_key.clone();
+                                                    let has_snippet = !t.copy_snippet.trim().is_empty();
+                                                    let snippet_sv = StoredValue::new(t.copy_snippet.clone());
+                                                    let done_now = t.is_done;
+                                                    let actor_badge = if t.owner_actor == "Production Server" || t.owner_actor.contains("Agent") {
+                                                        "exo-tag exo-tag-warn"
+                                                    } else {
+                                                        "exo-tag"
+                                                    };
+
+                                                    view! {
+                                                        <div
+                                                            class=move || format!("exo-proposal-card {}", live.anim_class("task", &tk_anim))
+                                                            style=if done_now { "opacity: 0.72;" } else { "" }
+                                                        >
+                                                            <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+                                                                <label class="exo-check-row" style="margin: 0; flex: 1; min-width: 240px;">
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        prop:checked=done_now
+                                                                        prop:disabled=move || !is_admin()
+                                                                        on:change=move |ev| {
+                                                                            let checked = event_target_checked(&ev);
+                                                                            toggle_owner_task(tk_toggle.clone(), checked);
+                                                                        }
+                                                                    />
+                                                                    <span style=if done_now { "text-decoration: line-through; font-weight: 600;" } else { "font-weight: 600;" }>
+                                                                        {t.title.clone()}
+                                                                    </span>
+                                                                </label>
+                                                                <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                                                    <span class=actor_badge>{t.owner_actor.clone()}</span>
+                                                                    <span class="exo-tag">{t.category.clone()}</span>
+                                                                    {if done_now {
+                                                                        view! { <span class="exo-tag exo-tag-ok">"Done"</span> }.into_any()
+                                                                    } else {
+                                                                        view! { <span class="exo-tag exo-tag-warn">"Pending"</span> }.into_any()
+                                                                    }}
+                                                                </div>
+                                                            </div>
+
+                                                            <p class="exo-sub" style="margin: 8px 0 0; color: var(--text); line-height: 1.55;">
+                                                                {t.step_by_step.clone()}
+                                                            </p>
+
+                                                            {if has_snippet {
+                                                                view! {
+                                                                    <div style="margin-top: 10px;">
+                                                                        <pre style="white-space: pre-wrap; margin: 0 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2, rgba(127,127,127,0.08)); font-size: 13px;">
+                                                                            {t.copy_snippet.clone()}
+                                                                        </pre>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="exo-btn"
+                                                                            style="min-height: 32px; font-size: 13px; padding: 0 12px;"
+                                                                            on:click=move |_| {
+                                                                                snippet_sv.with_value(|s| copy_text_to_clipboard(s));
+                                                                                on_toast("Copied text to clipboard".to_string());
+                                                                            }
+                                                                        >
+                                                                            "Copy Text"
+                                                                        </button>
+                                                                    </div>
+                                                                }.into_any()
+                                                            } else {
+                                                                view! { <span /> }.into_any()
+                                                            }}
+                                                        </div>
+                                                    }
+                                                }
+                                            />
+                                        </div>
+                                    }.into_any()
+                                }
+                            }}
+                        </div>
+
+                        {move || active_adr().filter(|_| cms_mode.get() == CmsMode::ReadAdr).map(|doc| {
+                            if doc.headings.is_empty() {
+                                view! { <div /> }.into_any()
+                            } else {
+                                view! {
+                                    <aside class="exo-toc">
+                                        <div class="exo-toc-title">"On this page"</div>
+                                        {doc.headings.into_iter().map(|h| {
+                                            let cls = if h.level >= 3 {
+                                                "exo-toc-link exo-toc-link-h3"
+                                            } else {
+                                                "exo-toc-link"
+                                            };
+                                            view! { <a href=format!("#{}", h.id) class=cls>{h.text}</a> }
+                                        }).collect_view()}
+                                    </aside>
+                                }.into_any()
+                            }
+                        })}
+                    </div>
+                </ExoSettingsContentShell>
+            </div>
+        </ExoSettingsPage>
     }
 }

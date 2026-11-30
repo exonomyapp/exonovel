@@ -29,17 +29,17 @@ use crate::{
         display_name_for_user, is_safe_avatar_url, load_authenticated_user, read_session_storage,
         remove_session_storage, resolve_fresh_jwt, save_profile_patch, short_did_preview,
         sleep_ms, write_session_storage, ActiveTab, AppearanceMode, AuthConfigResponse, BellIcon,
-        CopyIcon, GitHubLogoIcon, GoogleLogoIcon, GuideChapterDetail, GuideChapterSummary,
-        GuidesListResponse, InvitePreview, LocaleFlag, MonitorIcon, MoonIcon, NotificationItem,
-        NotificationsListResponse, PreferencesSection, ProfilePatchResponse, ProfileTab, SunIcon,
-        VerifiedUser,
+        CopyIcon, DeviceAccountsResponse, GitHubLogoIcon, GoogleLogoIcon, GuideChapterDetail,
+        GuideChapterSummary, GuidesListResponse, InvitePreview, LocaleFlag, MonitorIcon,
+        MoonIcon, NotificationItem, NotificationsListResponse, PreferencesSection,
+        ProfilePatchResponse, ProfileTab, RememberedAccountView, SunIcon, VerifiedUser,
     },
     preferences::PreferencesView,
     profile::ProfileView,
     scratchpad::ScratchpadEditor,
     ui::{
-        use_settings_resize, DynamicNavGroup, DynamicNavItem, ExoReactiveSettingsSplit,
-        ExoSettingsPage, SettingsNavIcon,
+        normalize_settings_nav_width, select_opt, use_settings_resize, DynamicNavGroup,
+        DynamicNavItem, ExoReactiveSettingsSplit, ExoSelect, ExoSettingsPage, SettingsNavIcon,
     },
 };
 
@@ -181,6 +181,8 @@ fn HomeView(
     let profile_initial_tab = RwSignal::new(None::<ProfileTab>);
     let active_scratchpad_id = RwSignal::new(None::<String>);
     let (oauth_banner, set_oauth_banner) = signal::<Option<(bool, String)>>(None);
+    let (device_accounts, set_device_accounts) = signal::<Vec<RememberedAccountView>>(Vec::new());
+    let (switching_account, set_switching_account) = signal(false);
 
     let is_authenticated = Memo::new(move |_| current_user.get().is_some());
 
@@ -243,6 +245,111 @@ fn HomeView(
                         u.active_persona = updated.active_persona;
                     }
                 });
+            }
+        });
+    };
+
+    let reload_device_accounts = move || {
+        if current_user.get_untracked().is_none() {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                return;
+            };
+            if let Ok(resp) = Request::get("/api/auth/device-accounts")
+                .credentials(RequestCredentials::Include)
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .send()
+                .await
+            {
+                if resp.ok() {
+                    if let Ok(data) = resp.json::<DeviceAccountsResponse>().await {
+                        set_device_accounts.set(data.accounts);
+                    }
+                }
+            }
+        });
+    };
+
+    let remember_current_device_account = move |jwt_override: Option<String>| {
+        leptos::task::spawn_local(async move {
+            let jwt = match jwt_override {
+                Some(t) if !t.trim().is_empty() => Some(t),
+                _ => resolve_fresh_jwt(auth_config, session_jwt).await,
+            };
+            let Some(jwt) = jwt else {
+                return;
+            };
+            if let Ok(req) = Request::post("/api/auth/remember-device")
+                .credentials(RequestCredentials::Include)
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .json(&serde_json::json!({}))
+            {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        reload_device_accounts();
+                    }
+                }
+            }
+        });
+    };
+
+    let switch_device_account = move |slot_id: String| {
+        if switching_account.get_untracked() {
+            return;
+        }
+        set_switching_account.set(true);
+        set_chip_open.set(false);
+        leptos::task::spawn_local(async move {
+            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                set_switching_account.set(false);
+                return;
+            };
+            if let Ok(req) = Request::post("/api/auth/switch-account")
+                .credentials(RequestCredentials::Include)
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .json(&serde_json::json!({ "slotId": slot_id }))
+            {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        show_toast(i18n.tr_untracked("device_acct_switched", "Switched account"));
+                        if let Some(win) = web_sys::window() {
+                            let _ = win.location().reload();
+                            return;
+                        }
+                    }
+                }
+            }
+            set_switching_account.set(false);
+        });
+    };
+
+    let forget_device_account = move |slot_id: String, is_current_slot: bool| {
+        leptos::task::spawn_local(async move {
+            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                return;
+            };
+            if let Ok(req) = Request::post("/api/auth/forget-device-account")
+                .credentials(RequestCredentials::Include)
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .json(&serde_json::json!({ "slotId": slot_id }))
+            {
+                if let Ok(resp) = req.send().await {
+                    if resp.ok() {
+                        show_toast(i18n.tr_untracked(
+                            "device_acct_forgotten",
+                            "Removed account from this device",
+                        ));
+                        if is_current_slot {
+                            if let Some(win) = web_sys::window() {
+                                let _ = win.location().reload();
+                                return;
+                            }
+                        }
+                        reload_device_accounts();
+                    }
+                }
             }
         });
     };
@@ -387,6 +494,7 @@ fn HomeView(
             });
             spawn_live_sse_connector(live, auth_config, session_jwt, sse_active);
             reload_notifications();
+            reload_device_accounts();
         }
     });
 
@@ -580,8 +688,10 @@ fn HomeView(
                         )
                         .await;
                     }
+                    let jwt_for_device = jwt.clone();
                     set_current_user.set(Some(user));
                     set_session_jwt.set(Some(jwt));
+                    remember_current_device_account(Some(jwt_for_device));
                 }
                 None => {
                     set_current_user.set(None);
@@ -645,8 +755,10 @@ fn HomeView(
                         )
                         .await;
                     }
+                    let jwt_for_device = jwt.clone();
                     set_current_user.set(Some(user));
                     set_session_jwt.set(Some(jwt));
+                    remember_current_device_account(Some(jwt_for_device));
                 }
             }
             set_loading_session.set(false);
@@ -671,6 +783,7 @@ fn HomeView(
             i18n.pinned_ui_locales.set(Vec::new());
             set_current_user.set(None);
             set_session_jwt.set(None);
+            set_device_accounts.set(Vec::new());
             set_sse_started.set(false);
             set_show_signin.set(false);
             set_show_guides.set(false);
@@ -728,6 +841,48 @@ fn HomeView(
                                 .into_iter()
                                 .filter(|p| p.persona_did != active_did_cmp)
                                 .collect();
+                            let chip_presence_val = Signal::derive(move || {
+                                current_user
+                                    .get()
+                                    .and_then(|u| u.profile)
+                                    .map(|p| p.presence_status)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "Active".to_string())
+                            });
+                            let chip_presence_options = Signal::derive(move || {
+                                let prof_opt = current_user.get().and_then(|u| u.profile);
+                                let cur = prof_opt
+                                    .as_ref()
+                                    .map(|p| p.presence_status.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "Active".to_string());
+                                let mut list = prof_opt
+                                    .map(|p| p.presence_statuses)
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| {
+                                        vec![
+                                            "Active".to_string(),
+                                            "Working".to_string(),
+                                            "Away".to_string(),
+                                        ]
+                                    });
+                                if !list.iter().any(|s| s == &cur) {
+                                    list.push(cur);
+                                }
+                                list.into_iter()
+                                    .map(|st| {
+                                        let lbl = match st.as_str() {
+                                            "Active" => i18n.tr("active_badge", "Active"),
+                                            "Away" => i18n.tr("status_away", "Away"),
+                                            "Working" => i18n.tr("status_working", "Working"),
+                                            "Writing" => i18n.tr("status_writing", "Writing"),
+                                            "Offline" => i18n.tr("status_offline", "Offline"),
+                                            other => other.to_string(),
+                                        };
+                                        select_opt(st, lbl)
+                                    })
+                                    .collect::<Vec<_>>()
+                            });
 
                             view! {
                                 <>
@@ -960,12 +1115,30 @@ fn HomeView(
                                                                 persist_profile_patch(serde_json::json!({ "lastActiveTab": "docs" }));
                                                             }
                                                         >
-                                                            <span>{move || i18n.tr("nav_docs", "Docs & ADRs")}</span>
+                                                            <span lang="en" dir="ltr">"Docs & ADRs"</span>
                                                         </button>
                                                     }.into_any()
                                                 } else {
                                                     view! { <span /> }.into_any()
                                                 }}
+
+                                                <div class="exo-chip-menu-divider" />
+                                                <div class="exo-chip-menu-presence">
+                                                    <span class="exo-chip-menu-label" style="padding: 0;">
+                                                        {move || i18n.tr("presence_current_label", "Current Status")}
+                                                    </span>
+                                                    <ExoSelect
+                                                        value=chip_presence_val
+                                                        options=chip_presence_options
+                                                        aria_label=Signal::derive(move || i18n.tr("presence_current_label", "Current Status"))
+                                                        style_extra="min-width: 126px;"
+                                                        on_change=Callback::new(move |next_status: String| {
+                                                            set_chip_open.set(false);
+                                                            persist_profile_patch(serde_json::json!({ "presenceStatus": next_status }));
+                                                            show_toast(i18n.tr_untracked("presence_toast_saved", "Status updated"));
+                                                        })
+                                                    />
+                                                </div>
 
                                                 <div class="exo-chip-menu-divider" />
                                                 {if other_personas.is_empty() {
@@ -1015,9 +1188,9 @@ fn HomeView(
                                                                     >
                                                                         <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
                                                                             {if is_safe_avatar_url(&p_avatar) {
-                                                                                view! { <img src=p_avatar alt=p_name.clone() class="exo-avatar-sm" /> }.into_any()
+                                                                                view! { <img src=p_avatar alt=p_name.clone() class="exo-avatar-inline" /> }.into_any()
                                                                             } else {
-                                                                                view! { <div class="exo-avatar-sm">{p_init}</div> }.into_any()
+                                                                                view! { <span class="exo-avatar-inline">{p_init}</span> }.into_any()
                                                                             }}
                                                                             <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
                                                                                 {move || if p_empty {
@@ -1032,6 +1205,87 @@ fn HomeView(
                                                             }).collect_view()}
                                                         </>
                                                     }.into_any()
+                                                }}
+
+                                                {move || {
+                                                    let accts = device_accounts.get();
+                                                    if accts.is_empty() {
+                                                        view! { <span /> }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <>
+                                                                <div class="exo-chip-menu-divider" />
+                                                                <div class="exo-chip-menu-label">
+                                                                    {move || i18n.tr("device_acct_switch_title", "Switch Account on This Device")}
+                                                                </div>
+                                                                {accts.into_iter().map(|acct| {
+                                                                    let slot_switch = acct.slot_id.clone();
+                                                                    let slot_forget = acct.slot_id.clone();
+                                                                    let is_cur = acct.is_current;
+                                                                    let av_url = acct.avatar_thumb_url.clone();
+                                                                    let raw_name = acct.display_name.trim().to_string();
+                                                                    let email_opt = acct.email.clone().filter(|e| !e.trim().is_empty());
+                                                                    let label = if !raw_name.is_empty() {
+                                                                        raw_name
+                                                                    } else if let Some(ref em) = email_opt {
+                                                                        em.clone()
+                                                                    } else {
+                                                                        short_did_preview(&acct.did_peer)
+                                                                    };
+                                                                    let av_alt = label.clone();
+                                                                    let av_init = label.chars().next().unwrap_or('W').to_uppercase().to_string();
+                                                                    let pending_did_lbl = i18n.tr("device_acct_pending_did", "Pending key");
+                                                                    let sub_line = email_opt.unwrap_or_else(|| {
+                                                                        if acct.did_peer.is_empty() {
+                                                                            pending_did_lbl
+                                                                        } else {
+                                                                            short_did_preview(&acct.did_peer)
+                                                                        }
+                                                                    });
+                                                                    let active_lbl = i18n.tr("device_acct_active", "Signed in");
+                                                                    let forget_lbl = i18n.tr("device_acct_forget", "Remove remembered account from this device");
+                                                                    view! {
+                                                                        <div class="exo-chip-menu-acct-row">
+                                                                            <button
+                                                                                type="button"
+                                                                                class="exo-chip-menu-acct-btn"
+                                                                                disabled=move || is_cur || switching_account.get()
+                                                                                on:click=move |_| {
+                                                                                    if !is_cur {
+                                                                                        switch_device_account(slot_switch.clone());
+                                                                                    }
+                                                                                }
+                                                                            >
+                                                                                <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
+                                                                                    {if is_safe_avatar_url(&av_url) {
+                                                                                        view! { <img src=av_url alt=av_alt class="exo-avatar-inline" /> }.into_any()
+                                                                                    } else {
+                                                                                        view! { <span class="exo-avatar-inline">{av_init}</span> }.into_any()
+                                                                                    }}
+                                                                                    <span style="display: flex; flex-direction: column; min-width: 0;">
+                                                                                        <span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{label}</span>
+                                                                                        <span class="exo-sub" style="font-size: 11px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{sub_line}</span>
+                                                                                    </span>
+                                                                                </span>
+                                                                                {is_cur.then(|| view! {
+                                                                                    <span class="exo-tag exo-tag-ok" style="font-size: 11px; flex-shrink: 0;">{active_lbl}</span>
+                                                                                })}
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                class="exo-chip-menu-acct-forget"
+                                                                                title=forget_lbl.clone()
+                                                                                aria-label=forget_lbl
+                                                                                on:click=move |_| forget_device_account(slot_forget.clone(), is_cur)
+                                                                            >
+                                                                                "×"
+                                                                            </button>
+                                                                        </div>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </>
+                                                        }.into_any()
+                                                    }
                                                 }}
 
                                                 <div class="exo-chip-menu-divider" />
@@ -1148,6 +1402,10 @@ fn HomeView(
                         } else if show_guides.get() {
                             view! {
                                 <DearWorldGuidesView
+                                    auth_config=auth_config
+                                    initial_jwt=session_jwt
+                                    current_user=current_user
+                                    set_current_user=set_current_user
                                     is_authenticated=false
                                     on_open_desk=move || set_show_guides.set(false)
                                     on_open_signin=move || {
@@ -1169,6 +1427,10 @@ fn HomeView(
                         match tab {
                             ActiveTab::Guides => view! {
                                 <DearWorldGuidesView
+                                    auth_config=auth_config
+                                    initial_jwt=session_jwt
+                                    current_user=current_user
+                                    set_current_user=set_current_user
                                     is_authenticated=true
                                     on_open_desk=move || {
                                         set_active_tab.set(ActiveTab::Workspace);
@@ -1182,6 +1444,7 @@ fn HomeView(
                                     auth_config=auth_config
                                     initial_jwt=session_jwt
                                     current_user=current_user
+                                    set_current_user=set_current_user
                                     active_doc_path=active_doc_path
                                     set_active_doc_path=set_active_doc_path
                                     on_toast=show_toast
@@ -1257,6 +1520,7 @@ fn HomeView(
                                     auth_config=auth_config
                                     initial_jwt=session_jwt
                                     current_user=current_user
+                                    set_current_user=set_current_user
                                     active_scratchpad_id=active_scratchpad_id
                                     on_copy_did=show_did_copied_toast
                                     on_toast=show_toast
@@ -1283,6 +1547,7 @@ fn WorkspaceHomeView(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
     current_user: ReadSignal<Option<VerifiedUser>>,
+    set_current_user: WriteSignal<Option<VerifiedUser>>,
     active_scratchpad_id: RwSignal<Option<String>>,
     on_copy_did: impl Fn(String) + Copy + Send + Sync + 'static,
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
@@ -1290,13 +1555,21 @@ fn WorkspaceHomeView(
     let i18n = use_i18n();
     let live = use_live_sync();
     let (selected_format, set_selected_format) = signal("novel".to_string());
+    let desk_render_key = Memo::new(move |_| {
+        current_user.get().map(|u| {
+            (
+                u.auth_user_id,
+                u.did_peer,
+                u.active_persona.map(|p| p.persona_did),
+            )
+        })
+    });
 
     view! {
         <main class="page-main">
             {move || {
-                let Some(user) = current_user.get() else {
-                    return view! { <div /> }.into_any();
-                };
+                let _key = desk_render_key.get()?;
+                let user = current_user.get_untracked()?;
                 let persona = active_persona_for_user(&user);
                 let persona_did = if persona.persona_did.is_empty() {
                     user.did_peer
@@ -1314,6 +1587,29 @@ fn WorkspaceHomeView(
                     .as_ref()
                     .map(|p| p.preferred_input_locales.clone())
                     .unwrap_or_default();
+                let initial_collabs_collapsed = user
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| p.scratchpad_collabs_collapsed);
+                let on_toggle_collabs_collapsed = Callback::new(move |collapsed: bool| {
+                    let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+                    let fallback_jwt = initial_jwt.get_untracked();
+                    leptos::task::spawn_local(async move {
+                        if let Ok(updated) = save_profile_patch(
+                            auth_url.as_deref(),
+                            fallback_jwt.as_deref(),
+                            serde_json::json!({ "scratchpadCollabsCollapsed": collapsed }),
+                        )
+                        .await
+                        {
+                            set_current_user.update(|u_opt| {
+                                if let Some(u) = u_opt {
+                                    u.profile = Some(updated.profile);
+                                }
+                            });
+                        }
+                    });
+                });
 
                 let starter_formats = [
                     ("novel", "format_novel_title", "Novels", "format_novel_desc", "Build entire worlds from scratch. Organize characters, plot twists, and chapters in one place so big stories never get messy.", "desk_starter_novel_hint", "Ready on your shelf: Story Outline · Character Cards · Chapter 1 Draft · World Timeline."),
@@ -1323,7 +1619,7 @@ fn WorkspaceHomeView(
                     ("poetry", "format_poetry_title", "Poetry", "format_poetry_desc", "Shape rhythm, stanzas, and line breaks that stay right where you put them—from a single poem to a full book.", "desk_starter_poetry_hint", "Ready on your shelf: Stanza Draft · Line Rhythm Notes · Collection Order · Author Dedication."),
                 ];
 
-                view! {
+                Some(view! {
                     <div class=move || format!("exo-card exo-desk-card {}", live.anim_class("profile", &did_anim))>
                         <div class="exo-desk-header">
                             <h1 class="exo-h1">{move || i18n.tr("nav_desk", "Desk")}</h1>
@@ -1416,10 +1712,12 @@ fn WorkspaceHomeView(
                                 selected_format=selected_format
                                 active_scratchpad_id=active_scratchpad_id
                                 on_toast=on_toast
+                                initial_collabs_collapsed=initial_collabs_collapsed
+                                on_toggle_collabs_collapsed=on_toggle_collabs_collapsed
                             />
                         </div>
                     </div>
-                }.into_any()
+                })
             }}
         </main>
     }
@@ -1427,12 +1725,80 @@ fn WorkspaceHomeView(
 
 #[component]
 fn DearWorldGuidesView(
+    auth_config: ReadSignal<Option<AuthConfigResponse>>,
+    initial_jwt: ReadSignal<Option<String>>,
+    current_user: ReadSignal<Option<VerifiedUser>>,
+    set_current_user: WriteSignal<Option<VerifiedUser>>,
     is_authenticated: bool,
     on_open_desk: impl Fn() + Copy + Send + Sync + 'static,
     on_open_signin: impl Fn() + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let i18n = use_i18n();
-    let resize = use_settings_resize(260, Callback::new(|_| {}));
+    let (initial_guides_w, initial_guides_collapsed) = current_user
+        .get_untracked()
+        .and_then(|u| u.profile)
+        .map(|p| (p.guides_nav_width, p.guides_nav_collapsed))
+        .unwrap_or((260, false));
+    let resize = use_settings_resize(
+        initial_guides_w,
+        initial_guides_collapsed,
+        Callback::new(move |new_w: i32| {
+            if current_user.get_untracked().is_none() {
+                return;
+            }
+            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.get_untracked();
+            leptos::task::spawn_local(async move {
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "guidesNavWidth": new_w }),
+                )
+                .await
+                {
+                    set_current_user.update(|u_opt| {
+                        if let Some(u) = u_opt {
+                            u.profile = Some(updated.profile);
+                        }
+                    });
+                }
+            });
+        }),
+        Callback::new(move |collapsed: bool| {
+            if current_user.get_untracked().is_none() {
+                return;
+            }
+            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.get_untracked();
+            leptos::task::spawn_local(async move {
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "guidesNavCollapsed": collapsed }),
+                )
+                .await
+                {
+                    set_current_user.update(|u_opt| {
+                        if let Some(u) = u_opt {
+                            u.profile = Some(updated.profile);
+                        }
+                    });
+                }
+            });
+        }),
+    );
+
+    Effect::new(move |_| {
+        if let Some(prof) = current_user.get().and_then(|u| u.profile) {
+            if !resize.dragging.get_untracked() {
+                resize
+                    .width
+                    .set(normalize_settings_nav_width(prof.guides_nav_width));
+                resize.collapsed.set(prof.guides_nav_collapsed);
+            }
+        }
+    });
+
     let (guides, set_guides) = signal::<Vec<GuideChapterSummary>>(Vec::new());
     let (selected_slug, set_selected_slug) = signal("01-dear-world".to_string());
     let (active_guide, set_active_guide) = signal::<Option<GuideChapterDetail>>(None);

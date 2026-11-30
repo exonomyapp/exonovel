@@ -125,6 +125,8 @@ pub fn ScratchpadEditor(
     selected_format: ReadSignal<String>,
     active_scratchpad_id: RwSignal<Option<String>>,
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
+    #[prop(optional)] initial_collabs_collapsed: bool,
+    #[prop(optional)] on_toggle_collabs_collapsed: Option<Callback<bool>>,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let live = use_live_sync();
@@ -146,7 +148,7 @@ pub fn ScratchpadEditor(
     let (remote_typing_seq, set_remote_typing_seq) = signal(0_u64);
 
     // Collapsible Collaborators panel + inside-menu invite composer
-    let (collab_panel_collapsed, set_collab_panel_collapsed) = signal(false);
+    let (collab_panel_collapsed, set_collab_panel_collapsed) = signal(initial_collabs_collapsed);
     let (collab_menu_open, set_collab_menu_open) = signal(false);
     let (selected_candidate_did, set_selected_candidate_did) = signal::<Option<String>>(None);
     let (invite_note, set_invite_note) = signal(String::new());
@@ -652,10 +654,14 @@ pub fn ScratchpadEditor(
                                         aria-controls="exo-scratch-collabs-panel"
                                         aria-label=move || i18n.tr("scratchpad_collabs_toggle_aria", "Toggle collaborators panel")
                                         on:click=move |_| {
-                                            set_collab_panel_collapsed.update(|c| *c = !*c);
-                                            if collab_panel_collapsed.get_untracked() {
+                                            let next = !collab_panel_collapsed.get_untracked();
+                                            set_collab_panel_collapsed.set(next);
+                                            if next {
                                                 set_collab_menu_open.set(false);
                                                 set_selected_candidate_did.set(None);
+                                            }
+                                            if let Some(cb) = on_toggle_collabs_collapsed {
+                                                cb.run(next);
                                             }
                                         }
                                     >

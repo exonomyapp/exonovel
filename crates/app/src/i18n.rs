@@ -60,7 +60,7 @@ impl I18nState {
 
     pub fn ui_dir(&self) -> &'static str {
         let code = self.ui_locale.get();
-        if code == "ar" || code == "he" {
+        if code == "ar" || code == "he" || code == "fa" {
             "rtl"
         } else {
             "ltr"
@@ -69,7 +69,7 @@ impl I18nState {
 
     pub fn input_dir(&self) -> &'static str {
         let code = self.input_locale.get();
-        if code == "ar" || code == "he" {
+        if code == "ar" || code == "he" || code == "fa" {
             "rtl"
         } else {
             "ltr"
