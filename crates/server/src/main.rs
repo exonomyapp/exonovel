@@ -32,7 +32,7 @@ use sqlx::PgPool;
 use crate::{
     auth::{
         build_cookie_header, encode_active_slot, encode_device_slots, is_https_request,
-        parse_device_slots, verify_same_origin, AuthUser, PrimaryAuthUser,
+        parse_device_slots, verify_same_origin, AuthUser, PrimaryAuthUser, VerifiedSessionUser,
         ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
     },
     cms::{
@@ -50,11 +50,12 @@ use crate::{
     db::{
         claim_invite, connect_pool, create_group, create_invite, create_persona,
         delete_allowlist_entry, ensure_schema, forget_device_session, get_admin_email,
-        list_allowlist, list_device_sessions_for_slots, list_groups_for_user, list_identities,
-        list_invites_and_referrals, list_personas, load_media_variant, preview_invite,
-        remember_device_session, save_avatar_asset, set_group_member_role, touch_device_slot,
-        update_identity_account_role, update_persona, update_user_email, update_user_profile,
-        upsert_allowlist_entry, verify_device_slot, PersonaUpdateInput, ProfileUpdateInput,
+        is_authorized_for_docs, list_allowlist, list_device_sessions_for_slots,
+        list_groups_for_user, list_identities, list_invites_and_referrals, list_personas,
+        load_identity_sync_by_did, load_media_variant, preview_invite, remember_device_session,
+        save_avatar_asset, set_group_member_role, touch_device_slot, update_identity_account_role,
+        update_persona, update_user_email, update_user_profile, upsert_allowlist_entry,
+        verify_device_slot, PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
@@ -167,6 +168,7 @@ async fn main() {
         .route("/api/auth/remember-device", post(api_remember_device))
         .route("/api/auth/switch-account", post(api_switch_account))
         .route("/api/auth/forget-device-account", post(api_forget_device_account))
+        .route("/api/auth/sign-out", post(api_auth_sign_out))
         .route("/api/events/ticket", post(api_issue_sse_ticket))
         .route("/api/events/stream", get(api_events_stream))
         .route("/api/i18n/catalog", get(api_i18n_catalog))
@@ -268,6 +270,11 @@ async fn cache_control_headers(
             res.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        } else if path.starts_with("/api/") {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
             );
         } else if let Some(ct) = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
             if ct.contains("text/html") {
@@ -519,7 +526,7 @@ struct SwitchAccountBody {
 
 async fn api_switch_account(
     State(state): State<AppState>,
-    PrimaryAuthUser(_primary): PrimaryAuthUser,
+    PrimaryAuthUser(primary): PrimaryAuthUser,
     headers: axum::http::HeaderMap,
     Json(body): Json<SwitchAccountBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
@@ -532,9 +539,9 @@ async fn api_switch_account(
     let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
     let https = is_https_request(&headers);
     let mut resp_headers = axum::http::HeaderMap::new();
+    let slots = parse_device_slots(&headers);
     let target_slot = body.slot_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if let Some(sid) = target_slot {
-        let slots = parse_device_slots(&headers);
+    let resolved_user = if let Some(sid) = target_slot {
         let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == sid) else {
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -549,23 +556,97 @@ async fn api_switch_account(
                     Json(serde_json::json!({ "error": e })),
                 )
             })?;
-        if verified.is_none() {
+        let Some((_, target_did)) = verified else {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": "Remembered session expired or revoked." })),
             ));
-        }
+        };
         touch_device_slot(pool, sid).await;
         let signed = encode_active_slot(sid);
         let cookie_val = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https);
         if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
+        if Some(target_did.as_str()) == primary.did_peer.as_deref() {
+            primary
+        } else {
+            let (t_auth_id, t_email, t_name, out) = load_identity_sync_by_did(pool, &target_did)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e })),
+                    )
+                })?
+                .ok_or_else(|| {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": "Remembered account identity unavailable." })),
+                    )
+                })?;
+            let (authorized, is_admin) = is_authorized_for_docs(
+                Some(pool),
+                Some(&out.did_peer),
+                t_email.as_deref(),
+            )
+            .await;
+            let active_did = out.profile.active_persona_did.clone();
+            let active_p = out
+                .personas
+                .iter()
+                .find(|p| p.persona_did == active_did)
+                .or_else(|| out.personas.first())
+                .cloned();
+            VerifiedSessionUser {
+                auth_user_id: t_auth_id,
+                email: t_email,
+                name: t_name,
+                did_peer: Some(out.did_peer),
+                account_role: out.account_role,
+                account_status: out.account_status,
+                authorized,
+                is_admin,
+                profile: Some(out.profile),
+                personas: out.personas,
+                active_persona: active_p,
+            }
+        }
     } else {
         let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
         if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
+        primary
+    };
+    let accounts = list_device_sessions_for_slots(pool, &slots, resolved_user.did_peer.as_deref())
+        .await
+        .unwrap_or_default();
+    Ok((
+        resp_headers,
+        Json(serde_json::json!({
+            "ok": true,
+            "authenticated": true,
+            "user": resolved_user,
+            "accounts": accounts,
+        })),
+    ))
+}
+
+async fn api_auth_sign_out(
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    let https = is_https_request(&headers);
+    let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
+    let mut resp_headers = axum::http::HeaderMap::new();
+    if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+        resp_headers.insert(header::SET_COOKIE, hv);
     }
     Ok((resp_headers, Json(serde_json::json!({ "ok": true }))))
 }

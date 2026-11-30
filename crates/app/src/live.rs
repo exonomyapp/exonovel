@@ -36,7 +36,17 @@ impl LiveSyncState {
     }
 
     #[cfg_attr(feature = "ssr", allow(dead_code))]
+    fn should_pulse_entity(ev: &LivePatchEvent) -> bool {
+        match ev.entity_kind.as_str() {
+            "notification" | "work" | "adr" => true,
+            "scratchpad" => ev.op != "loro_delta",
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(feature = "ssr", allow(dead_code))]
     pub fn record_event(&self, ev: LivePatchEvent) {
+        let should_pulse = Self::should_pulse_entity(&ev);
         let key = format!("{}:{}", ev.entity_kind, ev.entity_id);
         let cls = if ev.op == "insert" {
             "exo-live-insert"
@@ -47,6 +57,10 @@ impl LiveSyncState {
         self.pulse_seq.set(next_seq);
         self.last_origin.set(ev.origin.clone());
         self.last_event.set(Some(ev));
+
+        if !should_pulse {
+            return;
+        }
 
         self.active_animations.update(|map| {
             map.insert(key.clone(), (cls, next_seq));
@@ -91,7 +105,7 @@ pub fn spawn_live_sse_connector(
     live: LiveSyncState,
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
-    active: ReadSignal<bool>,
+    active: Signal<bool>,
 ) {
     use crate::models::{resolve_fresh_jwt, sleep_ms};
     use gloo_net::http::Request;
@@ -104,15 +118,32 @@ pub fn spawn_live_sse_connector(
         ticket: String,
     }
 
+    let wake_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+    let active_done_top: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+
+    {
+        let active_done_eff = active_done_top.clone();
+        Effect::new(move |_| {
+            if !active.get() {
+                if let Some(done) = active_done_eff.borrow_mut().take() {
+                    done();
+                }
+            }
+        });
+    }
+
     leptos::task::spawn_local(async move {
-        let active_done: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
-        let immediate_wake = std::rc::Rc::new(std::cell::Cell::new(false));
+        let active_done = active_done_top;
+        let immediate_wake = wake_flag;
 
         let wake_conn = {
             let active_done = active_done.clone();
             let immediate_wake = immediate_wake.clone();
             move || {
+                if !active.get_untracked() {
+                    return;
+                }
                 immediate_wake.set(true);
                 live.bump_resync();
                 if let Some(done) = active_done.borrow_mut().take() {
@@ -274,7 +305,7 @@ pub fn spawn_live_sse_connector(
     _live: LiveSyncState,
     _auth_config: ReadSignal<Option<AuthConfigResponse>>,
     _initial_jwt: ReadSignal<Option<String>>,
-    _active: ReadSignal<bool>,
+    _active: Signal<bool>,
 ) {
 }
 

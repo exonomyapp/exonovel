@@ -159,6 +159,7 @@ pub fn ScratchpadEditor(
     let (invite_collab, set_invite_collab) = signal(true);
     let (sending_invite, set_sending_invite) = signal(false);
     let (creating_work, set_creating_work) = signal(false);
+    let (create_menu_open, set_create_menu_open) = signal(false);
 
     let body_ref = NodeRef::<leptos::html::Textarea>::new();
 
@@ -443,13 +444,15 @@ pub fn ScratchpadEditor(
         });
     };
 
-    let create_work_from_scratchpad = move || {
+    let create_work_from_scratchpad = move |fmt_override: Option<&'static str>| {
         let sp = state_view.get_untracked();
         if !sp.is_owner || sp.scratchpad_id.is_empty() || creating_work.get_untracked() {
             return;
         }
         let pad_id = sp.scratchpad_id;
-        let fmt = selected_format.get_untracked();
+        let fmt = fmt_override
+            .map(str::to_string)
+            .unwrap_or_else(|| selected_format.get_untracked());
         set_creating_work.set(true);
         leptos::task::spawn_local(async move {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
@@ -522,7 +525,7 @@ pub fn ScratchpadEditor(
                     {move || i18n.tr("desk_scratchpad_eyebrow", "Scratchpad")}
                 </span>
 
-                <Show when=move || { scratchpads.get().len() > 1 }>
+                <Show when=move || { !scratchpads.get().is_empty() }>
                     <ExoSelect
                         value=Signal::derive(move || state_view.get().scratchpad_id)
                         options=Signal::derive(move || {
@@ -553,11 +556,12 @@ pub fn ScratchpadEditor(
             </div>
 
             <section class="exo-desk-section exo-scratch-sheet">
-                <Show when=move || collab_menu_open.get()>
+                <Show when=move || collab_menu_open.get() || create_menu_open.get()>
                     <div
                         class="exo-nav-backdrop"
                         on:click=move |_| {
                             set_collab_menu_open.set(false);
+                            set_create_menu_open.set(false);
                             set_selected_candidate_did.set(None);
                         }
                     />
@@ -647,15 +651,72 @@ pub fn ScratchpadEditor(
                                                 </span>
                                             }.into_any()
                                         } else if sp.is_owner {
+                                            let create_formats = [
+                                                ("novel", "format_novel_title", "Novels"),
+                                                ("article", "format_article_title", "Articles & Nonfiction"),
+                                                ("short", "format_short_title", "Short Stories"),
+                                                ("screenplay", "format_screenplay_title", "Screenplays & Scripts"),
+                                                ("poetry", "format_poetry_title", "Poetry"),
+                                            ];
                                             view! {
-                                                <button
-                                                    type="button"
-                                                    class="exo-btn exo-btn-primary exo-scratch-work-btn"
-                                                    disabled=move || creating_work.get()
-                                                    on:click=move |_| create_work_from_scratchpad()
+                                                <div
+                                                    class="exo-split-btn-wrap"
+                                                    role="group"
+                                                    aria-label=move || i18n.tr("scratchpad_create_btn", "Create")
+                                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                        if ev.key() == "Escape" {
+                                                            set_create_menu_open.set(false);
+                                                        }
+                                                    }
                                                 >
-                                                    {move || i18n.tr("scratchpad_create_work_btn", "Create Work")}
-                                                </button>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn exo-btn-primary exo-split-main"
+                                                        disabled=move || creating_work.get()
+                                                        on:click=move |_| {
+                                                            set_create_menu_open.set(false);
+                                                            create_work_from_scratchpad(None);
+                                                        }
+                                                    >
+                                                        {move || i18n.tr("scratchpad_create_btn", "Create")}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn exo-btn-primary exo-split-caret"
+                                                        aria-haspopup="menu"
+                                                        aria-controls="exo-scratch-create-menu"
+                                                        aria-expanded=move || if create_menu_open.get() { "true" } else { "false" }
+                                                        aria-label=move || i18n.tr("scratchpad_create_menu_aria", "Choose work format to create")
+                                                        disabled=move || creating_work.get()
+                                                        on:click=move |_| {
+                                                            set_collab_menu_open.set(false);
+                                                            set_create_menu_open.update(|v| *v = !*v);
+                                                        }
+                                                    >
+                                                        <span aria-hidden="true">"▾"</span>
+                                                    </button>
+
+                                                    <Show when=move || create_menu_open.get()>
+                                                        <div id="exo-scratch-create-menu" class="exo-split-menu" role="menu">
+                                                            {create_formats.into_iter().map(|(fmt_id, fmt_key, fmt_fb)| {
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        role="menuitem"
+                                                                        class="exo-split-menu-item"
+                                                                        disabled=move || creating_work.get()
+                                                                        on:click=move |_| {
+                                                                            set_create_menu_open.set(false);
+                                                                            create_work_from_scratchpad(Some(fmt_id));
+                                                                        }
+                                                                    >
+                                                                        {move || i18n.tr(fmt_key, fmt_fb)}
+                                                                    </button>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </Show>
+                                                </div>
                                             }.into_any()
                                         } else {
                                             view! { <span /> }.into_any()
@@ -671,6 +732,7 @@ pub fn ScratchpadEditor(
                                         on:click=move |_| {
                                             let next = !collab_panel_collapsed.get_untracked();
                                             set_collab_panel_collapsed.set(next);
+                                            set_create_menu_open.set(false);
                                             if next {
                                                 set_collab_menu_open.set(false);
                                                 set_selected_candidate_did.set(None);
@@ -837,6 +899,7 @@ pub fn ScratchpadEditor(
                                             class="exo-collab-chip-btn"
                                             aria-expanded=move || if collab_menu_open.get() { "true" } else { "false" }
                                             on:click=move |_| {
+                                                set_create_menu_open.set(false);
                                                 set_collab_menu_open.update(|v| *v = !*v);
                                                 if !collab_menu_open.get_untracked() {
                                                     set_selected_candidate_did.set(None);

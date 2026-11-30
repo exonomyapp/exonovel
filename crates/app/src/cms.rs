@@ -1407,9 +1407,8 @@ pub fn DocsCmsView(
                                                                 each=move || tools.get()
                                                                 key=|t| format!("{}-{}-{}", t.tool_key, t.latest_version, t.last_checked_at)
                                                                 children=move |t| {
-                                                                    let t_key = t.tool_key.clone();
                                                                     view! {
-                                                                        <tr class=move || live.anim_class("tooling", &t_key)>
+                                                                        <tr>
                                                                             <td><strong>{t.name}</strong> " (" {t.package_name} ")"</td>
                                                                             <td class="exo-mono tabular-nums">{t.installed_version}</td>
                                                                             <td class="exo-mono tabular-nums">{t.latest_version}</td>
@@ -1542,7 +1541,6 @@ pub fn DocsCmsView(
                                                                 each=filtered_notes
                                                                 key=|n| format!("{}-{}", n.id, n.status)
                                                                 children=move |n| {
-                                                                    let n_id_str = n.id.to_string();
                                                                     let n_id = n.id;
                                                                     let cur_status = n.status.clone();
                                                                     let cur_status_lbl = match cur_status.as_str() {
@@ -1553,7 +1551,7 @@ pub fn DocsCmsView(
                                                                     let has_rationale = !n.rationale.trim().is_empty();
                                                                     let rationale_text = n.rationale.clone();
                                                                     view! {
-                                                                        <div class=move || format!("exo-proposal-card {}", live.anim_class("maturity_note", &n_id_str))>
+                                                                        <div class="exo-proposal-card">
                                                                             <div style="display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline;">
                                                                                 <strong>{n.title}</strong>
                                                                                 <span class="exo-eyebrow" style="margin: 0;">
@@ -1696,7 +1694,6 @@ pub fn DocsCmsView(
                                                 each=move || tasks.get()
                                                 key=|t| format!("{}-{}", t.task_key, t.is_done)
                                                 children=move |t| {
-                                                    let tk_anim = t.task_key.clone();
                                                     let tk_toggle = t.task_key.clone();
                                                     let has_snippet = !t.copy_snippet.trim().is_empty();
                                                     let snippet_sv = StoredValue::new(t.copy_snippet.clone());
@@ -1709,7 +1706,7 @@ pub fn DocsCmsView(
 
                                                     view! {
                                                         <div
-                                                            class=move || format!("exo-proposal-card {}", live.anim_class("task", &tk_anim))
+                                                            class="exo-proposal-card"
                                                             style=if done_now { "opacity: 0.72;" } else { "" }
                                                         >
                                                             <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;">

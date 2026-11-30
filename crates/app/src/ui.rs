@@ -373,6 +373,7 @@ pub struct SplitNavItem {
     pub icon: SplitNavIcon,
     pub label_key: &'static str,
     pub label_fallback: &'static str,
+    pub label_count: Option<Signal<usize>>,
     pub is_active: Signal<bool>,
     pub on_click: Callback<()>,
 }
@@ -677,6 +678,7 @@ pub fn ExoSplitNav(
                                         let on_clk = item.on_click;
                                         let key = item.label_key;
                                         let fallback = item.label_fallback;
+                                        let label_count = item.label_count;
                                         view! {
                                             <button
                                                 type="button"
@@ -690,7 +692,13 @@ pub fn ExoSplitNav(
                                             >
                                                 <SplitNavSvg icon=item.icon />
                                                 <span class="exo-gh-nav-label">
-                                                    {move || i18n.tr(key, fallback)}
+                                                    {move || {
+                                                        if let Some(cnt_sig) = label_count {
+                                                            i18n.tr_count(key, fallback, cnt_sig.get())
+                                                        } else {
+                                                            i18n.tr(key, fallback)
+                                                        }
+                                                    }}
                                                 </span>
                                             </button>
                                         }

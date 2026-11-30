@@ -46,6 +46,23 @@ impl I18nState {
         fallback.to_string()
     }
 
+    pub fn tr_count(&self, key: &str, fallback: &str, count: usize) -> String {
+        let raw = count.to_string();
+        let formatted = if self.ui_locale.get() == "fa" {
+            raw.chars()
+                .map(|c| match c {
+                    '0'..='9' => char::from_u32(0x06F0 + (c as u32 - '0' as u32)).unwrap_or(c),
+                    _ => c,
+                })
+                .collect::<String>()
+        } else {
+            raw
+        };
+        self.tr(key, fallback)
+            .replace("{ $count }", &formatted)
+            .replace("{$count}", &formatted)
+    }
+
     pub fn tr_untracked(&self, key: &str, fallback: &str) -> String {
         let dict = self.dict.get_untracked();
         if let Some(val) = dict.get(key) {

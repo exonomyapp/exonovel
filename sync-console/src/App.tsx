@@ -306,8 +306,11 @@ export default function App() {
       if (data.previewPath) {
         lines.push(`### Currently Open Line Diff Preview: \`${data.previewPath}\``, '');
         if (data.previewData) {
+          const pd = data.previewData;
+          const localInfo = pd.existsLocal ? `${pd.localSize}B` : 'absent';
+          const remoteInfo = pd.existsRemote ? `${pd.remoteSize}B` : 'absent';
           lines.push(
-            `- Status: ${data.previewData.status || 'n/a'} · Binary: ${data.previewData.isBinary ? 'Yes' : 'No'} · Summary: ${data.previewData.summary || '—'}`,
+            `- Local: ${localInfo} · Remote: ${remoteInfo} · Binary: ${pd.isBinary ? 'Yes' : 'No'} · Hunks: ${pd.diffHunks.length}${pd.diffTruncated ? ' (truncated)' : ''}`,
             ''
           );
         } else {

@@ -2,7 +2,7 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
-use web_sys::RequestCredentials;
+use web_sys::{RequestCache, RequestCredentials};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +140,15 @@ pub struct VerifiedUser {
 pub struct MeResponse {
     pub authenticated: bool,
     pub user: VerifiedUser,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchAccountResponse {
+    pub ok: bool,
+    pub authenticated: bool,
+    pub user: VerifiedUser,
+    pub accounts: Vec<RememberedAccountView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -903,16 +912,32 @@ impl AppearanceMode {
 
 pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option<String> {
     let base = auth_url.trim_end_matches('/');
-    if let Some(v) = verifier {
-        let session_url = format!("{base}/get-session?neon_auth_session_verifier={v}");
-        let _ = Request::get(&session_url)
-            .credentials(RequestCredentials::Include)
-            .send()
-            .await;
+    let ts = js_sys::Date::now() as u64;
+    let session_url = match verifier {
+        Some(v) => format!("{base}/get-session?neon_auth_session_verifier={v}&ts={ts}"),
+        None => format!("{base}/get-session?ts={ts}"),
+    };
+    if let Ok(s_resp) = Request::get(&session_url)
+        .cache(RequestCache::NoStore)
+        .credentials(RequestCredentials::Include)
+        .send()
+        .await
+    {
+        if s_resp.ok() {
+            if let Some(hdr_jwt) = s_resp
+                .headers()
+                .get("set-auth-jwt")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                return Some(hdr_jwt);
+            }
+        }
     }
 
-    let token_url = format!("{base}/token");
+    let token_url = format!("{base}/token?ts={ts}");
     let resp = Request::get(&token_url)
+        .cache(RequestCache::NoStore)
         .credentials(RequestCredentials::Include)
         .send()
         .await
@@ -925,7 +950,7 @@ pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option
         token: Option<String>,
     }
     let body = resp.json::<TokenBody>().await.ok()?;
-    body.token
+    body.token.filter(|t| !t.trim().is_empty())
 }
 
 pub async fn resolve_fresh_jwt(
@@ -947,7 +972,11 @@ pub async fn load_authenticated_user(
     verifier: Option<&str>,
 ) -> Option<(VerifiedUser, String)> {
     let jwt = fetch_session_jwt(auth_url, verifier).await?;
-    let resp = Request::get("/api/me")
+    let ts = js_sys::Date::now() as u64;
+    let me_url = format!("/api/me?ts={ts}");
+    let resp = Request::get(&me_url)
+        .cache(RequestCache::NoStore)
+        .credentials(RequestCredentials::Include)
         .header("Authorization", &format!("Bearer {jwt}"))
         .send()
         .await

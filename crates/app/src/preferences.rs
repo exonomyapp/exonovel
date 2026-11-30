@@ -719,6 +719,7 @@ pub fn PreferencesView(
                     icon: SplitNavIcon::User,
                     label_key: "sec_account",
                     label_fallback: "Account & Sovereign Identity",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_section.get() == PreferencesSection::Account
                     }),
@@ -730,6 +731,7 @@ pub fn PreferencesView(
                     icon: SplitNavIcon::Apps,
                     label_key: "sec_connected_apps",
                     label_fallback: "Connected Apps & Google Docs",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_section.get() == PreferencesSection::ConnectedApps
                     }),
@@ -747,7 +749,8 @@ pub fn PreferencesView(
                 SplitNavItem {
                     icon: SplitNavIcon::Globe,
                     label_key: "sec_appearance_langs",
-                    label_fallback: "Languages (29)",
+                    label_fallback: "Languages ({ $count })",
+                    label_count: Some(Signal::derive(move || i18n.catalog.get().len())),
                     is_active: Signal::derive(move || {
                         active_section.get() == PreferencesSection::AppearanceAndLanguages
                     }),
@@ -759,6 +762,7 @@ pub fn PreferencesView(
                     icon: SplitNavIcon::Sync,
                     label_key: "sec_sync_storage",
                     label_fallback: "Web, Device & Collaboration Sync",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_section.get() == PreferencesSection::SyncAndStorage
                     }),
@@ -770,6 +774,7 @@ pub fn PreferencesView(
                     icon: SplitNavIcon::Bell,
                     label_key: "sec_notifications",
                     label_fallback: "Notification Channels",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_section.get() == PreferencesSection::NotificationChannels
                     }),
@@ -787,6 +792,7 @@ pub fn PreferencesView(
                 icon: SplitNavIcon::Shield,
                 label_key: "sec_admin_allowlist",
                 label_fallback: "Docs Allowlist & Accounts",
+                label_count: None,
                 is_active: Signal::derive(move || {
                     active_section.get() == PreferencesSection::AdminDocsAndMaturity
                 }),
@@ -1045,7 +1051,7 @@ pub fn PreferencesView(
 
                         PreferencesSection::AppearanceAndLanguages => view! {
                             <div class="exo-card">
-                                <h2 class="exo-h2">{move || i18n.tr("appearance_title", "Dual Language Architecture (29 Languages)")}</h2>
+                                <h2 class="exo-h2">{move || i18n.tr_count("appearance_title", "Dual Language Architecture ({ $count } Languages)", i18n.catalog.get().len())}</h2>
                                 <p class="exo-sub">
                                     {move || i18n.tr("appearance_desc", "App Language controls menus, navigation, and layout direction (automatic right-to-left for Arabic, Hebrew, and Persian). Writing Input controls composers independently and saves directly to your account.")}
                                 </p>
@@ -1077,7 +1083,7 @@ pub fn PreferencesView(
                                         {move || i18n.tr("langs_quick_title", "Personal Quick-Switch Languages")}
                                     </h3>
                                     <p class="exo-sub" style="margin: 0 0 14px;">
-                                        {move || i18n.tr("langs_quick_sub", "Choose which of the 29 supported languages appear in your compact top-bar UI switcher and your writing composer Input switcher. All 29 remain available in Preferences.")}
+                                        {move || i18n.tr_count("langs_quick_sub", "Choose which of the { $count } supported languages appear in your compact top-bar UI switcher and your writing composer Input switcher. All { $count } remain available in Preferences.", i18n.catalog.get().len())}
                                     </p>
 
                                     <div class="exo-grid-2">
@@ -1402,9 +1408,8 @@ pub fn PreferencesView(
                                                     each=move || devices.get()
                                                     key=|d| d.device_id.clone()
                                                     children=move |d| {
-                                                        let did = d.device_id.clone();
                                                         view! {
-                                                            <tr class=move || live.anim_class("notification_device", &did)>
+                                                            <tr>
                                                                 <td>{d.device_label}</td>
                                                                 <td>{d.platform}</td>
                                                                 <td><span class="exo-tag">{d.transport}</span></td>
@@ -1479,12 +1484,11 @@ pub fn PreferencesView(
                                                         let did_copy = entry.did_peer.clone().unwrap_or_else(|| entry.email.clone());
                                                         let cur_status = entry.status.clone();
                                                         let cur_status_lbl = cur_status.clone();
-                                                        let anim_key = entry.email.clone();
                                                         let entry_av = entry.avatar_thumb_url.clone();
                                                         let entry_name = entry.display_name.clone();
                                                         let entry_init = entry_name.chars().next().unwrap_or('W').to_uppercase().to_string();
                                                         view! {
-                                                            <tr class=move || live.anim_class("allowlist", &anim_key)>
+                                                            <tr>
                                                                 <td>
                                                                     <div class="exo-id-cell">
                                                                         <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(did_copy.clone())>
@@ -1558,7 +1562,6 @@ pub fn PreferencesView(
                                                         let did_copy = did_row.clone();
                                                         let did_populate = did_row.clone();
                                                         let did_save = StoredValue::new(did_row.clone());
-                                                        let did_anim = did_row.clone();
                                                         let email_label = id.email.clone().unwrap_or_else(|| "—".to_string());
                                                         let prof_pop = id.profile.clone();
                                                         let role_pop = id.account_role.clone();
@@ -1578,7 +1581,7 @@ pub fn PreferencesView(
                                                         let row_init = row_alt.chars().next().unwrap_or('W').to_uppercase().to_string();
                                                         view! {
                                                             <>
-                                                                <tr class=move || live.anim_class("identity", &did_anim)>
+                                                                <tr>
                                                                     <td>
                                                                         <button
                                                                             type="button"
@@ -1609,13 +1612,24 @@ pub fn PreferencesView(
                                                                             <span>{email_label}</span>
                                                                         </button>
                                                                     </td>
-                                                                    <td><span class="exo-tag">{move || format!("{} ({})", i18n.tr(account_role_key(&role_lbl), &role_lbl), i18n.tr(account_status_key(&st_lbl), &st_lbl))}</span></td>
+                                                                    <td><span class="exo-tag">{move || {
+                                                                        let role_txt = i18n.tr(account_role_key(&role_lbl), &role_lbl);
+                                                                        if st_lbl == "active" {
+                                                                            role_txt
+                                                                        } else {
+                                                                            format!("{} ({})", role_txt, i18n.tr(account_status_key(&st_lbl), &st_lbl))
+                                                                        }
+                                                                    }}</span></td>
                                                                     <td>
                                                                         <div class="exo-id-cell">
                                                                             <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(did_copy.clone())>
                                                                                 <CopyIcon />
                                                                             </button>
-                                                                            <span class="exo-mono exo-did-clickable" on:click=move |_| set_grant_did.set(did_populate.clone())>
+                                                                            <span
+                                                                                class="exo-mono exo-did-clickable exo-did-trunc"
+                                                                                title=did_row.clone()
+                                                                                on:click=move |_| set_grant_did.set(did_populate.clone())
+                                                                            >
                                                                                 {did_row}
                                                                             </span>
                                                                         </div>

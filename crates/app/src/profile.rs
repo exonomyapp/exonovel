@@ -7,11 +7,11 @@ use crate::{
     models::{
         active_persona_for_user, copy_text_to_clipboard, display_name_for_user,
         extract_api_error_message, invite_url_for_code, is_safe_avatar_url,
-        load_authenticated_user, resolve_fresh_jwt, save_profile_patch, upload_avatar_file,
-        ActiveTab, AuthConfigResponse, BillingLedgerItem, BillingResponse, CopyIcon,
-        CreateInviteResponse, GroupView, GroupsResponse, InviteView, InvitesResponse, LocaleFlag,
-        NotificationPreferences, NotificationPrefsResponse, PersonasResponse, ProfileTab,
-        ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView, WorksResponse,
+        load_authenticated_user, resolve_fresh_jwt, save_profile_patch, short_did_preview,
+        upload_avatar_file, ActiveTab, AuthConfigResponse, BillingLedgerItem, BillingResponse,
+        CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView, InvitesResponse,
+        LocaleFlag, NotificationPreferences, NotificationPrefsResponse, PersonasResponse,
+        ProfileTab, ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView, WorksResponse,
     },
     ui::{
         normalize_split_nav_width, select_opt, use_split_resize, CertificateOwnerIcon,
@@ -683,6 +683,7 @@ pub fn ProfileView(
                 icon: SplitNavIcon::Overview,
                 label_key: "tab_overview",
                 label_fallback: "Overview",
+                label_count: None,
                 is_active: Signal::derive(move || {
                     active_profile_tab.get() == ProfileTab::Overview
                 }),
@@ -698,6 +699,7 @@ pub fn ProfileView(
                     icon: SplitNavIcon::Book,
                     label_key: "tab_works",
                     label_fallback: "Works",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_profile_tab.get() == ProfileTab::Works
                     }),
@@ -707,6 +709,7 @@ pub fn ProfileView(
                     icon: SplitNavIcon::Users,
                     label_key: "tab_groups",
                     label_fallback: "Groups & Invites",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_profile_tab.get() == ProfileTab::Groups
                     }),
@@ -718,6 +721,7 @@ pub fn ProfileView(
                     icon: SplitNavIcon::Personas,
                     label_key: "tab_personas",
                     label_fallback: "Personas",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_profile_tab.get() == ProfileTab::Personas
                     }),
@@ -736,6 +740,7 @@ pub fn ProfileView(
                     icon: SplitNavIcon::Wallet,
                     label_key: "tab_wallet",
                     label_fallback: "Wallet",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_profile_tab.get() == ProfileTab::Wallet
                     }),
@@ -747,6 +752,7 @@ pub fn ProfileView(
                     icon: SplitNavIcon::Lock,
                     label_key: "tab_paywalls",
                     label_fallback: "Paywalls",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_profile_tab.get() == ProfileTab::Paywalls
                     }),
@@ -758,6 +764,7 @@ pub fn ProfileView(
                     icon: SplitNavIcon::Layers,
                     label_key: "tab_plans",
                     label_fallback: "Plans",
+                    label_count: None,
                     is_active: Signal::derive(move || {
                         active_profile_tab.get() == ProfileTab::Plans
                     }),
@@ -773,6 +780,7 @@ pub fn ProfileView(
                 icon: SplitNavIcon::Globe,
                 label_key: "tab_langs_alerts",
                 label_fallback: "Languages & Notifications",
+                label_count: None,
                 is_active: Signal::derive(move || {
                     active_profile_tab.get() == ProfileTab::LanguagesAndAlerts
                 }),
@@ -929,23 +937,42 @@ pub fn ProfileView(
                             </div>
 
                             {referred_by.get().map(|inviter| {
+                                let inv_did = inviter.did_peer.clone();
+                                let inv_did_copy = inv_did.clone();
+                                let inv_did_short = short_did_preview(&inv_did);
                                 let inv_init = inviter.display_name.chars().next().unwrap_or('W').to_uppercase().to_string();
                                 let inv_av = inviter.avatar_thumb_url.clone();
                                 let inv_name = inviter.display_name.clone();
                                 let inv_email = inviter.email.clone().filter(|e| !e.trim().is_empty());
                                 view! {
-                                    <div class="exo-invite-banner" style="margin-top: 12px;">
+                                    <div class="exo-invite-banner exo-referrer-row" style="margin-top: 12px;">
                                         <span>{move || i18n.tr("profile_referred_by", "Referred to ExoNovel by:")}</span>
-                                        <span style="display: inline-flex; align-items: center; gap: 6px;">
+                                        <span style="display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                                             {if is_safe_avatar_url(&inv_av) {
                                                 view! { <img src=inv_av alt=inv_name.clone() class="exo-avatar-inline" /> }.into_any()
                                             } else {
                                                 view! { <span class="exo-avatar-inline">{inv_init}</span> }.into_any()
                                             }}
-                                            <strong>{inv_name}</strong>
+                                            <strong title=inv_did.clone()>{inv_name}</strong>
+                                            {(!inv_did.is_empty()).then(|| view! {
+                                                <>
+                                                    <span class="exo-mono" style="font-size: 12.5px; color: var(--text-muted);" title=inv_did.clone()>
+                                                        {format!("({inv_did_short})")}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-copy-btn"
+                                                        title=move || i18n.tr("profile_copy_did_aria", "Copy did:peer")
+                                                        aria-label=move || i18n.tr("profile_copy_did_aria", "Copy did:peer")
+                                                        on:click=move |_| on_copy_did(inv_did_copy.clone())
+                                                    >
+                                                        <CopyIcon />
+                                                    </button>
+                                                </>
+                                            })}
                                             {inv_email.map(|em| view! {
                                                 <span class="exo-sub" style="margin: 0;">
-                                                    {move || format!(" ({} {em})", i18n.tr("profile_referred_as", "as"))}
+                                                    {move || format!("({} {em})", i18n.tr("profile_referred_as", "as"))}
                                                 </span>
                                             })}
                                         </span>
@@ -1046,7 +1073,7 @@ pub fn ProfileView(
                             </div>
                             <div class="exo-format-tile">
                                 <h3>{move || i18n.tr("works_scripts_title", "Screenplays & Poetry")}</h3>
-                                <p>{move || i18n.tr("works_scripts_desc", "Multi-language input composer (29 languages + RTL) with live collaborative cursors.")}</p>
+                                <p>{move || i18n.tr_count("works_scripts_desc", "Multi-language input composer ({ $count } languages + RTL) with live collaborative cursors.", i18n.catalog.get().len())}</p>
                             </div>
                         </div>
                     </div>
@@ -1107,7 +1134,6 @@ pub fn ProfileView(
                                 let gid_toggle = gid.clone();
                                 let gid_cmp = gid.clone();
                                 let gid_submit_sv = StoredValue::new(gid.clone());
-                                let anim_id = gid.clone();
                                 let is_mgr = g.my_role == "manager";
                                 let is_builtin = g.group_kind == "collaborators" || g.group_kind == "readers";
                                 let is_collaborators = g.group_kind == "collaborators";
@@ -1115,7 +1141,7 @@ pub fn ProfileView(
                                 let group_owner = g.owner_did.clone();
                                 let selectable_extras_sv = StoredValue::new(candidate_groups_for_readers.clone());
                                 view! {
-                                    <div class=move || format!("exo-group-card {}", live.anim_class("group", &anim_id))>
+                                    <div class="exo-group-card">
                                         <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
                                             <div>
                                                 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
@@ -1320,11 +1346,10 @@ pub fn ProfileView(
                                             children=move |inv| {
                                                 let url = invite_url_for_code(&inv.code);
                                                 let url_copy = url.clone();
-                                                let inv_code = inv.code.clone();
                                                 let scope = inv.group_name.unwrap_or_else(|| i18n.tr("invites_scope_general", "General ExoNovel Invite"));
                                                 let extra_names = inv.extra_group_names.clone();
                                                 view! {
-                                                    <tr class=move || live.anim_class("invite", &inv_code)>
+                                                    <tr>
                                                         <td>
                                                             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                                                                 <span>{scope}</span>
@@ -1460,10 +1485,9 @@ pub fn ProfileView(
                                             each=move || billing_entries.get()
                                             key=|b| b.id.clone()
                                             children=move |b| {
-                                                let bid = b.id.clone();
                                                 let amt = format!("{:.2} {}", b.amount_cents as f64 / 100.0, b.currency);
                                                 view! {
-                                                    <tr class=move || live.anim_class("billing", &bid)>
+                                                    <tr>
                                                         <td><span class="exo-tag">{b.kind}</span></td>
                                                         <td class="tabular-nums"><strong>{amt}</strong></td>
                                                         <td>{b.billing_cycle}</td>
@@ -1666,7 +1690,6 @@ pub fn ProfileView(
                                     let p_did_switch = p_did.clone();
                                     let p_did_edit = p_did.clone();
                                     let p_did_copy = p_did.clone();
-                                    let p_did_anim = p_did.clone();
                                     let p_name = if p.display_name.is_empty() {
                                         i18n.tr("persona_default_writer", "Writer")
                                     } else {
@@ -1681,7 +1704,7 @@ pub fn ProfileView(
                                     let is_act = p_did == active_did;
                                     let card_cls = if is_act { "exo-persona-card exo-persona-card-active" } else { "exo-persona-card" };
                                     view! {
-                                        <div class=move || format!("{card_cls} {}", live.anim_class("persona", &p_did_anim))>
+                                        <div class=card_cls>
                                             <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
                                                 <div style="display: flex; align-items: center; gap: 10px;">
                                                     {if is_safe_avatar_url(&av) {
@@ -1827,7 +1850,7 @@ pub fn ProfileView(
                         <div class="exo-card">
                             <h2 class="exo-h2">{move || i18n.tr("langs_quick_title", "Personal Quick-Switch Languages")}</h2>
                             <p class="exo-sub">
-                                {move || i18n.tr("langs_quick_sub", "Choose which of the 29 supported languages appear in your compact top-bar UI switcher and your writing composer Input switcher. All 29 remain available in Preferences.")}
+                                {move || i18n.tr_count("langs_quick_sub", "Choose which of the { $count } supported languages appear in your compact top-bar UI switcher and your writing composer Input switcher. All { $count } remain available in Preferences.", i18n.catalog.get().len())}
                             </p>
 
                             <div class="exo-grid-2" style="margin-top: 16px;">
