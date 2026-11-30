@@ -235,6 +235,41 @@ def check_component_imports(path: str, masked: str) -> list[str]:
     return errors
 
 
+def check_view_attribute_clone_move(path: str, masked: str) -> list[str]:
+    """Flag <tag attr=var.clone() ...>{var}</tag> where tachys evaluates child `{var}` before attr `.clone()`."""
+    if not path.startswith("crates/app/"):
+        return []
+    errors: list[str] = []
+    for m in re.finditer(r"<\s*[a-zA-Z0-9_]+[^>]*\b[a-zA-Z0-9_:-]+\s*=\s*([a-z_][a-zA-Z0-9_]*)\.clone\(\)[^>]*>", masked):
+        var = m.group(1)
+        tag_end = m.end()
+        snippet = masked[tag_end : tag_end + 150]
+        if re.search(rf"\{{{re.escape(var)}\}}", snippet):
+            ln = masked[: m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: attribute `{var}.clone()` followed by `{{{var}}}` causes E0382 in tachys `view!`; bind a separate clone first"
+            )
+    return errors
+
+
+def check_show_move_capture(path: str, masked: str) -> list[str]:
+    """Flag `<Show when=move || !?ident...>` when `ident` is a local non-signal binding reused afterward in the same view."""
+    if not path.startswith("crates/app/"):
+        return []
+    errors: list[str] = []
+    for m in re.finditer(r"<Show\s+when=move\s*\|\|\s*!?([a-z_][a-zA-Z0-9_]*)\.(?:is_empty|len|contains|starts_with|as_deref)", masked):
+        ident = m.group(1)
+        before = "\n".join(masked[: m.start()].splitlines()[-25:])
+        if re.search(rf"\blet\s+(?:mut\s+)?{re.escape(ident)}\b", before):
+            after = masked[m.end() : m.end() + 600]
+            if re.search(rf"\b{re.escape(ident)}\b(?:\s*\.clone\(\)|\s*\.\s*into_iter\(\))", after):
+                ln = masked[: m.start()].count("\n") + 1
+                errors.append(
+                    f"{path}:{ln}: local `{ident}` moved into `<Show when=move || ...>` and reused afterward; extract a Copy bool or use `.then(...)`"
+                )
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -244,13 +279,15 @@ def main() -> int:
         issues.extend(check_brace_balance(p, masked))
         issues.extend(check_iterator_move_captures(p, raw, masked))
         issues.extend(check_component_imports(p, masked))
+        issues.extend(check_view_attribute_clone_move(p, masked))
+        issues.extend(check_show_move_capture(p, masked))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, i18n keys, and workspace boundaries clean.")
     return 0
 
 

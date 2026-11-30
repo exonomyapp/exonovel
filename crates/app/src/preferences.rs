@@ -1561,6 +1561,7 @@ pub fn PreferencesView(
                                                         let did_show = did_row.clone();
                                                         let did_copy = did_row.clone();
                                                         let did_populate = did_row.clone();
+                                                        let did_title = did_row.clone();
                                                         let did_save = StoredValue::new(did_row.clone());
                                                         let email_label = id.email.clone().unwrap_or_else(|| "—".to_string());
                                                         let prof_pop = id.profile.clone();
@@ -1627,7 +1628,7 @@ pub fn PreferencesView(
                                                                             </button>
                                                                             <span
                                                                                 class="exo-mono exo-did-clickable exo-did-trunc"
-                                                                                title=did_row.clone()
+                                                                                title=did_title
                                                                                 on:click=move |_| set_grant_did.set(did_populate.clone())
                                                                             >
                                                                                 {did_row}

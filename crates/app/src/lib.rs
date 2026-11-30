@@ -23,7 +23,7 @@ use web_sys::{RequestCache, RequestCredentials};
 use crate::{
     cms::DocsCmsView,
     i18n::{fetch_locale_catalog, fetch_locale_pack, use_i18n, I18nState},
-    live::{spawn_live_sse_connector, use_live_sync, LiveSyncState},
+    live::{spawn_live_sse_connector, LiveSyncState},
     models::{
         active_persona_for_user, copy_text_to_clipboard, detect_browser_timezone,
         display_name_for_user, is_safe_avatar_url, load_authenticated_user, read_session_storage,
@@ -1279,12 +1279,12 @@ fn HomeView(
                                                     let accts = device_accounts.get();
                                                     view! {
                                                         <>
-                                                            <Show when=move || !accts.is_empty()>
+                                                            {(!accts.is_empty()).then(|| view! {
                                                                 <div class="exo-chip-menu-label">
                                                                     {move || i18n.tr("device_acct_switch_title", "Switch Account on This Device")}
                                                                 </div>
-                                                            </Show>
-                                                            {accts.clone().into_iter().map(|acct| {
+                                                            })}
+                                                            {accts.into_iter().map(|acct| {
                                                                 let slot_switch = acct.slot_id.clone();
                                                                 let slot_forget = acct.slot_id.clone();
                                                                 let is_cur = acct.is_current;
