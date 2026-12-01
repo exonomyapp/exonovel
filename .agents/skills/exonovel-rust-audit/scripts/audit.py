@@ -374,6 +374,24 @@ def check_alive_guard_copy(path: str, src: str) -> list[str]:
     return errors
 
 
+def check_live_sync_state_copy(path: str, src: str) -> list[str]:
+    """Verify LiveSyncState in live.rs derives Copy so reactive view! closures stay Fn/FnMut."""
+    if path != "crates/app/src/live.rs":
+        return []
+    m = re.search(
+        r"(#\s*\[\s*derive\(([^\)]*)\)\s*\]\s*pub\s+struct\s+LiveSyncState\b)",
+        src,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return [f"{path}: could not locate `#[derive(...)] pub struct LiveSyncState`"]
+    derives = {d.strip() for d in m.group(2).split(",")}
+    if "Copy" not in derives:
+        ln = src[: m.start()].count("\n") + 1
+        return [f"{path}:{ln}: `LiveSyncState` must derive `Copy` to avoid closure E0525/E0277 moves"]
+    return []
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -388,13 +406,14 @@ def main() -> int:
         issues.extend(check_wasm_spawn_local_cleanup(p, masked))
         issues.extend(check_std_sync_rc(p, masked))
         issues.extend(check_alive_guard_copy(p, raw))
+        issues.extend(check_live_sync_state_copy(p, raw))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, i18n keys, and workspace boundaries clean.")
     return 0
 
 

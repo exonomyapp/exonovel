@@ -10,7 +10,7 @@ use crate::models::{use_alive_guard, AliveGuard, AuthConfigResponse, LivePatchEv
 
 /// Global App-Wide Live UI Subscription & Arrival Motion Registry (ADR 009).
 /// Supports store-agnostic "cloud" (PostgreSQL/SSE) and "willow" (local store) origins.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct LiveSyncState {
     pub alive: AliveGuard,
     pub connected: RwSignal<bool>,
