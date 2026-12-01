@@ -34,7 +34,7 @@ use crate::{
         build_cookie_header, build_verified_user_from_did, encode_active_slot, encode_device_slots,
         is_https_request, parse_active_slot, parse_device_slots, verify_any_device_slot,
         verify_same_origin, AuthUser, OptionalPrimaryAuthUser, PrimaryAuthUser,
-        VerifiedSessionUser, ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
+        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
     },
     cms::{
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
@@ -51,7 +51,7 @@ use crate::{
     db::{
         claim_invite, connect_migration_pool, connect_pool, create_group, create_invite,
         create_persona, delete_allowlist_entry, ensure_rls_policies, ensure_schema,
-        forget_device_session, get_admin_email, is_authorized_for_docs, list_allowlist,
+        forget_device_session, get_admin_email, list_allowlist,
         list_device_sessions_for_slots, list_groups_for_user, list_identities,
         list_invites_and_referrals, list_personas, list_received_scratchpad_invites,
         load_media_variant, preview_invite, remember_device_session, save_avatar_asset,
@@ -654,13 +654,7 @@ async fn api_switch_account(
             p
         } else {
             build_verified_user_from_did(pool, &target_did)
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": e })),
-                    )
-                })?
+                .await?
                 .ok_or_else(|| {
                     (
                         StatusCode::UNAUTHORIZED,
@@ -682,13 +676,7 @@ async fn api_switch_account(
             resp_headers.insert(header::SET_COOKIE, hv);
         }
         build_verified_user_from_did(pool, &fallback_did)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e })),
-                )
-            })?
+            .await?
             .ok_or_else(|| {
                 (
                     StatusCode::UNAUTHORIZED,
