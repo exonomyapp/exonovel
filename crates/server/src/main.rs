@@ -76,7 +76,8 @@ use crate::{
     scratchpad::{
         api_accept_scratchpad_invite, api_create_work_from_scratchpad, api_get_scratchpad,
         api_invite_scratchpad_collaborator, api_list_works, api_loro_sync_scratchpad,
-        api_scratchpad_presence_ws, ensure_scratchpad_schema, ScratchpadPresenceHub,
+        api_post_scratchpad_presence, api_scratchpad_presence_ws, ensure_scratchpad_schema,
+        ScratchpadPresenceHub,
     },
 };
 
@@ -216,6 +217,7 @@ async fn main() {
         .route("/api/guides/{slug}", get(api_get_guide))
         .route("/api/scratchpad", get(api_get_scratchpad))
         .route("/api/scratchpad/{id}/presence", get(api_scratchpad_presence_ws))
+        .route("/api/scratchpad/presence", post(api_post_scratchpad_presence))
         .route("/api/scratchpad/loro-sync", post(api_loro_sync_scratchpad))
         .route("/api/scratchpad/invite", post(api_invite_scratchpad_collaborator))
         .route("/api/scratchpad/accept", post(api_accept_scratchpad_invite))

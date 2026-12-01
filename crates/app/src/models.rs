@@ -1954,22 +1954,103 @@ pub struct ScratchpadCursorPayload {
     pub field: String,
     pub head_cursor_b64: String,
     pub anchor_cursor_b64: String,
+    #[serde(default)]
+    pub fallback_head_char: usize,
+    #[serde(default)]
+    pub fallback_anchor_char: usize,
     pub is_typing: bool,
     pub updated_at_ms: i64,
 }
 
-const COLLABORATOR_PALETTE: [&str; 8] = [
+/// Default green color reserved exclusively for the Scratchpad owner (`--ok-text` light contrast).
+pub const OWNER_CURSOR_COLOR: &str = "#047857";
+
+/// Curated 16-color Google-Docs-inspired non-green collaborator palette (WCAG >= 4.5:1 on white label text).
+const COLLABORATOR_PALETTE: [&str; 16] = [
     "#1a73e8", // blue
     "#d93025", // coral red
-    "#188038", // emerald
-    "#b06000", // amber
-    "#8430ce", // violet
-    "#007b83", // teal
-    "#c2185b", // magenta
-    "#455a64", // slate
+    "#b45309", // warm amber
+    "#7e22ce", // royal purple
+    "#c2185b", // magenta pink
+    "#0284c7", // cerulean sky
+    "#c2410c", // burnt orange
+    "#4338ca", // indigo
+    "#0369a1", // ocean blue
+    "#9333ea", // vivid violet
+    "#be123c", // crimson rose
+    "#1d4ed8", // cobalt blue
+    "#9a3412", // terracotta
+    "#6d28d9", // deep iris
+    "#a21caf", // fuchsia plum
+    "#334155", // slate charcoal
 ];
 
-/// Deterministic WCAG >= 3:1 high-contrast collaborator cursor palette derived from `(did_peer, persona_did)`.
+fn hsl_to_hex(h_deg: f64, s_pct: f64, l_pct: f64) -> String {
+    let h = ((h_deg % 360.0) + 360.0) % 360.0;
+    let s = (s_pct / 100.0).clamp(0.0, 1.0);
+    let l = (l_pct / 100.0).clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Randomly selects a high-contrast non-green collaborator color guaranteed distinct
+/// from the owner's green (`OWNER_CURSOR_COLOR`) and all `used_colors` of currently
+/// engaged collaborators.
+pub fn pick_distinct_collaborator_color(used_colors: &[String], rand_seed: u64) -> String {
+    let is_taken = |candidate: &str| {
+        if candidate.eq_ignore_ascii_case(OWNER_CURSOR_COLOR) {
+            return true;
+        }
+        used_colors
+            .iter()
+            .any(|u| u.trim().eq_ignore_ascii_case(candidate))
+    };
+
+    let available: Vec<&str> = COLLABORATOR_PALETTE
+        .iter()
+        .copied()
+        .filter(|c| !is_taken(c))
+        .collect();
+
+    if !available.is_empty() {
+        let idx = (rand_seed as usize) % available.len();
+        return available[idx].to_string();
+    }
+
+    let mut step = rand_seed;
+    for attempt in 0..48_u64 {
+        step = step
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407 ^ attempt);
+        let raw_deg = ((step >> 32) % 275) as f64;
+        let hue = if raw_deg < 80.0 { raw_deg } else { raw_deg + 85.0 };
+        let hex = hsl_to_hex(hue, 76.0, 38.0);
+        if !is_taken(&hex) {
+            return hex;
+        }
+    }
+    "#1a73e8".to_string()
+}
+
+/// Deterministic fallback collaborator color derived from `(did_peer, persona_did)`.
 pub fn collaborator_color_for_did(identity_key: &str) -> &'static str {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in identity_key.as_bytes() {
@@ -2248,6 +2329,8 @@ mod tests {
             field: "body".to_string(),
             head_cursor_b64: "abc".to_string(),
             anchor_cursor_b64: "abc".to_string(),
+            fallback_head_char: 0,
+            fallback_anchor_char: 0,
             is_typing: true,
             updated_at_ms: 1_700_000_000_000,
         };
@@ -2274,6 +2357,20 @@ mod tests {
         let del_bytes = store_a.encode(key);
         store_b.apply(&del_bytes).expect("apply delete frame");
         assert!(!store_b.get_all_states().contains_key(key));
+    }
+
+    #[test]
+    fn tier1_distinct_collaborator_color_excludes_owner_green_and_engaged_colors() {
+        let mut used = Vec::new();
+        for seed in 0..24_u64 {
+            let next = pick_distinct_collaborator_color(&used, seed * 7919 + 13);
+            assert_ne!(next.to_ascii_lowercase(), OWNER_CURSOR_COLOR.to_ascii_lowercase());
+            assert!(
+                !used.iter().any(|u| u.eq_ignore_ascii_case(&next)),
+                "duplicate color picked: {next}"
+            );
+            used.push(next);
+        }
     }
 }
 

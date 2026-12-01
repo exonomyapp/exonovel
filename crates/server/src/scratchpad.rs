@@ -819,6 +819,10 @@ pub struct LoroSyncBody {
     pub input_locale: Option<String>,
     #[serde(default)]
     pub expected_did: Option<String>,
+    #[serde(default)]
+    pub sender_client_id: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<serde_json::Value>,
 }
 
 pub async fn api_loro_sync_scratchpad(
@@ -1000,6 +1004,14 @@ pub async fn api_loro_sync_scratchpad(
         String::new()
     };
 
+    let sanitized_cursor = body.cursor.clone().map(|mut c| {
+        if let Some(obj) = c.as_object_mut() {
+            obj.insert("didPeer".to_string(), serde_json::json!(caller_did));
+            obj.insert("personaDid".to_string(), serde_json::json!(caller_persona));
+        }
+        c
+    });
+
     emit_scratchpad_live_patch(
         pool,
         &state.live_bus,
@@ -1011,6 +1023,8 @@ pub async fn api_loro_sync_scratchpad(
             "editorDid": caller_did,
             "authorPersonaDid": caller_persona,
             "editorName": editor_name,
+            "senderClientId": body.sender_client_id.as_deref().unwrap_or(""),
+            "cursor": sanitized_cursor,
             "updateB64": inline_b64,
             "inputLocale": next_loc,
         }),
@@ -1027,6 +1041,98 @@ pub async fn api_loro_sync_scratchpad(
         "updatedAt": updated_at,
         "snapshotB64": B64.encode(&next_snap),
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadPresenceBody {
+    pub scratchpad_id: String,
+    #[serde(default)]
+    pub expected_did: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<serde_json::Value>,
+    #[serde(default)]
+    pub leave_client_id: Option<String>,
+}
+
+pub async fn api_post_scratchpad_presence(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<ScratchpadPresenceBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(caller_did) = user.did_peer.as_deref() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
+        ));
+    };
+    if let Err(msg) = check_expected_did(caller_did, body.expected_did.as_deref()) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": msg, "code": "tenant_mismatch" })),
+        ));
+    }
+
+    let pad_id = body.scratchpad_id.trim();
+    if pad_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Scratchpad ID is required." })),
+        ));
+    }
+
+    let (can_read, _can_edit, _owner) = user_can_read_or_edit_scratchpad(pool, pad_id, caller_did)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e }))))?;
+    if !can_read {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Access denied for Scratchpad presence." })),
+        ));
+    }
+
+    let caller_persona = user
+        .active_persona
+        .as_ref()
+        .map(|p| p.persona_did.as_str())
+        .unwrap_or(caller_did);
+    let sanitized_cursor = body.cursor.map(|mut c| {
+        if let Some(obj) = c.as_object_mut() {
+            obj.insert("didPeer".to_string(), serde_json::json!(caller_did));
+            obj.insert("personaDid".to_string(), serde_json::json!(caller_persona));
+        }
+        c
+    });
+
+    let recipients = active_recipient_dids_for_scratchpad(pool, caller_did, pad_id).await;
+    let payload = serde_json::json!({
+        "scratchpadId": pad_id,
+        "didPeer": caller_did,
+        "personaDid": caller_persona,
+        "cursor": sanitized_cursor,
+        "leaveClientId": body.leave_client_id,
+    });
+    for target_did in recipients {
+        emit_live_patch(
+            None,
+            &state.live_bus,
+            format!("user:{target_did}"),
+            "scratchpad",
+            pad_id,
+            "presence_cursor",
+            vec!["presence".to_string()],
+            payload.clone(),
+        )
+        .await;
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]

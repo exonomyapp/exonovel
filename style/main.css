@@ -3277,7 +3277,10 @@ html[data-appearance="dark"] .exo-btn-google {
 }
 
 .exo-scratch-title-input {
+  position: relative;
+  z-index: 2;
   width: 100%;
+  box-sizing: border-box;
   border: 0;
   border-bottom: 1px solid transparent;
   background: transparent;
@@ -3336,8 +3339,9 @@ html[data-appearance="dark"] .exo-btn-google {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  overflow: hidden;
-  z-index: 3;
+  overflow-x: clip;
+  overflow-y: visible;
+  z-index: 5;
 }
 
 .exo-remote-sel {
@@ -3356,14 +3360,14 @@ html[data-appearance="dark"] .exo-btn-google {
 }
 
 .exo-remote-caret-typing {
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.32);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.36);
 }
 
 .exo-remote-caret-flag {
   position: absolute;
   bottom: 100%;
   inset-inline-start: -1px;
-  transform: translateY(-1px);
+  transform: translateY(-2px);
   padding: 1px 6px;
   border-radius: 4px 4px 4px 0;
   color: #ffffff;
@@ -3374,27 +3378,31 @@ html[data-appearance="dark"] .exo-btn-google {
   white-space: nowrap;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
   pointer-events: none;
+  z-index: 6;
 }
 
 .exo-scratch-title-wrap {
   position: relative;
 }
 
-.exo-title-cursor-badges {
+.exo-scratch-title-mirror {
   position: absolute;
-  top: -16px;
-  inset-inline-end: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  inset: 0;
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  padding: 4px 0 8px;
+  box-sizing: border-box;
+  font-family: var(--font-display);
+  font-size: clamp(24px, 2.5vw, 30px);
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: pre;
+  overflow: hidden;
+  visibility: hidden;
   pointer-events: none;
-  z-index: 4;
-}
-
-.exo-title-cursor-badges .exo-remote-caret-flag {
-  position: static;
-  transform: none;
-  border-radius: 4px;
+  z-index: 0;
 }
 
 .exo-scratch-body-input {
@@ -3516,7 +3524,7 @@ html[data-appearance="dark"] .exo-btn-google {
   0%, 100% {
     opacity: 1;
     transform: scale(1.12);
-    box-shadow: 0 0 0 3px var(--ok-bg);
+    box-shadow: 0 0 0 3px var(--exo-led-ring, var(--ok-bg));
   }
   50% {
     opacity: 0.25;
@@ -3537,20 +3545,20 @@ html[data-appearance="dark"] .exo-btn-google {
 }
 
 .exo-sync-led-active {
-  background: var(--ok-text);
-  border-color: var(--ok-border);
+  background: var(--exo-led-color, var(--ok-text));
+  border-color: var(--exo-led-ring-border, var(--ok-border));
   opacity: 1;
-  box-shadow: 0 0 0 3px var(--ok-bg);
+  box-shadow: 0 0 0 3px var(--exo-led-ring, var(--ok-bg));
   animation: exoSyncBlink 0.72s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .exo-sync-led-active {
     animation: none;
-    background: var(--ok-text);
-    border-color: var(--ok-border);
+    background: var(--exo-led-color, var(--ok-text));
+    border-color: var(--exo-led-ring-border, var(--ok-border));
     opacity: 1;
-    box-shadow: 0 0 0 3px var(--ok-bg);
+    box-shadow: 0 0 0 3px var(--exo-led-ring, var(--ok-bg));
   }
 }
 

@@ -20,16 +20,15 @@ use crate::{
     i18n::use_i18n,
     models::{
         char_to_utf16_offset, collaborator_color_for_did, decode_loro_cursor_char_pos,
-        is_safe_avatar_url, use_alive_guard, ScratchpadCursorPayload,
+        is_safe_avatar_url, use_alive_guard, AliveGuard, AuthConfigResponse,
+        ScratchpadCursorPayload,
     },
 };
 #[cfg(not(feature = "ssr"))]
-use crate::models::{
-    encode_loro_cursor_b64, resolve_fresh_jwt, sleep_ms, utf16_to_char_offset, AliveGuard,
-    AuthConfigResponse,
-};
+use crate::models::{encode_loro_cursor_b64, resolve_fresh_jwt, sleep_ms, utf16_to_char_offset};
 
 const CURSOR_TTL_MS: i64 = 35_000;
+const CURSOR_TYPING_TTL_MS: i64 = 2_400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteCursorVisual {
@@ -104,9 +103,13 @@ pub fn extract_remote_cursors_from_store(
         } else {
             body_text.as_str()
         };
-        let head_char = decode_loro_cursor_char_pos(doc, &payload.head_cursor_b64).unwrap_or(0);
-        let anchor_char =
-            decode_loro_cursor_char_pos(doc, &payload.anchor_cursor_b64).unwrap_or(head_char);
+        let total_chars = target_str.chars().count();
+        let head_char = decode_loro_cursor_char_pos(doc, &payload.head_cursor_b64)
+            .unwrap_or(payload.fallback_head_char)
+            .min(total_chars);
+        let anchor_char = decode_loro_cursor_char_pos(doc, &payload.anchor_cursor_b64)
+            .unwrap_or(payload.fallback_anchor_char)
+            .min(total_chars);
         let head_utf16 = char_to_utf16_offset(target_str, head_char);
         let anchor_utf16 = char_to_utf16_offset(target_str, anchor_char);
         let identity_key = if payload.persona_did.is_empty() {
@@ -119,6 +122,10 @@ pub fn extract_remote_cursors_from_store(
         } else {
             collaborator_color_for_did(&identity_key).to_string()
         };
+        let effective_typing = payload.is_typing
+            && (now_ms <= 0
+                || payload.updated_at_ms <= 0
+                || now_ms.saturating_sub(payload.updated_at_ms) <= CURSOR_TYPING_TTL_MS);
 
         out.push(RemoteCursorVisual {
             identity_key,
@@ -130,7 +137,7 @@ pub fn extract_remote_cursors_from_store(
             field: payload.field,
             anchor_utf16,
             head_utf16,
-            is_typing: payload.is_typing,
+            is_typing: effective_typing,
             updated_at_ms: payload.updated_at_ms,
         });
     }
@@ -147,6 +154,8 @@ pub fn extract_remote_cursors_from_store(
 pub struct PresenceWasmRuntime {
     pub store: Rc<RefCell<EphemeralStore>>,
     pub ws: Rc<RefCell<Option<web_sys::WebSocket>>>,
+    pub pending_http_payload: Rc<RefCell<Option<ScratchpadCursorPayload>>>,
+    pub http_flush_scheduled: Rc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -170,6 +179,8 @@ impl PresenceClientHandle {
             runtime: StoredValue::new_local(PresenceWasmRuntime {
                 store: Rc::new(RefCell::new(EphemeralStore::new(CURSOR_TTL_MS))),
                 ws: Rc::new(RefCell::new(None)),
+                pending_http_payload: Rc::new(RefCell::new(None)),
+                http_flush_scheduled: Rc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -193,49 +204,192 @@ impl PresenceClientHandle {
     pub fn reproject_cursors(&self, _doc: &LoroDoc, _self_identity_key: &str, _now_ms: i64) {}
 
     #[cfg(not(feature = "ssr"))]
-    pub fn publish_local_cursor(
+    pub fn apply_remote_cursor_payload(
+        &self,
+        payload: &ScratchpadCursorPayload,
+        doc: &LoroDoc,
+        self_identity_key: &str,
+        now_ms: i64,
+    ) {
+        if !self.local_client_id.is_empty() && payload.client_id == self.local_client_id {
+            return;
+        }
+        let Ok(json_str) = serde_json::to_string(payload) else {
+            return;
+        };
+        let identity_key = if payload.persona_did.is_empty() {
+            payload.did_peer.clone()
+        } else {
+            format!("{}:{}", payload.did_peer, payload.persona_did)
+        };
+        let store_key = format!("{identity_key}:{}", payload.client_id);
+        let _ = self.runtime.try_with_value(|rt| {
+            let store = rt.store.borrow();
+            store.set(&store_key, LoroValue::from(json_str));
+        });
+        self.reproject_cursors(doc, self_identity_key, now_ms);
+    }
+
+    #[cfg(feature = "ssr")]
+    pub fn apply_remote_cursor_payload(
+        &self,
+        _payload: &ScratchpadCursorPayload,
+        _doc: &LoroDoc,
+        _self_identity_key: &str,
+        _now_ms: i64,
+    ) {
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    pub fn remove_remote_cursor_by_client(
+        &self,
+        did_peer: &str,
+        client_id: &str,
+        doc: &LoroDoc,
+        self_identity_key: &str,
+        now_ms: i64,
+    ) {
+        let _ = self.runtime.try_with_value(|rt| {
+            let matching_keys: Vec<String> = {
+                let store = rt.store.borrow();
+                store
+                    .get_all_states()
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let LoroValue::String(s) = v else {
+                            return None;
+                        };
+                        let p = serde_json::from_str::<ScratchpadCursorPayload>(s.as_str()).ok()?;
+                        if (!client_id.is_empty() && p.client_id == client_id)
+                            || (client_id.is_empty() && !did_peer.is_empty() && p.did_peer == did_peer)
+                        {
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let store = rt.store.borrow();
+            for k in &matching_keys {
+                store.delete(k);
+            }
+        });
+        self.reproject_cursors(doc, self_identity_key, now_ms);
+    }
+
+    #[cfg(feature = "ssr")]
+    pub fn remove_remote_cursor_by_client(
+        &self,
+        _did_peer: &str,
+        _client_id: &str,
+        _doc: &LoroDoc,
+        _self_identity_key: &str,
+        _now_ms: i64,
+    ) {
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_local_cursor_payload(
         &self,
         doc: &LoroDoc,
         did_peer: &str,
         persona_did: &str,
         display_name: &str,
         avatar_thumb_url: &str,
+        color: &str,
         field: &str,
         anchor_u16: usize,
         head_u16: usize,
         is_typing: bool,
-    ) {
+    ) -> Option<ScratchpadCursorPayload> {
         let text: LoroText = doc.get_text(field);
         let text_str = text.to_string();
         let anchor_char = utf16_to_char_offset(&text_str, anchor_u16);
         let head_char = utf16_to_char_offset(&text_str, head_u16);
         let head_b64 = encode_loro_cursor_b64(&text, head_char, Side::Right);
         let anchor_b64 = encode_loro_cursor_b64(&text, anchor_char, Side::Right);
+        let now_ms = js_sys::Date::now() as i64;
+        Some(ScratchpadCursorPayload {
+            client_id: self.local_client_id.clone(),
+            did_peer: did_peer.to_string(),
+            persona_did: persona_did.to_string(),
+            display_name: display_name.to_string(),
+            avatar_thumb_url: avatar_thumb_url.to_string(),
+            color: color.to_string(),
+            field: field.to_string(),
+            head_cursor_b64: head_b64,
+            anchor_cursor_b64: anchor_b64,
+            fallback_head_char: head_char,
+            fallback_anchor_char: anchor_char,
+            is_typing,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    #[cfg(feature = "ssr")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_local_cursor_payload(
+        &self,
+        _doc: &LoroDoc,
+        _did_peer: &str,
+        _persona_did: &str,
+        _display_name: &str,
+        _avatar_thumb_url: &str,
+        _color: &str,
+        _field: &str,
+        _anchor_u16: usize,
+        _head_u16: usize,
+        _is_typing: bool,
+    ) -> Option<ScratchpadCursorPayload> {
+        None
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_local_cursor(
+        &self,
+        alive: AliveGuard,
+        scratchpad_id: &str,
+        auth_config: ReadSignal<Option<AuthConfigResponse>>,
+        initial_jwt: ReadSignal<Option<String>>,
+        doc: &LoroDoc,
+        did_peer: &str,
+        persona_did: &str,
+        display_name: &str,
+        avatar_thumb_url: &str,
+        color: &str,
+        field: &str,
+        anchor_u16: usize,
+        head_u16: usize,
+        is_typing: bool,
+    ) {
+        let Some(payload) = self.build_local_cursor_payload(
+            doc,
+            did_peer,
+            persona_did,
+            display_name,
+            avatar_thumb_url,
+            color,
+            field,
+            anchor_u16,
+            head_u16,
+            is_typing,
+        ) else {
+            return;
+        };
         let identity_key = if persona_did.is_empty() {
             did_peer.to_string()
         } else {
             format!("{did_peer}:{persona_did}")
         };
         let store_key = format!("{identity_key}:{}", self.local_client_id);
-        let now_ms = js_sys::Date::now() as i64;
-
-        let payload = ScratchpadCursorPayload {
-            client_id: self.local_client_id.clone(),
-            did_peer: did_peer.to_string(),
-            persona_did: persona_did.to_string(),
-            display_name: display_name.to_string(),
-            avatar_thumb_url: avatar_thumb_url.to_string(),
-            color: collaborator_color_for_did(&identity_key).to_string(),
-            field: field.to_string(),
-            head_cursor_b64: head_b64,
-            anchor_cursor_b64: anchor_b64,
-            is_typing,
-            updated_at_ms: now_ms,
-        };
         let Ok(json_str) = serde_json::to_string(&payload) else {
             return;
         };
 
+        let mut sent_over_ws = false;
         let _ = self.runtime.try_with_value(|rt| {
             let bytes = {
                 let store = rt.store.borrow();
@@ -244,9 +398,56 @@ impl PresenceClientHandle {
             };
             if !bytes.is_empty() {
                 if let Some(ws) = rt.ws.borrow().as_ref() {
-                    if ws.ready_state() == web_sys::WebSocket::OPEN {
-                        let _ = ws.send_with_u8_array(&bytes);
+                    if ws.ready_state() == web_sys::WebSocket::OPEN
+                        && ws.send_with_u8_array(&bytes).is_ok()
+                    {
+                        sent_over_ws = true;
                     }
+                }
+            }
+            if !sent_over_ws && !scratchpad_id.is_empty() {
+                *rt.pending_http_payload.borrow_mut() = Some(payload.clone());
+                if !rt.http_flush_scheduled.swap(true, Ordering::SeqCst) {
+                    let pending_ref = rt.pending_http_payload.clone();
+                    let sched_ref = rt.http_flush_scheduled.clone();
+                    let ws_ref = rt.ws.clone();
+                    let pad_id = scratchpad_id.to_string();
+                    let expected_did = did_peer.to_string();
+                    let active_flag = self.active_flag.clone();
+                    leptos::task::spawn_local(async move {
+                        sleep_ms(85).await;
+                        sched_ref.store(false, Ordering::SeqCst);
+                        if !alive.is_alive() || !active_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let ws_is_open = ws_ref
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|w| w.ready_state() == web_sys::WebSocket::OPEN);
+                        let latest_cursor = pending_ref.borrow_mut().take();
+                        if ws_is_open {
+                            return;
+                        }
+                        let Some(cursor_val) = latest_cursor else {
+                            return;
+                        };
+                        let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                            return;
+                        };
+                        if !alive.is_alive() || !active_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Ok(req) = Request::post("/api/scratchpad/presence")
+                            .header("Authorization", &format!("Bearer {jwt}"))
+                            .json(&serde_json::json!({
+                                "scratchpadId": pad_id,
+                                "expectedDid": expected_did,
+                                "cursor": cursor_val,
+                            }))
+                        {
+                            let _ = req.send().await;
+                        }
+                    });
                 }
             }
         });
@@ -256,11 +457,16 @@ impl PresenceClientHandle {
     #[allow(clippy::too_many_arguments)]
     pub fn publish_local_cursor(
         &self,
+        _alive: AliveGuard,
+        _scratchpad_id: &str,
+        _auth_config: ReadSignal<Option<AuthConfigResponse>>,
+        _initial_jwt: ReadSignal<Option<String>>,
         _doc: &LoroDoc,
         _did_peer: &str,
         _persona_did: &str,
         _display_name: &str,
         _avatar_thumb_url: &str,
+        _color: &str,
         _field: &str,
         _anchor_u16: usize,
         _head_u16: usize,
@@ -273,6 +479,7 @@ impl PresenceClientHandle {
         self.active_flag.store(false, Ordering::SeqCst);
         let store_key = format!("{self_identity_key}:{}", self.local_client_id);
         let _ = self.runtime.try_with_value(|rt| {
+            *rt.pending_http_payload.borrow_mut() = None;
             let delete_bytes = {
                 let store = rt.store.borrow();
                 store.delete(&store_key);
@@ -323,7 +530,7 @@ pub fn spawn_scratchpad_presence_ws(
     }
 
     leptos::task::spawn_local(async move {
-        let mut backoff_ms = 1200_i32;
+        let mut backoff_ms = 2000_i32;
         let known_peers: Rc<RefCell<BTreeMap<String, String>>> =
             Rc::new(RefCell::new(BTreeMap::new()));
 
@@ -333,7 +540,7 @@ pub fn spawn_scratchpad_presence_ws(
                     break;
                 }
                 sleep_ms(backoff_ms).await;
-                backoff_ms = (backoff_ms * 2).min(12_000);
+                backoff_ms = (backoff_ms * 2).min(60_000);
                 continue;
             };
             if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
@@ -351,7 +558,7 @@ pub fn spawn_scratchpad_presence_ws(
 
             let Some(ticket) = ticket_opt else {
                 sleep_ms(backoff_ms).await;
-                backoff_ms = (backoff_ms * 2).min(12_000);
+                backoff_ms = (backoff_ms * 2).min(60_000);
                 continue;
             };
             if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
@@ -378,7 +585,7 @@ pub fn spawn_scratchpad_presence_ws(
 
             let Ok(ws) = web_sys::WebSocket::new(&ws_url) else {
                 sleep_ms(backoff_ms).await;
-                backoff_ms = (backoff_ms * 2).min(12_000);
+                backoff_ms = (backoff_ms * 2).min(60_000);
                 continue;
             };
             ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
@@ -387,6 +594,7 @@ pub fn spawn_scratchpad_presence_ws(
             });
 
             let done_flag = Arc::new(AtomicBool::new(false));
+            let opened_flag = Rc::new(AtomicBool::new(false));
             let waker: Rc<RefCell<Option<std::task::Waker>>> = Rc::new(RefCell::new(None));
 
             struct WsWait {
@@ -410,7 +618,9 @@ pub fn spawn_scratchpad_presence_ws(
 
             let ws_open = ws.clone();
             let handle_open = handle.clone();
+            let opened_on_open = opened_flag.clone();
             let on_open = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                opened_on_open.store(true, Ordering::SeqCst);
                 let _ = handle_open.runtime.try_with_value(|rt| {
                     let encoded = {
                         let store = rt.store.borrow();
@@ -477,33 +687,6 @@ pub fn spawn_scratchpad_presence_ws(
                 } else if let Some(txt) = data.as_string() {
                     if let Ok(leave) = serde_json::from_str::<PresenceLeaveMsg>(&txt) {
                         if leave.kind == "presence_leave" && !leave.did_peer.is_empty() {
-                            let _ = handle_msg.runtime.try_with_value(|rt| {
-                                let matching_keys: Vec<String> = {
-                                    let store = rt.store.borrow();
-                                    store
-                                        .get_all_states()
-                                        .into_iter()
-                                        .filter_map(|(k, v)| {
-                                            let LoroValue::String(s) = v else {
-                                                return None;
-                                            };
-                                            let p = serde_json::from_str::<ScratchpadCursorPayload>(
-                                                s.as_str(),
-                                            )
-                                            .ok()?;
-                                            if p.did_peer == leave.did_peer {
-                                                Some(k)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .collect()
-                                };
-                                let store = rt.store.borrow();
-                                for k in &matching_keys {
-                                    store.delete(k);
-                                }
-                            });
                             let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
                             let doc = if snap.is_empty() {
                                 LoroDoc::new()
@@ -511,7 +694,13 @@ pub fn spawn_scratchpad_presence_ws(
                                 LoroDoc::from_snapshot(&snap).unwrap_or_else(|_| LoroDoc::new())
                             };
                             let now_ms = js_sys::Date::now() as i64;
-                            handle_msg.reproject_cursors(&doc, &self_key_msg, now_ms);
+                            handle_msg.remove_remote_cursor_by_client(
+                                &leave.did_peer,
+                                "",
+                                &doc,
+                                &self_key_msg,
+                                now_ms,
+                            );
                         }
                     }
                 }
@@ -560,8 +749,12 @@ pub fn spawn_scratchpad_presence_ws(
             if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
                 break;
             }
+            if opened_flag.load(Ordering::SeqCst) {
+                backoff_ms = 2000;
+            } else {
+                backoff_ms = (backoff_ms * 2).min(60_000);
+            }
             sleep_ms(backoff_ms).await;
-            backoff_ms = (backoff_ms * 2).min(12_000);
         }
     });
 }
@@ -569,52 +762,51 @@ pub fn spawn_scratchpad_presence_ws(
 #[cfg(feature = "ssr")]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_scratchpad_presence_ws(
-    _alive: crate::models::AliveGuard,
+    _alive: AliveGuard,
     _scratchpad_id: String,
     _self_identity_key: String,
     _joined_label_tpl: String,
     _left_label_tpl: String,
-    _auth_config: ReadSignal<Option<crate::models::AuthConfigResponse>>,
+    _auth_config: ReadSignal<Option<AuthConfigResponse>>,
     _initial_jwt: ReadSignal<Option<String>>,
     _snapshot_bytes: ReadSignal<Vec<u8>>,
     _handle: PresenceClientHandle,
 ) {
 }
 
-/// Measures wrapped multi-line caret and selection coordinates using a hidden CSS-mirrored `<div>`
-/// and `Element::get_bounding_client_rect` without requiring unstable `Range` features.
 #[cfg(not(feature = "ssr"))]
-pub fn measure_body_cursor_boxes(
-    body_ref: NodeRef<leptos::html::Textarea>,
-    mirror_ref: NodeRef<leptos::html::Div>,
-    body_text: &str,
+fn measure_field_cursor_boxes(
+    field_name: &str,
+    field_el: &web_sys::Element,
+    mirror_el: &web_sys::Element,
+    field_text: &str,
     cursors: &[RemoteCursorVisual],
+    default_caret_height: f64,
+    clip_to_viewport: bool,
 ) -> Vec<MeasuredCursorBox> {
-    let Some(textarea) = body_ref.get_untracked() else {
-        return Vec::new();
-    };
-    let Some(mirror) = mirror_ref.get_untracked() else {
-        return Vec::new();
-    };
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return Vec::new();
     };
 
-    let ta_el: &web_sys::Element = textarea.as_ref();
-    let mirror_el: &web_sys::Element = mirror.as_ref();
+    let client_w = field_el.client_width();
+    if client_w > 0 {
+        let _ = mirror_el.set_attribute("style", &format!("width: {client_w}px;"));
+    }
+    let clip_h = field_el.client_height() as f64;
     let mirror_rect = mirror_el.get_bounding_client_rect();
-    let scroll_top = ta_el.scroll_top() as f64;
-    let scroll_left = ta_el.scroll_left() as f64;
+    let scroll_top = field_el.scroll_top() as f64;
+    let scroll_left = field_el.scroll_left() as f64;
 
-    let total_chars = body_text.chars().count();
+    let chars: Vec<char> = field_text.chars().collect();
+    let total_chars = chars.len();
     let mut boxes = Vec::new();
 
     for c in cursors {
-        if c.field != "body" {
+        if c.field != field_name {
             continue;
         }
-        let head_char = utf16_to_char_offset(body_text, c.head_utf16).min(total_chars);
-        let anchor_char = utf16_to_char_offset(body_text, c.anchor_utf16).min(total_chars);
+        let head_char = utf16_to_char_offset(field_text, c.head_utf16).min(total_chars);
+        let anchor_char = utf16_to_char_offset(field_text, c.anchor_utf16).min(total_chars);
         let sel_start = head_char.min(anchor_char);
         let sel_end = head_char.max(anchor_char);
 
@@ -632,7 +824,6 @@ pub fn measure_body_cursor_boxes(
             Some(span)
         };
 
-        let chars: Vec<char> = body_text.chars().collect();
         let prefix_str: String = chars[..sel_start].iter().collect();
         let selected_str: String = chars[sel_start..sel_end].iter().collect();
         let suffix_raw: String = chars[sel_end..].iter().collect();
@@ -660,12 +851,19 @@ pub fn measure_body_cursor_boxes(
                 if let Some(seg_el) = append_span(seg, Some("exo-mirror-sel-seg")) {
                     let r = seg_el.get_bounding_client_rect();
                     if r.width() > 0.0 || r.height() > 0.0 {
-                        selection_rects.push(MeasuredSelectionRect {
-                            left: r.left() - mirror_rect.left() - scroll_left,
-                            top: r.top() - mirror_rect.top() - scroll_top,
-                            width: r.width().max(4.0),
-                            height: r.height().max(16.0),
-                        });
+                        let s_top = r.top() - mirror_rect.top() - scroll_top;
+                        let s_height = r.height().max(16.0);
+                        if !clip_to_viewport
+                            || clip_h <= 0.0
+                            || (s_top + s_height >= 0.0 && s_top <= clip_h)
+                        {
+                            selection_rects.push(MeasuredSelectionRect {
+                                left: (r.left() - mirror_rect.left() - scroll_left).max(0.0),
+                                top: s_top.max(0.0),
+                                width: r.width().max(4.0),
+                                height: s_height,
+                            });
+                        }
                     }
                 }
             }
@@ -678,13 +876,17 @@ pub fn measure_body_cursor_boxes(
 
         if let Some(mark) = end_mark.or(start_mark) {
             let rect = mark.get_bounding_client_rect();
-            let caret_left = (rect.left() - mirror_rect.left() - scroll_left).max(0.0);
-            let caret_top = (rect.top() - mirror_rect.top() - scroll_top).max(0.0);
+            let raw_top = rect.top() - mirror_rect.top() - scroll_top;
             let caret_height = if rect.height() > 6.0 {
                 rect.height()
             } else {
-                20.0
+                default_caret_height
             };
+            if clip_to_viewport && clip_h > 0.0 && (raw_top + caret_height < 0.0 || raw_top > clip_h) {
+                continue;
+            }
+            let caret_left = (rect.left() - mirror_rect.left() - scroll_left).max(0.0);
+            let caret_top = raw_top.max(0.0);
             boxes.push(MeasuredCursorBox {
                 key: c.identity_key.clone(),
                 label: c.display_name.clone(),
@@ -705,11 +907,71 @@ pub fn measure_body_cursor_boxes(
     boxes
 }
 
+/// Measures wrapped multi-line caret and selection coordinates inside the Scratchpad body textarea.
+#[cfg(not(feature = "ssr"))]
+pub fn measure_body_cursor_boxes(
+    body_ref: NodeRef<leptos::html::Textarea>,
+    mirror_ref: NodeRef<leptos::html::Div>,
+    body_text: &str,
+    cursors: &[RemoteCursorVisual],
+) -> Vec<MeasuredCursorBox> {
+    let Some(textarea) = body_ref.try_get_untracked().flatten() else {
+        return Vec::new();
+    };
+    let Some(mirror) = mirror_ref.try_get_untracked().flatten() else {
+        return Vec::new();
+    };
+    measure_field_cursor_boxes(
+        "body",
+        textarea.as_ref(),
+        mirror.as_ref(),
+        body_text,
+        cursors,
+        22.0,
+        true,
+    )
+}
+
 #[cfg(feature = "ssr")]
 pub fn measure_body_cursor_boxes(
     _body_ref: NodeRef<leptos::html::Textarea>,
     _mirror_ref: NodeRef<leptos::html::Div>,
     _body_text: &str,
+    _cursors: &[RemoteCursorVisual],
+) -> Vec<MeasuredCursorBox> {
+    Vec::new()
+}
+
+/// Measures caret and selection coordinates inside the Scratchpad title input.
+#[cfg(not(feature = "ssr"))]
+pub fn measure_title_cursor_boxes(
+    title_ref: NodeRef<leptos::html::Input>,
+    mirror_ref: NodeRef<leptos::html::Div>,
+    title_text: &str,
+    cursors: &[RemoteCursorVisual],
+) -> Vec<MeasuredCursorBox> {
+    let Some(input) = title_ref.try_get_untracked().flatten() else {
+        return Vec::new();
+    };
+    let Some(mirror) = mirror_ref.try_get_untracked().flatten() else {
+        return Vec::new();
+    };
+    measure_field_cursor_boxes(
+        "title",
+        input.as_ref(),
+        mirror.as_ref(),
+        title_text,
+        cursors,
+        28.0,
+        false,
+    )
+}
+
+#[cfg(feature = "ssr")]
+pub fn measure_title_cursor_boxes(
+    _title_ref: NodeRef<leptos::html::Input>,
+    _mirror_ref: NodeRef<leptos::html::Div>,
+    _title_text: &str,
     _cursors: &[RemoteCursorVisual],
 ) -> Vec<MeasuredCursorBox> {
     Vec::new()
@@ -796,7 +1058,8 @@ pub fn DocumentOccupancyBar(
     }
 }
 
-/// Purely visual floating collaborator cursors & translucent selections layered over `.exo-scratch-body-input`.
+/// Purely visual floating collaborator cursors & translucent selections.
+/// Floating Display Name pill renders strictly while `b.is_typing` is true.
 #[component]
 pub fn LoroCursorOverlay(boxes: ReadSignal<Vec<MeasuredCursorBox>>) -> impl IntoView {
     view! {
@@ -831,9 +1094,11 @@ pub fn LoroCursorOverlay(boxes: ReadSignal<Vec<MeasuredCursorBox>>) -> impl Into
                                     .collect_view()}
 
                                 <div class=caret_cls style=caret_style>
-                                    <span class="exo-remote-caret-flag" style=flag_style>
-                                        {b.label}
-                                    </span>
+                                    {b.is_typing.then(|| view! {
+                                        <span class="exo-remote-caret-flag" style=flag_style>
+                                            {b.label}
+                                        </span>
+                                    })}
                                 </div>
                             </>
                         }
@@ -873,6 +1138,8 @@ mod tests {
             field: "body".to_string(),
             head_cursor_b64: cursor_b64.clone(),
             anchor_cursor_b64: cursor_b64.clone(),
+            fallback_head_char: 8,
+            fallback_anchor_char: 8,
             is_typing: true,
             updated_at_ms: 1_700_000_000_000,
         };
@@ -886,6 +1153,8 @@ mod tests {
             field: "body".to_string(),
             head_cursor_b64: cursor_b64.clone(),
             anchor_cursor_b64: cursor_b64,
+            fallback_head_char: 8,
+            fallback_anchor_char: 8,
             is_typing: false,
             updated_at_ms: 1_700_000_000_000,
         };
@@ -904,11 +1173,23 @@ mod tests {
             &doc,
             "tab-self",
             "did:peer:alice:did:peer:alice-p1",
-            1_700_000_005_000,
+            1_700_000_001_000,
         );
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].display_name, "Bob");
+        assert!(extracted[0].is_typing);
         // "Draft: " is 7 UTF-16 chars + original offset 8 = 15
         assert_eq!(extracted[0].head_utf16, 15);
+
+        // When typing goes quiet past 2.4s, cursor remains visible with is_typing=false
+        let decayed = extract_remote_cursors_from_store(
+            &store,
+            &doc,
+            "tab-self",
+            "did:peer:alice:did:peer:alice-p1",
+            1_700_000_005_000,
+        );
+        assert_eq!(decayed.len(), 1);
+        assert!(!decayed[0].is_typing);
     }
 }

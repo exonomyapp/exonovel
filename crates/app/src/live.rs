@@ -49,7 +49,7 @@ impl LiveSyncState {
     fn should_pulse_entity(ev: &LivePatchEvent) -> bool {
         match ev.entity_kind.as_str() {
             "notification" | "work" | "adr" => true,
-            "scratchpad" => ev.op != "loro_delta",
+            "scratchpad" => ev.op != "loro_delta" && ev.op != "presence_cursor",
             _ => false,
         }
     }
