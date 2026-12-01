@@ -1,0 +1,355 @@
+use gloo_net::http::Request;
+use leptos::prelude::*;
+use web_sys::{RequestCache, RequestCredentials};
+
+use crate::{
+    i18n::use_i18n,
+    models::{
+        active_persona_for_user, is_safe_avatar_url, DearWorldCache, EpochSessionModel,
+        RememberDeviceResponse, VerifiedUser,
+    },
+};
+
+/// App-level coordinator for the SessionPhase FSM, `identity_epoch`, and root-shell public Dear World cache
+/// (ADR 001-005 & 001-006). Live above account-keyed view boundaries so tenant switches stay deterministic.
+#[derive(Clone, Copy)]
+pub struct SessionController {
+    pub model: RwSignal<EpochSessionModel>,
+    pub dear_world: RwSignal<DearWorldCache>,
+}
+
+impl SessionController {
+    pub fn new() -> Self {
+        Self {
+            model: RwSignal::new(EpochSessionModel::new()),
+            dear_world: RwSignal::new(DearWorldCache::default()),
+        }
+    }
+
+    pub fn phase(&self) -> crate::models::SessionPhase {
+        self.model
+            .try_get_untracked()
+            .map(|m| m.phase)
+            .unwrap_or(crate::models::SessionPhase::Bootstrapping)
+    }
+
+    pub fn is_epoch_current(&self, captured_epoch: u64) -> bool {
+        self.model
+            .try_get_untracked()
+            .is_some_and(|m| m.is_epoch_current(captured_epoch))
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        let mut next = 0_u64;
+        self.model.try_update(|m| {
+            next = m.bump_epoch();
+        });
+        next
+    }
+
+    pub fn set_authenticated(
+        &self,
+        owner_did: String,
+        active_persona_did: String,
+        slot_id: String,
+    ) {
+        self.model.try_update(|m| {
+            m.set_authenticated(owner_did, active_persona_did, slot_id);
+        });
+    }
+
+    pub fn begin_account_switch(&self, target_slot_id: &str) -> Result<u64, String> {
+        let mut res = Err("Session store disposed.".to_string());
+        self.model.try_update(|m| {
+            res = m.begin_account_switch(target_slot_id);
+        });
+        res
+    }
+
+    pub fn commit_account_switch(
+        &self,
+        captured_epoch: u64,
+        owner_did: String,
+        active_persona_did: String,
+        slot_id: String,
+        accounts: Vec<crate::models::RememberedAccountView>,
+    ) -> bool {
+        let mut committed = false;
+        self.model.try_update(|m| {
+            committed = m.commit_account_switch(
+                captured_epoch,
+                owner_did,
+                active_persona_did,
+                slot_id,
+                accounts,
+            );
+        });
+        committed
+    }
+
+    pub fn recover_failed_switch(
+        &self,
+        captured_epoch: u64,
+        fallback_phase: crate::models::SessionPhase,
+    ) -> bool {
+        let mut recovered = false;
+        self.model.try_update(|m| {
+            recovered = m.recover_failed_switch(captured_epoch, fallback_phase);
+        });
+        recovered
+    }
+
+    pub fn begin_add_account(&self) -> u64 {
+        let mut next = 0_u64;
+        self.model.try_update(|m| {
+            next = m.begin_add_account();
+        });
+        next
+    }
+
+    pub fn complete_add_account(
+        &self,
+        captured_epoch: u64,
+        owner_did: String,
+        active_persona_did: String,
+        remembered: RememberDeviceResponse,
+    ) -> bool {
+        let mut ok = false;
+        self.model.try_update(|m| {
+            ok = m.complete_add_account(
+                captured_epoch,
+                owner_did,
+                active_persona_did,
+                remembered,
+            );
+        });
+        ok
+    }
+
+    pub fn switch_persona(&self, new_persona_did: String) {
+        self.model.try_update(|m| {
+            let _ = m.switch_persona(new_persona_did);
+        });
+    }
+
+    pub fn sign_out(&self) -> u64 {
+        let mut next = 0_u64;
+        self.model.try_update(|m| {
+            next = m.sign_out();
+        });
+        next
+    }
+}
+
+/// Issues `POST /api/auth/remember-device` synchronously within the login/bootstrap handshake
+/// so `device_accounts`, `active_slot_id`, and dual cookies match before rendering the workspace.
+pub async fn remember_device_account_sync(jwt: &str) -> Option<RememberDeviceResponse> {
+    if jwt.trim().is_empty() {
+        return None;
+    }
+    let req = Request::post("/api/auth/remember-device")
+        .cache(RequestCache::NoStore)
+        .credentials(RequestCredentials::Include)
+        .header("Authorization", &format!("Bearer {jwt}"))
+        .json(&serde_json::json!({}))
+        .ok()?;
+    let resp = req.send().await.ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    resp.json::<RememberDeviceResponse>().await.ok()
+}
+
+/// Brand-adjacent `@<Persona>` workspace switcher placed immediately right of the ExoNovel mark.
+/// Strictly isolated from root account switching inside `.exo-user-chip` (ADR 001 & 001-006).
+#[component]
+pub fn BrandPersonaMenu(
+    current_user: ReadSignal<Option<VerifiedUser>>,
+    persona_menu_open: RwSignal<bool>,
+    on_before_open: Callback<()>,
+    on_select_persona: Callback<(String, String)>,
+    on_manage_personas: Callback<()>,
+) -> impl IntoView {
+    let i18n = use_i18n();
+
+    view! {
+        {move || {
+            let user = current_user.get()?;
+            let active_p = active_persona_for_user(&user);
+            let raw_name = active_p.display_name.trim().to_string();
+            let active_label = if raw_name.is_empty() {
+                i18n.tr("default_persona_label", "Default Persona")
+            } else {
+                raw_name
+            };
+            let active_did = active_p.persona_did.clone();
+            let active_avatar = if !active_p.avatar_thumb_url.is_empty() {
+                active_p.avatar_thumb_url.clone()
+            } else {
+                active_p.avatar_url.clone()
+            };
+            let active_init = active_label
+                .chars()
+                .next()
+                .unwrap_or('P')
+                .to_uppercase()
+                .to_string();
+            let personas = user.personas.clone();
+            let has_multiple = personas.len() > 1;
+
+            let active_label_aria = active_label.clone();
+
+            Some(view! {
+                <div class="exo-brand-persona-wrap">
+                    <button
+                        type="button"
+                        class="exo-brand-persona-trigger"
+                        aria-haspopup="menu"
+                        aria-expanded=move || if persona_menu_open.get() { "true" } else { "false" }
+                        aria-label=move || {
+                            format!(
+                                "{}: @{}",
+                                i18n.tr("persona_menu_aria", "Active writing persona"),
+                                active_label_aria
+                            )
+                        }
+                        on:click=move |_| {
+                            on_before_open.run(());
+                            persona_menu_open.update(|v| *v = !*v);
+                        }
+                    >
+                        <span class="exo-brand-persona-sep" aria-hidden="true">"/"</span>
+                        {if is_safe_avatar_url(&active_avatar) {
+                            view! {
+                                <img
+                                    src=active_avatar.clone()
+                                    alt=""
+                                    aria-hidden="true"
+                                    class="exo-persona-trigger-avatar"
+                                />
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <span class="exo-persona-trigger-avatar" aria-hidden="true">
+                                    {active_init.clone()}
+                                </span>
+                            }
+                            .into_any()
+                        }}
+                        <span class="exo-brand-persona-name">
+                            {format!("@{active_label}")}
+                        </span>
+                        <span class="exo-user-chip-caret" aria-hidden="true">"▾"</span>
+                    </button>
+
+                    <Show when=move || persona_menu_open.get()>
+                        <div class="exo-persona-menu" role="menu">
+                            <div class="exo-chip-menu-label">
+                                {move || if has_multiple {
+                                    i18n.tr("switch_persona", "Switch Persona")
+                                } else {
+                                    i18n.tr("persona_active_label", "Active Persona")
+                                }}
+                            </div>
+
+                            {personas
+                                .clone()
+                                .into_iter()
+                                .map(|p| {
+                                    let p_did = p.persona_did.clone();
+                                    let p_did_click = p_did.clone();
+                                    let is_cur = p_did == active_did;
+                                    let p_raw = p.display_name.trim().to_string();
+                                    let p_empty = p_raw.is_empty();
+                                    let p_label = if p_empty {
+                                        i18n.tr_untracked("default_persona_label", "Default Persona")
+                                    } else {
+                                        p_raw.clone()
+                                    };
+                                    let p_label_click = p_label.clone();
+                                    let p_handle = p.handle.trim().trim_start_matches('@').to_string();
+                                    let p_avatar = if !p.avatar_thumb_url.is_empty() {
+                                        p.avatar_thumb_url.clone()
+                                    } else {
+                                        p.avatar_url.clone()
+                                    };
+                                    let p_init = p_label
+                                        .chars()
+                                        .next()
+                                        .unwrap_or('P')
+                                        .to_uppercase()
+                                        .to_string();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            class=if is_cur {
+                                                "exo-chip-menu-item exo-chip-menu-item-active"
+                                            } else {
+                                                "exo-chip-menu-item"
+                                            }
+                                            on:click=move |_| {
+                                                persona_menu_open.set(false);
+                                                if !is_cur {
+                                                    on_select_persona.run((
+                                                        p_did_click.clone(),
+                                                        p_label_click.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        >
+                                            <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
+                                                {if is_safe_avatar_url(&p_avatar) {
+                                                    view! {
+                                                        <img
+                                                            src=p_avatar
+                                                            alt=p_label.clone()
+                                                            class="exo-avatar-inline"
+                                                        />
+                                                    }
+                                                    .into_any()
+                                                } else {
+                                                    view! {
+                                                        <span class="exo-avatar-inline">{p_init}</span>
+                                                    }
+                                                    .into_any()
+                                                }}
+                                                <span style="display: flex; flex-direction: column; min-width: 0;">
+                                                    <span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                                        {format!("@{p_label}")}
+                                                    </span>
+                                                    {(!p_handle.is_empty()).then(|| view! {
+                                                        <span class="exo-sub" style="font-size: 11px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                                                            {format!("@{p_handle}")}
+                                                        </span>
+                                                    })}
+                                                </span>
+                                            </span>
+                                            {is_cur.then(|| view! {
+                                                <span class="exo-acct-current-check" title=i18n.tr("persona_current_badge", "Current")>"✓"</span>
+                                            })}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+
+                            <div class="exo-chip-menu-divider" />
+                            <button
+                                type="button"
+                                role="menuitem"
+                                class="exo-chip-menu-item"
+                                on:click=move |_| {
+                                    persona_menu_open.set(false);
+                                    on_manage_personas.run(());
+                                }
+                            >
+                                <span>{move || i18n.tr("persona_manage_btn", "Manage Personas...")}</span>
+                            </button>
+                        </div>
+                    </Show>
+                </div>
+            })
+        }}
+    }
+}

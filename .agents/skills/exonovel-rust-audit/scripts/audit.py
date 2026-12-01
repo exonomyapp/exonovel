@@ -252,6 +252,72 @@ def check_view_attribute_clone_move(path: str, masked: str) -> list[str]:
     return errors
 
 
+def strip_cfg_tests(masked: str) -> str:
+    """Replace `#[cfg(test)] mod ... { ... }` sections with spaces/newlines to preserve line numbers."""
+    out = list(masked)
+    for m in re.finditer(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub\s+)?mod\s+[A-Za-z0-9_]+\s*\{", masked):
+        open_idx = m.end() - 1
+        close_idx = find_matching_brace(masked, open_idx, "{", "}")
+        if close_idx != -1:
+            for k in range(m.start(), close_idx + 1):
+                if out[k] != "\n":
+                    out[k] = " "
+    return "".join(out)
+
+
+def check_wasm_spawn_local_cleanup(path: str, masked: str) -> list[str]:
+    """Enforce AliveGuard / on_cleanup liveness and `.try_*` reactive calls inside every `spawn_local` in `crates/app/src/`."""
+    if not path.startswith("crates/app/src/"):
+        return []
+    scan_txt = strip_cfg_tests(masked)
+    errors: list[str] = []
+    # Match `spawn_local(async move { ... })` or `wasm_bindgen_futures::spawn_local(async move { ... })`
+    for m in re.finditer(r"\bspawn_local\s*\(\s*async(?:\s+move)?\s*\{", scan_txt):
+        open_idx = m.end() - 1
+        close_idx = find_matching_brace(scan_txt, open_idx, "{", "}")
+        if close_idx == -1:
+            continue
+        ln = scan_txt[: m.start()].count("\n") + 1
+        body = scan_txt[open_idx + 1 : close_idx]
+
+        # 1. Verify liveness protection: either enclosing function/effect/window declares AliveGuard / use_alive_guard / on_cleanup
+        #    or body checks `.is_alive()`.
+        prefix_start = max(0, m.start() - 1800)
+        enclosing_fn = scan_txt.rfind("\nfn ", 0, m.start())
+        enclosing_pub_fn = scan_txt.rfind("\npub fn ", 0, m.start())
+        enclosing_async_fn = scan_txt.rfind("async fn ", 0, m.start())
+        win_start = max(prefix_start, enclosing_fn, enclosing_pub_fn, enclosing_async_fn)
+        prefix = scan_txt[win_start : m.start()]
+
+        has_guard_decl = bool(
+            re.search(r"\b(?:use_alive_guard|AliveGuard|on_cleanup)\b", prefix)
+            or re.search(r"\.is_alive\s*\(\s*\)", body)
+        )
+        if not has_guard_decl:
+            errors.append(
+                f"{path}:{ln}: `spawn_local` lacks `AliveGuard` / `use_alive_guard()` / `on_cleanup` liveness protection"
+            )
+
+        # 2. Verify all reactive signal access inside `spawn_local` uses fallible `.try_*` variants
+        if re.search(r"(?<![a-zA-Z0-9_])(?:get|get_untracked)\(\s*\)", body):
+            errors.append(
+                f"{path}:{ln}: unguarded `.get()` or `.get_untracked()` inside `spawn_local`; use `.try_get()` / `.try_get_untracked()`"
+            )
+        if re.search(r"(?<![a-zA-Z0-9_])update\(\s*(?:move\s*)?\|", body):
+            errors.append(
+                f"{path}:{ln}: unguarded `.update(|...|)` inside `spawn_local`; use `.try_update(...)`"
+            )
+        # Flag `.set(...)` on reactive signals (skip non-signal Rc<Cell<bool>> flags and EphemeralStore `.set(k, v)`)
+        if re.search(
+            r"(?<!\bimmediate_wake\.)(?<!\bopened_flag\.)(?<!\bwake_flag\.)(?<!\bephemeral\.)(?<!\bephemeral_store\.)(?<!\bstore\.)(?<![a-zA-Z0-9_])set\(",
+            body,
+        ):
+            errors.append(
+                f"{path}:{ln}: unguarded `.set(...)` inside `spawn_local`; use `.try_set(...)`"
+            )
+    return errors
+
+
 def check_show_move_capture(path: str, masked: str) -> list[str]:
     """Flag `<Show when=move || !?ident...>` when `ident` is a local non-signal binding reused afterward in the same view."""
     if not path.startswith("crates/app/"):
@@ -281,13 +347,14 @@ def main() -> int:
         issues.extend(check_component_imports(p, masked))
         issues.extend(check_view_attribute_clone_move(p, masked))
         issues.extend(check_show_move_capture(p, masked))
+        issues.extend(check_wasm_spawn_local_cleanup(p, masked))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, i18n keys, and workspace boundaries clean.")
     return 0
 
 

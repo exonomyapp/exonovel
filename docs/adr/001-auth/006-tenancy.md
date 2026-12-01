@@ -1,0 +1,80 @@
+# 001-006. Multi-Tenant `did:peer` Boundaries, Multi-Persona Attribution & Session-Switching Content Safety
+
+Date: 2026-11-30
+Status: Accepted (implemented across `crates/server`, `crates/app`, and `.agents/skills/exonovel-rust-audit`)
+Parent: [001-auth](../001-auth.md)
+Related: [001-did-peer](001-did-peer.md), [005-device-switch](005-device-switch.md), [002-006](../002-data/006-rls-tenancy.md), [006-stack](../006-stack.md), [009-live-ui](../009-live-ui.md), [012-scratchpad](../012-scratchpad.md)
+
+## Context
+
+ExoNovel supports three orthogonal identity concepts simultaneously:
+1. Multiple **Accounts (Tenants)** remembered on a shared device or browser (`did:peer` keys A and B).
+2. Multiple **Personas** owned within a single user's account (`persona_did` sub-identities scoped under one `owner_did`).
+3. Multiple **Login Aliases** (`auth_user_id` UUIDs, verified email addresses, and external OAuth `provider`/`subject` links) resolving to that single `owner_did`.
+
+Incremental additions across client signals (`last_sse_key`, `session_view_key`, `desk_render_key`), unguarded WASM `spawn_local` async closures, and shared UI views exposed two architectural failure modes:
+- **Reactive Lifecycle Panics on Account Switch**: Unmounting `WorkspaceHomeView`, `ScratchpadEditor`, or `DearWorldGuidesView` while timers, CRDT debouncers, or HTTP fetches are in flight leaves detached `spawn_local` futures reading or mutating disposed Leptos `0.8` (`reactive_graph`) signals, panicking in WASM and wedging global event delegation after one or two switches.
+- **Ambiguous Tenant vs. Persona Keying**: Keying UI effects on `(auth_user_id, did_peer)` rather than anchoring strictly on `did:peer`, exposing Persona management inside the Account/Avatar dropdown, and omitting `expectedDid` fencing on CRDT/document writes blur tenant boundaries with intra-tenant persona switches.
+
+## Decision
+
+### 1. Three-Layer Authoritative Identity Model (`did:peer` Root)
+
+1. **Root Tenant (`owner_did: did:peer`) — Sole Ownership & Isolation Key**:
+   - Every tenant-owned database row, SSE ticket principal (`SseTicketPrincipal.did_peer`), PostgreSQL Row-Level Security context (`app.current_did_peer`), Willow subspace, and CRDT author identity uses **`did:peer` (`owner_did`)** as its primary key.
+   - Client shell identity keys (`last_sse_key`, `session_view_key`, `desk_render_key`) key primarily on **`did_peer`** (`owner_did`), treating `auth_user_id` strictly as secondary session metadata.
+2. **Workspace Persona (`persona_did: did:peer` -> `owner_did` in `user_personas`)**:
+   - Represents an author's public pen name, role-playing handle, or classroom identity under one tenant (`owner_did`).
+   - Controls outbound editorial attribution (`owner_persona_did`, `collaborator_persona_did`, `author_persona_did` on `scratchpad_updates`, `group_members.member_persona_did`, and `invites.inviter_persona_did`) without creating a separate tenant, separate wallet, or separate SSE stream.
+3. **Login Aliases (`user_identities`, `identity_links`, `auth_user_id`, email)**:
+   - Resolve incoming Better Auth JWTs, OAuth logins, and remembered device slots to `owner_did`.
+   - Never act as primary ownership keys or tenant boundaries. Email aliases originating from external SSO providers (`provider != 'credential'`) are immutable in ExoNovel (`001-005`).
+
+### 2. Behavioral Separation: Account Switch vs. Persona Switch
+
+| Dimension | Account Switch (`owner_did` A -> B) | Persona Switch (`persona_did` P1 -> P2 under same `owner_did`) |
+| --- | --- | --- |
+| Authoritative Key Changed | `owner_did` (`did:peer`) | `active_persona_did` only (`owner_did` unchanged) |
+| Monotonic `identity_epoch` | **Incremented** (cancels/ignores all stale in-flight fetches & CRDT debounces from prior tenant) | Unchanged |
+| Global SSE Stream (`/api/events/stream`) | **Closed and re-authenticated** with a fresh `did:peer`-scoped `SseTicketPrincipal` | **Kept open** (same `did:peer` principal) |
+| Tenant-Private Client State & CRDT Docs | **Reset/unmounted cleanly** via `session_view_key = did_peer` after atomic user commit | **Preserved**; only active persona badge (`@<Persona>`) and attribution headers update |
+| Public Cross-Tenant Catalogs (`Dear World`) | **Preserved** in root shell cache so switching accounts never drops chapters or left navigation | **Preserved** |
+| Navbar Control Surface | **User Avatar Menu** (account list, `Add Account`, Current Status, Sign Out) | **Brand-Adjacent `@<Persona>` Dropdown** (right of ExoNovel branding) |
+
+### 3. Session State Machine & Async Epoch Fencing
+
+Client authentication orchestration models session transitions explicitly via a finite-state machine (`SessionPhase`):
+- `Bootstrapping`: initial JWT + `/api/auth/me` + `/api/auth/device-accounts` hydration.
+- `Anonymous`: signed-out public visitor (`Dear World`, sign-in landing).
+- `Authenticated { owner_did, active_persona_did, slot_id }`: steady state driving `WorkspaceHomeView` and authorized pages.
+- `SwitchingAccount { from_did, target_slot_id, epoch }`: transactional transition; disables duplicate switch clicks only while the request is in flight and restores the prior valid `Authenticated` phase plus localized error toast on any network/server error (non-sticky error recovery).
+- `AddingAccount { return_did }`: renders `SignInView` cleanly without mutating remembered slots until the new account finishes authentication, updates `exo_active_account`, and hydrates the updated `accounts` list sequentially.
+
+Every tenant-scoped asynchronous request captures the current `identity_epoch: u64`. Responses returning with `captured_epoch != current_epoch` are discarded silently before touching any client signal.
+
+### 4. Content Boundaries, Optimistic Tenant Fencing (`expectedDid`) & Capability Alignment
+
+1. **Client Write Fencing (`expectedDid`)**:
+   - Mutating content payloads—starting with `POST /api/scratchpad/loro-sync` and collaborative work/group mutations—include `expectedDid` equal to the tenant `did:peer` loaded in the active editor.
+   - The server compares `expectedDid` against the authenticated `caller_did`; any mismatch caused by a queued debounce flushing across an account boundary returns **`HTTP 409 Conflict` (`code: "tenant_mismatch"`)** without writing bytes to `scratchpad_updates` or `loro_snapshot`.
+2. **Persona Attribution Without Ownership Fragmentation**:
+   - `scratchpad_updates` and live Loro `EphemeralStore` cursor frames store both `author_did` (`owner_did`) and `author_persona_did` (`persona_did`) so readers see **which Persona** authored each beat or live cursor while ownership, billing, and revocation stay bound to `owner_did`.
+3. **Database & Decentralized Capability Parity**:
+   - On PostgreSQL (`002-006`), every tenant-scoped query runs inside an explicit transaction setting transaction-local `app.current_did_peer` and `app.current_persona_did` guarded by `FORCE ROW LEVEL SECURITY`.
+   - On native offline devices (`002-002`), the exact same `owner_did` and `persona_did` bounds map to signed UCAN / `willow25` Meadowcap `AuthorisationToken` capabilities restricting subspace reads and writes strictly to owned namespaces or explicitly delegated collaborative areas.
+
+### 5. Three-Tier Automated Verification Architecture
+
+Because full Rust compilation runs in GitHub Actions while static auditing runs inside the preview container (`AGENTS.md` Rule 12), multi-tenancy and session switching require three enforceable verification layers:
+1. **Tier 1 — Client State Machine Unit Tests (`crates/app`, `cargo test`)**:
+   - Pure Rust tests covering `SessionPhase` transitions, `identity_epoch` rejection of out-of-order `A -> B -> A` responses, non-sticky recovery from failed switches, account-switch vs. persona-switch state invariants, and `Dear World` root-cache survival across switches.
+2. **Tier 2 — Server Boundary & Isolation Tests (`crates/server`, `cargo test`)**:
+   - Unit/integration tests verifying `did:peer` primacy in `resolve_effective_session` and `SseTicketPrincipal`, HMAC-signed `exo_device_accounts` / `exo_active_account` cookie validation, dual-cookie issuance in `api_remember_device`, `HTTP 409 Conflict` `expectedDid` rejection on `api_loro_sync_scratchpad`, `HTTP 403 Forbidden` rejection when editing an SSO-sourced email (`PUT /api/account/email`), and cross-tenant PostgreSQL RLS isolation inside `with_tenant_tx`.
+3. **Tier 3 — Static WASM Async-Safety Audit (`.agents/skills/exonovel-rust-audit/scripts/audit.py`)**:
+   - Automated static check inspecting `crates/app/src/**/*.rs` for unguarded `.set()`, `.update()`, `.get()`, or `.get_untracked()` calls inside `spawn_local` blocks lacking `Owner::on_cleanup` liveness guards or `.try_*` variants.
+
+## Consequences
+
+- Switching between remembered users (`A <-> B`), opening Scratchpad, or changing languages in Dear World no longer triggers disposed-signal WASM panics or drops navigation chrome.
+- Personas cleanly govern editorial attribution from a dedicated brand-adjacent `@<Persona>` navbar control without overlapping tenant/account switching.
+- Both relational queries (via PostgreSQL RLS) and CRDT writes (via `expectedDid` fencing) enforce zero-trust tenant isolation grounded solely in `did:peer`.

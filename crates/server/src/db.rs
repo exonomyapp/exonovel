@@ -266,6 +266,111 @@ pub async fn connect_pool() -> Option<PgPool> {
         .ok()
 }
 
+pub async fn connect_migration_pool() -> Option<PgPool> {
+    let url = std::env::var("DATABASE_URL_UNPOOLED")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("DATABASE_URL").ok())?;
+    if url.trim().is_empty() {
+        return None;
+    }
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .ok()
+}
+
+/// Opens a SQLx transaction with transaction-local `app.current_did_peer` and `app.current_persona_did`
+/// (`set_config(..., true)`), safe under PgBouncer transaction pooling (ADR 002-006).
+pub async fn begin_tenant_tx<'a>(
+    pool: &PgPool,
+    did_peer: &str,
+    persona_did: &str,
+) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query(
+        "SELECT set_config('app.current_did_peer', $1, true), set_config('app.current_persona_did', $2, true)",
+    )
+    .bind(did_peer.trim())
+    .bind(persona_did.trim())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed to set tenant RLS context: {e}"))?;
+    Ok(tx)
+}
+
+pub async fn with_tenant_tx<F, T>(
+    pool: &PgPool,
+    did_peer: &str,
+    persona_did: &str,
+    f: F,
+) -> Result<T, String>
+where
+    F: for<'c> FnOnce(
+        &'c mut sqlx::PgConnection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'c>>,
+{
+    let mut tx = begin_tenant_tx(pool, did_peer, persona_did).await?;
+    let result = f(&mut *tx).await;
+    match result {
+        Ok(val) => {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+pub fn is_credential_only_provider(primary_provider: &str, linked_providers: &[String]) -> bool {
+    let primary_clean = primary_provider.trim().to_ascii_lowercase();
+    if linked_providers.iter().any(|p| {
+        let lp = p.trim().to_ascii_lowercase();
+        !lp.is_empty() && lp != "credential"
+    }) {
+        return false;
+    }
+    if !linked_providers.is_empty() {
+        return linked_providers
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case("credential"));
+    }
+    primary_clean == "credential"
+}
+
+pub async fn compute_email_editable(
+    pool: &PgPool,
+    auth_user_id: &str,
+    primary_provider: &str,
+) -> bool {
+    let linked: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE("providerId", '')
+        FROM neon_auth.account
+        WHERE "userId"::text = $1
+        "#,
+    )
+    .bind(auth_user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    is_credential_only_provider(primary_provider, &linked)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmailUpdateError {
+    SsoImmutable(String),
+    Invalid(String),
+    Duplicate(String),
+    NotFound,
+    Db(String),
+}
+
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
@@ -852,6 +957,7 @@ fn default_display_name(ctx: &AuthCaptureContext, snap: Option<&NeonAuthSnapshot
 
 pub struct IdentitySyncOutput {
     pub did_peer: String,
+    pub email_editable: bool,
     pub account_role: String,
     pub account_status: String,
     pub profile: UserProfile,
@@ -995,6 +1101,8 @@ pub async fn resolve_and_sync_identity(
         "neonAuthAccount": snap.as_ref().map(|s| &s.account_json),
     });
 
+    let mut tx = begin_tenant_tx(pool, &did_peer, &did_peer).await?;
+
     // Seed default persona anchored on owner's did:peer so every user starts with a default persona
     let _ = sqlx::query(
         r#"
@@ -1017,7 +1125,7 @@ pub async fn resolve_and_sync_identity(
     .bind(&seed_avatar)
     .bind(format!("/personas/{did_peer}"))
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
 
     let row = sqlx::query(
@@ -1091,19 +1199,42 @@ pub async fn resolve_and_sync_identity(
     .bind(&ctx.user_agent)
     .bind(&raw_json)
     .bind(ts_us)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| format!("Profile sync failed: {e}"))?;
 
     let mut profile = profile_from_row(&row)?;
-    let personas = list_personas(pool, &did_peer).await?;
+    let persona_rows = sqlx::query(
+        r#"
+        SELECT
+            persona_did, owner_did, public_key, is_default,
+            display_name, handle, bio, avatar_asset_id, avatar_url, avatar_thumb_url,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us,
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+        FROM user_personas
+        WHERE owner_did = $1
+        ORDER BY is_default DESC, created_at ASC
+        "#,
+    )
+    .bind(&did_peer)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let personas: Vec<UserPersona> = persona_rows
+        .into_iter()
+        .map(|r| persona_from_row(&r))
+        .collect::<Result<Vec<_>, _>>()?;
     if !personas.iter().any(|p| p.persona_did == profile.active_persona_did) {
         profile.active_persona_did = did_peer.clone();
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
+
     let _ = ensure_system_groups_for_user(pool, &did_peer, &profile.active_persona_did).await;
+    let email_editable = compute_email_editable(pool, &ctx.auth_user_id, &provider_name).await;
 
     Ok(IdentitySyncOutput {
         did_peer,
+        email_editable,
         account_role,
         account_status,
         profile,
@@ -1195,6 +1326,7 @@ fn persona_from_row(row: &sqlx::postgres::PgRow) -> Result<UserPersona, String> 
 }
 
 pub async fn list_personas(pool: &PgPool, owner_did: &str) -> Result<Vec<UserPersona>, String> {
+    let mut tx = begin_tenant_tx(pool, owner_did, owner_did).await?;
     let rows = sqlx::query(
         r#"
         SELECT
@@ -1208,9 +1340,10 @@ pub async fn list_personas(pool: &PgPool, owner_did: &str) -> Result<Vec<UserPer
         "#,
     )
     .bind(owner_did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     rows.into_iter().map(|r| persona_from_row(&r)).collect()
 }
@@ -1230,6 +1363,7 @@ pub async fn create_persona(
     let ts_us = now_timestamp_us();
     let willow_path = format!("/personas/{persona_did}");
 
+    let mut tx = begin_tenant_tx(pool, owner_did, &persona_did).await?;
     let row = sqlx::query(
         r#"
         INSERT INTO user_personas (
@@ -1254,9 +1388,10 @@ pub async fn create_persona(
     .bind(bio.trim())
     .bind(&willow_path)
     .bind(ts_us)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| format!("Failed to create persona: {e}"))?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     persona_from_row(&row)
 }
@@ -1289,6 +1424,7 @@ pub async fn update_persona(
         }
     }
     let ts_us = now_timestamp_us();
+    let mut tx = begin_tenant_tx(pool, owner_did, input.persona_did.trim()).await?;
     let row = sqlx::query(
         r#"
         UPDATE user_personas
@@ -1317,7 +1453,7 @@ pub async fn update_persona(
     .bind(input.avatar_thumb_url.as_deref().map(str::trim))
     .bind(input.avatar_asset_id.as_deref().map(str::trim))
     .bind(ts_us)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| format!("Failed to update persona: {e}"))?;
 
@@ -1345,9 +1481,10 @@ pub async fn update_persona(
         .bind(&updated.avatar_url)
         .bind(&updated.avatar_thumb_url)
         .bind(ts_us)
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(updated)
 }
@@ -1448,13 +1585,21 @@ pub async fn update_user_profile(
         }
     }
 
+    let active_p = input
+        .active_persona_did
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(did_peer);
+    let mut tx = begin_tenant_tx(pool, did_peer, active_p).await?;
+
     if let Some(target_persona) = input.active_persona_did.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let owns_persona = sqlx::query(
             "SELECT 1 FROM user_personas WHERE persona_did = $1 AND owner_did = $2 LIMIT 1",
         )
         .bind(target_persona)
         .bind(did_peer)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if owns_persona.is_none() {
@@ -1610,7 +1755,7 @@ pub async fn update_user_profile(
     .bind(clean_presence_status.as_deref())
     .bind(input.show_presence_status)
     .bind(clean_presence_statuses.as_deref())
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| format!("Failed to update profile: {e}"))?;
 
@@ -1639,9 +1784,10 @@ pub async fn update_user_profile(
     .bind(&updated.avatar_url)
     .bind(&updated.avatar_thumb_url)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
 
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(updated)
 }
 
@@ -1658,12 +1804,14 @@ pub async fn save_avatar_asset(
         .filter(|s| !s.is_empty())
         .unwrap_or(owner_did);
 
+    let mut tx = begin_tenant_tx(pool, owner_did, persona_did).await?;
+
     let owns = sqlx::query(
         "SELECT is_default FROM user_personas WHERE persona_did = $1 AND owner_did = $2 LIMIT 1",
     )
     .bind(persona_did)
     .bind(owner_did)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -1697,7 +1845,7 @@ pub async fn save_avatar_asset(
         .bind(&willow_path)
         .bind(ts_us)
         .bind(&d.bytes)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("Failed to store image variant: {e}"))?;
     }
@@ -1719,7 +1867,7 @@ pub async fn save_avatar_asset(
     .bind(&thumb_url)
     .bind(ts_us)
     .bind(owner_did)
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
 
     if is_default {
@@ -1735,9 +1883,11 @@ pub async fn save_avatar_asset(
         .bind(&medium_url)
         .bind(&thumb_url)
         .bind(ts_us)
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
     }
+
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(AvatarUploadResult {
         asset_id,
@@ -1756,7 +1906,7 @@ pub async fn load_media_variant(
         return None;
     }
     let row = sqlx::query(
-        "SELECT mime_type, payload_digest, bytes FROM media_assets WHERE asset_id = $1 AND variant = $2 LIMIT 1",
+        "SELECT mime_type, payload_digest, bytes FROM exo_load_media_variant($1, $2) LIMIT 1",
     )
     .bind(asset_id)
     .bind(variant)
@@ -1872,59 +2022,10 @@ pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, Strin
             ui.account_role,
             ui.account_status,
             to_char(ui.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS ui_created_at,
-            COALESCE(up.active_persona_did, ui.did_peer) AS active_persona_did,
-            COALESCE(up.display_name, '') AS display_name,
-            COALESCE(up.pen_name, '') AS pen_name,
-            COALESCE(up.bio, '') AS bio,
-            COALESCE(up.avatar_asset_id, '') AS avatar_asset_id,
-            COALESCE(up.avatar_url, '') AS avatar_url,
-            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
-            COALESCE(up.website, '') AS website,
-            COALESCE(up.location, '') AS location,
-            COALESCE(up.locale, '') AS locale,
-            COALESCE(up.timezone, '') AS timezone,
-            COALESCE(up.preferred_format, 'novel') AS preferred_format,
-            COALESCE(up.appearance_mode, 'system') AS appearance_mode,
-            COALESCE(up.ui_locale, 'en') AS ui_locale,
-            COALESCE(up.default_input_locale, 'en') AS default_input_locale,
-            COALESCE(up.preferred_ui_locales, ARRAY['en']::text[]) AS preferred_ui_locales,
-            COALESCE(up.preferred_input_locales, ARRAY['en']::text[]) AS preferred_input_locales,
-            COALESCE(up.sync_plan_tier, 'free') AS sync_plan_tier,
-            COALESCE(up.willow_sync_enabled, FALSE) AS willow_sync_enabled,
-            COALESCE(up.profile_nav_width, 260) AS profile_nav_width,
-            COALESCE(up.preferences_nav_width, 260) AS preferences_nav_width,
-            COALESCE(up.profile_nav_collapsed, FALSE) AS profile_nav_collapsed,
-            COALESCE(up.preferences_nav_collapsed, FALSE) AS preferences_nav_collapsed,
-            COALESCE(up.guides_nav_width, 260) AS guides_nav_width,
-            COALESCE(up.guides_nav_collapsed, FALSE) AS guides_nav_collapsed,
-            COALESCE(up.docs_nav_width, 320) AS docs_nav_width,
-            COALESCE(up.docs_nav_collapsed, FALSE) AS docs_nav_collapsed,
-            COALESCE(up.scratchpad_collabs_collapsed, FALSE) AS scratchpad_collabs_collapsed,
-            COALESCE(up.presence_status, 'Active') AS presence_status,
-            COALESCE(up.show_presence_status, TRUE) AS show_presence_status,
-            COALESCE(up.presence_statuses, ARRAY['Active', 'Working', 'Away']::text[]) AS presence_statuses,
-            COALESCE(up.last_active_tab, 'workspace') AS last_active_tab,
-            COALESCE(up.last_doc_path, '') AS last_doc_path,
-            COALESCE(up.provider_given_name, '') AS provider_given_name,
-            COALESCE(up.provider_family_name, '') AS provider_family_name,
-            COALESCE(up.provider_account_id, '') AS provider_account_id,
-            COALESCE(up.provider_name, ui.provider) AS provider_name,
-            COALESCE(up.provider_scopes, '') AS provider_scopes,
-            COALESCE(up.email_verified, FALSE) AS email_verified,
-            to_char(up.auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
-            COALESCE(to_char(up.last_sign_in_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '') AS last_sign_in_at,
-            COALESCE(up.last_sign_in_ip, '') AS last_sign_in_ip,
-            COALESCE(up.last_user_agent, '') AS last_user_agent,
-            COALESCE(up.provider_raw_json, '{}'::jsonb) AS provider_raw_json,
-            COALESCE(up.willow_namespace, 'exonovel') AS willow_namespace,
-            COALESCE(up.willow_subspace, ui.did_peer) AS willow_subspace,
-            COALESCE(up.willow_path, '/profile') AS willow_path,
-            COALESCE(up.willow_timestamp_us, 0) AS willow_timestamp_us,
             COALESCE(da.status, 'none') AS docs_status,
             COALESCE(da.enabled, FALSE) AS docs_allowed,
             da.role AS docs_role
         FROM user_identities ui
-        LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
         LEFT JOIN LATERAL (
             SELECT a.status, a.enabled, a.role
             FROM docs_access_allowlist a
@@ -1941,25 +2042,87 @@ pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, Strin
     .await
     .map_err(|e| e.to_string())?;
 
-    rows.into_iter()
-        .map(|r| {
-            let profile = profile_from_row(&r)?;
-            Ok(IdentityRecord {
-                did_peer: r.try_get("did_peer").map_err(|e| e.to_string())?,
-                public_key: r.try_get("public_key").unwrap_or_default(),
-                email: r.try_get("email").unwrap_or(None),
-                auth_user_id: r.try_get("auth_user_id").map_err(|e| e.to_string())?,
-                provider: r.try_get("provider").map_err(|e| e.to_string())?,
-                account_role: r.try_get("account_role").unwrap_or_else(|_| "user".to_string()),
-                account_status: r.try_get("account_status").unwrap_or_else(|_| "active".to_string()),
-                created_at: r.try_get("ui_created_at").map_err(|e| e.to_string())?,
-                profile,
-                docs_status: r.try_get("docs_status").unwrap_or_else(|_| "none".to_string()),
-                docs_allowed: r.try_get("docs_allowed").unwrap_or(false),
-                docs_role: r.try_get("docs_role").unwrap_or(None),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let did_peer: String = r.try_get("did_peer").map_err(|e| e.to_string())?;
+        let provider: String = r.try_get("provider").map_err(|e| e.to_string())?;
+        let mut tx = begin_tenant_tx(pool, &did_peer, "").await?;
+        let p_row = sqlx::query(
+            r#"
+            SELECT
+                did_peer, active_persona_did, display_name, pen_name, bio,
+                avatar_asset_id, avatar_url, avatar_thumb_url, website, location,
+                locale, timezone, preferred_format, appearance_mode,
+                ui_locale, default_input_locale, preferred_ui_locales, preferred_input_locales,
+                sync_plan_tier, willow_sync_enabled,
+                profile_nav_width, preferences_nav_width,
+                profile_nav_collapsed, preferences_nav_collapsed,
+                guides_nav_width, guides_nav_collapsed,
+                docs_nav_width, docs_nav_collapsed,
+                scratchpad_collabs_collapsed,
+                presence_status, show_presence_status, presence_statuses,
+                last_active_tab, last_doc_path, provider_given_name, provider_family_name,
+                provider_account_id, provider_name, provider_scopes, email_verified,
+                to_char(auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
+                COALESCE(to_char(last_sign_in_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '') AS last_sign_in_at,
+                last_sign_in_ip, last_user_agent, provider_raw_json,
+                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+            FROM user_profiles
+            WHERE did_peer = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(&did_peer)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        let profile = match p_row {
+            Some(pr) => profile_from_row(&pr)?,
+            None => UserProfile {
+                did_peer: did_peer.clone(),
+                active_persona_did: did_peer.clone(),
+                preferred_format: "novel".to_string(),
+                appearance_mode: "system".to_string(),
+                ui_locale: "en".to_string(),
+                default_input_locale: "en".to_string(),
+                preferred_ui_locales: vec!["en".to_string()],
+                preferred_input_locales: vec!["en".to_string()],
+                sync_plan_tier: "free".to_string(),
+                profile_nav_width: 260,
+                preferences_nav_width: 260,
+                guides_nav_width: 260,
+                docs_nav_width: 320,
+                presence_status: "Active".to_string(),
+                show_presence_status: true,
+                presence_statuses: vec!["Active".to_string(), "Working".to_string(), "Away".to_string()],
+                last_active_tab: "workspace".to_string(),
+                provider_name: provider.clone(),
+                provider_raw_json: serde_json::json!({}),
+                willow_namespace: "exonovel".to_string(),
+                willow_subspace: did_peer.clone(),
+                willow_path: "/profile".to_string(),
+                ..Default::default()
+            },
+        };
+
+        out.push(IdentityRecord {
+            did_peer,
+            public_key: r.try_get("public_key").unwrap_or_default(),
+            email: r.try_get("email").unwrap_or(None),
+            auth_user_id: r.try_get("auth_user_id").map_err(|e| e.to_string())?,
+            provider,
+            account_role: r.try_get("account_role").unwrap_or_else(|_| "user".to_string()),
+            account_status: r.try_get("account_status").unwrap_or_else(|_| "active".to_string()),
+            created_at: r.try_get("ui_created_at").map_err(|e| e.to_string())?,
+            profile,
+            docs_status: r.try_get("docs_status").unwrap_or_else(|_| "none".to_string()),
+            docs_allowed: r.try_get("docs_allowed").unwrap_or(false),
+            docs_role: r.try_get("docs_role").unwrap_or(None),
+        });
+    }
+    Ok(out)
 }
 
 pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String> {
@@ -1967,8 +2130,8 @@ pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String
         r#"
         SELECT
             COALESCE(a.did_peer, ui.did_peer) AS did_peer,
-            COALESCE(NULLIF(up.display_name, ''), NULLIF(SPLIT_PART(a.email, '@', 1), ''), COALESCE(a.did_peer, ui.did_peer, a.email)) AS display_name,
-            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
+            COALESCE(NULLIF(wd.display_name, ''), NULLIF(SPLIT_PART(a.email, '@', 1), ''), COALESCE(a.did_peer, ui.did_peer, a.email)) AS display_name,
+            COALESCE(wd.avatar_thumb_url, '') AS avatar_thumb_url,
             a.email,
             a.status,
             a.enabled,
@@ -1980,8 +2143,7 @@ pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String
         LEFT JOIN user_identities ui
             ON (a.did_peer IS NOT NULL AND ui.did_peer = a.did_peer)
             OR (a.did_peer IS NULL AND ui.email IS NOT NULL AND LOWER(ui.email) = LOWER(a.email))
-        LEFT JOIN user_profiles up
-            ON up.did_peer = COALESCE(a.did_peer, ui.did_peer)
+        LEFT JOIN LATERAL exo_writer_display(COALESCE(a.did_peer, ui.did_peer), '') wd ON TRUE
         ORDER BY CASE WHEN a.status = 'admin' THEN 0 ELSE 1 END, display_name ASC
         "#,
     )
@@ -2209,6 +2371,7 @@ pub async fn ensure_system_groups_for_user(
         ),
     ];
 
+    let mut tx = begin_tenant_tx(pool, owner_did, clean_persona).await?;
     for (kind, name, desc, scope) in specs {
         let gid = random_token("grp", 12);
         let willow_path = format!("/groups/{gid}");
@@ -2233,7 +2396,7 @@ pub async fn ensure_system_groups_for_user(
         .bind(scope)
         .bind(&willow_path)
         .bind(ts_us)
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
     }
 
@@ -2245,7 +2408,7 @@ pub async fn ensure_system_groups_for_user(
         "#,
     )
     .bind(owner_did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -2276,10 +2439,11 @@ pub async fn ensure_system_groups_for_user(
             .bind(clean_persona)
             .bind(&member_path)
             .bind(ts_us)
-            .execute(pool)
+            .execute(&mut *tx)
             .await;
         }
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok((collab_id, readers_id))
 }
@@ -2300,6 +2464,7 @@ pub async fn add_member_to_group(
     } else {
         member_persona_did.trim()
     };
+    let mut tx = begin_tenant_tx(pool, invited_by_did, "").await?;
     sqlx::query(
         r#"
         INSERT INTO group_members (
@@ -2317,9 +2482,10 @@ pub async fn add_member_to_group(
     .bind(invited_by_did)
     .bind(&member_path)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2338,6 +2504,7 @@ pub async fn create_group(
     let ts_us = now_timestamp_us();
     let willow_path = format!("/groups/{group_id}");
 
+    let mut tx = begin_tenant_tx(pool, owner_did, persona_did).await?;
     sqlx::query(
         r#"
         INSERT INTO groups (
@@ -2355,7 +2522,7 @@ pub async fn create_group(
     .bind(description.trim())
     .bind(&willow_path)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to create group: {e}"))?;
 
@@ -2374,9 +2541,10 @@ pub async fn create_group(
     .bind(persona_did)
     .bind(&member_path)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to add creator as group manager: {e}"))?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     let groups = list_groups_for_user(pool, owner_did).await?;
     groups
@@ -2387,6 +2555,7 @@ pub async fn create_group(
 
 pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<GroupView>, String> {
     let _ = ensure_system_groups_for_user(pool, owner_did, owner_did).await;
+    let mut tx = begin_tenant_tx(pool, owner_did, "").await?;
     let rows = sqlx::query(
         r#"
         SELECT
@@ -2410,7 +2579,7 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
         "#,
     )
     .bind(owner_did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -2422,19 +2591,18 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
             SELECT
                 gm.member_owner_did,
                 gm.member_persona_did,
-                COALESCE(NULLIF(up_p.display_name, ''), NULLIF(up.display_name, ''), gm.member_owner_did) AS display_name,
-                COALESCE(NULLIF(up_p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS avatar_thumb_url,
+                COALESCE(NULLIF(wd.display_name, ''), gm.member_owner_did) AS display_name,
+                COALESCE(wd.avatar_thumb_url, '') AS avatar_thumb_url,
                 gm.role,
                 to_char(gm.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS joined_at
             FROM group_members gm
-            LEFT JOIN user_personas up_p ON up_p.persona_did = gm.member_persona_did
-            LEFT JOIN user_profiles up ON up.did_peer = gm.member_owner_did
+            LEFT JOIN LATERAL exo_writer_display(gm.member_owner_did, gm.member_persona_did) wd ON TRUE
             WHERE gm.group_id = $1
             ORDER BY CASE WHEN gm.role = 'manager' THEN 0 ELSE 1 END, gm.joined_at ASC
             "#,
         )
         .bind(&group_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -2465,6 +2633,7 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
             members,
         });
     }
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(out)
 }
@@ -2481,6 +2650,7 @@ pub async fn set_group_member_role(
         return Err("Group role must be manager or member.".to_string());
     }
 
+    let mut tx = begin_tenant_tx(pool, actor_owner_did, "").await?;
     let auth_row = sqlx::query(
         r#"
         SELECT g.owner_did, gm.role AS actor_role
@@ -2493,7 +2663,7 @@ pub async fn set_group_member_role(
     )
     .bind(group_id)
     .bind(actor_owner_did)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -2517,9 +2687,10 @@ pub async fn set_group_member_role(
     .bind(target_member_did)
     .bind(clean_role)
     .bind(now_timestamp_us())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -2542,6 +2713,7 @@ pub async fn create_invite(
         "member"
     };
 
+    let mut tx = begin_tenant_tx(pool, inviter_owner_did, inviter_persona_did).await?;
     let mut primary_kind = String::new();
     if let Some(gid) = clean_group_id {
         let check = sqlx::query(
@@ -2555,7 +2727,7 @@ pub async fn create_invite(
         )
         .bind(gid)
         .bind(inviter_owner_did)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         let Some(r) = check else {
@@ -2586,7 +2758,7 @@ pub async fn create_invite(
         )
         .bind(egid)
         .bind(inviter_owner_did)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if let Some(r) = allowed {
@@ -2631,9 +2803,10 @@ pub async fn create_invite(
     .bind(note.trim())
     .bind(&willow_path)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to create invite: {e}"))?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     let (invites, _, _) = list_invites_and_referrals(pool, inviter_owner_did).await?;
     invites
@@ -2650,19 +2823,13 @@ pub async fn preview_invite(pool: &PgPool, code: &str) -> Result<InvitePreview, 
     let row = sqlx::query(
         r#"
         SELECT
-            i.code,
-            i.active,
-            COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), 'An ExoNovel Writer') AS inviter_display_name,
-            COALESCE(NULLIF(p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS inviter_avatar_thumb_url,
-            g.name AS group_name,
-            COALESCE(ARRAY(
-                SELECT eg.name FROM groups eg WHERE eg.group_id = ANY(i.extra_group_ids) ORDER BY eg.name ASC
-            ), ARRAY[]::text[]) AS extra_group_names
-        FROM invites i
-        LEFT JOIN user_personas p ON p.persona_did = i.inviter_persona_did
-        LEFT JOIN user_profiles up ON up.did_peer = i.inviter_owner_did
-        LEFT JOIN groups g ON g.group_id = i.group_id
-        WHERE i.code = $1
+            code,
+            active,
+            inviter_display_name,
+            inviter_avatar_thumb_url,
+            group_name,
+            extra_group_names
+        FROM exo_preview_invite($1)
         LIMIT 1
         "#,
     )
@@ -2705,8 +2872,7 @@ pub async fn claim_invite(
     let inv_row = sqlx::query(
         r#"
         SELECT inviter_owner_did, inviter_persona_did, group_id, extra_group_ids, target_group_role, active
-        FROM invites
-        WHERE code = $1
+        FROM exo_lookup_invite($1)
         LIMIT 1
         "#,
     )
@@ -2735,6 +2901,7 @@ pub async fn claim_invite(
 
     let ts_us = now_timestamp_us();
     let ref_path = format!("/referrals/{clean}/{claimer_owner_did}");
+    let mut tx = begin_tenant_tx(pool, claimer_owner_did, claimer_persona_did).await?;
     let inserted = sqlx::query(
         r#"
         INSERT INTO referrals (
@@ -2755,15 +2922,18 @@ pub async fn claim_invite(
     .bind(group_id.as_deref())
     .bind(&ref_path)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     if inserted.rows_affected() > 0 {
+        let mut inv_tx = begin_tenant_tx(pool, &inviter_owner_did, &inviter_persona_did).await?;
         let _ = sqlx::query("UPDATE invites SET use_count = use_count + 1 WHERE code = $1")
             .bind(clean)
-            .execute(pool)
+            .execute(&mut *inv_tx)
             .await;
+        let _ = inv_tx.commit().await;
     }
 
     let mut target_gids: Vec<String> = Vec::new();
@@ -2779,14 +2949,16 @@ pub async fn claim_invite(
     let mut joined_collab = false;
     let role_to_grant = if target_role == "manager" { "manager" } else { "member" };
     for gid in &target_gids {
+        let mut g_tx = begin_tenant_tx(pool, &inviter_owner_did, &inviter_persona_did).await?;
         let kind_opt: Option<String> = sqlx::query_scalar(
             "SELECT COALESCE(group_kind, 'custom') FROM groups WHERE group_id = $1 LIMIT 1",
         )
         .bind(gid)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *g_tx)
         .await
         .ok()
         .flatten();
+        let _ = g_tx.commit().await;
         if kind_opt.as_deref() == Some("collaborators") {
             joined_collab = true;
         }
@@ -2826,6 +2998,7 @@ pub async fn list_invites_and_referrals(
     pool: &PgPool,
     owner_did: &str,
 ) -> Result<(Vec<InviteView>, Vec<ReferralView>, Option<ReferrerInfo>), String> {
+    let mut tx = begin_tenant_tx(pool, owner_did, "").await?;
     let inv_rows = sqlx::query(
         r#"
         SELECT
@@ -2842,7 +3015,7 @@ pub async fn list_invites_and_referrals(
         "#,
     )
     .bind(owner_did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -2866,21 +3039,20 @@ pub async fn list_invites_and_referrals(
         SELECT
             rf.referred_owner_did,
             rf.referred_persona_did,
-            COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), rf.referred_owner_did) AS display_name,
-            COALESCE(NULLIF(p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS avatar_thumb_url,
+            COALESCE(NULLIF(wd.display_name, ''), rf.referred_owner_did) AS display_name,
+            COALESCE(wd.avatar_thumb_url, '') AS avatar_thumb_url,
             rf.invite_code,
             g.name AS group_name,
             to_char(rf.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
         FROM referrals rf
-        LEFT JOIN user_personas p ON p.persona_did = rf.referred_persona_did
-        LEFT JOIN user_profiles up ON up.did_peer = rf.referred_owner_did
+        LEFT JOIN LATERAL exo_writer_display(rf.referred_owner_did, rf.referred_persona_did) wd ON TRUE
         LEFT JOIN groups g ON g.group_id = rf.group_id
         WHERE rf.referrer_owner_did = $1
         ORDER BY rf.created_at DESC
         "#,
     )
     .bind(owner_did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -2901,12 +3073,11 @@ pub async fn list_invites_and_referrals(
         r#"
         SELECT
             rf.referrer_owner_did,
-            COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), rf.referrer_owner_did) AS ref_name,
+            COALESCE(NULLIF(rwd.display_name, ''), rf.referrer_owner_did) AS ref_name,
             ui.email AS ref_email,
-            COALESCE(NULLIF(p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS ref_avatar
+            COALESCE(rwd.avatar_thumb_url, '') AS ref_avatar
         FROM referrals rf
-        LEFT JOIN user_personas p ON p.persona_did = rf.referrer_persona_did
-        LEFT JOIN user_profiles up ON up.did_peer = rf.referrer_owner_did
+        LEFT JOIN LATERAL exo_writer_display(rf.referrer_owner_did, rf.referrer_persona_did) rwd ON TRUE
         LEFT JOIN user_identities ui ON ui.did_peer = rf.referrer_owner_did
         WHERE rf.referred_owner_did = $1
         ORDER BY rf.created_at ASC
@@ -2914,10 +3085,11 @@ pub async fn list_invites_and_referrals(
         "#,
     )
     .bind(owner_did)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .ok()
     .flatten();
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     let referred_by = referred_by_row.map(|r| ReferrerInfo {
         did_peer: r.try_get("referrer_owner_did").unwrap_or_default(),
@@ -2944,14 +3116,37 @@ pub async fn update_user_email(
     pool: &PgPool,
     did_peer: &str,
     new_email: &str,
-) -> Result<String, String> {
+) -> Result<String, EmailUpdateError> {
     let cleaned = new_email.trim().to_lowercase();
     if cleaned.is_empty() || cleaned.len() > 254 || cleaned.chars().any(char::is_whitespace) {
-        return Err("Enter a valid email address without spaces.".to_string());
+        return Err(EmailUpdateError::Invalid(
+            "Enter a valid email address without spaces.".to_string(),
+        ));
     }
     let parts: Vec<&str> = cleaned.split('@').collect();
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || !parts[1].contains('.') {
-        return Err("Enter a valid email address.".to_string());
+        return Err(EmailUpdateError::Invalid(
+            "Enter a valid email address.".to_string(),
+        ));
+    }
+
+    let id_row = sqlx::query(
+        "SELECT auth_user_id, provider FROM user_identities WHERE did_peer = $1 LIMIT 1",
+    )
+    .bind(did_peer)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| EmailUpdateError::Db(e.to_string()))?;
+    let Some(id_row) = id_row else {
+        return Err(EmailUpdateError::NotFound);
+    };
+    let auth_user_id: String = id_row.try_get("auth_user_id").unwrap_or_default();
+    let provider: String = id_row.try_get("provider").unwrap_or_default();
+    if !compute_email_editable(pool, &auth_user_id, &provider).await {
+        return Err(EmailUpdateError::SsoImmutable(
+            "Email is managed by your sign-in provider and cannot be edited in ExoNovel."
+                .to_string(),
+        ));
     }
 
     let dup = sqlx::query(
@@ -2961,9 +3156,11 @@ pub async fn update_user_email(
     .bind(did_peer)
     .fetch_optional(pool)
     .await
-    .map_err(|e| format!("Failed to check email uniqueness: {e}"))?;
+    .map_err(|e| EmailUpdateError::Db(format!("Failed to check email uniqueness: {e}")))?;
     if dup.is_some() {
-        return Err("That email address is already registered to another account.".to_string());
+        return Err(EmailUpdateError::Duplicate(
+            "That email address is already registered to another account.".to_string(),
+        ));
     }
 
     let res = sqlx::query(
@@ -2973,9 +3170,9 @@ pub async fn update_user_email(
     .bind(&cleaned)
     .execute(pool)
     .await
-    .map_err(|e| format!("Failed to update email: {e}"))?;
+    .map_err(|e| EmailUpdateError::Db(format!("Failed to update email: {e}")))?;
     if res.rows_affected() == 0 {
-        return Err("Identity record not found.".to_string());
+        return Err(EmailUpdateError::NotFound);
     }
 
     let _ = sqlx::query(
@@ -2993,65 +3190,11 @@ pub async fn load_identity_sync_by_did(
     pool: &PgPool,
     did_peer: &str,
 ) -> Result<Option<(String, Option<String>, Option<String>, IdentitySyncOutput)>, String> {
-    let row = sqlx::query(
+    let id_row = sqlx::query(
         r#"
-        SELECT
-            ui.auth_user_id,
-            ui.email,
-            ui.did_peer,
-            ui.account_role,
-            ui.account_status,
-            COALESCE(up.active_persona_did, ui.did_peer) AS active_persona_did,
-            COALESCE(up.display_name, '') AS display_name,
-            COALESCE(up.pen_name, '') AS pen_name,
-            COALESCE(up.bio, '') AS bio,
-            COALESCE(up.avatar_asset_id, '') AS avatar_asset_id,
-            COALESCE(up.avatar_url, '') AS avatar_url,
-            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
-            COALESCE(up.website, '') AS website,
-            COALESCE(up.location, '') AS location,
-            COALESCE(up.locale, '') AS locale,
-            COALESCE(up.timezone, '') AS timezone,
-            COALESCE(up.preferred_format, 'novel') AS preferred_format,
-            COALESCE(up.appearance_mode, 'system') AS appearance_mode,
-            COALESCE(up.ui_locale, 'en') AS ui_locale,
-            COALESCE(up.default_input_locale, 'en') AS default_input_locale,
-            COALESCE(up.preferred_ui_locales, ARRAY['en']::text[]) AS preferred_ui_locales,
-            COALESCE(up.preferred_input_locales, ARRAY['en']::text[]) AS preferred_input_locales,
-            COALESCE(up.sync_plan_tier, 'free') AS sync_plan_tier,
-            COALESCE(up.willow_sync_enabled, FALSE) AS willow_sync_enabled,
-            COALESCE(up.profile_nav_width, 260) AS profile_nav_width,
-            COALESCE(up.preferences_nav_width, 260) AS preferences_nav_width,
-            COALESCE(up.profile_nav_collapsed, FALSE) AS profile_nav_collapsed,
-            COALESCE(up.preferences_nav_collapsed, FALSE) AS preferences_nav_collapsed,
-            COALESCE(up.guides_nav_width, 260) AS guides_nav_width,
-            COALESCE(up.guides_nav_collapsed, FALSE) AS guides_nav_collapsed,
-            COALESCE(up.docs_nav_width, 320) AS docs_nav_width,
-            COALESCE(up.docs_nav_collapsed, FALSE) AS docs_nav_collapsed,
-            COALESCE(up.scratchpad_collabs_collapsed, FALSE) AS scratchpad_collabs_collapsed,
-            COALESCE(up.presence_status, 'Active') AS presence_status,
-            COALESCE(up.show_presence_status, TRUE) AS show_presence_status,
-            COALESCE(up.presence_statuses, ARRAY['Active', 'Working', 'Away']::text[]) AS presence_statuses,
-            COALESCE(up.last_active_tab, 'workspace') AS last_active_tab,
-            COALESCE(up.last_doc_path, '') AS last_doc_path,
-            COALESCE(up.provider_given_name, '') AS provider_given_name,
-            COALESCE(up.provider_family_name, '') AS provider_family_name,
-            COALESCE(up.provider_account_id, '') AS provider_account_id,
-            COALESCE(up.provider_name, ui.provider) AS provider_name,
-            COALESCE(up.provider_scopes, '') AS provider_scopes,
-            COALESCE(up.email_verified, FALSE) AS email_verified,
-            to_char(up.auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
-            COALESCE(to_char(up.last_sign_in_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '') AS last_sign_in_at,
-            COALESCE(up.last_sign_in_ip, '') AS last_sign_in_ip,
-            COALESCE(up.last_user_agent, '') AS last_user_agent,
-            COALESCE(up.provider_raw_json, '{}'::jsonb) AS provider_raw_json,
-            COALESCE(up.willow_namespace, 'exonovel') AS willow_namespace,
-            COALESCE(up.willow_subspace, ui.did_peer) AS willow_subspace,
-            COALESCE(up.willow_path, '/profile') AS willow_path,
-            COALESCE(up.willow_timestamp_us, 0) AS willow_timestamp_us
-        FROM user_identities ui
-        LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
-        WHERE ui.did_peer = $1
+        SELECT auth_user_id, email, provider, account_role, account_status
+        FROM user_identities
+        WHERE did_peer = $1
         LIMIT 1
         "#,
     )
@@ -3060,20 +3203,82 @@ pub async fn load_identity_sync_by_did(
     .await
     .map_err(|e| e.to_string())?;
 
-    let Some(r) = row else {
+    let Some(ir) = id_row else {
         return Ok(None);
     };
 
-    let auth_user_id: String = r.try_get("auth_user_id").unwrap_or_default();
-    let email: Option<String> = r.try_get("email").unwrap_or(None);
-    let account_role: String = r.try_get("account_role").unwrap_or_else(|_| "user".to_string());
-    let account_status: String = r.try_get("account_status").unwrap_or_else(|_| "active".to_string());
-    let mut profile = profile_from_row(&r)?;
+    let auth_user_id: String = ir.try_get("auth_user_id").unwrap_or_default();
+    let email: Option<String> = ir.try_get("email").unwrap_or(None);
+    let provider: String = ir.try_get("provider").unwrap_or_default();
+    let account_role: String = ir.try_get("account_role").unwrap_or_else(|_| "user".to_string());
+    let account_status: String = ir.try_get("account_status").unwrap_or_else(|_| "active".to_string());
+
+    let mut tx = begin_tenant_tx(pool, did_peer, did_peer).await?;
+    let p_row = sqlx::query(
+        r#"
+        SELECT
+            did_peer, active_persona_did, display_name, pen_name, bio,
+            avatar_asset_id, avatar_url, avatar_thumb_url, website, location,
+            locale, timezone, preferred_format, appearance_mode,
+            ui_locale, default_input_locale, preferred_ui_locales, preferred_input_locales,
+            sync_plan_tier, willow_sync_enabled,
+            profile_nav_width, preferences_nav_width,
+            profile_nav_collapsed, preferences_nav_collapsed,
+            guides_nav_width, guides_nav_collapsed,
+            docs_nav_width, docs_nav_collapsed,
+            scratchpad_collabs_collapsed,
+            presence_status, show_presence_status, presence_statuses,
+            last_active_tab, last_doc_path, provider_given_name, provider_family_name,
+            provider_account_id, provider_name, provider_scopes, email_verified,
+            to_char(auth_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS auth_created_at,
+            COALESCE(to_char(last_sign_in_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '') AS last_sign_in_at,
+            last_sign_in_ip, last_user_agent, provider_raw_json,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        FROM user_profiles
+        WHERE did_peer = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(did_peer)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    let mut profile = match p_row {
+        Some(r) => profile_from_row(&r)?,
+        None => UserProfile {
+            did_peer: did_peer.to_string(),
+            active_persona_did: did_peer.to_string(),
+            preferred_format: "novel".to_string(),
+            appearance_mode: "system".to_string(),
+            ui_locale: "en".to_string(),
+            default_input_locale: "en".to_string(),
+            preferred_ui_locales: vec!["en".to_string()],
+            preferred_input_locales: vec!["en".to_string()],
+            sync_plan_tier: "free".to_string(),
+            profile_nav_width: 260,
+            preferences_nav_width: 260,
+            guides_nav_width: 260,
+            docs_nav_width: 320,
+            presence_status: "Active".to_string(),
+            show_presence_status: true,
+            presence_statuses: vec!["Active".to_string(), "Working".to_string(), "Away".to_string()],
+            last_active_tab: "workspace".to_string(),
+            provider_name: provider.clone(),
+            provider_raw_json: serde_json::json!({}),
+            willow_namespace: "exonovel".to_string(),
+            willow_subspace: did_peer.to_string(),
+            willow_path: "/profile".to_string(),
+            ..Default::default()
+        },
+    };
     let personas = list_personas(pool, did_peer).await?;
     if !personas.iter().any(|p| p.persona_did == profile.active_persona_did) {
         profile.active_persona_did = did_peer.to_string();
     }
     let name = (!profile.display_name.trim().is_empty()).then(|| profile.display_name.clone());
+    let email_editable = compute_email_editable(pool, &auth_user_id, &provider).await;
 
     Ok(Some((
         auth_user_id,
@@ -3081,6 +3286,7 @@ pub async fn load_identity_sync_by_did(
         name,
         IdentitySyncOutput {
             did_peer: did_peer.to_string(),
+            email_editable,
             account_role,
             account_status,
             profile,
@@ -3095,6 +3301,7 @@ pub async fn remember_device_session(
     did_peer: &str,
     existing_slots: &[(String, String)],
 ) -> Result<(String, String), String> {
+    let mut tx = begin_tenant_tx(pool, did_peer, "").await?;
     for (slot_id, raw_token) in existing_slots {
         let token_hash = sha256_hex(raw_token);
         let row = sqlx::query(
@@ -3112,10 +3319,11 @@ pub async fn remember_device_session(
         .bind(slot_id)
         .bind(&token_hash)
         .bind(did_peer)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if row.is_some() {
+            tx.commit().await.map_err(|e| e.to_string())?;
             return Ok((slot_id.clone(), raw_token.clone()));
         }
     }
@@ -3134,9 +3342,10 @@ pub async fn remember_device_session(
     .bind(&token_hash)
     .bind(auth_user_id)
     .bind(did_peer)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to remember device session: {e}"))?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok((slot_id, raw_token))
 }
@@ -3148,15 +3357,7 @@ pub async fn verify_device_slot(
 ) -> Result<Option<(String, String)>, String> {
     let token_hash = sha256_hex(raw_token);
     let row = sqlx::query(
-        r#"
-        SELECT auth_user_id, did_peer
-        FROM device_sessions
-        WHERE slot_id = $1
-          AND slot_token_hash = $2
-          AND revoked = FALSE
-          AND expires_at > NOW()
-        LIMIT 1
-        "#,
+        "SELECT auth_user_id, did_peer FROM exo_verify_device_slot($1, $2) LIMIT 1",
     )
     .bind(slot_id)
     .bind(&token_hash)
@@ -3174,12 +3375,10 @@ pub async fn verify_device_slot(
 }
 
 pub async fn touch_device_slot(pool: &PgPool, slot_id: &str) {
-    let _ = sqlx::query(
-        "UPDATE device_sessions SET last_used_at = NOW() WHERE slot_id = $1 AND revoked = FALSE",
-    )
-    .bind(slot_id)
-    .execute(pool)
-    .await;
+    let _ = sqlx::query("SELECT exo_touch_device_slot($1)")
+        .bind(slot_id)
+        .execute(pool)
+        .await;
 }
 
 pub async fn list_device_sessions_for_slots(
@@ -3196,20 +3395,14 @@ pub async fn list_device_sessions_for_slots(
     let rows = sqlx::query(
         r#"
         SELECT
-            ds.slot_id,
-            ds.slot_token_hash,
-            ds.did_peer,
-            COALESCE(NULLIF(up.display_name, ''), NULLIF(SPLIT_PART(ui.email, '@', 1), ''), ds.did_peer) AS display_name,
-            ui.email,
-            COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
-            to_char(ds.last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_used_at
-        FROM device_sessions ds
-        JOIN user_identities ui ON ui.did_peer = ds.did_peer
-        LEFT JOIN user_profiles up ON up.did_peer = ds.did_peer
-        WHERE ds.slot_id = ANY($1)
-          AND ds.revoked = FALSE
-          AND ds.expires_at > NOW()
-        ORDER BY ds.last_used_at DESC
+            slot_id,
+            slot_token_hash,
+            did_peer,
+            display_name,
+            email,
+            avatar_thumb_url,
+            last_used_at
+        FROM exo_list_device_sessions($1)
         "#,
     )
     .bind(&slot_ids)
@@ -3249,20 +3442,588 @@ pub async fn forget_device_session(
     raw_token: &str,
 ) -> Result<bool, String> {
     let token_hash = sha256_hex(raw_token);
-    let res = sqlx::query(
-        "UPDATE device_sessions SET revoked = TRUE WHERE slot_id = $1 AND slot_token_hash = $2",
-    )
-    .bind(slot_id)
-    .bind(&token_hash)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(res.rows_affected() > 0)
+    let revoked: Option<bool> = sqlx::query_scalar("SELECT exo_forget_device_slot($1, $2)")
+        .bind(slot_id)
+        .bind(&token_hash)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(revoked.unwrap_or(false))
+}
+
+pub fn build_rls_statements() -> Vec<String> {
+    let current_did = "(SELECT NULLIF(current_setting('app.current_did_peer', true), ''))";
+
+    let mut stmts = vec![
+        // 1. Trigger preventing persona reassignment across tenants (ADR 002-006)
+        r#"
+        CREATE OR REPLACE FUNCTION exo_prevent_persona_owner_change()
+        RETURNS TRIGGER
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            IF NEW.owner_did <> OLD.owner_did THEN
+                RAISE EXCEPTION 'user_personas.owner_did is immutable';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        "#.to_string(),
+        "DROP TRIGGER IF EXISTS trg_user_personas_immutable_owner ON user_personas;".to_string(),
+        r#"
+        CREATE TRIGGER trg_user_personas_immutable_owner
+            BEFORE UPDATE ON user_personas
+            FOR EACH ROW
+            EXECUTE FUNCTION exo_prevent_persona_owner_change();
+        "#.to_string(),
+
+        // 2. Narrow SECURITY DEFINER helpers (pinned search_path = pg_catalog, public)
+        r#"
+        CREATE OR REPLACE FUNCTION exo_writer_display(p_did_peer TEXT, p_persona_did TEXT DEFAULT '')
+        RETURNS TABLE (display_name TEXT, handle TEXT, avatar_thumb_url TEXT)
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT
+                COALESCE(NULLIF(up_p.display_name, ''), NULLIF(up.display_name, ''), p_did_peer) AS display_name,
+                COALESCE(up_p.handle, '') AS handle,
+                COALESCE(NULLIF(up_p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS avatar_thumb_url
+            FROM user_identities ui
+            LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
+            LEFT JOIN user_personas up_p
+                ON up_p.persona_did = COALESCE(NULLIF(p_persona_did, ''), NULLIF(up.active_persona_did, ''), ui.did_peer)
+            WHERE ui.did_peer = p_did_peer
+            LIMIT 1;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_list_scratchpad_candidates(
+            p_collab_group_id TEXT,
+            p_scratchpad_id TEXT,
+            p_caller_did TEXT,
+            p_owner_did TEXT
+        )
+        RETURNS TABLE (
+            did_peer TEXT,
+            display_name TEXT,
+            handle TEXT,
+            avatar_thumb_url TEXT,
+            in_collaborators BOOLEAN,
+            scratchpad_status TEXT
+        )
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT
+                ui.did_peer,
+                COALESCE(NULLIF(up.display_name, ''), NULLIF(up_p.display_name, ''), ui.did_peer) AS display_name,
+                COALESCE(up_p.handle, '') AS handle,
+                COALESCE(NULLIF(up.avatar_thumb_url, ''), COALESCE(up_p.avatar_thumb_url, '')) AS avatar_thumb_url,
+                (gm.member_owner_did IS NOT NULL) AS in_collaborators,
+                COALESCE(sc.status, '') AS scratchpad_status
+            FROM user_identities ui
+            LEFT JOIN user_profiles up ON up.did_peer = ui.did_peer
+            LEFT JOIN user_personas up_p
+                ON up_p.persona_did = COALESCE(NULLIF(up.active_persona_did, ''), ui.did_peer)
+            LEFT JOIN group_members gm
+                ON gm.group_id = p_collab_group_id AND gm.member_owner_did = ui.did_peer
+            LEFT JOIN scratchpad_collaborators sc
+                ON sc.scratchpad_id = p_scratchpad_id AND sc.collaborator_did = ui.did_peer
+            WHERE ui.did_peer <> p_caller_did
+              AND ui.did_peer <> p_owner_did
+              AND ui.account_status = 'active'
+            ORDER BY
+                (gm.member_owner_did IS NOT NULL) DESC,
+                up.last_sign_in_at DESC NULLS LAST,
+                display_name ASC
+            LIMIT 40;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_load_media_variant(p_asset_id TEXT, p_variant TEXT)
+        RETURNS TABLE (mime_type TEXT, payload_digest TEXT, bytes BYTEA)
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT mime_type, payload_digest, bytes
+            FROM media_assets
+            WHERE asset_id = p_asset_id AND variant = p_variant
+            LIMIT 1;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_verify_device_slot(p_slot_id TEXT, p_token_hash TEXT)
+        RETURNS TABLE (auth_user_id TEXT, did_peer TEXT)
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT auth_user_id, did_peer
+            FROM device_sessions
+            WHERE slot_id = p_slot_id
+              AND slot_token_hash = p_token_hash
+              AND revoked = FALSE
+              AND expires_at > NOW()
+            LIMIT 1;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_touch_device_slot(p_slot_id TEXT)
+        RETURNS VOID
+        LANGUAGE sql
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            UPDATE device_sessions
+            SET last_used_at = NOW()
+            WHERE slot_id = p_slot_id AND revoked = FALSE;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_list_device_sessions(p_slot_ids TEXT[])
+        RETURNS TABLE (
+            slot_id TEXT,
+            slot_token_hash TEXT,
+            did_peer TEXT,
+            display_name TEXT,
+            email TEXT,
+            avatar_thumb_url TEXT,
+            last_used_at TEXT
+        )
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT
+                ds.slot_id,
+                ds.slot_token_hash,
+                ds.did_peer,
+                COALESCE(NULLIF(up.display_name, ''), NULLIF(SPLIT_PART(ui.email, '@', 1), ''), ds.did_peer) AS display_name,
+                ui.email,
+                COALESCE(up.avatar_thumb_url, '') AS avatar_thumb_url,
+                to_char(ds.last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_used_at
+            FROM device_sessions ds
+            JOIN user_identities ui ON ui.did_peer = ds.did_peer
+            LEFT JOIN user_profiles up ON up.did_peer = ds.did_peer
+            WHERE ds.slot_id = ANY(p_slot_ids)
+              AND ds.revoked = FALSE
+              AND ds.expires_at > NOW()
+            ORDER BY ds.last_used_at DESC;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_forget_device_slot(p_slot_id TEXT, p_token_hash TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE plpgsql
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+        DECLARE updated_count INTEGER := 0;
+        BEGIN
+            UPDATE device_sessions
+            SET revoked = TRUE
+            WHERE slot_id = p_slot_id AND slot_token_hash = p_token_hash;
+            GET DIAGNOSTICS updated_count = ROW_COUNT;
+            RETURN updated_count > 0;
+        END;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_preview_invite(p_code TEXT)
+        RETURNS TABLE (
+            code TEXT,
+            active BOOLEAN,
+            inviter_display_name TEXT,
+            inviter_avatar_thumb_url TEXT,
+            group_name TEXT,
+            extra_group_names TEXT[]
+        )
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT
+                i.code,
+                i.active,
+                COALESCE(NULLIF(p.display_name, ''), NULLIF(up.display_name, ''), 'An ExoNovel Writer') AS inviter_display_name,
+                COALESCE(NULLIF(p.avatar_thumb_url, ''), COALESCE(up.avatar_thumb_url, '')) AS inviter_avatar_thumb_url,
+                g.name AS group_name,
+                COALESCE(ARRAY(
+                    SELECT eg.name FROM groups eg WHERE eg.group_id = ANY(i.extra_group_ids) ORDER BY eg.name ASC
+                ), ARRAY[]::text[]) AS extra_group_names
+            FROM invites i
+            LEFT JOIN user_personas p ON p.persona_did = i.inviter_persona_did
+            LEFT JOIN user_profiles up ON up.did_peer = i.inviter_owner_did
+            LEFT JOIN groups g ON g.group_id = i.group_id
+            WHERE i.code = p_code
+            LIMIT 1;
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_lookup_invite(p_code TEXT)
+        RETURNS TABLE (
+            inviter_owner_did TEXT,
+            inviter_persona_did TEXT,
+            group_id TEXT,
+            extra_group_ids TEXT[],
+            target_group_role TEXT,
+            active BOOLEAN
+        )
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT inviter_owner_did, inviter_persona_did, group_id, extra_group_ids, target_group_role, active
+            FROM invites
+            WHERE code = p_code
+            LIMIT 1;
+        $$;
+        "#.to_string(),
+
+        // 3. Anti-recursion SECURITY DEFINER policy predicates for Category B tables
+        r#"
+        CREATE OR REPLACE FUNCTION exo_is_scratchpad_owner(p_pad_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND EXISTS (
+                SELECT 1 FROM scratchpads s WHERE s.scratchpad_id = p_pad_id AND s.owner_did = p_did
+            );
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_can_view_scratchpad(p_pad_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM scratchpads s WHERE s.scratchpad_id = p_pad_id AND s.owner_did = p_did)
+                OR EXISTS (
+                    SELECT 1 FROM scratchpad_collaborators sc
+                    WHERE sc.scratchpad_id = p_pad_id
+                      AND sc.collaborator_did = p_did
+                      AND sc.status IN ('invited', 'active')
+                )
+            );
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_can_edit_scratchpad(p_pad_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM scratchpads s WHERE s.scratchpad_id = p_pad_id AND s.owner_did = p_did)
+                OR EXISTS (
+                    SELECT 1 FROM scratchpad_collaborators sc
+                    WHERE sc.scratchpad_id = p_pad_id
+                      AND sc.collaborator_did = p_did
+                      AND sc.status = 'active'
+                      AND COALESCE(sc.role, 'collaborator') IN ('owner', 'collaborator')
+                )
+            );
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_is_work_owner(p_work_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND EXISTS (
+                SELECT 1 FROM works w WHERE w.work_id = p_work_id AND w.owner_did = p_did
+            );
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_is_work_member(p_work_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM works w WHERE w.work_id = p_work_id AND w.owner_did = p_did)
+                OR EXISTS (
+                    SELECT 1 FROM work_collaborators wc
+                    WHERE wc.work_id = p_work_id AND wc.collaborator_did = p_did
+                )
+            );
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_is_group_manager(p_group_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM groups g WHERE g.group_id = p_group_id AND g.owner_did = p_did)
+                OR EXISTS (
+                    SELECT 1 FROM group_members gm
+                    WHERE gm.group_id = p_group_id AND gm.member_owner_did = p_did AND gm.role = 'manager'
+                )
+            );
+        $$;
+        "#.to_string(),
+        r#"
+        CREATE OR REPLACE FUNCTION exo_is_group_member(p_group_id TEXT, p_did TEXT)
+        RETURNS BOOLEAN
+        LANGUAGE sql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, public
+        AS $$
+            SELECT p_did IS NOT NULL AND (
+                EXISTS (SELECT 1 FROM groups g WHERE g.group_id = p_group_id AND g.owner_did = p_did)
+                OR EXISTS (
+                    SELECT 1 FROM group_members gm
+                    WHERE gm.group_id = p_group_id AND gm.member_owner_did = p_did
+                )
+            );
+        $$;
+        "#.to_string(),
+    ];
+
+    // 4. Category A strictly private tables (FORCE ROW LEVEL SECURITY + InitPlan)
+    let category_a = [
+        ("user_profiles", "did_peer"),
+        ("user_personas", "owner_did"),
+        ("device_sessions", "did_peer"),
+        ("connected_apps", "owner_did"),
+        ("notification_preferences", "did_peer"),
+        ("notification_devices", "did_peer"),
+        ("notifications", "recipient_did"),
+        ("billing_ledger", "owner_did"),
+        ("media_assets", "owner_did"),
+    ];
+    for (table, col) in category_a {
+        stmts.push(format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;"));
+        stmts.push(format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY;"));
+        stmts.push(format!("DROP POLICY IF EXISTS {table}_tenant_isolation ON {table};"));
+        stmts.push(format!(
+            "CREATE POLICY {table}_tenant_isolation ON {table} FOR ALL \
+             USING ({col} = {current_did}) \
+             WITH CHECK ({col} = {current_did});"
+        ));
+    }
+
+    // 5. Category B collaborative & capability-shared tables
+    let category_b = [
+        "scratchpads",
+        "scratchpad_collaborators",
+        "scratchpad_updates",
+        "works",
+        "work_collaborators",
+        "groups",
+        "group_members",
+        "invites",
+        "referrals",
+    ];
+    for table in category_b {
+        stmts.push(format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;"));
+        stmts.push(format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY;"));
+    }
+
+    stmts.extend([
+        // scratchpads
+        "DROP POLICY IF EXISTS scratchpads_select ON scratchpads;".to_string(),
+        format!(
+            "CREATE POLICY scratchpads_select ON scratchpads FOR SELECT \
+             USING (owner_did = {current_did} OR exo_can_view_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpads_insert ON scratchpads;".to_string(),
+        format!(
+            "CREATE POLICY scratchpads_insert ON scratchpads FOR INSERT \
+             WITH CHECK (owner_did = {current_did});"
+        ),
+        "DROP POLICY IF EXISTS scratchpads_update ON scratchpads;".to_string(),
+        format!(
+            "CREATE POLICY scratchpads_update ON scratchpads FOR UPDATE \
+             USING (owner_did = {current_did} OR exo_can_edit_scratchpad(scratchpad_id, {current_did})) \
+             WITH CHECK (owner_did = {current_did} OR exo_can_edit_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpads_delete ON scratchpads;".to_string(),
+        format!(
+            "CREATE POLICY scratchpads_delete ON scratchpads FOR DELETE \
+             USING (owner_did = {current_did});"
+        ),
+
+        // scratchpad_collaborators
+        "DROP POLICY IF EXISTS scratchpad_collaborators_select ON scratchpad_collaborators;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_collaborators_select ON scratchpad_collaborators FOR SELECT \
+             USING (collaborator_did = {current_did} OR exo_can_view_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpad_collaborators_write ON scratchpad_collaborators;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_collaborators_write ON scratchpad_collaborators FOR INSERT \
+             WITH CHECK (exo_can_edit_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpad_collaborators_update ON scratchpad_collaborators;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_collaborators_update ON scratchpad_collaborators FOR UPDATE \
+             USING (collaborator_did = {current_did} OR exo_can_edit_scratchpad(scratchpad_id, {current_did})) \
+             WITH CHECK (collaborator_did = {current_did} OR exo_can_edit_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpad_collaborators_delete ON scratchpad_collaborators;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_collaborators_delete ON scratchpad_collaborators FOR DELETE \
+             USING (exo_is_scratchpad_owner(scratchpad_id, {current_did}));"
+        ),
+
+        // scratchpad_updates (enforces reader write denial at DB level)
+        "DROP POLICY IF EXISTS scratchpad_updates_select ON scratchpad_updates;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_updates_select ON scratchpad_updates FOR SELECT \
+             USING (exo_can_view_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpad_updates_insert ON scratchpad_updates;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_updates_insert ON scratchpad_updates FOR INSERT \
+             WITH CHECK (author_did = {current_did} AND exo_can_edit_scratchpad(scratchpad_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS scratchpad_updates_delete ON scratchpad_updates;".to_string(),
+        format!(
+            "CREATE POLICY scratchpad_updates_delete ON scratchpad_updates FOR DELETE \
+             USING (exo_is_scratchpad_owner(scratchpad_id, {current_did}));"
+        ),
+
+        // works
+        "DROP POLICY IF EXISTS works_select ON works;".to_string(),
+        format!(
+            "CREATE POLICY works_select ON works FOR SELECT \
+             USING (owner_did = {current_did} OR exo_is_work_member(work_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS works_write ON works;".to_string(),
+        format!(
+            "CREATE POLICY works_write ON works FOR ALL \
+             USING (owner_did = {current_did}) \
+             WITH CHECK (owner_did = {current_did});"
+        ),
+
+        // work_collaborators
+        "DROP POLICY IF EXISTS work_collaborators_select ON work_collaborators;".to_string(),
+        format!(
+            "CREATE POLICY work_collaborators_select ON work_collaborators FOR SELECT \
+             USING (collaborator_did = {current_did} OR exo_is_work_member(work_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS work_collaborators_write ON work_collaborators;".to_string(),
+        format!(
+            "CREATE POLICY work_collaborators_write ON work_collaborators FOR ALL \
+             USING (exo_is_work_owner(work_id, {current_did})) \
+             WITH CHECK (exo_is_work_owner(work_id, {current_did}));"
+        ),
+
+        // groups
+        "DROP POLICY IF EXISTS groups_select ON groups;".to_string(),
+        format!(
+            "CREATE POLICY groups_select ON groups FOR SELECT \
+             USING (owner_did = {current_did} OR exo_is_group_member(group_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS groups_write ON groups;".to_string(),
+        format!(
+            "CREATE POLICY groups_write ON groups FOR ALL \
+             USING (owner_did = {current_did}) \
+             WITH CHECK (owner_did = {current_did});"
+        ),
+
+        // group_members
+        "DROP POLICY IF EXISTS group_members_select ON group_members;".to_string(),
+        format!(
+            "CREATE POLICY group_members_select ON group_members FOR SELECT \
+             USING (member_owner_did = {current_did} OR exo_is_group_member(group_id, {current_did}));"
+        ),
+        "DROP POLICY IF EXISTS group_members_write ON group_members;".to_string(),
+        format!(
+            "CREATE POLICY group_members_write ON group_members FOR ALL \
+             USING (exo_is_group_manager(group_id, {current_did})) \
+             WITH CHECK (exo_is_group_manager(group_id, {current_did}));"
+        ),
+
+        // invites
+        "DROP POLICY IF EXISTS invites_tenant_isolation ON invites;".to_string(),
+        format!(
+            "CREATE POLICY invites_tenant_isolation ON invites FOR ALL \
+             USING (inviter_owner_did = {current_did}) \
+             WITH CHECK (inviter_owner_did = {current_did});"
+        ),
+
+        // referrals
+        "DROP POLICY IF EXISTS referrals_select ON referrals;".to_string(),
+        format!(
+            "CREATE POLICY referrals_select ON referrals FOR SELECT \
+             USING (referrer_owner_did = {current_did} OR referred_owner_did = {current_did});"
+        ),
+        "DROP POLICY IF EXISTS referrals_insert ON referrals;".to_string(),
+        format!(
+            "CREATE POLICY referrals_insert ON referrals FOR INSERT \
+             WITH CHECK (referred_owner_did = {current_did});"
+        ),
+    ]);
+
+    stmts
+}
+
+pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
+    for stmt in build_rls_statements() {
+        sqlx::query(&stmt).execute(pool).await?;
+    }
+
+    if let Ok(raw_role) = std::env::var("DATABASE_RUNTIME_ROLE") {
+        let runtime_role = raw_role.trim();
+        let valid_ident = !runtime_role.is_empty()
+            && runtime_role
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid_ident {
+            let role_sql = format!(
+                r#"
+                DO $$
+                BEGIN
+                    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN
+                        EXECUTE 'ALTER ROLE {runtime_role} NOSUPERUSER NOBYPASSRLS';
+                        EXECUTE 'GRANT USAGE ON SCHEMA public TO {runtime_role}';
+                        EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_role}';
+                        EXECUTE 'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {runtime_role}';
+                    END IF;
+                END $$;
+                "#
+            );
+            let _ = sqlx::query(&role_sql).execute(pool).await;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mint_did_peer_keypair;
+    use super::{build_rls_statements, is_credential_only_provider, mint_did_peer_keypair};
 
     #[test]
     fn mints_valid_did_peer_zero() {
@@ -3270,5 +4031,59 @@ mod tests {
         assert!(did.starts_with("did:peer:0z"));
         assert!(pub_b58.starts_with('z'));
         assert_eq!(sealed.split('.').count(), 3);
+    }
+
+    #[test]
+    fn credential_only_check_locks_external_sso_providers() {
+        assert!(is_credential_only_provider("credential", &[]));
+        assert!(is_credential_only_provider(
+            "credential",
+            &["credential".to_string()]
+        ));
+        assert!(!is_credential_only_provider("google", &[]));
+        assert!(!is_credential_only_provider("better-auth", &[]));
+        assert!(!is_credential_only_provider(
+            "credential",
+            &["credential".to_string(), "google".to_string()]
+        ));
+    }
+
+    #[test]
+    fn rls_statements_cover_all_tenant_and_collaborative_tables_with_force_and_initplan() {
+        let joined = build_rls_statements().join("\n");
+        let required_tables = [
+            "user_profiles",
+            "user_personas",
+            "device_sessions",
+            "connected_apps",
+            "notification_preferences",
+            "notification_devices",
+            "notifications",
+            "billing_ledger",
+            "media_assets",
+            "scratchpads",
+            "scratchpad_collaborators",
+            "scratchpad_updates",
+            "works",
+            "work_collaborators",
+            "groups",
+            "group_members",
+            "invites",
+            "referrals",
+        ];
+        for tbl in required_tables {
+            assert!(
+                joined.contains(&format!("ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")),
+                "Missing ENABLE ROW LEVEL SECURITY for {tbl}"
+            );
+            assert!(
+                joined.contains(&format!("ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY")),
+                "Missing FORCE ROW LEVEL SECURITY for {tbl}"
+            );
+        }
+        assert!(joined.contains("(SELECT NULLIF(current_setting('app.current_did_peer', true), ''))"));
+        assert!(joined.contains("SET search_path = pg_catalog, public"));
+        assert!(joined.contains("exo_prevent_persona_owner_change"));
+        assert!(joined.contains("exo_can_edit_scratchpad"));
     }
 }

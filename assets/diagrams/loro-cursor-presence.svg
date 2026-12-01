@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 440" role="img" aria-label="Loro Cursor Anchors, EphemeralStore Presence and 3-State Live Indicator">
+  <defs>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#6d28d9"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#059669"/>
+    </marker>
+    <style>
+      .t { font: 700 20px "Virgil", ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
+      .h { font: 700 13.5px ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
+      .m { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e293b; }
+      .c { font: 400 12px ui-sans-serif, system-ui, sans-serif; fill: #334155; }
+      .lbl { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #334155; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1160" height="440" rx="16" fill="#fafaf8" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="30" y="38" class="t">Drill-Down 3 · Live Loro Cursor Presence, Expected-DID Fencing &amp; 3-State Live Dot</text>
+
+  <!-- Editor & Mirror Overlay -->
+  <rect x="30" y="70" width="500" height="222" rx="12" fill="#ede9fe" stroke="#6d28d9" stroke-width="2"/>
+  <text x="48" y="96" class="h">Scratchpad Editor + LoroCursorOverlay (scratchpad.rs + presence.rs)</text>
+  <text x="48" y="120" class="m">1. input/keyup/mouseup/focus -&gt; UTF-16 -&gt; Unicode char index</text>
+  <text x="48" y="140" class="m">2. LoroText::get_cursor(pos, Side::Right) -&gt; Cursor bytes (b64)</text>
+  <text x="48" y="160" class="m">3. EphemeralStore(30_000ms) encodes key="owner:persona" delta</text>
+  <text x="48" y="180" class="m">4. On remote CRDT edit: LoroDoc::get_cursor_pos(&amp;cursor) re-anchors</text>
+  <text x="48" y="200" class="c">5. Invisible mirror-div matches exact font, padding, RTL, scrollTop</text>
+  <text x="48" y="220" class="c">6. Paints translucent selection + 2px caret + fading @Persona pill</text>
+  <text x="48" y="244" class="c">   (Overlay stays aria-hidden="true"; join/leave announced in occupancy bar)</text>
+  <text x="48" y="270" class="m">7. Unmount / pad switch / owner switch cancels timers via AliveGuard</text>
+
+  <!-- Ephemeral Transport -->
+  <rect x="610" y="70" width="520" height="104" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+  <text x="628" y="94" class="h">Ephemeral Presence Channel (Zero Database Bloat)</text>
+  <text x="628" y="114" class="m">WS /api/scratchpad/{id}/presence?ticket=... (Binary EphemeralStore)</text>
+  <text x="628" y="134" class="m">Close emits {"kind":"presence_leave","didPeer",...} for instant eviction</text>
+  <text x="628" y="154" class="c">Mirrors native iroh-gossip topic frames on desktop/mobile offline builds.</text>
+
+  <!-- Durable CRDT Sync -->
+  <rect x="610" y="190" width="520" height="102" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="628" y="214" class="h">Durable Loro CRDT Updates + Persona Attribution</text>
+  <text x="628" y="234" class="m">POST /api/scratchpad/loro-sync { scratchpadId, updateB64, expectedDid }</text>
+  <text x="628" y="254" class="m">409 Conflict if expectedDid != caller_did (stale debounce fenced)</text>
+  <text x="628" y="274" class="m">Stores author_did + author_persona_did; SSE emits loro_delta patch</text>
+
+  <!-- Bottom: 3-state Live Dot -->
+  <rect x="30" y="314" width="1100" height="96" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+  <text x="48" y="340" class="h">Navbar "Live" Indicator Semantics (Mobile placed cleanly right of "Desk" in menu row)</text>
+
+  <circle cx="62" cy="374" r="7" fill="#d97706"/>
+  <text x="78" y="379" class="m">Disconnected (!live.connected) -&gt; Orange warning dot (never fakes live connection)</text>
+
+  <circle cx="578" cy="374" r="7" fill="#64748b"/>
+  <text x="594" y="379" class="m">Connected &amp; Idle -&gt; Calm steady neutral dot (zero distraction)</text>
+
+  <circle cx="944" cy="374" r="7" fill="#10b981"/>
+  <circle cx="944" cy="374" r="11" fill="none" stroke="#10b981" stroke-width="1.5" opacity="0.6"/>
+  <text x="962" y="379" class="m">Content Arriving (~1.8s pulse)</text>
+
+  <!-- Arrows -->
+  <path d="M 530 122 L 610 122" fill="none" stroke="#6d28d9" stroke-width="2" marker-end="url(#arr-p)"/>
+  <text x="538" y="112" class="lbl">~60ms WS</text>
+
+  <path d="M 530 240 L 610 240" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arr-g)"/>
+  <text x="534" y="230" class="lbl">160ms sync</text>
+</svg>

@@ -6,9 +6,9 @@ use crate::{
     live::use_live_sync,
     models::{
         copy_text_to_clipboard, extract_api_error_message, resolve_fresh_jwt,
-        start_google_connect_flow, AuthConfigResponse, ConnectedAppItem, ConnectedAppsResponse,
-        CopyIcon, DriveContentResponse, DriveFileItem, DriveFilesResponse, DriveSaveResponse,
-        GoogleLogoIcon,
+        start_google_connect_flow, use_alive_guard, AuthConfigResponse, ConnectedAppItem,
+        ConnectedAppsResponse, CopyIcon, DriveContentResponse, DriveFileItem, DriveFilesResponse,
+        DriveSaveResponse, GoogleLogoIcon,
     },
     ui::{select_opt, ExoSelect},
 };
@@ -37,6 +37,7 @@ pub fn ConnectedAppsPreferencesPanel(
 ) -> impl IntoView {
     let live = use_live_sync();
     let i18n = use_i18n();
+    let alive = use_alive_guard();
 
     let (apps_data, set_apps_data) = signal::<Option<ConnectedAppsResponse>>(None);
     let (loading_apps, set_loading_apps) = signal(true);
@@ -69,101 +70,151 @@ pub fn ConnectedAppsPreferencesPanel(
     let (delete_confirm_id, set_delete_confirm_id) = signal::<Option<String>>(None);
     let (preview_doc, set_preview_doc) = signal::<Option<(String, String, String)>>(None);
 
-    let load_drive_files = move || {
-        let folder_id = folder_stack
-            .get_untracked()
-            .last()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| "root".to_string());
-        let search = drive_search.get_untracked().trim().to_string();
-        let trashed = show_trashed.get_untracked();
+    let load_drive_files = {
+        let alive = alive.clone();
+        move || {
+            let folder_id = folder_stack
+                .try_get_untracked()
+                .unwrap_or_default()
+                .last()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| "root".to_string());
+            let search = drive_search
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let trashed = show_trashed.try_get_untracked().unwrap_or(false);
 
-        set_loading_files.set(true);
-        set_error_msg.set(None);
+            let _ = set_loading_files.try_set(true);
+            let _ = set_error_msg.try_set(None);
 
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_loading_files.set(false);
-                return;
-            };
-            let enc_folder = js_sys::encode_uri_component(&folder_id)
-                .as_string()
-                .unwrap_or(folder_id);
-            let mut url = format!("/api/drive/files?folderId={enc_folder}");
-            if trashed {
-                url.push_str("&trashed=true");
-            }
-            if !search.is_empty() {
-                let enc_q = js_sys::encode_uri_component(&search)
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_loading_files.try_set(false);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let enc_folder = js_sys::encode_uri_component(&folder_id)
                     .as_string()
-                    .unwrap_or(search);
-                url.push_str(&format!("&q={enc_q}"));
-            }
+                    .unwrap_or(folder_id);
+                let mut url = format!("/api/drive/files?folderId={enc_folder}");
+                if trashed {
+                    url.push_str("&trashed=true");
+                }
+                if !search.is_empty() {
+                    let enc_q = js_sys::encode_uri_component(&search)
+                        .as_string()
+                        .unwrap_or(search);
+                    url.push_str(&format!("&q={enc_q}"));
+                }
 
-            match Request::get(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    if resp.ok() {
-                        if let Ok(parsed) = resp.json::<DriveFilesResponse>().await {
-                            set_drive_files.set(parsed.files);
+                match Request::get(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        if !alive.is_alive() {
+                            return;
                         }
-                    } else {
-                        let txt = resp.text().await.unwrap_or_default();
-                        let fallback = i18n.tr_untracked(
-                            "conn_msg_list_err",
-                            "Unable to list Google Drive & Docs files.",
-                        );
-                        set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
+                        if resp.ok() {
+                            if let Ok(parsed) = resp.json::<DriveFilesResponse>().await {
+                                let _ = set_drive_files.try_set(parsed.files);
+                            }
+                        } else {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let fallback = i18n.tr_untracked(
+                                "conn_msg_list_err",
+                                "Unable to list Google Drive & Docs files.",
+                            );
+                            let _ =
+                                set_error_msg.try_set(Some(extract_api_error_message(&txt, &fallback)));
+                        }
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_error_msg.try_set(Some(e.to_string()));
+                        }
                     }
                 }
-                Err(e) => set_error_msg.set(Some(e.to_string())),
-            }
-            set_loading_files.set(false);
-        });
+                let _ = set_loading_files.try_set(false);
+            });
+        }
     };
 
-    let reload_connected_apps = move || {
-        set_loading_apps.set(true);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_loading_apps.set(false);
-                return;
-            };
-            match Request::get("/api/connected-apps")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    if resp.ok() {
-                        if let Ok(parsed) = resp.json::<ConnectedAppsResponse>().await {
-                            let is_google_connected = parsed
-                                .connected_apps
-                                .iter()
-                                .any(|a| a.provider == "google_drive" && a.status == "connected");
-                            set_apps_data.set(Some(parsed));
-                            if is_google_connected {
-                                load_drive_files();
-                            } else {
-                                set_drive_files.set(Vec::new());
-                            }
+    let reload_connected_apps = {
+        let alive = alive.clone();
+        move || {
+            let _ = set_loading_apps.try_set(true);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_loading_apps.try_set(false);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                match Request::get("/api/connected-apps")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        if !alive.is_alive() {
+                            return;
                         }
-                    } else {
-                        let txt = resp.text().await.unwrap_or_default();
-                        let fallback = i18n.tr_untracked(
-                            "conn_msg_load_err",
-                            "Unable to load connected apps.",
-                        );
-                        set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
+                        if resp.ok() {
+                            if let Ok(parsed) = resp.json::<ConnectedAppsResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let is_google_connected = parsed
+                                    .connected_apps
+                                    .iter()
+                                    .any(|a| a.provider == "google_drive" && a.status == "connected");
+                                let _ = set_apps_data.try_set(Some(parsed));
+                                if is_google_connected {
+                                    load_drive_files();
+                                } else {
+                                    let _ = set_drive_files.try_set(Vec::new());
+                                }
+                            }
+                        } else {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let fallback = i18n.tr_untracked(
+                                "conn_msg_load_err",
+                                "Unable to load connected apps.",
+                            );
+                            let _ =
+                                set_error_msg.try_set(Some(extract_api_error_message(&txt, &fallback)));
+                        }
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_error_msg.try_set(Some(e.to_string()));
+                        }
                     }
                 }
-                Err(e) => set_error_msg.set(Some(e.to_string())),
-            }
-            set_loading_apps.set(false);
-        });
+                let _ = set_loading_apps.try_set(false);
+            });
+        }
     };
 
     Effect::new(move |_| reload_connected_apps());
@@ -175,300 +226,420 @@ pub fn ConnectedAppsPreferencesPanel(
         }
     });
 
-    let connect_google = move |_| {
-        set_connecting.set(true);
-        set_error_msg.set(None);
-        set_status_msg.set(Some(i18n.tr_untracked(
-            "cms_msg_redirecting_google",
-            "Redirecting to Google consent screen...",
-        )));
-        leptos::task::spawn_local(async move {
-            if let Err(err) =
-                start_google_connect_flow(auth_config, initial_jwt, "preferences", None).await
-            {
-                set_connecting.set(false);
-                set_status_msg.set(None);
-                set_error_msg.set(Some(err));
-            }
-        });
-    };
-
-    let revoke_google = move |_| {
-        set_revoke_confirm_open.set(false);
-        set_status_msg.set(Some(i18n.tr_untracked(
-            "conn_msg_revoking",
-            "Disconnecting and revoking Google tokens...",
-        )));
-        set_error_msg.set(None);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_status_msg.set(None);
-                return;
-            };
-            match Request::post("/api/oauth/google/revoke")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.ok() => {
-                    set_drive_files.set(Vec::new());
-                    set_preview_doc.set(None);
-                    set_status_msg.set(Some(i18n.tr_untracked(
-                        "conn_msg_revoked",
-                        "Google Drive & Docs disconnected and OAuth tokens revoked.",
-                    )));
-                    on_toast(i18n.tr_untracked(
-                        "conn_toast_revoked",
-                        "Google Drive & Docs revoked",
-                    ));
-                    reload_connected_apps();
+    let connect_google = {
+        let alive = alive.clone();
+        move |_| {
+            let _ = set_connecting.try_set(true);
+            let _ = set_error_msg.try_set(None);
+            let _ = set_status_msg.try_set(Some(i18n.tr_untracked(
+                "cms_msg_redirecting_google",
+                "Redirecting to Google consent screen...",
+            )));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-                Ok(resp) => {
-                    let txt = resp.text().await.unwrap_or_default();
-                    set_status_msg.set(None);
-                    let fallback = i18n.tr_untracked(
-                        "conn_msg_revoke_err",
-                        "Failed to revoke Google authorization.",
-                    );
-                    set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
+                if let Err(err) =
+                    start_google_connect_flow(auth_config, initial_jwt, "preferences", None).await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_connecting.try_set(false);
+                    let _ = set_status_msg.try_set(None);
+                    let _ = set_error_msg.try_set(Some(err));
                 }
-                Err(e) => {
-                    set_status_msg.set(None);
-                    set_error_msg.set(Some(e.to_string()));
-                }
-            }
-        });
-    };
-
-    let create_folder = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let name = new_folder_name.get_untracked().trim().to_string();
-        if name.is_empty() {
-            return;
+            });
         }
-        let parent_id = folder_stack
-            .get_untracked()
-            .last()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| "root".to_string());
+    };
 
-        set_status_msg.set(Some(format!(
-            "{} \"{name}\"...",
-            i18n.tr_untracked("conn_msg_creating_folder", "Creating folder...")
-        )));
-        set_error_msg.set(None);
-
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/drive/folders")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "name": name,
-                    "parentId": parent_id,
-                }))
-            {
-                match req.send().await {
+    let revoke_google = {
+        let alive = alive.clone();
+        move |_| {
+            let _ = set_revoke_confirm_open.try_set(false);
+            let _ = set_status_msg.try_set(Some(i18n.tr_untracked(
+                "conn_msg_revoking",
+                "Disconnecting and revoking Google tokens...",
+            )));
+            let _ = set_error_msg.try_set(None);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_status_msg.try_set(None);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                match Request::post("/api/oauth/google/revoke")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
                     Ok(resp) if resp.ok() => {
-                        set_new_folder_name.set(String::new());
-                        set_show_new_folder.set(false);
-                        set_status_msg.set(None);
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = set_drive_files.try_set(Vec::new());
+                        let _ = set_preview_doc.try_set(None);
+                        let _ = set_status_msg.try_set(Some(i18n.tr_untracked(
+                            "conn_msg_revoked",
+                            "Google Drive & Docs disconnected and OAuth tokens revoked.",
+                        )));
                         on_toast(i18n.tr_untracked(
-                            "conn_toast_folder_created",
-                            "Folder created in Google Drive",
+                            "conn_toast_revoked",
+                            "Google Drive & Docs revoked",
                         ));
-                        load_drive_files();
+                        reload_connected_apps();
                     }
                     Ok(resp) => {
                         let txt = resp.text().await.unwrap_or_default();
-                        set_status_msg.set(None);
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = set_status_msg.try_set(None);
                         let fallback = i18n.tr_untracked(
-                            "conn_msg_folder_err",
-                            "Folder create failed.",
+                            "conn_msg_revoke_err",
+                            "Failed to revoke Google authorization.",
                         );
-                        set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
+                        let _ =
+                            set_error_msg.try_set(Some(extract_api_error_message(&txt, &fallback)));
                     }
                     Err(e) => {
-                        set_status_msg.set(None);
-                        set_error_msg.set(Some(e.to_string()));
+                        if alive.is_alive() {
+                            let _ = set_status_msg.try_set(None);
+                            let _ = set_error_msg.try_set(Some(e.to_string()));
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let create_or_save_doc = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let title = new_doc_title.get_untracked().trim().to_string();
-        let markdown = new_doc_markdown.get_untracked();
-        let format = new_doc_format.get_untracked();
-        if title.is_empty() || markdown.trim().is_empty() {
-            set_error_msg.set(Some(i18n.tr_untracked(
-                "conn_msg_doc_required",
-                "Enter both a title and Markdown content.",
-            )));
-            return;
-        }
-        let cur_folder = folder_stack
-            .get_untracked()
-            .last()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| "root".to_string());
-
-        set_status_msg.set(Some(if format == "google-doc" {
-            i18n.tr_untracked(
-                "conn_msg_converting_gdoc",
-                "Converting Markdown to native Google Doc...",
-            )
-        } else {
-            i18n.tr_untracked(
-                "conn_msg_uploading_md",
-                "Uploading Markdown file to Google Drive...",
-            )
-        }));
-        set_error_msg.set(None);
-
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+    let create_folder = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let name = new_folder_name
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name.is_empty() {
                 return;
-            };
-            let mut payload = serde_json::json!({
-                "title": title,
-                "markdown": markdown,
-                "format": format,
-            });
-            if cur_folder == "root" {
-                payload["folderName"] = serde_json::json!("ExoNovel Docs");
-            } else {
-                payload["parentId"] = serde_json::json!(cur_folder);
             }
+            let parent_id = folder_stack
+                .try_get_untracked()
+                .unwrap_or_default()
+                .last()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| "root".to_string());
 
-            if let Ok(req) = Request::post("/api/drive/save-doc")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&payload)
-            {
-                match req.send().await {
-                    Ok(resp) if resp.ok() => {
-                        if let Ok(saved) = resp.json::<DriveSaveResponse>().await {
-                            let link = saved.file.web_view_link.clone().unwrap_or_default();
-                            if is_https_url(&link) {
-                                set_last_saved_link.set(Some((saved.file.name.clone(), link)));
+            let _ = set_status_msg.try_set(Some(format!(
+                "{} \"{name}\"...",
+                i18n.tr_untracked("conn_msg_creating_folder", "Creating folder...")
+            )));
+            let _ = set_error_msg.try_set(None);
+
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/drive/folders")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "name": name,
+                        "parentId": parent_id,
+                    }))
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            if !alive.is_alive() {
+                                return;
                             }
-                            set_new_doc_title.set(String::new());
-                            set_new_doc_markdown.set(String::new());
-                            set_show_new_doc.set(false);
-                            set_status_msg.set(Some(format!(
-                                "{}: \"{}\" ({})",
-                                i18n.tr_untracked("conn_toast_doc_saved", "Document saved"),
-                                saved.file.name,
-                                saved.action
-                            )));
+                            let _ = set_new_folder_name.try_set(String::new());
+                            let _ = set_show_new_folder.try_set(false);
+                            let _ = set_status_msg.try_set(None);
                             on_toast(i18n.tr_untracked(
-                                "conn_toast_doc_saved",
-                                "Document saved to Google Docs / Drive",
+                                "conn_toast_folder_created",
+                                "Folder created in Google Drive",
                             ));
                             load_drive_files();
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let _ = set_status_msg.try_set(None);
+                            let fallback = i18n.tr_untracked(
+                                "conn_msg_folder_err",
+                                "Folder create failed.",
+                            );
+                            let _ = set_error_msg
+                                .try_set(Some(extract_api_error_message(&txt, &fallback)));
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_status_msg.try_set(None);
+                                let _ = set_error_msg.try_set(Some(e.to_string()));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let create_or_save_doc = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let title = new_doc_title
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let markdown = new_doc_markdown.try_get_untracked().unwrap_or_default();
+            let format = new_doc_format.try_get_untracked().unwrap_or_default();
+            if title.is_empty() || markdown.trim().is_empty() {
+                let _ = set_error_msg.try_set(Some(i18n.tr_untracked(
+                    "conn_msg_doc_required",
+                    "Enter both a title and Markdown content.",
+                )));
+                return;
+            }
+            let cur_folder = folder_stack
+                .try_get_untracked()
+                .unwrap_or_default()
+                .last()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| "root".to_string());
+
+            let _ = set_status_msg.try_set(Some(if format == "google-doc" {
+                i18n.tr_untracked(
+                    "conn_msg_converting_gdoc",
+                    "Converting Markdown to native Google Doc...",
+                )
+            } else {
+                i18n.tr_untracked(
+                    "conn_msg_uploading_md",
+                    "Uploading Markdown file to Google Drive...",
+                )
+            }));
+            let _ = set_error_msg.try_set(None);
+
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let mut payload = serde_json::json!({
+                    "title": title,
+                    "markdown": markdown,
+                    "format": format,
+                });
+                if cur_folder == "root" {
+                    payload["folderName"] = serde_json::json!("ExoNovel Docs");
+                } else {
+                    payload["parentId"] = serde_json::json!(cur_folder);
+                }
+
+                if let Ok(req) = Request::post("/api/drive/save-doc")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&payload)
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            if let Ok(saved) = resp.json::<DriveSaveResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let link = saved.file.web_view_link.clone().unwrap_or_default();
+                                if is_https_url(&link) {
+                                    let _ = set_last_saved_link
+                                        .try_set(Some((saved.file.name.clone(), link)));
+                                }
+                                let _ = set_new_doc_title.try_set(String::new());
+                                let _ = set_new_doc_markdown.try_set(String::new());
+                                let _ = set_show_new_doc.try_set(false);
+                                let _ = set_status_msg.try_set(Some(format!(
+                                    "{}: \"{}\" ({})",
+                                    i18n.tr_untracked("conn_toast_doc_saved", "Document saved"),
+                                    saved.file.name,
+                                    saved.action
+                                )));
+                                on_toast(i18n.tr_untracked(
+                                    "conn_toast_doc_saved",
+                                    "Document saved to Google Docs / Drive",
+                                ));
+                                load_drive_files();
+                            }
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let _ = set_status_msg.try_set(None);
+                            let fallback =
+                                i18n.tr_untracked("cms_msg_save_failed", "Save failed.");
+                            let _ = set_error_msg
+                                .try_set(Some(extract_api_error_message(&txt, &fallback)));
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_status_msg.try_set(None);
+                                let _ = set_error_msg.try_set(Some(e.to_string()));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let preview_drive_file = {
+        let alive = alive.clone();
+        move |file: DriveFileItem| {
+            let _ = set_status_msg.try_set(Some(format!(
+                "{} \"{}\"...",
+                i18n.tr_untracked("drive_loading_files", "Loading"),
+                file.name
+            )));
+            let _ = set_error_msg.try_set(None);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let enc_id = js_sys::encode_uri_component(&file.id)
+                    .as_string()
+                    .unwrap_or_else(|| file.id.clone());
+                let enc_mime = js_sys::encode_uri_component(&file.mime_type)
+                    .as_string()
+                    .unwrap_or_else(|| file.mime_type.clone());
+                let url = format!("/api/drive/files/{enc_id}/content?mimeType={enc_mime}");
+                match Request::get(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(parsed) = resp.json::<DriveContentResponse>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let _ = set_preview_doc.try_set(Some((
+                                file.name,
+                                parsed.exported_mime_type,
+                                parsed.content,
+                            )));
+                            let _ = set_status_msg.try_set(None);
                         }
                     }
                     Ok(resp) => {
                         let txt = resp.text().await.unwrap_or_default();
-                        set_status_msg.set(None);
-                        let fallback = i18n.tr_untracked("cms_msg_save_failed", "Save failed.");
-                        set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = set_status_msg.try_set(None);
+                        let fallback = i18n.tr_untracked("conn_msg_preview_err", "Preview failed.");
+                        let _ =
+                            set_error_msg.try_set(Some(extract_api_error_message(&txt, &fallback)));
                     }
                     Err(e) => {
-                        set_status_msg.set(None);
-                        set_error_msg.set(Some(e.to_string()));
+                        if alive.is_alive() {
+                            let _ = set_status_msg.try_set(None);
+                            let _ = set_error_msg.try_set(Some(e.to_string()));
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let preview_drive_file = move |file: DriveFileItem| {
-        set_status_msg.set(Some(format!(
-            "{} \"{}\"...",
-            i18n.tr_untracked("drive_loading_files", "Loading"),
-            file.name
-        )));
-        set_error_msg.set(None);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            let enc_id = js_sys::encode_uri_component(&file.id)
-                .as_string()
-                .unwrap_or_else(|| file.id.clone());
-            let enc_mime = js_sys::encode_uri_component(&file.mime_type)
-                .as_string()
-                .unwrap_or_else(|| file.mime_type.clone());
-            let url = format!("/api/drive/files/{enc_id}/content?mimeType={enc_mime}");
-            match Request::get(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.ok() => {
-                    if let Ok(parsed) = resp.json::<DriveContentResponse>().await {
-                        set_preview_doc.set(Some((
-                            file.name,
-                            parsed.exported_mime_type,
-                            parsed.content,
-                        )));
-                        set_status_msg.set(None);
+    let run_file_action = {
+        let alive = alive.clone();
+        move |file_id: String, action: &'static str, name: Option<String>| {
+            let _ = set_error_msg.try_set(None);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let enc_id = js_sys::encode_uri_component(&file_id)
+                    .as_string()
+                    .unwrap_or(file_id);
+                let url = format!("/api/drive/files/{enc_id}/action");
+                if let Ok(req) = Request::post(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "action": action,
+                        "name": name,
+                    }))
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let _ = set_renaming_id.try_set(None);
+                            let _ = set_delete_confirm_id.try_set(None);
+                            on_toast(format!(
+                                "{} ({action})",
+                                i18n.tr_untracked("conn_toast_item_updated", "Drive item updated")
+                            ));
+                            load_drive_files();
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let fallback =
+                                i18n.tr_untracked("conn_msg_action_err", "Action failed.");
+                            let _ = set_error_msg
+                                .try_set(Some(extract_api_error_message(&txt, &fallback)));
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_error_msg.try_set(Some(e.to_string()));
+                            }
+                        }
                     }
                 }
-                Ok(resp) => {
-                    let txt = resp.text().await.unwrap_or_default();
-                    set_status_msg.set(None);
-                    let fallback = i18n.tr_untracked("conn_msg_preview_err", "Preview failed.");
-                    set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
-                }
-                Err(e) => {
-                    set_status_msg.set(None);
-                    set_error_msg.set(Some(e.to_string()));
-                }
-            }
-        });
-    };
-
-    let run_file_action = move |file_id: String, action: &'static str, name: Option<String>| {
-        set_error_msg.set(None);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            let enc_id = js_sys::encode_uri_component(&file_id)
-                .as_string()
-                .unwrap_or(file_id);
-            let url = format!("/api/drive/files/{enc_id}/action");
-            if let Ok(req) = Request::post(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "action": action,
-                    "name": name,
-                }))
-            {
-                match req.send().await {
-                    Ok(resp) if resp.ok() => {
-                        set_renaming_id.set(None);
-                        set_delete_confirm_id.set(None);
-                        on_toast(format!(
-                            "{} ({action})",
-                            i18n.tr_untracked("conn_toast_item_updated", "Drive item updated")
-                        ));
-                        load_drive_files();
-                    }
-                    Ok(resp) => {
-                        let txt = resp.text().await.unwrap_or_default();
-                        let fallback = i18n.tr_untracked("conn_msg_action_err", "Action failed.");
-                        set_error_msg.set(Some(extract_api_error_message(&txt, &fallback)));
-                    }
-                    Err(e) => set_error_msg.set(Some(e.to_string())),
-                }
-            }
-        });
+            });
+        }
     };
 
     let google_app = move || -> Option<ConnectedAppItem> {

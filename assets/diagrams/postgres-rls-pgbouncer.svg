@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 440" role="img" aria-label="PostgreSQL Row-Level Security, PgBouncer Transaction Context and Category Matrix">
+  <defs>
+    <marker id="arr-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0f766e"/>
+    </marker>
+    <style>
+      .t { font: 700 20px "Virgil", ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
+      .h { font: 700 13.5px ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
+      .m { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e293b; }
+      .c { font: 400 12px ui-sans-serif, system-ui, sans-serif; fill: #334155; }
+      .lbl { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f766e; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1160" height="440" rx="16" fill="#fafaf8" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="30" y="38" class="t">Drill-Down 2 · Neon PgBouncer Transaction-Local RLS &amp; Shared Capability Rules</text>
+
+  <!-- Left: Pooler & Role -->
+  <rect x="30" y="70" width="430" height="214" rx="12" fill="#ccfbf1" stroke="#0f766e" stroke-width="2"/>
+  <text x="48" y="96" class="h">with_tenant_tx(pool, did_peer, persona_did)</text>
+  <text x="48" y="120" class="m">Role: exonovel_app (Non-Owner, NOBYPASSRLS)</text>
+  <text x="48" y="146" class="m">BEGIN;  -- PgBouncer holds physical backend</text>
+  <text x="48" y="166" class="m">SELECT set_config('app.current_did_peer', $1, true);</text>
+  <text x="48" y="186" class="m">SELECT set_config('app.current_persona_did', $2, true);</text>
+  <text x="48" y="206" class="m">  -- Tenant queries run inside FORCE RLS</text>
+  <text x="48" y="226" class="m">COMMIT; -- GUCs cleared before pooler reuse</text>
+  <text x="48" y="256" class="c">InitPlan optimization: (SELECT NULLIF(current_setting(...), ''))</text>
+  <text x="48" y="272" class="c">evaluates once per statement -&gt; preserves B-tree index scans.</text>
+
+  <!-- Bottom Left: Unpooled Role -->
+  <rect x="30" y="302" width="430" height="108" rx="12" fill="#e2e8f0" stroke="#475569" stroke-width="2"/>
+  <text x="48" y="328" class="h">Direct Owner Role (DATABASE_URL_UNPOOLED)</text>
+  <text x="48" y="350" class="m">• Runs DDL migrations &amp; FORCE ROW LEVEL SECURITY</text>
+  <text x="48" y="370" class="m">• Runs PgListener LISTEN/NOTIFY fan-out worker</text>
+  <text x="48" y="390" class="c">Never serves pooled HTTP handlers directly.</text>
+
+  <!-- Right: Policy Categories -->
+  <rect x="520" y="70" width="610" height="98" rx="10" fill="#dbeafe" stroke="#1e40af" stroke-width="2"/>
+  <text x="538" y="94" class="h">Category A · Strictly Private Single-Tenant Tables (FORCE RLS)</text>
+  <text x="538" y="114" class="m">user_profiles, user_personas, device_sessions, connected_apps, notifications</text>
+  <text x="538" y="134" class="m">USING &amp; WITH CHECK: owner_did = (SELECT NULLIF(current_setting(...), ''))</text>
+  <text x="538" y="154" class="c">user_personas preserves owner_did invariance across secondary personas.</text>
+
+  <rect x="520" y="184" width="610" height="114" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="538" y="208" class="h">Category B · Shared Collaboration Tables (Willow Meadowcap Parity)</text>
+  <text x="538" y="228" class="m">scratchpads, scratchpad_collaborators, scratchpad_updates, works, groups</text>
+  <text x="538" y="248" class="m">SELECT: owner_did OR active/invited collaborator OR reader membership</text>
+  <text x="538" y="268" class="m">INSERT scratchpad_updates: owner OR status='active' AND role='collaborator'</text>
+  <text x="538" y="286" class="c">role='reader' is blocked from CRDT mutations inside PostgreSQL itself.</text>
+
+  <rect x="520" y="314" width="610" height="96" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+  <text x="538" y="338" class="h">Category C · Public Catalogs &amp; Pre-Auth Identity Resolution</text>
+  <text x="538" y="358" class="m">Public Read: dear_world_guides, dear_world_guide_translations</text>
+  <text x="538" y="378" class="m">Pre-Auth SECURITY DEFINER: narrow JWT/cookie lookup -&gt; did_peer only</text>
+  <text x="538" y="396" class="c">Pinned with SET search_path = pg_catalog, public; zero broad scans.</text>
+
+  <!-- Arrows -->
+  <path d="M 460 120 L 520 120" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+  <path d="M 460 220 L 520 240" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+  <path d="M 460 264 L 520 356" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-t)"/>
+  <text x="466" y="110" class="lbl">Tx GUC</text>
+</svg>

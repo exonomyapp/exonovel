@@ -20,7 +20,7 @@ Both centralized Web mode and zero-Neon native installs emit the exact same type
 
 ### 2. Per-Identity Unbuffered SSE Transport, Client Wake-Up Resync & Keyed Reconciliation (`LiveSyncContext`)
 - Mounted once at the root `<App/>` shell so **every page and component** consumes the same live event store.
-- Keyed reactive lifecycle: the SSE connector (`spawn_live_sse_connector`) tracks an explicit `Signal<bool>` active guard and `(auth_user_id, did_peer)` identity tuple, closing expired `EventSource` streams automatically on account switch or sign-out so zero cross-account events leak.
+- Keyed reactive lifecycle: the SSE connector (`spawn_live_sse_connector`) tracks an explicit `Signal<bool>` active guard and keys primarily on **`did_peer`** (`(did_peer, auth_user_id)`), closing expired `EventSource` streams and resetting connection indicators automatically on account switch or sign-out while preserving the stream across intra-tenant Persona switches ([001-006](001-auth/006-tenancy.md)).
 - **Unbuffered Reverse-Proxy Streaming**: `/api/events/stream` always returns `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` so NGINX/reverse proxies deliver `LivePatchEvent` frames instantaneously without chunk buffering delays.
 - **Wake-Up Reconciliation (`resync_seq`)**: Because mobile browsers suspend background `EventSource` connections while sleeping or switching apps, `LiveSyncContext` listens to browser `visibilitychange` (on resume), `online`, and window `focus` events, bumping a reactive `resync_seq` signal so open views (notifications feed, active Scratchpad participants, CRDT state) silently re-synchronize missed events with zero manual reload.
 - Keyed reactive collections (`use_live_list` / `use_live_record`) match incoming events by primary key (`entity_id`) and apply **surgical, in-place signal updates**:
@@ -36,7 +36,17 @@ While all live state updates synchronize silently over SSE across open views, vi
 - **Synchronization Activity LEDs (`.exo-sync-led` / `.exo-sync-led-active`)**: Real-time CRDT editors replace static `"synced"` prose labels with quiet accessible indicator dots (`role="status"`, WCAG 1.4.11 >= 3:1 contrast) that remain still at rest and blink solely while active deltas are flowing—both in the composer footer and next to each active collaborator's name.
 - **Accessibility**: Respects `@media (prefers-reduced-motion: reduce)` by disabling keyframe blinking and spatial transitions in favor of calm non-moving border/halo indicators.
 
+### 4. Navbar `"Live"` Placement & Three-State Connection / Content Semantics
+- **Explicit Platform Viewport Placement**:
+  - **Mobile menu (`<= 768px`)**: Render the `"Live"` indicator directly **to the right of the `"Desk"` menu item** (`grid-auto-flow: column` inline beside `"Desk"`), never stacked above `"Desk"`.
+  - **Desktop navbar**: Keep `.exo-desktop-live` in its desktop header position without altering desktop spacing.
+- **Three-State `"Live"` Indicator Light (`.exo-live-dot`)**:
+  - **State 1 — Backend Disconnected (`!live.connected`)**: Display **orange** (`var(--warn-text)` / `#d97706`, >= 3:1 contrast, `exo-live-dot-warn`) without misleading users into believing the stream is active when `/api/events/stream` disconnects or fails to reconnect.
+  - **State 2 — Connected & Idle (`live.connected && !live.content_arriving`)**: Render a **calm, non-blinking steady indicator** rather than continuously pulsing green simply because PostgreSQL/SSE is connected.
+  - **State 3 — Community Content Arriving (`live.connected && live.content_arriving`)**: Illuminate **bright green with a modest pulse** (`exo-live-dot-pulse`) **strictly when eligible community/collaborative content is actively flowing in** (new notifications, collaborative works, shared scratchpad updates, or live ADR updates), decaying automatically back to steady idle after a brief window (~1.8s) and collapsing motion to a steady highlight under `prefers-reduced-motion: reduce`.
+
 ## Consequences
 
 - Zero manual page refreshes across Web and native UIs, even across sleeping tabs or multi-account switches.
+- The navbar `"Live"` dot communicates true user-facing signal value: calm at rest, orange on backend disconnect, and pulsing bright green strictly when collaborative community content lands.
 - Background UI noise stays eliminated because status and preference changes sync silently while content and notification arrivals retain clear visual feedback.

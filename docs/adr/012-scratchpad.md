@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Status: Accepted (Active implementation across PostgreSQL, `loro 1.18.0`, Axum API, and Leptos WASM frontend)
-Related: [002-005](../002-data/005-loro.md), [007-i18n](007-i18n.md), [008-notify](008-notify.md), [009-live-ui](009-live-ui.md), [011-desk](011-desk.md)
+Related: [002-005](002-data/005-loro.md), [007-i18n](007-i18n.md), [008-notify](008-notify.md), [009-live-ui](009-live-ui.md), [011-desk](011-desk.md)
 
 ## Context
 
@@ -70,7 +70,24 @@ HCI and CSCW standards for real-time collaborative writing mandate:
 - Restrict `@media (max-width: 920px), (max-height: 520px) and (orientation: landscape)` `.exo-footer` layout into a rigid 3-column × 2-row CSS Grid (`~40–52px` height): `ExoNovel, from Exosystems` stacked above `support@exosystems.net` on the left, the centered upward language switcher spanning both rows, and `Privacy Policy` stacked above `Terms of Service` on the right with `clamp(9.5px, 2.55vw, 11.5px)` typography, leaving the desktop footer untouched.
 - Scope lighter mobile light-mode surface tokens (`@media (max-width: 768px)` `--bg: #ece9e3`, `--surface-muted: #f9f8f5`, `--border: #e3e7ee`, `--nav-bg: #ffffff`) strictly to mobile light mode while preserving desktop light mode and all dark-mode surfaces.
 
+### 7. Google Docs-Style Live Collaborator Presence & Moving Typing Cursors *(Proposed)*
+To match Google Docs' shared awareness inside Scratchpad without bloating CRDT storage (`002-005`):
+- **Document Occupancy Bar**: Display an overlapping compact `.exo-avatar-inline` roster ("currently in document") with localized hover tooltips showing `<Persona Name> (@...)` and active field (`Title` / `Body`), reserving `aria-live="polite"` announcements strictly for discrete collaborator join/leave events.
+- **Stable Loro Cursor Anchors (`LoroText::get_cursor` + `LoroDoc::get_cursor_pos`)**:
+  - On every local `selectionchange` / `keyup` / `input` / `focus` event inside the Scratchpad title or body, convert DOM UTF-16 selection `start`/`end` offsets into Loro `Cursor` tokens (`CursorStickSide::Right` for forward typing affinity) on the active `LoroText` container.
+  - Whenever remote CRDT deltas arrive and merge into `LoroDoc`, resolve every remote collaborator's serialized `Cursor` back to its updated absolute offset via `doc.get_cursor_pos(&cursor)` so carets and selections move smoothly alongside concurrent insertions/deletions.
+- **Mirror-Layout Caret & Selection Overlay**:
+  - Render a zero-pointer (`pointer-events: none`), screen-reader-hidden (`aria-hidden="true"`) overlay layer directly aligned with the Scratchpad `<textarea>` / editor canvas using a synchronized invisible mirror measurement container (inheriting exact `font`, `line-height`, `letter-spacing`, `padding`, `white-space: pre-wrap`, and `scrollTop`).
+  - For each active remote `(collaborator_did, persona_did)` present in the same Scratchpad, paint translucent selection highlights and a crisp `2px` vertical caret in a deterministic high-contrast collaborator color (`>= 3:1`), topped with a compact floating **`<Persona Display Name>`** pill that peeks briefly on cursor movement/typing and settles cleanly so prose remains legible.
+- **Ephemeral Wire Channel (`EphemeralStore` / Room WebSocket + `iroh-gossip`)**:
+  - Throttle local cursor broadcasts (`~50–80ms` while typing or moving selection) over a dedicated Scratchpad room WebSocket (`/api/scratchpad/{id}/presence` bridged cleanly to `iroh-gossip` topics on native apps) backed by Loro's LWW `EphemeralStore` with a `30s` idle TTL and immediate eviction on blur/close/disconnect—never persisting cursor coordinates in PostgreSQL `scratchpad_updates`.
+
+### 8. Account-Switch Resilience, Optimistic `expectedDid` Fencing & Persona Attribution *(Proposed)*
+- **Cleanup Cancellation (`006-stack`, `001-005`)**: `ScratchpadEditor` registers an `Owner::on_cleanup` liveness flag (`Arc<AtomicBool>`) plus cancellable handles for its 160ms Loro debounce flush timer, local typing indicator timeout (`1200ms`), remote typing decay timeout (`1800ms`), presence throttle timer, and `AbortController` fetches—guaranteeing zero `.set()` / `.update()` / `.get_untracked()` panics when switching accounts (`A <-> B`) right after clicking or typing inside Scratchpad.
+- **Cross-Tenant Write Fencing (`expectedDid`)**: Every `POST /api/scratchpad/loro-sync` payload carries `expectedDid` matching the active tenant `did:peer` loaded in `ScratchpadEditor`. `crates/server/src/scratchpad.rs` validates `expectedDid == caller_did` before applying CRDT updates and returns **`HTTP 409 Conflict` (`code: "tenant_mismatch"`)** if an in-flight flush crosses an account switch (`001-006`).
+- **Dual Attribution (`author_did` + `author_persona_did`)**: Extend `scratchpad_updates` and SSE delta payloads to record `author_persona_did` alongside `author_did`, letting co-authors see which `@Persona` produced each change while PostgreSQL RLS (`002-006`) and ownership stay anchored on `did:peer`.
+
 ## Consequences
 
-- Two separate `did:peer` accounts (desktop + portrait mobile) receive real-time invitation alerts, accept in place, collaborate seamlessly in a clean paper Scratchpad with bounded responsive menus, per-collaborator blinking CRDT sync LEDs, icon-only role status (`CertificateOwnerIcon` / `EnvelopeClosedIcon`), and graduate drafts into shared **Works** without a single page reload.
-- System group semantics, inviter email gating, and accessibility contrast/reduced-motion rules remain consistent across Web and native targets.
+- Two separate `did:peer` accounts (desktop + portrait mobile) receive real-time invitation alerts, accept in place, collaborate seamlessly in a clean paper Scratchpad with live Google Docs-style collaborator cursors, bounded responsive menus, per-collaborator blinking CRDT sync LEDs, icon-only role status (`CertificateOwnerIcon` / `EnvelopeClosedIcon`), and graduate drafts into shared **Works** without a single page reload or WASM crash on account switch.
+- System group semantics, inviter email gating, optimistic `expectedDid` tenant fencing, and accessibility contrast/reduced-motion rules remain consistent across Web and native targets.

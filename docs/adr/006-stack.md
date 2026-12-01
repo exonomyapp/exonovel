@@ -46,6 +46,16 @@ During documentation interviews inside the **preview container**, the preview sa
   - Ensure **Account Deletion Parity**: provide an in-app **Delete Account & Personal Data** flow plus a public web deletion-request URL (Apple Guideline 5.1.1(v) and Google Play User Data Policy).
   - Satisfy Apple and Google **external payment / anti-steering** program entitlements (Reader / External Link / User Choice Billing rules) before distributing builds that link to `exonovel.exosystems.net` subscriptions.
 
+### 4. Leptos 0.8 Reactive Lifecycle Standard & Three-Tier Verification
+- **Async Owner Safety (`on_cleanup` + `.try_*` Discipline)**:
+  - All `spawn_local` tasks and timers spawned inside unmountable views (such as `WorkspaceHomeView`, `ScratchpadEditor`, `DearWorldGuidesView`, `ProfilePage`, `PreferencesPage`, and `CmsView`) must bind an `Owner::on_cleanup` liveness guard (plus `AbortController` / timer cancellation handles where applicable) and mutate or read reactive state strictly through `.try_set()`, `.try_update()`, and `.try_get_untracked()`. Never issue bare `.set()`, `.update()`, or `.get_untracked()` after `.await` or async timeout boundaries.
+- **Persistent Public Shell State**:
+  - Public non-tenant caches (such as the **Dear World** onboarding guide catalog and active chapter state) live in the root shell above keyed account-remount boundaries (`session_view_key = did_peer`) so switching accounts never disposes active public view frames or strands views in loading states.
+- **Three-Tier Verification Pipeline (`001-006`)**:
+  1. **Tier 1 (`crates/app` `cargo test` in CI)**: Pure-Rust unit tests for `SessionPhase` transitions, `identity_epoch` staleness fencing, non-sticky error recovery, and account-vs-persona isolation invariants.
+  2. **Tier 2 (`crates/server` `cargo test` in CI)**: Session resolution (`did:peer` primacy), HMAC cookie validation, dual-cookie `api_remember_device`, `SseTicketPrincipal` filtering, PostgreSQL `with_tenant_tx` RLS tests, `expectedDid` (`409`) checks, and SSO email lock checks.
+  3. **Tier 3 (`.agents/skills/exonovel-rust-audit/scripts/audit.py` locally & in CI)**: Static AST/pattern enforcement flagging `spawn_local` blocks referencing `.set()`, `.update()`, `.get()`, or `.get_untracked()` without `on_cleanup` / `.try_*` guards alongside existing `ssr`/`hydrate` parity and macro-move checks.
+
 ## Sub-ADRs
 
 - [001-releases](006-stack/001-releases.md) — Dependency version tracker, upstream release watch & running upgrade log

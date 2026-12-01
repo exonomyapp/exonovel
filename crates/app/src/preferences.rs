@@ -8,10 +8,10 @@ use crate::{
     models::{
         account_role_key, account_status_key, allowlist_status_key, detect_browser_timezone,
         display_name_for_user, is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt,
-        save_profile_patch, upload_avatar_file, ActiveTab, AllowlistEntry, AllowlistResponse,
-        AuthConfigResponse, CopyIcon, IdentitiesResponse, IdentityRecord, LocaleFlag,
-        NotificationDevice, NotificationPreferences, NotificationPrefsResponse, PreferencesSection,
-        ProfilePatchResponse, VerifiedUser,
+        save_profile_patch, upload_avatar_file, use_alive_guard, ActiveTab, AliveGuard,
+        AllowlistEntry, AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse,
+        IdentityRecord, LocaleFlag, NotificationDevice, NotificationPreferences,
+        NotificationPrefsResponse, PreferencesSection, ProfilePatchResponse, VerifiedUser,
     },
     ui::{
         select_opt, ExoFileButton, ExoSelect, ExoSplitPage, ExoSplitNav, SplitNavGroup,
@@ -20,22 +20,39 @@ use crate::{
 };
 
 #[cfg(not(feature = "ssr"))]
-fn request_browser_notification_permission(on_result: impl Fn(String) + 'static) {
+fn request_browser_notification_permission(
+    alive: AliveGuard,
+    on_result: impl Fn(String) + 'static,
+) {
     if let Ok(promise) = web_sys::Notification::request_permission() {
         wasm_bindgen_futures::spawn_local(async move {
+            if !alive.is_alive() {
+                return;
+            }
             match wasm_bindgen_futures::JsFuture::from(promise).await {
                 Ok(val) => {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     let st = val.as_string().unwrap_or_else(|| "default".to_string());
                     on_result(st);
                 }
-                Err(_) => on_result("denied".to_string()),
+                Err(_) => {
+                    if alive.is_alive() {
+                        on_result("denied".to_string());
+                    }
+                }
             }
         });
     }
 }
 
 #[cfg(feature = "ssr")]
-fn request_browser_notification_permission(_on_result: impl Fn(String) + 'static) {}
+fn request_browser_notification_permission(
+    _alive: AliveGuard,
+    _on_result: impl Fn(String) + 'static,
+) {
+}
 
 #[component]
 pub fn PreferencesView(
@@ -52,6 +69,7 @@ pub fn PreferencesView(
 ) -> impl IntoView {
     let live = use_live_sync();
     let i18n = use_i18n();
+    let alive = use_alive_guard();
 
     let prof = user.profile.clone().unwrap_or_default();
     let user_did_str = user
@@ -158,49 +176,68 @@ pub fn PreferencesView(
     let (edit_bio, set_edit_bio) = signal(String::new());
     let (edit_msg, set_edit_msg) = signal::<Option<String>>(None);
 
-    let reload_channels_and_admin = move || {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::get("/api/notifications/preferences")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<NotificationPrefsResponse>().await {
-                        set_notif_prefs.set(data.preferences);
-                        set_devices.set(data.devices);
-                        set_email_configured.set(data.email_configured);
-                    }
+    let reload_channels_and_admin = {
+        let alive = alive.clone();
+        move || {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-            }
-            if is_admin {
-                if let Ok(resp) = Request::get("/api/admin/allowlist")
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::get("/api/notifications/preferences")
                     .header("Authorization", &format!("Bearer {jwt}"))
                     .send()
                     .await
                 {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     if resp.ok() {
-                        if let Ok(data) = resp.json::<AllowlistResponse>().await {
-                            set_entries.set(data.entries);
+                        if let Ok(data) = resp.json::<NotificationPrefsResponse>().await {
+                            let _ = set_notif_prefs.try_set(data.preferences);
+                            let _ = set_devices.try_set(data.devices);
+                            let _ = set_email_configured.try_set(data.email_configured);
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/admin/identities")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if resp.ok() {
-                        if let Ok(data) = resp.json::<IdentitiesResponse>().await {
-                            set_identities.set(data.identities);
+                if is_admin {
+                    if let Ok(resp) = Request::get("/api/admin/allowlist")
+                        .header("Authorization", &format!("Bearer {jwt}"))
+                        .send()
+                        .await
+                    {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(data) = resp.json::<AllowlistResponse>().await {
+                                let _ = set_entries.try_set(data.entries);
+                            }
+                        }
+                    }
+                    if let Ok(resp) = Request::get("/api/admin/identities")
+                        .header("Authorization", &format!("Bearer {jwt}"))
+                        .send()
+                        .await
+                    {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(data) = resp.json::<IdentitiesResponse>().await {
+                                let _ = set_identities.try_set(data.identities);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
     Effect::new(move |_| reload_channels_and_admin());
@@ -218,304 +255,454 @@ pub fn PreferencesView(
         }
     });
 
-    let handle_avatar_data_url = move |data_url: String| {
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        let fallback_jwt = initial_jwt.get_untracked();
-        let target_did = user_did.get_value();
-        set_profile_msg.set(Some(i18n.tr_untracked(
-            "preferences_msg_avatar_processing",
-            "Processing avatar derivatives...",
-        )));
-        leptos::task::spawn_local(async move {
-            match upload_avatar_file(
-                auth_url.as_deref(),
-                fallback_jwt.as_deref(),
-                data_url,
-                Some(target_did),
-            )
-            .await
-            {
-                Ok(uploaded) => {
-                    set_avatar_asset_id.set(uploaded.asset_id);
-                    set_avatar_url.set(uploaded.medium_url);
-                    set_avatar_thumb_url.set(uploaded.thumb_url);
-                    if let Ok(updated) = save_profile_patch(
-                        auth_url.as_deref(),
-                        fallback_jwt.as_deref(),
-                        serde_json::json!({}),
-                    )
-                    .await
-                    {
-                        on_profile_updated(updated);
-                    }
-                    set_profile_msg.set(Some(i18n.tr_untracked(
-                        "preferences_msg_avatar_saved",
-                        "Avatar saved.",
-                    )));
+    let handle_avatar_data_url = {
+        let alive = alive.clone();
+        move |data_url: String| {
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let target_did = user_did.get_value();
+            let _ = set_profile_msg.try_set(Some(i18n.tr_untracked(
+                "preferences_msg_avatar_processing",
+                "Processing avatar derivatives...",
+            )));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-                Err(e) => set_profile_msg.set(Some(e)),
-            }
-        });
-    };
-
-    let save_preferences_profile = move || {
-        set_saving_profile.set(true);
-        set_profile_msg.set(None);
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        let fallback_jwt = initial_jwt.get_untracked();
-        let next_ui = ui_loc.get_untracked();
-        let next_in = in_loc.get_untracked();
-        let next_pinned_ui = pinned_ui_locs.get_untracked();
-        let next_pinned_in = pinned_in_locs.get_untracked();
-        let patch = serde_json::json!({
-            "displayName": display_name.get_untracked(),
-            "penName": pen_name.get_untracked(),
-            "bio": bio.get_untracked(),
-            "avatarAssetId": avatar_asset_id.get_untracked(),
-            "avatarUrl": avatar_url.get_untracked(),
-            "avatarThumbUrl": avatar_thumb_url.get_untracked(),
-            "website": website.get_untracked(),
-            "location": location.get_untracked(),
-            "timezone": timezone.get_untracked(),
-            "preferredFormat": preferred_format.get_untracked(),
-            "uiLocale": next_ui,
-            "defaultInputLocale": next_in,
-            "preferredUiLocales": next_pinned_ui,
-            "preferredInputLocales": next_pinned_in,
-            "presenceStatus": presence_status.get_untracked(),
-            "showPresenceStatus": show_presence_status.get_untracked(),
-            "presenceStatuses": presence_statuses.get_untracked(),
-        });
-        i18n.ui_locale.set(next_ui);
-        i18n.input_locale.set(next_in);
-        i18n.pinned_ui_locales.set(next_pinned_ui);
-
-        leptos::task::spawn_local(async move {
-            match save_profile_patch(auth_url.as_deref(), fallback_jwt.as_deref(), patch).await {
-                Ok(updated) => {
-                    on_profile_updated(updated);
-                    set_profile_msg.set(Some(i18n.tr_untracked(
-                        "preferences_msg_saved",
-                        "Preferences saved.",
-                    )));
-                    on_toast(i18n.tr_untracked("preferences_toast_saved", "Preferences saved"));
-                }
-                Err(e) => set_profile_msg.set(Some(e)),
-            }
-            set_saving_profile.set(false);
-        });
-    };
-
-    let save_notif_channels = move || {
-        let p = notif_prefs.get_untracked();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::put("/api/notifications/preferences")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "inAppEnabled": p.in_app_enabled,
-                    "webPushEnabled": p.web_push_enabled,
-                    "nativePushEnabled": p.native_push_enabled,
-                    "emailEnabled": p.email_enabled,
-                    "emailDigestMode": p.email_digest_mode,
-                    "notifyGroupInvites": p.notify_group_invites,
-                    "notifySecuritySignins": p.notify_security_signins,
-                    "notifyMaturityReleases": p.notify_maturity_releases,
-                    "notifyMaturityUnblocked": p.notify_maturity_unblocked,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        on_toast(i18n.tr_untracked(
-                            "preferences_toast_notif_saved",
-                            "Notification channels updated",
-                        ));
-                    }
-                }
-            }
-        });
-    };
-
-    let register_device = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let platform = dev_platform.get_untracked();
-        let transport = dev_transport.get_untracked();
-        let tok = dev_token.get_untracked();
-        let label = dev_label.get_untracked();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/notifications/devices")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "platform": platform,
-                    "transport": transport,
-                    "endpointOrToken": tok,
-                    "deviceLabel": label,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_dev_token.set(String::new());
-                        reload_channels_and_admin();
-                        on_toast(i18n.tr_untracked(
-                            "preferences_toast_device_reg",
-                            "Push device registered",
-                        ));
-                    }
-                }
-            }
-        });
-    };
-
-    let send_test_notification = move |_| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::post("/api/notifications/test")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
+                match upload_avatar_file(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    data_url,
+                    Some(target_did),
+                )
                 .await
-            {
-                if resp.ok() {
-                    on_toast(i18n.tr_untracked(
-                        "preferences_toast_test_sent",
-                        "Test notification & email dispatched",
-                    ));
-                } else {
-                    let msg = resp.text().await.unwrap_or_default();
-                    set_profile_msg.set(Some(msg));
+                {
+                    Ok(uploaded) => {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = set_avatar_asset_id.try_set(uploaded.asset_id);
+                        let _ = set_avatar_url.try_set(uploaded.medium_url);
+                        let _ = set_avatar_thumb_url.try_set(uploaded.thumb_url);
+                        if let Ok(updated) = save_profile_patch(
+                            auth_url.as_deref(),
+                            fallback_jwt.as_deref(),
+                            serde_json::json!({}),
+                        )
+                        .await
+                        {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            on_profile_updated(updated);
+                        }
+                        let _ = set_profile_msg.try_set(Some(i18n.tr_untracked(
+                            "preferences_msg_avatar_saved",
+                            "Avatar saved.",
+                        )));
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_profile_msg.try_set(Some(e));
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
+    };
+
+    let save_preferences_profile = {
+        let alive = alive.clone();
+        move || {
+            let _ = set_saving_profile.try_set(true);
+            let _ = set_profile_msg.try_set(None);
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let next_ui = ui_loc.try_get_untracked().unwrap_or_default();
+            let next_in = in_loc.try_get_untracked().unwrap_or_default();
+            let next_pinned_ui = pinned_ui_locs.try_get_untracked().unwrap_or_default();
+            let next_pinned_in = pinned_in_locs.try_get_untracked().unwrap_or_default();
+            let patch = serde_json::json!({
+                "displayName": display_name.try_get_untracked().unwrap_or_default(),
+                "penName": pen_name.try_get_untracked().unwrap_or_default(),
+                "bio": bio.try_get_untracked().unwrap_or_default(),
+                "avatarAssetId": avatar_asset_id.try_get_untracked().unwrap_or_default(),
+                "avatarUrl": avatar_url.try_get_untracked().unwrap_or_default(),
+                "avatarThumbUrl": avatar_thumb_url.try_get_untracked().unwrap_or_default(),
+                "website": website.try_get_untracked().unwrap_or_default(),
+                "location": location.try_get_untracked().unwrap_or_default(),
+                "timezone": timezone.try_get_untracked().unwrap_or_default(),
+                "preferredFormat": preferred_format.try_get_untracked().unwrap_or_default(),
+                "uiLocale": next_ui,
+                "defaultInputLocale": next_in,
+                "preferredUiLocales": next_pinned_ui,
+                "preferredInputLocales": next_pinned_in,
+                "presenceStatus": presence_status.try_get_untracked().unwrap_or_default(),
+                "showPresenceStatus": show_presence_status.try_get_untracked().unwrap_or(true),
+                "presenceStatuses": presence_statuses.try_get_untracked().unwrap_or_default(),
+            });
+            let _ = i18n.ui_locale.try_set(next_ui);
+            let _ = i18n.input_locale.try_set(next_in);
+            let _ = i18n.pinned_ui_locales.try_set(next_pinned_ui);
+
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                match save_profile_patch(auth_url.as_deref(), fallback_jwt.as_deref(), patch)
+                    .await
+                {
+                    Ok(updated) => {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        on_profile_updated(updated);
+                        let _ = set_profile_msg.try_set(Some(i18n.tr_untracked(
+                            "preferences_msg_saved",
+                            "Preferences saved.",
+                        )));
+                        on_toast(i18n.tr_untracked("preferences_toast_saved", "Preferences saved"));
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_profile_msg.try_set(Some(e));
+                        }
+                    }
+                }
+                let _ = set_saving_profile.try_set(false);
+            });
+        }
+    };
+
+    let save_notif_channels = {
+        let alive = alive.clone();
+        move || {
+            let p = notif_prefs.try_get_untracked().unwrap_or_default();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::put("/api/notifications/preferences")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "inAppEnabled": p.in_app_enabled,
+                        "webPushEnabled": p.web_push_enabled,
+                        "nativePushEnabled": p.native_push_enabled,
+                        "emailEnabled": p.email_enabled,
+                        "emailDigestMode": p.email_digest_mode,
+                        "notifyGroupInvites": p.notify_group_invites,
+                        "notifySecuritySignins": p.notify_security_signins,
+                        "notifyMaturityReleases": p.notify_maturity_releases,
+                        "notifyMaturityUnblocked": p.notify_maturity_unblocked,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            on_toast(i18n.tr_untracked(
+                                "preferences_toast_notif_saved",
+                                "Notification channels updated",
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let register_device = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let platform = dev_platform.try_get_untracked().unwrap_or_default();
+            let transport = dev_transport.try_get_untracked().unwrap_or_default();
+            let tok = dev_token.try_get_untracked().unwrap_or_default();
+            let label = dev_label.try_get_untracked().unwrap_or_default();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/notifications/devices")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "platform": platform,
+                        "transport": transport,
+                        "endpointOrToken": tok,
+                        "deviceLabel": label,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_dev_token.try_set(String::new());
+                            reload_channels_and_admin();
+                            on_toast(i18n.tr_untracked(
+                                "preferences_toast_device_reg",
+                                "Push device registered",
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let send_test_notification = {
+        let alive = alive.clone();
+        move |_| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::post("/api/notifications/test")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        on_toast(i18n.tr_untracked(
+                            "preferences_toast_test_sent",
+                            "Test notification & email dispatched",
+                        ));
+                    } else {
+                        let msg = resp.text().await.unwrap_or_default();
+                        if alive.is_alive() {
+                            let _ = set_profile_msg.try_set(Some(msg));
+                        }
+                    }
+                }
+            });
+        }
     };
 
     // Admin Allowlist CRUD handlers
-    let add_reader = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let val = grant_did.get_untracked().trim().to_string();
-        if val.is_empty() {
-            return;
-        }
-        let status = grant_status.get_untracked();
-        let note = new_note.get_untracked().trim().to_string();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+    let add_reader = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let val = grant_did
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if val.is_empty() {
                 return;
-            };
-            let payload = if val.starts_with("did:peer:") {
-                serde_json::json!({ "didPeer": val, "status": status, "note": note })
-            } else {
-                serde_json::json!({ "email": val, "status": status, "note": note })
-            };
-            if let Ok(req) = Request::post("/api/admin/allowlist")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&payload)
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_grant_did.set(String::new());
-                        set_new_note.set(String::new());
-                        set_admin_msg.set(Some(i18n.tr_untracked(
-                            "preferences_msg_allowlist_updated",
-                            "Allowlist updated.",
-                        )));
-                        reload_channels_and_admin();
+            }
+            let status = grant_status.try_get_untracked().unwrap_or_default();
+            let note = new_note
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let payload = if val.starts_with("did:peer:") {
+                    serde_json::json!({ "didPeer": val, "status": status, "note": note })
+                } else {
+                    serde_json::json!({ "email": val, "status": status, "note": note })
+                };
+                if let Ok(req) = Request::post("/api/admin/allowlist")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&payload)
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_grant_did.try_set(String::new());
+                            let _ = set_new_note.try_set(String::new());
+                            let _ = set_admin_msg.try_set(Some(i18n.tr_untracked(
+                                "preferences_msg_allowlist_updated",
+                                "Allowlist updated.",
+                            )));
+                            reload_channels_and_admin();
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let update_entry_status = move |did_opt: Option<String>, email: String, next_status: String| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/admin/allowlist")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "didPeer": did_opt,
-                    "email": email,
-                    "status": next_status,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
+    let update_entry_status = {
+        let alive = alive.clone();
+        move |did_opt: Option<String>, email: String, next_status: String| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/admin/allowlist")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "didPeer": did_opt,
+                        "email": email,
+                        "status": next_status,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            reload_channels_and_admin();
+                            on_toast(i18n.tr_untracked(
+                                "preferences_toast_tier_updated",
+                                "Allowlist tier updated",
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let remove_entry = {
+        let alive = alive.clone();
+        move |did_opt: Option<String>, email: String| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let query = if let Some(d) = did_opt.filter(|s| !s.is_empty()) {
+                    let enc = js_sys::encode_uri_component(&d).as_string().unwrap_or(d);
+                    format!("didPeer={enc}")
+                } else {
+                    let enc = js_sys::encode_uri_component(&email)
+                        .as_string()
+                        .unwrap_or(email);
+                    format!("email={enc}")
+                };
+                let url = format!("/api/admin/allowlist?{query}");
+                if let Ok(resp) = Request::delete(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     if resp.ok() {
                         reload_channels_and_admin();
                         on_toast(i18n.tr_untracked(
-                            "preferences_toast_tier_updated",
-                            "Allowlist tier updated",
+                            "preferences_toast_entry_removed",
+                            "Allowlist entry removed",
                         ));
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let remove_entry = move |did_opt: Option<String>, email: String| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            let query = if let Some(d) = did_opt.filter(|s| !s.is_empty()) {
-                let enc = js_sys::encode_uri_component(&d).as_string().unwrap_or(d);
-                format!("didPeer={enc}")
-            } else {
-                let enc = js_sys::encode_uri_component(&email).as_string().unwrap_or(email);
-                format!("email={enc}")
-            };
-            let url = format!("/api/admin/allowlist?{query}");
-            if let Ok(resp) = Request::delete(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    reload_channels_and_admin();
-                    on_toast(i18n.tr_untracked(
-                        "preferences_toast_entry_removed",
-                        "Allowlist entry removed",
-                    ));
+    let save_identity_accordion = {
+        let alive = alive.clone();
+        move |target_did: String| {
+            let disp = edit_display_name.try_get_untracked().unwrap_or_default();
+            let pen = edit_pen_name.try_get_untracked().unwrap_or_default();
+            let web = edit_website.try_get_untracked().unwrap_or_default();
+            let loc = edit_location.try_get_untracked().unwrap_or_default();
+            let fmt = edit_format.try_get_untracked().unwrap_or_default();
+            let role = edit_account_role.try_get_untracked().unwrap_or_default();
+            let st = edit_account_status.try_get_untracked().unwrap_or_default();
+            let b = edit_bio.try_get_untracked().unwrap_or_default();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-            }
-        });
-    };
-
-    let save_identity_accordion = move |target_did: String| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::put("/api/admin/identities/profile")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "didPeer": target_did,
-                    "displayName": edit_display_name.get_untracked(),
-                    "penName": edit_pen_name.get_untracked(),
-                    "website": edit_website.get_untracked(),
-                    "location": edit_location.get_untracked(),
-                    "preferredFormat": edit_format.get_untracked(),
-                    "accountRole": edit_account_role.get_untracked(),
-                    "accountStatus": edit_account_status.get_untracked(),
-                    "bio": edit_bio.get_untracked(),
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_edit_msg.set(Some(i18n.tr_untracked(
-                            "preferences_msg_account_updated",
-                            "Account updated.",
-                        )));
-                        reload_channels_and_admin();
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::put("/api/admin/identities/profile")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "didPeer": target_did,
+                        "displayName": disp,
+                        "penName": pen,
+                        "website": web,
+                        "location": loc,
+                        "preferredFormat": fmt,
+                        "accountRole": role,
+                        "accountStatus": st,
+                        "bio": b,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_edit_msg.try_set(Some(i18n.tr_untracked(
+                                "preferences_msg_account_updated",
+                                "Account updated.",
+                            )));
+                            reload_channels_and_admin();
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
     let presence_options = Signal::derive(move || {
@@ -674,13 +861,22 @@ pub fn PreferencesView(
         ]
     });
 
+    let alive_w = alive.clone();
+    let alive_c = alive.clone();
     let resize = use_split_resize(
         prof.preferences_nav_width,
         prof.preferences_nav_collapsed,
         Callback::new(move |new_w: i32| {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_w.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
@@ -688,14 +884,24 @@ pub fn PreferencesView(
                 )
                 .await
                 {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     on_profile_updated(updated);
                 }
             });
         }),
         Callback::new(move |collapsed: bool| {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_c.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
@@ -703,6 +909,9 @@ pub fn PreferencesView(
                 )
                 .await
                 {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     on_profile_updated(updated);
                 }
             });
@@ -1253,7 +1462,7 @@ pub fn PreferencesView(
                                                             let v = event_target_checked(&ev);
                                                             set_notif_prefs.update(|np| np.web_push_enabled = v);
                                                             if v {
-                                                                request_browser_notification_permission(move |st| {
+                                                                request_browser_notification_permission(alive.clone(), move |st| {
                                                                     on_toast(format!("{} {st}", i18n.tr_untracked("preferences_toast_perm", "Browser notification permission:")));
                                                                 });
                                                             }

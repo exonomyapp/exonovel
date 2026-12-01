@@ -9,7 +9,7 @@ use sqlx::{PgPool, Row};
 
 use crate::{
     auth::AuthUser,
-    db::now_timestamp_us,
+    db::{begin_tenant_tx, now_timestamp_us},
     live::{emit_live_patch, LiveBus},
     AppState,
 };
@@ -193,11 +193,12 @@ pub async fn get_or_init_preferences(
     pool: &PgPool,
     did_peer: &str,
 ) -> Result<NotificationPreferences, String> {
+    let mut tx = begin_tenant_tx(pool, did_peer, "").await?;
     let _ = sqlx::query(
         "INSERT INTO notification_preferences (did_peer) VALUES ($1) ON CONFLICT (did_peer) DO NOTHING",
     )
     .bind(did_peer)
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
 
     let r = sqlx::query(
@@ -216,9 +217,10 @@ pub async fn get_or_init_preferences(
         "#,
     )
     .bind(did_peer)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(NotificationPreferences {
         did_peer: r.try_get("did_peer").unwrap_or_default(),
@@ -411,7 +413,8 @@ pub async fn dispatch_notification_full(
         None => prefs.email_enabled && prefs.email_digest_mode == "instant",
     };
     if should_email {
-        if let Ok(Some(row)) = sqlx::query(
+        let mut r_tx = begin_tenant_tx(pool, recipient_did, "").await?;
+        let opt_row = sqlx::query(
             r#"
             SELECT ui.email, COALESCE(up.display_name, '') AS display_name
             FROM user_identities ui
@@ -421,9 +424,12 @@ pub async fn dispatch_notification_full(
             "#,
         )
         .bind(recipient_did)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *r_tx)
         .await
-        {
+        .ok()
+        .flatten();
+        let _ = r_tx.commit().await;
+        if let Some(row) = opt_row {
             let email: Option<String> = row.try_get("email").unwrap_or(None);
             let name: String = row.try_get("display_name").unwrap_or_default();
             if let Some(to_addr) = email.filter(|s| s.contains('@')) {
@@ -443,6 +449,7 @@ pub async fn dispatch_notification_full(
         }
     }
 
+    let mut tx = begin_tenant_tx(pool, recipient_did, "").await?;
     let row = sqlx::query(
         r#"
         INSERT INTO notifications (
@@ -467,9 +474,10 @@ pub async fn dispatch_notification_full(
     .bind(&meta_json)
     .bind(&willow_path)
     .bind(ts_us)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     let item = NotificationItem {
         id: row.try_get("id").unwrap_or_default(),
@@ -524,6 +532,12 @@ pub async fn api_list_notifications(
         ));
     };
 
+    let mut tx = begin_tenant_tx(pool, did, "").await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
     let rows = sqlx::query(
         r#"
         SELECT
@@ -538,7 +552,7 @@ pub async fn api_list_notifications(
         "#,
     )
     .bind(did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| {
         (
@@ -546,6 +560,7 @@ pub async fn api_list_notifications(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    let _ = tx.commit().await;
 
     let items: Vec<NotificationItem> = rows
         .into_iter()
@@ -596,19 +611,22 @@ pub async fn api_mark_notification_read(
         ));
     };
 
-    if id == "all" {
-        let _ = sqlx::query("UPDATE notifications SET is_read = TRUE WHERE recipient_did = $1")
+    if let Ok(mut tx) = begin_tenant_tx(pool, did, "").await {
+        if id == "all" {
+            let _ = sqlx::query("UPDATE notifications SET is_read = TRUE WHERE recipient_did = $1")
+                .bind(did)
+                .execute(&mut *tx)
+                .await;
+        } else {
+            let _ = sqlx::query(
+                "UPDATE notifications SET is_read = TRUE WHERE id = $1 AND recipient_did = $2",
+            )
+            .bind(&id)
             .bind(did)
-            .execute(pool)
+            .execute(&mut *tx)
             .await;
-    } else {
-        let _ = sqlx::query(
-            "UPDATE notifications SET is_read = TRUE WHERE id = $1 AND recipient_did = $2",
-        )
-        .bind(&id)
-        .bind(did)
-        .execute(pool)
-        .await;
+        }
+        let _ = tx.commit().await;
     }
 
     emit_live_patch(
@@ -649,20 +667,27 @@ pub async fn api_get_notification_prefs(
         )
     })?;
 
-    let devices_rows = sqlx::query(
-        r#"
-        SELECT device_id, platform, transport, endpoint_or_token, device_label,
-               to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_seen_at,
-               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
-        FROM notification_devices
-        WHERE did_peer = $1
-        ORDER BY last_seen_at DESC
-        "#,
-    )
-    .bind(did)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let devices_rows = match begin_tenant_tx(pool, did, "").await {
+        Ok(mut tx) => {
+            let rows = sqlx::query(
+                r#"
+                SELECT device_id, platform, transport, endpoint_or_token, device_label,
+                       to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_seen_at,
+                       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+                FROM notification_devices
+                WHERE did_peer = $1
+                ORDER BY last_seen_at DESC
+                "#,
+            )
+            .bind(did)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap_or_default();
+            let _ = tx.commit().await;
+            rows
+        }
+        Err(_) => Vec::new(),
+    };
 
     let devices: Vec<NotificationDevice> = devices_rows
         .into_iter()
@@ -735,6 +760,12 @@ pub async fn api_update_notification_prefs(
         }
     }
 
+    let mut tx = begin_tenant_tx(pool, did, "").await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
     sqlx::query(
         r#"
         UPDATE notification_preferences
@@ -773,7 +804,7 @@ pub async fn api_update_notification_prefs(
     .bind(body.notify_security_signins)
     .bind(body.notify_maturity_releases)
     .bind(body.notify_maturity_unblocked)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         (
@@ -781,6 +812,7 @@ pub async fn api_update_notification_prefs(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    let _ = tx.commit().await;
 
     let updated = get_or_init_preferences(pool, did).await.map_err(|e| {
         (
@@ -853,6 +885,12 @@ pub async fn api_register_notification_device(
     }
 
     let device_id = format!("dev_{}", now_timestamp_us());
+    let mut tx = begin_tenant_tx(pool, did, "").await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
     sqlx::query(
         r#"
         INSERT INTO notification_devices (
@@ -869,7 +907,7 @@ pub async fn api_register_notification_device(
     .bind(body.p256dh.as_deref().unwrap_or(""))
     .bind(body.auth_secret.as_deref().unwrap_or(""))
     .bind(body.device_label.as_deref().unwrap_or("Registered Device"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         (
@@ -877,6 +915,7 @@ pub async fn api_register_notification_device(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    let _ = tx.commit().await;
 
     emit_live_patch(
         Some(pool),
@@ -957,6 +996,12 @@ pub async fn api_list_billing(
         ));
     };
 
+    let mut tx = begin_tenant_tx(pool, did, "").await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
     let rows = sqlx::query(
         r#"
         SELECT id, kind, currency, amount_cents, billing_cycle, status, counterparty_did,
@@ -969,7 +1014,7 @@ pub async fn api_list_billing(
         "#,
     )
     .bind(did)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| {
         (
@@ -977,6 +1022,7 @@ pub async fn api_list_billing(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    let _ = tx.commit().await;
 
     let items: Vec<BillingLedgerItem> = rows
         .into_iter()
@@ -1051,6 +1097,12 @@ pub async fn api_activate_sync_plan(
     };
 
     let ts_us = now_timestamp_us();
+    let mut tx = begin_tenant_tx(pool, did, "").await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
     sqlx::query(
         r#"
         UPDATE user_profiles
@@ -1065,7 +1117,7 @@ pub async fn api_activate_sync_plan(
     .bind(&body.plan_tier)
     .bind(willow_enabled)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         (
@@ -1098,9 +1150,15 @@ pub async fn api_activate_sync_plan(
     .bind(&note)
     .bind(&willow_path)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    tx.commit().await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),

@@ -1,7 +1,7 @@
 # 001. Auth & Identity Architecture
 
 Date: 2026-11-19
-Status: Proposed (for user review)
+Status: Accepted (implemented across `crates/server` and `crates/app`)
 
 ## Context
 
@@ -46,10 +46,16 @@ Ownership must be cryptographically grounded, portable across platforms, and ind
      3. **ExoNovel Preferences -> Connected Apps** lets any user inspect linked SSO providers, grant optional app access, or **Disconnect & Revoke** a single integration—calling the provider's official revocation endpoint (e.g., `https://oauth2.googleapis.com/revoke`) and purging the stored `connected_apps` tokens **without breaking primary SSO sign-in**.
    - **Preview Environment Boundary**: Because preview container URLs (`ais-dev-*`) are dynamic and cannot host server-side OAuth redirect callbacks without `redirect_uri_mismatch`, the preview app detects Neon Auth Google sign-in via `listAccounts()`, pre-fills `login_hint`, launches Google Drive consent on user click, and exposes **Preferences -> Connected Apps** status and live token revocation routed through ExoNovel's authenticated server proxy (`POST /api/oauth/google/revoke` -> `oauth2.googleapis.com/revoke`) to avoid browser CORS blocks (see [005-002](../005-docs-ui/002-gate.md)).
 
+8. **Multi-Tenant Session Boundaries, Navbar `@Persona` Separation & SSO Email Immutability**:
+   - **Account Switch vs. Persona Switch (`001-006`)**: Switching remembered accounts swaps the authoritative `owner_did` (`did:peer`), increments a monotonic `identity_epoch` to fence stale async responses, tears down and re-issues the global SSE principal, and enforces `expectedDid` (`HTTP 409 Conflict`) on concurrent CRDT sync writes. Switching Personas updates `active_persona_did` strictly within the same `owner_did` without reconnecting SSE or fragmenting ownership.
+   - **Brand-Adjacent `@<Persona>` Menu**: `@<active persona display name>` and its Persona management dropdown sit immediately to the right of ExoNovel branding in the top navbar, completely separated from the user Avatar dropdown (which handles Account switching, `Add Account`, Current Status, and Sign Out).
+   - **SSO Email Alias Immutability (`001-005`)**: Profile email alias editing (`PUT /api/account/email`) is permitted only for credential-backed accounts (`provider = 'credential'`); emails sourced from an external SSO provider remain read-only in the UI and are rejected by the server (`HTTP 403 Forbidden`).
+
 ## Sub-ADRs
 
 - [001-did-peer](001-auth/001-did-peer.md) — `did:peer` as the sole primary ownership key & SSO auto-minting/unlocking
 - [002-ng-flow](001-auth/002-ng-flow.md) — Itemized NextGraph auth flow & technologies (Keep / Modify / Drop checklist)
 - [003-wallets](001-auth/003-wallets.md) — NextGraph `ng-wallet` vs MetaMask vs Reown AppKit / Privy / Passkeys
 - [004-vault-kms](001-auth/004-vault-kms.md) — HashiCorp Vault Transit KMS vs Neon Better Auth boundaries
-- [005-device-switch](001-auth/005-device-switch.md) — Multi-account remembered device switching & Profile email alias editing
+- [005-device-switch](001-auth/005-device-switch.md) — Multi-account remembered device switching, v2 Session FSM, `@Persona` separation & SSO email immutability
+- [006-tenancy](001-auth/006-tenancy.md) — Multi-tenant `did:peer` boundaries, multi-persona attribution & 3-tier verification

@@ -18,11 +18,12 @@ As ExoNovel expanded across Scratchpad collaborators, Referrals, Groups, Admin A
 2. **Profile-Only Opt-In Presence Badge & Removal of Inline `"Active"` Noise**:
    - Never display `"Active"` status badges next to anyone's name in lists, collaboration bars, or tables; active Personas in the Persona switcher use **`"Current"`** (`persona-current-badge`) rather than `"Active"`, and **Preferences -> Registered Accounts & Roles** omits redundant `(Active)` suffixes in the Role cell when `account_status == "active"`, truncating long `did:peer` identifiers on a single line (`.exo-did-trunc`) with full-ID `title` tooltips.
    - Personal availability (**Presence Status**) appears **once and only once**—beside the signed-in user's Profile hero heading—and only when `user_profiles.show_presence_status` is enabled (`TRUE`).
-3. **Preferences-Driven Custom Status List & Quick User-Menu Switcher**:
+3. **Preferences-Driven Custom Status List, Quick Avatar-Menu Switcher & `@Persona` Separation**:
    - Users manage their Presence visibility (`show_presence_status`), selected status (`presence_status`), and reusable custom status list (`presence_statuses[]`, defaulting to `["Active", "Working", "Away"]`) in **Preferences -> Account** (`user_profiles` in Neon PostgreSQL, portable to `willow25` with zero `localStorage`).
-   - The navbar **Avatar** dropdown includes a reactive **Current Status** `<ExoSelect>` bound directly to the user's configured `presence_statuses` list so switching statuses updates immediately via `PUT /api/profile` and live SSE—keeping the dropdown open during adjustment and syncing silently without triggering distracting background arrival pulses ([009-live-ui](009-live-ui.md)).
+   - The navbar **Avatar** dropdown retains the reactive **Current Status** `<ExoSelect>` bound to `presence_statuses` (keeping the dropdown open during adjustment and syncing silently without triggering distracting background arrival pulses per [009-live-ui](009-live-ui.md)), while **Persona switching and Persona management** move to the dedicated **`@<active persona display name>`** dropdown positioned immediately to the right of ExoNovel branding ([001-005](001-auth/005-device-switch.md)).
+   - Live in-document collaborator cursor presence inside shared Scratchpad canvases (`LoroText::get_cursor` + `EphemeralStore`) is specified separately in [012-scratchpad](012-scratchpad.md) and never blurs into Profile availability status.
 
 ## Consequences
 
 - Every user name across ExoNovel carries immediate visual recognition via `.exo-avatar-inline` without cluttering lists or tables with redundant `"Active"` pills.
-- Writers retain complete control over whether their availability status is shown and which custom statuses appear in their quick menu.
+- Writers retain complete control over whether their availability status is shown and which custom statuses appear in their quick menu, with personal status clearly separated from `@<Persona>` attribution and in-document editing cursors.

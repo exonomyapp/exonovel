@@ -1,31 +1,71 @@
-# 001-005. Multi-Account Remembered Device Switching & Account Email Alias
+# 001-005. Multi-Account Remembered Device Switching, v2 Session FSM & Account Email Rules
 
 Date: 2026-11-30
-Status: Accepted (implemented in `crates/server/src/{auth,db,main}.rs` and `crates/app/src/{lib,models,profile}.rs`)
+Status: Accepted (implemented in `crates/server` and `crates/app`)
 Parent: [001-auth](../001-auth.md)
+Related: [001-did-peer](001-did-peer.md), [006-tenancy](006-tenancy.md), [006-stack](../006-stack.md), [009-live-ui](../009-live-ui.md), [010-dear-world](../010-dear-world.md), [012-scratchpad](../012-scratchpad.md)
 
 ## Context
 
-Writers collaborating across shared computers, classrooms, or personal test accounts frequently sign into multiple `did:peer` accounts on the same browser or device. Re-running full external SSO sign-out/sign-in every time two collaborators hand off a shared device introduces friction—while switching accounts must never weaken primary session verification, leak cross-account `did:peer` ownership, freeze UI state on transient errors, or rely on browser `localStorage`. Users also need a clean way to add another account directly from the Avatar menu, switch bidirectionally (`A <-> B`) without page reloads, sign back into another account immediately after signing out, and update their Profile contact/login email alias (`PUT /api/account/email`) without disturbing their underlying `did:peer` ownership key ([001-did-peer](001-did-peer.md)).
+Writers collaborating across shared computers, classrooms, or personal test accounts frequently sign into multiple `did:peer` accounts on the same browser or device (`A <-> B`) and add additional accounts via **`Add Account`**. Live testing of the initial v1 switching wiring uncovered four concrete defects requiring an explicit architectural redesign:
+
+1. **Avatar Refresh Lag on `Add Account`**: `POST /api/auth/remember-device` (`api_remember_device`) sets `exo_device_accounts` (`DEVICE_ACCOUNTS_COOKIE`) without updating `exo_active_account` (`ACTIVE_ACCOUNT_COOKIE`) for the newly created/updated `slot_id`, and `complete_authenticated_session` runs `remember_current_device_account` concurrently with `reload_device_accounts()`. Navigating into the newly added account can show the previous avatar until a full page reload.
+2. **Disposed-Signal WASM Panics Blocking Switches After Scratchpad Interaction or 2nd Switch**: Across `crates/app/src/`, `spawn_local` tasks (including `ScratchpadEditor` typing timers, 160ms Loro debounce flushes, and background API fetches) invoke `.get_untracked()`, `.set()`, and `.update()` without `Owner::on_cleanup` liveness tokens or `.try_*` variants. Unmounting `WorkspaceHomeView`/`ScratchpadEditor` on account switch leaves pending callbacks firing against disposed Leptos `0.8` (`reactive_graph`) signals, panicking in WASM and breaking click delegation across the remembered accounts list.
+3. **`Dear World` Disappearance & Empty Left Nav During Account Switch**: `switch_device_account` calls `apply_user_profile_state(&res.user)` (mutating `i18n.ui_locale`) *before* `set_current_user.set(Some(res.user))`. While viewing **Dear World**, that fires `DearWorldGuidesView`'s `Effect::new` on the outgoing instance immediately before `session_view_key` tears it down and mounts a fresh `DearWorldGuidesView` initialized with `guides = []`, `active_guide = None`, `loading = true` (`"Opening your Dear World guide..."`) and empty `nav_groups`. The orphaned outgoing fetch then panics on disposed signals, freezing subsequent switches and stranding the view with no left navigation.
+4. **Persona / Avatar Menu Coupling & Unchecked SSO Email Edits**: Persona switching currently shares the user Avatar dropdown alongside Account switching, and Profile's inline email editor allows modifying emails even when the account email comes from an external SSO provider (Google/GitHub).
 
 ## Decision
 
-1. **Server-Tracked Device Session Slots (`device_sessions` Table)**:
-   - Store remembered device sessions in Neon PostgreSQL (`device_sessions`: `slot_id`, `slot_token_hash` SHA-256, `auth_user_id`, `did_peer`, `revoked`, `last_used_at`, `expires_at` 30-day TTL).
-   - Never store raw slot tokens in PostgreSQL or browser `localStorage`; browsers hold compact HMAC-SHA256-signed `HttpOnly; Secure; SameSite=None; Partitioned` cookies (`exo_device_accounts` for remembered slots and `exo_active_account` for the selected slot).
-2. **Primary Session vs. Active Account Separation, Bidirectional In-Place Switching & Cache-Free Auth**:
-   - `PrimaryAuthUser` always authenticates the underlying Neon Better Auth / bearer session before remembering, switching, or forgetting any device slot, and all mutations enforce `verify_same_origin` (evaluating forwarded host headers cleanly ahead of `HOST`).
-   - API endpoints under `/api/*` emit `Cache-Control: no-store, no-cache, must-revalidate`, and client auth requests (`fetch_session_jwt`, `load_authenticated_user`, device account calls) use `RequestCache::NoStore` so browser HTTP caches never serve stale `/token` or `/api/auth/me` payloads immediately after signing out or switching identities.
-   - `POST /api/auth/switch-account` verifies `{ slotId }` against `device_sessions`, touches `last_used_at`, sets `exo_active_account`, and returns `{ ok, authenticated, user, accounts }` (`SwitchAccountResponse`), allowing the client to swap `current_user` and remembered accounts **in-place without signing out or reloading the page**, tear down and restart the global SSE connector cleanly per `(auth_user_id, did_peer)`, and surface localized error toasts on failure without freezing buttons.
-   - `POST /api/auth/sign-out` clears the active session slot (`exo_active_account`) alongside the auth session so signing out and immediately signing in as a second account updates the UI to the newly signed-in user without a manual refresh.
-   - Selecting **`Add Account`** (`device_acct_add`) at the bottom of the Avatar dropdown clears only the active session cleanly (preserving remembered device slots), remembers short-lived OAuth transition intent in `sessionStorage` (`exo_adding_account`) across external SSO redirects when needed, and opens the Sign-In view directly without requiring manual sign-out first.
-   - Inside the remembered accounts list, the active account renders a quiet checkmark (`✓`, `.exo-acct-current-check`) instead of redundant `"Signed in"` pills.
-   - Users can remove any remembered account from the device at any time via `POST /api/auth/forget-device-account` (revoking `device_sessions.revoked = TRUE` and clearing the slot cookie).
-3. **Inline Account Email Alias Editing (`PUT /api/account/email`)**:
-   - **Profile -> Overview** displays the signed-in user's Account Email with an inline edit control backed by `PUT /api/account/email` (`update_user_email`).
-   - The server normalizes email format, enforces case-insensitive uniqueness across `user_identities`, updates the alias cleanly without altering `did_peer`, and emits an immediate live SSE `profile` patch (`changed_fields: ["email"]`).
+### 1. Server-Tracked Device Session Slots & Atomic Dual-Cookie Issuance
+
+- **PostgreSQL `device_sessions` Table**: Persist remembered slots (`slot_id`, `slot_token_hash` SHA-256, `auth_user_id`, `did_peer`, `revoked`, `last_used_at`, `expires_at` 30-day TTL). Never store raw slot tokens in PostgreSQL or credentials in `localStorage`.
+- **Signed Partitioned Cookies**: Browsers store compact HMAC-SHA256-signed `HttpOnly; Secure; SameSite=None; Partitioned` cookies (`exo_device_accounts` and `exo_active_account`).
+- **`api_remember_device` Dual-Cookie Contract**: `POST /api/auth/remember-device` atomically sets **both** `exo_device_accounts` and `exo_active_account` (pointing at the remembered `slot_id`) and returns the authoritative updated `accounts` list alongside the resolved `activeSlotId`.
+- **`Cache-Control: no-store` & `RequestCache::NoStore`**: All `/api/*` endpoints emit `Cache-Control: no-store, no-cache, must-revalidate`, and client auth/device requests use `RequestCache::NoStore`. `verify_same_origin` evaluates forwarded host headers ahead of `HOST`.
+
+### 2. v2 Client `SessionPhase` FSM, `did:peer` Primacy & Sequential `Add Account` Hydration
+
+- **`did:peer`-First Keying**: Key `last_sse_key`, `session_view_key`, and `desk_render_key` primarily on **`did_peer`** (`owner_did`) per [006-tenancy](006-tenancy.md), rather than prioritizing `auth_user_id`.
+- **Monotonic `identity_epoch` & Explicit `SessionPhase` FSM**:
+  - Replace ad-hoc boolean flags (`adding_account`, `switching_slot`) with an explicit `SessionPhase` state machine (`Bootstrapping`, `Anonymous`, `Authenticated`, `SwitchingAccount`, `AddingAccount`) paired with an `identity_epoch: RwSignal<u64>` incremented on every account transition or sign-out.
+  - Every tenant-scoped async request validates `captured_epoch == identity_epoch.try_get_untracked()` before touching UI signals, guaranteeing non-sticky error recovery on failure and ignoring stale `A -> B -> A` races.
+- **Sequential `Add Account` Completion & Keyed Avatar Rendering**:
+  - `complete_authenticated_session` awaits `remember_current_device_account` **sequentially before** committing `SessionPhase::Authenticated` (with refreshed `user`, `accounts`, `active_slot`, and cleared `adding_account` intent) so `Accounts` and active `avatarUrl` hydrate synchronously in one render pass.
+  - The navbar avatar image (`<img>`) keys explicitly on `(did_peer, active_persona_did, avatar_url)` with cache-safe URL revision handling so adding or switching accounts swaps the avatar immediately without page reload.
+- **Atomic Switch Commit Order**: `switch_device_account` sets `current_user`, `device_accounts`, `active_slot`, and `identity_epoch` cleanly before applying `apply_user_profile_state` / locale updates so no outgoing child component fires stale effects prior to unmount.
+- **In-Place Bidirectionality & Forget/Sign-Out**:
+  - `POST /api/auth/switch-account` returns `{ ok, authenticated, user, accounts }` (`SwitchAccountResponse`) for reload-free switching (`A <-> B`) with per-`did:peer` SSE restart.
+  - Inside the Avatar accounts list, the active slot displays a quiet checkmark (`✓`, `.exo-acct-current-check`) instead of redundant `"Signed in"` pills.
+  - `POST /api/auth/sign-out` clears `exo_active_account` cleanly (leaving remembered slots intact unless explicitly forgotten via `POST /api/auth/forget-device-account`).
+
+### 3. Leptos 0.8 (`reactive_graph`) Lifecycle Safety & Persistent `Dear World` Shell Cache
+
+- **Owner-Scoped Async Cancellation (`SpawnScope` / `on_cleanup`)**:
+  - All `spawn_local` tasks inside unmountable views (`WorkspaceHomeView`, `ScratchpadEditor`, `ProfilePage`, `PreferencesPage`, `ConnectedAppsPanel`, `CmsView`, `DearWorldGuidesView`) register an `on_cleanup` liveness flag (`Arc<AtomicBool>`) and optional `AbortController` + timer cancellation handles.
+  - Callbacks inside `spawn_local` must never call bare `.get()`, `.get_untracked()`, `.set()`, or `.update()`; they verify liveness and use `.try_get_untracked()`, `.try_set()`, and `.try_update()` exclusively (`006-stack`, enforced statically by `audit.py`).
+- **Hoisted Public `Dear World` Cache (`010-dear-world`)**:
+  - Because **Dear World** is a public non-tenant onboarding library, hoist its loaded guide list and active chapter cache (`DearWorldCache`: `locale`, `guides`, `active_slug`) to the persistent root `<App/>` shell rather than destroying and re-fetching inside `session_view_key` remounts.
+  - Switching accounts while reading **Dear World** preserves visible chapter prose and left split navigation immediately; locale changes triggered by the newly active user's profile revalidate guides gracefully in place without blanking the page to `"Opening your Dear World guide..."`.
+
+### 4. Separation of Navbar `@<Persona>` Menu vs. User Avatar Menu
+
+- **Right of ExoNovel Branding (`@<active persona display name>`)**:
+  - Render `@` + the signed-in user's currently selected Persona display name immediately to the right of the ExoNovel brand mark in the top navbar, paired with an adjacent dropdown trigger opening the **Persona Management** panel (switching active Persona, editing Personas, creating new Personas).
+- **Scoped User Avatar Dropdown**:
+  - Remove Persona switching and `"Personas"` management items completely from the user Avatar dropdown (`navbar-menu`).
+  - Retain the Avatar dropdown strictly for: account identity summary, remembered Account switching (`A <-> B`) + `Add Account`, inline **Current Status** `<ExoSelect>`, Profile / Preferences shortcuts, Docs & ADRs (for allowlisted admins), and Sign Out.
+
+### 5. SSO Email Alias Immutability (`PUT /api/account/email`)
+
+- **Credential-Only Editing**: **Profile -> Overview** permits editing **Account Email** via `PUT /api/account/email` (`update_user_email`) **only when the signed-in identity originates from email/credential auth (`provider = 'credential'`)**.
+- **SSO Origin Lock (Google, GitHub, External OAuth)**:
+  - `UserSessionView` exposes `emailEditable: bool` (false whenever the linked primary/email-bearing account originates from an external SSO provider).
+  - The UI renders the SSO email address read-only with a clear localized notice (`provider` badge / lock explanation) and hides/disables the inline edit button.
+  - `PUT /api/account/email` validates the account's auth origin server-side inside `crates/server` and rejects mutations on SSO-derived emails with **`HTTP 403 Forbidden` (`code: "sso_email_immutable"`)**.
+  - When `emailEditable == true`, updates normalize casing, verify case-insensitive uniqueness across `user_identities`, keep `did_peer` invariant, and broadcast an immediate live SSE `profile` patch (`changed_fields: ["email"]`).
 
 ## Consequences
 
-- Collaborators sharing a device switch bidirectionally between each other's `did:peer` accounts, add new accounts in one click, and switch Personas under their own `did:peer` from one unified Avatar dropdown with server-enforced revocation and zero reloads or `localStorage` credential storage.
-- Updating an account's email alias updates login/profile metadata cleanly while keeping `did:peer` ownership invariant.
+- `Add Account` and repeated `A <-> B` account switches across **Desk**, **Scratchpad**, and **Dear World** remain immune to WASM disposed-signal panics, stale async races, missing avatars, and vanishing left navigation.
+- Users immediately distinguish **which Account (`did:peer` tenant)** is signed in (Avatar menu) from **which `@Persona`** they are writing under (brand-adjacent navbar dropdown).
+- External SSO-verified email addresses stay authoritative and tamper-proof in both UI and server API layers.

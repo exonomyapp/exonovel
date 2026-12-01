@@ -7,14 +7,41 @@ use crate::{
     i18n::use_i18n,
     live::use_live_sync,
     models::{
-        is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt, sleep_ms, AuthConfigResponse,
-        LocaleDescriptor, ScratchpadStateView, ScratchpadSummary, ScratchpadWorkspaceResponse,
+        is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt, sleep_ms, use_alive_guard,
+        AuthConfigResponse, LocaleDescriptor, ScratchpadStateView, ScratchpadSummary,
+        ScratchpadWorkspaceResponse,
+    },
+    presence::{
+        measure_body_cursor_boxes, spawn_scratchpad_presence_ws, DocumentOccupancyBar,
+        LoroCursorOverlay, MeasuredCursorBox, PresenceClientHandle,
     },
     ui::{
         select_opt, CertificateOwnerIcon, ChevronToggleIcon, EnvelopeClosedIcon, ExoSelect,
         UsersIcon,
     },
 };
+
+#[cfg(not(feature = "ssr"))]
+fn next_presence_client_id() -> String {
+    let now = js_sys::Date::now() as u64;
+    let rand = (js_sys::Math::random() * 1_000_000.0) as u64;
+    format!("web-{now:x}-{rand:x}")
+}
+
+#[cfg(feature = "ssr")]
+fn next_presence_client_id() -> String {
+    "ssr-client".to_string()
+}
+
+#[cfg(not(feature = "ssr"))]
+fn now_ms_safe() -> i64 {
+    js_sys::Date::now() as i64
+}
+
+#[cfg(feature = "ssr")]
+fn now_ms_safe() -> i64 {
+    0
+}
 
 fn doc_from_snapshot_bytes(bytes: &[u8]) -> LoroDoc {
     if bytes.is_empty() {
@@ -75,13 +102,13 @@ fn preserve_selection_after_remote_edit(
     new_text: &str,
     next_value_setter: impl FnOnce(String),
 ) {
-    let sel = body_ref.get_untracked().and_then(|el| {
+    let sel = body_ref.try_get_untracked().flatten().and_then(|el| {
         let s = el.selection_start().ok().flatten()?;
         let e = el.selection_end().ok().flatten()?;
         Some((s, e))
     });
     next_value_setter(new_text.to_string());
-    if let (Some(el), Some((s, e))) = (body_ref.get_untracked(), sel) {
+    if let (Some(el), Some((s, e))) = (body_ref.try_get_untracked().flatten(), sel) {
         let old_u16: Vec<u16> = old_text.encode_utf16().collect();
         let new_u16: Vec<u16> = new_text.encode_utf16().collect();
         let mut prefix = 0_usize;
@@ -117,11 +144,50 @@ fn preserve_selection_after_remote_edit(
     next_value_setter(new_text.to_string());
 }
 
+#[cfg(not(feature = "ssr"))]
+fn read_textarea_selection(body_ref: NodeRef<leptos::html::Textarea>) -> (usize, usize) {
+    body_ref
+        .try_get_untracked()
+        .flatten()
+        .and_then(|el| {
+            let s = el.selection_start().ok().flatten()? as usize;
+            let e = el.selection_end().ok().flatten()? as usize;
+            Some((s, e))
+        })
+        .unwrap_or((0, 0))
+}
+
+#[cfg(feature = "ssr")]
+fn read_textarea_selection(_body_ref: NodeRef<leptos::html::Textarea>) -> (usize, usize) {
+    (0, 0)
+}
+
+#[cfg(not(feature = "ssr"))]
+fn read_input_selection(title_ref: NodeRef<leptos::html::Input>) -> (usize, usize) {
+    title_ref
+        .try_get_untracked()
+        .flatten()
+        .and_then(|el| {
+            let s = el.selection_start().ok().flatten()? as usize;
+            let e = el.selection_end().ok().flatten()? as usize;
+            Some((s, e))
+        })
+        .unwrap_or((0, 0))
+}
+
+#[cfg(feature = "ssr")]
+fn read_input_selection(_title_ref: NodeRef<leptos::html::Input>) -> (usize, usize) {
+    (0, 0)
+}
+
 #[component]
 pub fn ScratchpadEditor(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
     self_did: String,
+    #[prop(default = String::new())] active_persona_did: String,
+    #[prop(default = String::new())] author_display_name: String,
+    #[prop(default = String::new())] author_avatar_url: String,
     pinned_codes: Vec<String>,
     selected_format: ReadSignal<String>,
     active_scratchpad_id: RwSignal<Option<String>>,
@@ -131,9 +197,23 @@ pub fn ScratchpadEditor(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let live = use_live_sync();
+    let alive = use_alive_guard();
 
     let pinned_sv = StoredValue::new(pinned_codes);
-    let self_did_sv = StoredValue::new(self_did);
+    let self_did_sv = StoredValue::new(self_did.clone());
+    let persona_did_sv = StoredValue::new(active_persona_did.clone());
+    let author_name_sv = StoredValue::new(if author_display_name.trim().is_empty() {
+        "Writer".to_string()
+    } else {
+        author_display_name
+    });
+    let author_avatar_sv = StoredValue::new(author_avatar_url);
+    let self_identity_key = if active_persona_did.is_empty() {
+        self_did.clone()
+    } else {
+        format!("{self_did}:{active_persona_did}")
+    };
+    let self_identity_key_sv = StoredValue::new(self_identity_key.clone());
 
     let (loading, set_loading) = signal(true);
     let (scratchpads, set_scratchpads) = signal::<Vec<ScratchpadSummary>>(Vec::new());
@@ -161,7 +241,109 @@ pub fn ScratchpadEditor(
     let (creating_work, set_creating_work) = signal(false);
     let (create_menu_open, set_create_menu_open) = signal(false);
 
+    let title_ref = NodeRef::<leptos::html::Input>::new();
     let body_ref = NodeRef::<leptos::html::Textarea>::new();
+    let mirror_ref = NodeRef::<leptos::html::Div>::new();
+
+    // Live collaborator EphemeralStore presence & measured visual overlay boxes
+    let cur_presence = RwSignal::new(PresenceClientHandle::new(next_presence_client_id()));
+    let (active_ws_pad_id, set_active_ws_pad_id) = signal(String::new());
+    let (cursor_boxes, set_cursor_boxes) = signal::<Vec<MeasuredCursorBox>>(Vec::new());
+    let remote_cursors_sig = RwSignal::new(Vec::new());
+    let join_leave_sig = RwSignal::new(String::new());
+
+    {
+        let cleanup_id_key = self_identity_key.clone();
+        on_cleanup(move || {
+            if let Some(h) = cur_presence.try_get_untracked() {
+                h.close_and_clear(&cleanup_id_key);
+            }
+        });
+    }
+
+    // Keep reactive read-signals mirrored cleanly from active PresenceClientHandle
+    Effect::new(move |_| {
+        let handle = cur_presence.get();
+        let next_cursors = handle.remote_cursors.get();
+        let _ = remote_cursors_sig.try_set(next_cursors);
+    });
+    Effect::new(move |_| {
+        let handle = cur_presence.get();
+        let notice = handle.join_leave_notice.get();
+        let _ = join_leave_sig.try_set(notice);
+    });
+
+    // Manage WebSocket presence room connection cleanly when active scratchpad_id changes
+    Effect::new(move |_| {
+        let pad_id = state_view.get().scratchpad_id;
+        if pad_id.is_empty() {
+            return;
+        }
+        if active_ws_pad_id.get_untracked() == pad_id {
+            return;
+        }
+        set_active_ws_pad_id.set(pad_id.clone());
+        let id_key = self_identity_key_sv.get_value();
+        if let Some(prev) = cur_presence.try_get_untracked() {
+            prev.close_and_clear(&id_key);
+        }
+        let next_handle = PresenceClientHandle::new(next_presence_client_id());
+        let _ = cur_presence.try_set(next_handle.clone());
+        let _ = remote_cursors_sig.try_set(Vec::new());
+
+        let joined_lbl = i18n.tr_untracked("scratchpad_joined_notice", "joined the scratchpad");
+        let left_lbl = i18n.tr_untracked("scratchpad_left_notice", "left the scratchpad");
+        spawn_scratchpad_presence_ws(
+            alive.clone(),
+            pad_id,
+            id_key,
+            joined_lbl,
+            left_lbl,
+            auth_config,
+            initial_jwt,
+            snapshot_bytes,
+            next_handle,
+        );
+    });
+
+    // Re-measure remote cursor pixel coordinates whenever body text or remote cursors change
+    let refresh_overlay_boxes = move || {
+        let body_txt = body_val.try_get_untracked().unwrap_or_default();
+        let cursors = remote_cursors_sig.try_get_untracked().unwrap_or_default();
+        let boxes = measure_body_cursor_boxes(body_ref, mirror_ref, &body_txt, &cursors);
+        let _ = set_cursor_boxes.try_set(boxes);
+    };
+
+    Effect::new(move |_| {
+        let body_txt = body_val.get();
+        let cursors = remote_cursors_sig.get();
+        let boxes = measure_body_cursor_boxes(body_ref, mirror_ref, &body_txt, &cursors);
+        let _ = set_cursor_boxes.try_set(boxes);
+    });
+
+    let publish_local_cursor = move |field: &'static str, is_typing: bool| {
+        let Some(handle) = cur_presence.try_get_untracked() else {
+            return;
+        };
+        let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
+        let doc = doc_from_snapshot_bytes(&snap);
+        let (anchor, head) = if field == "title" {
+            read_input_selection(title_ref)
+        } else {
+            read_textarea_selection(body_ref)
+        };
+        handle.publish_local_cursor(
+            &doc,
+            &self_did_sv.get_value(),
+            &persona_did_sv.get_value(),
+            &author_name_sv.get_value(),
+            &author_avatar_sv.get_value(),
+            field,
+            anchor,
+            head,
+            is_typing,
+        );
+    };
 
     let apply_loaded_workspace = move |ws: ScratchpadWorkspaceResponse| {
         let active_snap = B64.decode(ws.active.snapshot_b64.trim()).unwrap_or_default();
@@ -179,314 +361,434 @@ pub fn ScratchpadEditor(
             ws.active.body.clone()
         };
         if !ws.active.input_locale.is_empty() {
-            i18n.input_locale.set(ws.active.input_locale.clone());
+            let _ = i18n.input_locale.try_set(ws.active.input_locale.clone());
         }
-        set_scratchpads.set(ws.scratchpads);
-        set_title_val.set(resolved_title);
-        let old_body = body_val.get_untracked();
+        let _ = set_scratchpads.try_set(ws.scratchpads);
+        let _ = set_title_val.try_set(resolved_title);
+        let old_body = body_val.try_get_untracked().unwrap_or_default();
         if old_body != resolved_body {
             preserve_selection_after_remote_edit(body_ref, &old_body, &resolved_body, |next| {
-                set_body_val.set(next);
+                let _ = set_body_val.try_set(next);
             });
         }
-        set_snapshot_bytes.set(active_snap);
-        set_sync_base_snapshot.set(None);
-        set_state_view.set(ws.active);
-        set_loading.set(false);
+        let _ = set_snapshot_bytes.try_set(active_snap);
+        let _ = set_sync_base_snapshot.try_set(None);
+        let _ = set_state_view.try_set(ws.active);
+        let _ = set_loading.try_set(false);
+        if let Some(h) = cur_presence.try_get_untracked() {
+            h.reproject_cursors(&doc, &self_identity_key_sv.get_value(), now_ms_safe());
+        }
     };
 
-    let fetch_scratchpad = move |pad_id: Option<String>| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_loading.set(false);
-                return;
-            };
-            let url = match pad_id {
-                Some(id) if !id.trim().is_empty() => format!("/api/scratchpad?id={id}"),
-                _ => "/api/scratchpad".to_string(),
-            };
-            if let Ok(resp) = Request::get(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(ws) = resp.json::<ScratchpadWorkspaceResponse>().await {
-                        apply_loaded_workspace(ws);
+    let fetch_scratchpad = {
+        let alive = alive.clone();
+        move |pad_id: Option<String>| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    if alive.is_alive() {
+                        let _ = set_loading.try_set(false);
+                    }
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let url = match pad_id {
+                    Some(id) if !id.trim().is_empty() => format!("/api/scratchpad?id={id}"),
+                    _ => "/api/scratchpad".to_string(),
+                };
+                if let Ok(resp) = Request::get(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
                         return;
                     }
+                    if resp.ok() {
+                        if let Ok(ws) = resp.json::<ScratchpadWorkspaceResponse>().await {
+                            if alive.is_alive() {
+                                apply_loaded_workspace(ws);
+                            }
+                            return;
+                        }
+                    }
                 }
-            }
-            set_loading.set(false);
-        });
+                if alive.is_alive() {
+                    let _ = set_loading.try_set(false);
+                }
+            });
+        }
     };
 
     // Initial load & react when external notification acceptance selects a specific scratchpad
-    Effect::new(move |_| {
-        let req_id = active_scratchpad_id.get();
-        fetch_scratchpad(req_id);
-    });
+    {
+        let fetch_init = fetch_scratchpad.clone();
+        Effect::new(move |_| {
+            let req_id = active_scratchpad_id.get();
+            fetch_init(req_id);
+        });
+    }
 
     // Wake-up / reconnect / tab-focus catch-up reconciliation (zero manual reload)
-    Effect::new(move |_| {
-        let seq = live.resync_seq.get();
-        if seq > 0 {
-            fetch_scratchpad(active_scratchpad_id.get_untracked());
-        }
-    });
+    {
+        let fetch_resync = fetch_scratchpad.clone();
+        Effect::new(move |_| {
+            let seq = live.resync_seq.get();
+            if seq > 0 {
+                fetch_resync(active_scratchpad_id.get_untracked());
+            }
+        });
+    }
 
     // Live SSE handler: import remote Loro deltas & participant updates seamlessly
-    Effect::new(move |_| {
-        let _seq = live.pulse_seq.get();
-        let Some(ev) = live.last_event.get() else {
-            return;
-        };
-        if ev.entity_kind != "scratchpad" {
-            return;
-        }
-        let current_id = state_view.get_untracked().scratchpad_id;
-        if current_id.is_empty() || ev.entity_id != current_id {
-            return;
-        }
-
-        if ev.op == "loro_delta" {
-            let editor_did = ev
-                .payload
-                .get("editorDid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if !editor_did.is_empty() && self_did_sv.with_value(|d| d == &editor_did) {
+    {
+        let alive = alive.clone();
+        let fetch_sse = fetch_scratchpad.clone();
+        Effect::new(move |_| {
+            let _seq = live.pulse_seq.get();
+            let Some(ev) = live.last_event.get() else {
+                return;
+            };
+            if ev.entity_kind != "scratchpad" {
+                return;
+            }
+            let current_id = state_view.get_untracked().scratchpad_id;
+            if current_id.is_empty() || ev.entity_id != current_id {
                 return;
             }
 
-            set_remote_typing_active.set(true);
-            set_remote_typing_did.set(if editor_did.is_empty() {
-                None
-            } else {
-                Some(editor_did)
-            });
-            let next_rseq = remote_typing_seq.get_untracked() + 1;
-            set_remote_typing_seq.set(next_rseq);
-            leptos::task::spawn_local(async move {
-                sleep_ms(1800).await;
-                if remote_typing_seq.get_untracked() == next_rseq {
-                    set_remote_typing_active.set(false);
-                    set_remote_typing_did.set(None);
+            if ev.op == "loro_delta" {
+                let editor_did = ev
+                    .payload
+                    .get("editorDid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !editor_did.is_empty() && self_did_sv.with_value(|d| d == &editor_did) {
+                    return;
                 }
-            });
 
-            if let Some(in_loc) = ev.payload.get("inputLocale").and_then(|v| v.as_str()) {
-                if !in_loc.is_empty() {
-                    i18n.input_locale.set(in_loc.to_string());
-                }
-            }
-
-            let update_b64 = ev
-                .payload
-                .get("updateB64")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if update_b64.is_empty() {
-                fetch_scratchpad(Some(current_id));
-                return;
-            }
-            if let Ok(delta_bytes) = B64.decode(update_b64) {
-                let doc = doc_from_snapshot_bytes(&snapshot_bytes.get_untracked());
-                if doc.import(&delta_bytes).is_ok() {
-                    let next_title = doc.get_text("title").to_string();
-                    let next_body = doc.get_text("body").to_string();
-                    let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
-                    set_snapshot_bytes.set(next_snap);
-                    set_title_val.set(next_title);
-                    let old_body = body_val.get_untracked();
-                    if old_body != next_body {
-                        preserve_selection_after_remote_edit(
-                            body_ref,
-                            &old_body,
-                            &next_body,
-                            |s| set_body_val.set(s),
-                        );
-                    }
+                set_remote_typing_active.set(true);
+                set_remote_typing_did.set(if editor_did.is_empty() {
+                    None
                 } else {
-                    fetch_scratchpad(Some(current_id));
-                }
-            }
-        } else {
-            // collaborator_invited / collaborator_accepted / work_created
-            fetch_scratchpad(Some(current_id));
-        }
-    });
+                    Some(editor_did)
+                });
+                let next_rseq = remote_typing_seq.get_untracked() + 1;
+                set_remote_typing_seq.set(next_rseq);
+                let alive_timer = alive.clone();
+                leptos::task::spawn_local(async move {
+                    sleep_ms(1800).await;
+                    if !alive_timer.is_alive() {
+                        return;
+                    }
+                    if remote_typing_seq.try_get_untracked() == Some(next_rseq) {
+                        let _ = set_remote_typing_active.try_set(false);
+                        let _ = set_remote_typing_did.try_set(None);
+                    }
+                });
 
-    let schedule_loro_edit = move |new_title: Option<String>, new_body: Option<String>| {
-        let cur_state = state_view.get_untracked();
-        if cur_state.scratchpad_id.is_empty() {
-            return;
-        }
-        let prev_snap = snapshot_bytes.get_untracked();
-        if sync_base_snapshot.get_untracked().is_none() {
-            set_sync_base_snapshot.set(Some(prev_snap.clone()));
-        }
-        let doc = doc_from_snapshot_bytes(&prev_snap);
-        let mut changed = false;
-        if let Some(t) = new_title {
-            set_title_val.set(t.clone());
-            changed |= apply_char_diff(&doc.get_text("title"), &t);
-        }
-        if let Some(b) = new_body {
-            set_body_val.set(b.clone());
-            changed |= apply_char_diff(&doc.get_text("body"), &b);
-        }
-        if !changed {
-            return;
-        }
-        doc.commit();
-        let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
-        set_snapshot_bytes.set(next_snap);
-
-        let next_seq = flush_seq.get_untracked() + 1;
-        set_flush_seq.set(next_seq);
-        let target_pad_id = cur_state.scratchpad_id;
-        leptos::task::spawn_local(async move {
-            sleep_ms(160).await;
-            if flush_seq.get_untracked() != next_seq {
-                return;
-            }
-            let base_opt = sync_base_snapshot.get_untracked();
-            set_sync_base_snapshot.set(None);
-            let current_doc = doc_from_snapshot_bytes(&snapshot_bytes.get_untracked());
-            let delta = match base_opt {
-                Some(base_snap) => {
-                    let base_vv = doc_from_snapshot_bytes(&base_snap).oplog_vv();
-                    current_doc
-                        .export(ExportMode::updates(&base_vv))
-                        .unwrap_or_default()
-                }
-                None => Vec::new(),
-            };
-            if delta.is_empty() {
-                return;
-            }
-            let update_b64 = B64.encode(&delta);
-
-            set_syncing.set(true);
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_syncing.set(false);
-                return;
-            };
-            let loc = i18n.input_locale.get_untracked();
-            if let Ok(req) = Request::post("/api/scratchpad/loro-sync")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "scratchpadId": target_pad_id,
-                    "updateB64": update_b64,
-                    "inputLocale": loc,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_local_typing_active.set(true);
-                        let next_lseq = local_typing_seq.get_untracked() + 1;
-                        set_local_typing_seq.set(next_lseq);
-                        leptos::task::spawn_local(async move {
-                            sleep_ms(1200).await;
-                            if local_typing_seq.get_untracked() == next_lseq {
-                                set_local_typing_active.set(false);
-                            }
-                        });
+                if let Some(in_loc) = ev.payload.get("inputLocale").and_then(|v| v.as_str()) {
+                    if !in_loc.is_empty() {
+                        i18n.input_locale.set(in_loc.to_string());
                     }
                 }
-            }
-            set_syncing.set(false);
-        });
-    };
 
-    let send_collab_invite = move |target_did: String| {
-        let pad_id = state_view.get_untracked().scratchpad_id;
-        let as_collab = invite_collab.get_untracked();
-        let as_reader = invite_readers.get_untracked() || as_collab;
-        if pad_id.is_empty() || sending_invite.get_untracked() || (!as_collab && !as_reader) {
-            return;
-        }
-        let note_val = invite_note.get_untracked().trim().to_string();
-        set_sending_invite.set(true);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_sending_invite.set(false);
-                return;
-            };
-            if let Ok(req) = Request::post("/api/scratchpad/invite")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "scratchpadId": pad_id,
-                    "targetDid": target_did,
-                    "note": note_val,
-                    "asReader": as_reader,
-                    "asCollaborator": as_collab,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Ok(ws) = resp.json::<ScratchpadWorkspaceResponse>().await {
-                            apply_loaded_workspace(ws);
-                            set_selected_candidate_did.set(None);
-                            set_invite_note.set(String::new());
-                            set_collab_menu_open.set(false);
-                            on_toast(i18n.tr_untracked(
-                                "scratchpad_invite_sent_toast",
-                                "Scratchpad invitation sent",
-                            ));
+                let update_b64 = ev
+                    .payload
+                    .get("updateB64")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if update_b64.is_empty() {
+                    fetch_sse(Some(current_id));
+                    return;
+                }
+                if let Ok(delta_bytes) = B64.decode(update_b64) {
+                    let doc = doc_from_snapshot_bytes(&snapshot_bytes.get_untracked());
+                    if doc.import(&delta_bytes).is_ok() {
+                        let next_title = doc.get_text("title").to_string();
+                        let next_body = doc.get_text("body").to_string();
+                        let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
+                        set_snapshot_bytes.set(next_snap);
+                        set_title_val.set(next_title);
+                        let old_body = body_val.get_untracked();
+                        if old_body != next_body {
+                            preserve_selection_after_remote_edit(
+                                body_ref,
+                                &old_body,
+                                &next_body,
+                                |s| set_body_val.set(s),
+                            );
                         }
+                        if let Some(h) = cur_presence.try_get_untracked() {
+                            h.reproject_cursors(&doc, &self_identity_key_sv.get_value(), now_ms_safe());
+                        }
+                    } else {
+                        fetch_sse(Some(current_id));
                     }
                 }
+            } else {
+                // collaborator_invited / collaborator_accepted / work_created
+                fetch_sse(Some(current_id));
             }
-            set_sending_invite.set(false);
         });
-    };
+    }
 
-    let create_work_from_scratchpad = move |fmt_override: Option<&'static str>| {
-        let sp = state_view.get_untracked();
-        if !sp.is_owner || sp.scratchpad_id.is_empty() || creating_work.get_untracked() {
-            return;
-        }
-        let pad_id = sp.scratchpad_id;
-        let fmt = fmt_override
-            .map(str::to_string)
-            .unwrap_or_else(|| selected_format.get_untracked());
-        set_creating_work.set(true);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_creating_work.set(false);
+    let schedule_loro_edit = {
+        let alive = alive.clone();
+        move |new_title: Option<String>, new_body: Option<String>| {
+            let cur_state = state_view.get_untracked();
+            if cur_state.scratchpad_id.is_empty() {
                 return;
-            };
-            if let Ok(req) = Request::post("/api/scratchpad/create-work")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "scratchpadId": pad_id,
-                    "format": fmt,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Ok(val) = resp.json::<serde_json::Value>().await {
-                            if let Some(ws_val) = val.get("workspace") {
-                                if let Ok(ws) =
-                                    serde_json::from_value::<ScratchpadWorkspaceResponse>(ws_val.clone())
-                                {
-                                    apply_loaded_workspace(ws);
+            }
+            let prev_snap = snapshot_bytes.get_untracked();
+            if sync_base_snapshot.get_untracked().is_none() {
+                set_sync_base_snapshot.set(Some(prev_snap.clone()));
+            }
+            let doc = doc_from_snapshot_bytes(&prev_snap);
+            let mut changed = false;
+            let field_name = if new_title.is_some() { "title" } else { "body" };
+            if let Some(t) = new_title {
+                set_title_val.set(t.clone());
+                changed |= apply_char_diff(&doc.get_text("title"), &t);
+            }
+            if let Some(b) = new_body {
+                set_body_val.set(b.clone());
+                changed |= apply_char_diff(&doc.get_text("body"), &b);
+            }
+            if !changed {
+                publish_local_cursor(field_name, false);
+                return;
+            }
+            doc.commit();
+            let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
+            set_snapshot_bytes.set(next_snap);
+            publish_local_cursor(field_name, true);
+            if let Some(h) = cur_presence.try_get_untracked() {
+                h.reproject_cursors(&doc, &self_identity_key_sv.get_value(), now_ms_safe());
+            }
+
+            let next_seq = flush_seq.get_untracked() + 1;
+            set_flush_seq.set(next_seq);
+            let target_pad_id = cur_state.scratchpad_id;
+            let expected_did = self_did_sv.get_value();
+            let conflict_msg = i18n.tr_untracked(
+                "scratchpad_tenant_conflict",
+                "Account changed while syncing; reload or switch back to retry.",
+            );
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                sleep_ms(160).await;
+                if !alive.is_alive() {
+                    return;
+                }
+                if flush_seq.try_get_untracked() != Some(next_seq) {
+                    return;
+                }
+                let base_opt = sync_base_snapshot.try_get_untracked().flatten();
+                let _ = set_sync_base_snapshot.try_set(None);
+                let snap_now = snapshot_bytes.try_get_untracked().unwrap_or_default();
+                let current_doc = doc_from_snapshot_bytes(&snap_now);
+                let delta = match base_opt {
+                    Some(base_snap) => {
+                        let base_vv = doc_from_snapshot_bytes(&base_snap).oplog_vv();
+                        current_doc
+                            .export(ExportMode::updates(&base_vv))
+                            .unwrap_or_default()
+                    }
+                    None => Vec::new(),
+                };
+                if delta.is_empty() {
+                    return;
+                }
+                let update_b64 = B64.encode(&delta);
+
+                let _ = set_syncing.try_set(true);
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    if alive.is_alive() {
+                        let _ = set_syncing.try_set(false);
+                    }
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let loc = i18n.input_locale.try_get_untracked().unwrap_or_else(|| "en".to_string());
+                if let Ok(req) = Request::post("/api/scratchpad/loro-sync")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "scratchpadId": target_pad_id,
+                        "updateB64": update_b64,
+                        "inputLocale": loc,
+                        "expectedDid": expected_did,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.status() == 409 {
+                            let _ = set_syncing.try_set(false);
+                            on_toast(conflict_msg);
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_local_typing_active.try_set(true);
+                            let next_lseq = local_typing_seq.try_get_untracked().unwrap_or(0) + 1;
+                            let _ = set_local_typing_seq.try_set(next_lseq);
+                            let alive_l = alive.clone();
+                            leptos::task::spawn_local(async move {
+                                sleep_ms(1200).await;
+                                if !alive_l.is_alive() {
+                                    return;
                                 }
-                            }
-                            let title = val
-                                .get("title")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or("Collaborative Work");
-                            on_toast(format!("Work created: {title}"));
+                                if local_typing_seq.try_get_untracked() == Some(next_lseq) {
+                                    let _ = set_local_typing_active.try_set(false);
+                                }
+                            });
                         }
                     }
                 }
+                if alive.is_alive() {
+                    let _ = set_syncing.try_set(false);
+                }
+            });
+        }
+    };
+
+    let send_collab_invite = {
+        let alive = alive.clone();
+        move |target_did: String| {
+            let pad_id = state_view.get_untracked().scratchpad_id;
+            let as_collab = invite_collab.get_untracked();
+            let as_reader = invite_readers.get_untracked() || as_collab;
+            if pad_id.is_empty() || sending_invite.get_untracked() || (!as_collab && !as_reader) {
+                return;
             }
-            set_creating_work.set(false);
-        });
+            let note_val = invite_note.get_untracked().trim().to_string();
+            let toast_ok = i18n.tr_untracked(
+                "scratchpad_invite_sent_toast",
+                "Scratchpad invitation sent",
+            );
+            set_sending_invite.set(true);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    if alive.is_alive() {
+                        let _ = set_sending_invite.try_set(false);
+                    }
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/scratchpad/invite")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "scratchpadId": pad_id,
+                        "targetDid": target_did,
+                        "note": note_val,
+                        "asReader": as_reader,
+                        "asCollaborator": as_collab,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(ws) = resp.json::<ScratchpadWorkspaceResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                apply_loaded_workspace(ws);
+                                let _ = set_selected_candidate_did.try_set(None);
+                                let _ = set_invite_note.try_set(String::new());
+                                let _ = set_collab_menu_open.try_set(false);
+                                on_toast(toast_ok);
+                            }
+                        }
+                    }
+                }
+                if alive.is_alive() {
+                    let _ = set_sending_invite.try_set(false);
+                }
+            });
+        }
+    };
+
+    let create_work_from_scratchpad = {
+        let alive = alive.clone();
+        move |fmt_override: Option<&'static str>| {
+            let sp = state_view.get_untracked();
+            if !sp.is_owner || sp.scratchpad_id.is_empty() || creating_work.get_untracked() {
+                return;
+            }
+            let pad_id = sp.scratchpad_id;
+            let fmt = fmt_override
+                .map(str::to_string)
+                .unwrap_or_else(|| selected_format.get_untracked());
+            set_creating_work.set(true);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    if alive.is_alive() {
+                        let _ = set_creating_work.try_set(false);
+                    }
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/scratchpad/create-work")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "scratchpadId": pad_id,
+                        "format": fmt,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                if let Some(ws_val) = val.get("workspace") {
+                                    if let Ok(ws) = serde_json::from_value::<
+                                        ScratchpadWorkspaceResponse,
+                                    >(ws_val.clone())
+                                    {
+                                        apply_loaded_workspace(ws);
+                                    }
+                                }
+                                let title = val
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("Collaborative Work");
+                                on_toast(format!("Work created: {title}"));
+                            }
+                        }
+                    }
+                }
+                if alive.is_alive() {
+                    let _ = set_creating_work.try_set(false);
+                }
+            });
+        }
     };
 
     let locale_options = Signal::derive(move || {
@@ -575,23 +877,77 @@ pub fn ScratchpadEditor(
                         let sp_id = state_view.get().scratchpad_id;
                         format!("exo-scratch-canvas {}", live.anim_class("scratchpad", &sp_id))
                     }>
-                        <input
-                            type="text"
-                            class="exo-scratch-title-input"
-                            dir=move || i18n.input_dir()
-                            placeholder=move || i18n.tr("scratchpad_title_ph", "Working title or prompt...")
-                            prop:value=move || title_val.get()
-                            on:input=move |ev| schedule_loro_edit(Some(event_target_value(&ev)), None)
+                        <DocumentOccupancyBar
+                            cursors=remote_cursors_sig.read_only()
+                            join_leave_notice=join_leave_sig.read_only()
                         />
 
-                        <textarea
-                            node_ref=body_ref
-                            class="exo-scratch-body-input"
-                            dir=move || i18n.input_dir()
-                            placeholder=move || i18n.tr("scratchpad_body_ph", "Write freely here — your edits sync live via Loro...")
-                            prop:value=move || body_val.get()
-                            on:input=move |ev| schedule_loro_edit(None, Some(event_target_value(&ev)))
-                        />
+                        <div class="exo-scratch-title-wrap">
+                            <input
+                                node_ref=title_ref
+                                type="text"
+                                class="exo-scratch-title-input"
+                                dir=move || i18n.input_dir()
+                                placeholder=move || i18n.tr("scratchpad_title_ph", "Working title or prompt...")
+                                prop:value=move || title_val.get()
+                                on:input=move |ev| schedule_loro_edit(Some(event_target_value(&ev)), None)
+                                on:keyup=move |_| publish_local_cursor("title", false)
+                                on:mouseup=move |_| publish_local_cursor("title", false)
+                                on:focus=move |_| publish_local_cursor("title", false)
+                            />
+                            {move || {
+                                let title_editors: Vec<_> = remote_cursors_sig
+                                    .get()
+                                    .into_iter()
+                                    .filter(|c| c.field == "title")
+                                    .collect();
+                                if title_editors.is_empty() {
+                                    view! { <span /> }.into_any()
+                                } else {
+                                    view! {
+                                        <div class="exo-title-cursor-badges" aria-hidden="true">
+                                            {title_editors
+                                                .into_iter()
+                                                .map(|c| {
+                                                    let st = format!("background-color: {};", c.color);
+                                                    view! {
+                                                        <span class="exo-remote-caret-flag" style=st>
+                                                            {c.display_name}
+                                                        </span>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </div>
+                                    }
+                                    .into_any()
+                                }
+                            }}
+                        </div>
+
+                        <div class="exo-scratch-body-wrap">
+                            <div
+                                node_ref=mirror_ref
+                                class="exo-scratch-mirror"
+                                dir=move || i18n.input_dir()
+                                aria-hidden="true"
+                            />
+                            <LoroCursorOverlay boxes=cursor_boxes />
+                            <textarea
+                                node_ref=body_ref
+                                class="exo-scratch-body-input"
+                                dir=move || i18n.input_dir()
+                                placeholder=move || i18n.tr("scratchpad_body_ph", "Write freely here — your edits sync live via Loro...")
+                                prop:value=move || body_val.get()
+                                on:input=move |ev| {
+                                    schedule_loro_edit(None, Some(event_target_value(&ev)));
+                                }
+                                on:keyup=move |_| publish_local_cursor("body", false)
+                                on:mouseup=move |_| publish_local_cursor("body", false)
+                                on:select=move |_| publish_local_cursor("body", false)
+                                on:focus=move |_| publish_local_cursor("body", false)
+                                on:scroll=move |_| refresh_overlay_boxes()
+                            />
+                        </div>
 
                         <footer class="exo-scratch-footer">
                             <div class="exo-scratch-util-row">
@@ -771,6 +1127,7 @@ pub fn ScratchpadEditor(
                                                     .into_iter()
                                                     .map(|c| {
                                                         let c_did = c.did_peer.clone();
+                                                        let c_name_alt = c.display_name.clone();
                                                         let c_init = c
                                                             .display_name
                                                             .chars()
@@ -783,7 +1140,7 @@ pub fn ScratchpadEditor(
                                                         view! {
                                                             <span class="exo-scratch-collab-pill">
                                                                 {if is_safe_avatar_url(&c.avatar_thumb_url) {
-                                                                    view! { <img src=c.avatar_thumb_url alt=c.display_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                                    view! { <img src=c.avatar_thumb_url alt=c_name_alt class="exo-avatar-inline" /> }.into_any()
                                                                 } else {
                                                                     view! { <span class="exo-avatar-inline">{c_init}</span> }.into_any()
                                                                 }}
@@ -933,6 +1290,7 @@ pub fn ScratchpadEditor(
                                                             let did_submit = did.clone();
                                                             let is_selected = sel_did.as_deref() == Some(did.as_str());
                                                             let cand_name = cand.display_name.clone();
+                                                            let cand_name_alt = cand_name.clone();
                                                             let cand_init = cand_name.chars().next().unwrap_or('W').to_uppercase().to_string();
                                                             let cand_av = cand.avatar_thumb_url.clone();
                                                             let cand_status = cand.scratchpad_status.clone();
@@ -955,7 +1313,7 @@ pub fn ScratchpadEditor(
                                                                     >
                                                                         <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
                                                                             {if is_safe_avatar_url(&cand_av) {
-                                                                                view! { <img src=cand_av alt=cand_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                                                view! { <img src=cand_av alt=cand_name_alt class="exo-avatar-inline" /> }.into_any()
                                                                             } else {
                                                                                 view! { <span class="exo-avatar-inline">{cand_init}</span> }.into_any()
                                                                             }}

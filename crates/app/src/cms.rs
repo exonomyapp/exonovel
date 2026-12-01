@@ -7,7 +7,7 @@ use crate::{
     live::use_live_sync,
     models::{
         copy_text_to_clipboard, extract_api_error_message, resolve_fresh_jwt, save_profile_patch,
-        start_google_connect_flow, AdrRecord, AuthConfigResponse, CmsAdrsResponse,
+        start_google_connect_flow, use_alive_guard, AdrRecord, AuthConfigResponse, CmsAdrsResponse,
         CmsTasksResponse, CmsToolingResponse, ConnectedAppsResponse, DriveBackupResponse,
         DriveSaveResponse, MaturityNoteItem, OwnerExternalTask, ProviderModelInfo, ToolCatalogItem,
         VerifiedUser,
@@ -114,6 +114,7 @@ pub fn DocsCmsView(
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let live = use_live_sync();
+    let alive = use_alive_guard();
 
     let initial_docs_w = current_user
         .get_untracked()
@@ -125,13 +126,22 @@ pub fn DocsCmsView(
         .and_then(|u| u.profile.as_ref().map(|p| p.docs_nav_collapsed))
         .unwrap_or(false);
 
+    let alive_w = alive.clone();
+    let alive_c = alive.clone();
     let resize = use_split_resize(
         initial_docs_w,
         initial_docs_collapsed,
         Callback::new(move |next_w: i32| {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_w.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     jwt.as_deref(),
@@ -139,7 +149,10 @@ pub fn DocsCmsView(
                 )
                 .await
                 {
-                    set_current_user.update(|u_opt| {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_current_user.try_update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);
                             u.personas = updated.personas;
@@ -150,9 +163,16 @@ pub fn DocsCmsView(
             });
         }),
         Callback::new(move |next_collapsed: bool| {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_c.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     jwt.as_deref(),
@@ -160,7 +180,10 @@ pub fn DocsCmsView(
                 )
                 .await
                 {
-                    set_current_user.update(|u_opt| {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_current_user.try_update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);
                             u.personas = updated.personas;
@@ -237,88 +260,126 @@ pub fn DocsCmsView(
     let (backup_format, set_backup_format) = signal("google-doc".to_string());
     let (drive_busy, set_drive_busy) = signal(false);
 
-    let reload_google_status = move || {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::get("/api/connected-apps")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(parsed) = resp.json::<ConnectedAppsResponse>().await {
-                        if let Some(app) = parsed
-                            .connected_apps
-                            .into_iter()
-                            .find(|a| a.provider == "google_drive" && a.status == "connected")
-                        {
-                            set_google_connected.set(true);
-                            set_google_email.set(app.provider_email);
-                        } else {
-                            set_google_connected.set(false);
-                            set_google_email.set(String::new());
-                        }
-                    }
+    let reload_google_status = {
+        let alive = alive.clone();
+        move || {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-            }
-        });
-    };
-
-    let reload_cms = move || {
-        reload_google_status();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::get("/api/cms/adrs?locale=en")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<CmsAdrsResponse>().await {
-                        let cur = active_doc_path.get_untracked();
-                        if cur.is_empty() || !data.adrs.iter().any(|a| a.rel_path == cur) {
-                            if let Some(first) = data
-                                .adrs
-                                .iter()
-                                .find(|a| a.rel_path != "AGENTS.md")
-                                .or_else(|| data.adrs.first())
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::get("/api/connected-apps")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(parsed) = resp.json::<ConnectedAppsResponse>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            if let Some(app) = parsed
+                                .connected_apps
+                                .into_iter()
+                                .find(|a| a.provider == "google_drive" && a.status == "connected")
                             {
-                                set_active_doc_path.set(first.rel_path.clone());
+                                let _ = set_google_connected.try_set(true);
+                                let _ = set_google_email.try_set(app.provider_email);
+                            } else {
+                                let _ = set_google_connected.try_set(false);
+                                let _ = set_google_email.try_set(String::new());
                             }
                         }
-                        set_adrs.set(data.adrs);
                     }
                 }
-            }
-            if let Ok(resp) = Request::get("/api/cms/tooling")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<CmsToolingResponse>().await {
-                        set_tools.set(data.tools);
-                        set_notes.set(data.notes);
-                        set_models.set(data.provider_models);
+            });
+        }
+    };
+
+    let reload_cms = {
+        let alive = alive.clone();
+        move || {
+            reload_google_status();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::get("/api/cms/adrs?locale=en")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<CmsAdrsResponse>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let cur = active_doc_path.try_get_untracked().unwrap_or_default();
+                            if cur.is_empty() || !data.adrs.iter().any(|a| a.rel_path == cur) {
+                                if let Some(first) = data
+                                    .adrs
+                                    .iter()
+                                    .find(|a| a.rel_path != "AGENTS.md")
+                                    .or_else(|| data.adrs.first())
+                                {
+                                    let _ = set_active_doc_path.try_set(first.rel_path.clone());
+                                }
+                            }
+                            let _ = set_adrs.try_set(data.adrs);
+                        }
                     }
                 }
-            }
-            if let Ok(resp) = Request::get("/api/cms/tasks")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<CmsTasksResponse>().await {
-                        set_tasks.set(data.tasks);
+                if let Ok(resp) = Request::get("/api/cms/tooling")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<CmsToolingResponse>().await {
+                            let _ = set_tools.try_set(data.tools);
+                            let _ = set_notes.try_set(data.notes);
+                            let _ = set_models.try_set(data.provider_models);
+                        }
                     }
                 }
-            }
-        });
+                if let Ok(resp) = Request::get("/api/cms/tasks")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<CmsTasksResponse>().await {
+                            let _ = set_tasks.try_set(data.tasks);
+                        }
+                    }
+                }
+            });
+        }
     };
 
     Effect::new(move |_| {
@@ -334,143 +395,208 @@ pub fn DocsCmsView(
         }
     });
 
-    let connect_google_from_docs = move |_| {
-        let cur_doc = active_doc_path.get_untracked();
-        set_busy_msg.set(Some("Redirecting to Google consent screen...".to_string()));
-        leptos::task::spawn_local(async move {
-            let doc_opt = if cur_doc.trim().is_empty() {
-                None
+    let connect_google_from_docs = {
+        let alive = alive.clone();
+        move |_| {
+            let cur_doc = active_doc_path.try_get_untracked().unwrap_or_default();
+            let _ = set_busy_msg.try_set(Some("Redirecting to Google consent screen...".to_string()));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let doc_opt = if cur_doc.trim().is_empty() {
+                    None
+                } else {
+                    Some(cur_doc.as_str())
+                };
+                if let Err(err) =
+                    start_google_connect_flow(auth_config, initial_jwt, "docs", doc_opt).await
+                {
+                    if alive.is_alive() {
+                        let _ = set_busy_msg.try_set(Some(err));
+                    }
+                }
+            });
+        }
+    };
+
+    let save_active_doc_to_drive = {
+        let alive = alive.clone();
+        move |rel_path: String, format: &'static str| {
+            let _ = set_drive_busy.try_set(true);
+            let _ = set_busy_msg.try_set(Some(if format == "google-doc" {
+                "Saving active ADR to Google Docs...".to_string()
             } else {
-                Some(cur_doc.as_str())
-            };
-            if let Err(err) =
-                start_google_connect_flow(auth_config, initial_jwt, "docs", doc_opt).await
-            {
-                set_busy_msg.set(Some(err));
-            }
-        });
-    };
-
-    let save_active_doc_to_drive = move |rel_path: String, format: &'static str| {
-        set_drive_busy.set(true);
-        set_busy_msg.set(Some(if format == "google-doc" {
-            "Saving active ADR to Google Docs...".to_string()
-        } else {
-            "Backing up active ADR as .md to Google Drive...".to_string()
-        }));
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_drive_busy.set(false);
-                return;
-            };
-            if let Ok(req) = Request::post("/api/drive/save-doc")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "relPath": rel_path,
-                    "folderName": "ExoNovel Docs",
-                    "format": format,
-                }))
-            {
-                match req.send().await {
-                    Ok(resp) if resp.ok() => {
-                        if let Ok(saved) = resp.json::<DriveSaveResponse>().await {
-                            let link = saved.file.web_view_link.clone().unwrap_or_default();
-                            if link.starts_with("https://") {
-                                set_drive_link.set(Some((saved.file.name.clone(), link)));
+                "Backing up active ADR as .md to Google Drive...".to_string()
+            }));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_drive_busy.try_set(false);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/drive/save-doc")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "relPath": rel_path,
+                        "folderName": "ExoNovel Docs",
+                        "format": format,
+                    }))
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            if let Ok(saved) = resp.json::<DriveSaveResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let link = saved.file.web_view_link.clone().unwrap_or_default();
+                                if link.starts_with("https://") {
+                                    let _ = set_drive_link
+                                        .try_set(Some((saved.file.name.clone(), link)));
+                                }
+                                let _ = set_busy_msg.try_set(Some(format!(
+                                    "Saved to Google Docs / Drive: {} ({})",
+                                    saved.file.name, saved.action
+                                )));
+                                on_toast("Saved to Google Docs / Drive".to_string());
                             }
-                            set_busy_msg.set(Some(format!(
-                                "Saved to Google Docs / Drive: {} ({})",
-                                saved.file.name, saved.action
-                            )));
-                            on_toast("Saved to Google Docs / Drive".to_string());
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_busy_msg
+                                    .try_set(Some(extract_api_error_message(&txt, "Save failed.")));
+                            }
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(e.to_string()));
+                            }
                         }
                     }
-                    Ok(resp) => {
-                        let txt = resp.text().await.unwrap_or_default();
-                        set_busy_msg.set(Some(extract_api_error_message(&txt, "Save failed.")));
-                    }
-                    Err(e) => set_busy_msg.set(Some(e.to_string())),
                 }
-            }
-            set_drive_busy.set(false);
-        });
+                let _ = set_drive_busy.try_set(false);
+            });
+        }
     };
 
-    let run_archive_backup = move |_| {
-        let fmt = backup_format.get_untracked();
-        set_backup_panel_open.set(false);
-        set_drive_busy.set(true);
-        set_busy_msg.set(Some(
-            "Backing up full ExoNovel Docs & ADR archive to Google Drive (this may take a moment)..."
-                .to_string(),
-        ));
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_drive_busy.set(false);
-                return;
-            };
-            if let Ok(req) = Request::post("/api/drive/backup-archive")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "rootFolderName": "ExoNovel Docs",
-                    "format": fmt,
-                }))
-            {
-                match req.send().await {
-                    Ok(resp) if resp.ok() => {
-                        if let Ok(res) = resp.json::<DriveBackupResponse>().await {
-                            let link = res.archive_folder.web_view_link.clone().unwrap_or_default();
-                            if link.starts_with("https://") {
-                                set_drive_link
-                                    .set(Some((res.archive_folder.name.clone(), link)));
+    let run_archive_backup = {
+        let alive = alive.clone();
+        move |_| {
+            let fmt = backup_format.try_get_untracked().unwrap_or_default();
+            let _ = set_backup_panel_open.try_set(false);
+            let _ = set_drive_busy.try_set(true);
+            let _ = set_busy_msg.try_set(Some(
+                "Backing up full ExoNovel Docs & ADR archive to Google Drive (this may take a moment)..."
+                    .to_string(),
+            ));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_drive_busy.try_set(false);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/drive/backup-archive")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "rootFolderName": "ExoNovel Docs",
+                        "format": fmt,
+                    }))
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            if let Ok(res) = resp.json::<DriveBackupResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let link =
+                                    res.archive_folder.web_view_link.clone().unwrap_or_default();
+                                if link.starts_with("https://") {
+                                    let _ = set_drive_link
+                                        .try_set(Some((res.archive_folder.name.clone(), link)));
+                                }
+                                let _ = set_busy_msg.try_set(Some(format!(
+                                    "Archive backed up to Google Drive: {} ({}/{} · +{}/~{})",
+                                    res.archive_folder.name,
+                                    res.total,
+                                    res.total,
+                                    res.created_count,
+                                    res.updated_count
+                                )));
+                                on_toast("Archive backed up to Google Drive".to_string());
                             }
-                            set_busy_msg.set(Some(format!(
-                                "Archive backed up to Google Drive: {} ({}/{} · +{}/~{})",
-                                res.archive_folder.name,
-                                res.total,
-                                res.total,
-                                res.created_count,
-                                res.updated_count
-                            )));
-                            on_toast("Archive backed up to Google Drive".to_string());
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(extract_api_error_message(
+                                    &txt,
+                                    "Archive backup failed.",
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(e.to_string()));
+                            }
                         }
                     }
-                    Ok(resp) => {
-                        let txt = resp.text().await.unwrap_or_default();
-                        set_busy_msg
-                            .set(Some(extract_api_error_message(&txt, "Archive backup failed.")));
-                    }
-                    Err(e) => set_busy_msg.set(Some(e.to_string())),
                 }
-            }
-            set_drive_busy.set(false);
-        });
+                let _ = set_drive_busy.try_set(false);
+            });
+        }
     };
 
-    let toggle_owner_task = move |task_key: String, next_done: bool| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            let url = format!("/api/cms/tasks/{task_key}/toggle");
-            if let Ok(req) = Request::post(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({ "isDone": next_done }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        reload_cms();
-                        on_toast(if next_done {
-                            "Task marked complete".to_string()
+    let toggle_owner_task = {
+        let alive = alive.clone();
+        move |task_key: String, next_done: bool| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let url = format!("/api/cms/tasks/{task_key}/toggle");
+                if let Ok(req) = Request::post(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({ "isDone": next_done }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            reload_cms();
+                            on_toast(if next_done {
+                                "Task marked complete".to_string()
+                            } else {
+                                "Task reopened".to_string()
+                            });
                         } else {
-                            "Task reopened".to_string()
-                        });
-                    } else {
-                        on_toast("Failed to update task".to_string());
+                            on_toast("Failed to update task".to_string());
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
     let load_adr_into_form = move |adr: &AdrRecord| {
@@ -507,206 +633,307 @@ pub fn DocsCmsView(
         set_cms_mode.set(CmsMode::CreateOrEditAdr);
     };
 
-    let submit_adr_form = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        set_busy_msg.set(Some("Saving MADR 4.0.0 record...".to_string()));
-        let payload = serde_json::json!({
-            "id": form_id.get_untracked(),
-            "adrNumber": if form_adr_num.get_untracked().trim().is_empty() { None } else { Some(form_adr_num.get_untracked()) },
-            "docKind": form_doc_kind.get_untracked(),
-            "title": form_title.get_untracked(),
-            "relPath": form_rel_path.get_untracked(),
-            "status": form_status.get_untracked(),
-            "contextProblem": form_context.get_untracked(),
-            "decisionDrivers": form_drivers.get_untracked(),
-            "decisionOutcome": form_outcome.get_untracked(),
-            "consequencesProsCons": form_consequences.get_untracked(),
-            "confirmationCriteria": form_confirmation.get_untracked(),
-            "decisionMakers": form_makers.get_untracked(),
-            "rawMarkdown": if form_raw_md.get_untracked().trim().is_empty() { None } else { Some(form_raw_md.get_untracked()) },
-            "locale": "en",
-        });
-        let saved_path = form_rel_path.get_untracked();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_busy_msg.set(Some("Missing session token.".to_string()));
-                return;
-            };
-            if let Ok(req) = Request::post("/api/cms/adrs")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&payload)
-            {
-                if let Ok(resp) = req.send().await {
+    let submit_adr_form = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let _ = set_busy_msg.try_set(Some("Saving MADR 4.0.0 record...".to_string()));
+            let raw_adr_num = form_adr_num.try_get_untracked().unwrap_or_default();
+            let raw_md = form_raw_md.try_get_untracked().unwrap_or_default();
+            let payload = serde_json::json!({
+                "id": form_id.try_get_untracked().flatten(),
+                "adrNumber": if raw_adr_num.trim().is_empty() { None } else { Some(raw_adr_num) },
+                "docKind": form_doc_kind.try_get_untracked().unwrap_or_default(),
+                "title": form_title.try_get_untracked().unwrap_or_default(),
+                "relPath": form_rel_path.try_get_untracked().unwrap_or_default(),
+                "status": form_status.try_get_untracked().unwrap_or_default(),
+                "contextProblem": form_context.try_get_untracked().unwrap_or_default(),
+                "decisionDrivers": form_drivers.try_get_untracked().unwrap_or_default(),
+                "decisionOutcome": form_outcome.try_get_untracked().unwrap_or_default(),
+                "consequencesProsCons": form_consequences.try_get_untracked().unwrap_or_default(),
+                "confirmationCriteria": form_confirmation.try_get_untracked().unwrap_or_default(),
+                "decisionMakers": form_makers.try_get_untracked().unwrap_or_default(),
+                "rawMarkdown": if raw_md.trim().is_empty() { None } else { Some(raw_md) },
+                "locale": "en",
+            });
+            let saved_path = form_rel_path.try_get_untracked().unwrap_or_default();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_busy_msg.try_set(Some("Missing session token.".to_string()));
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/cms/adrs")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&payload)
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_active_doc_path.try_set(saved_path);
+                            let _ = set_cms_mode.try_set(CmsMode::ReadAdr);
+                            let _ = set_busy_msg.try_set(None);
+                            reload_cms();
+                            on_toast("ADR saved to CMS".to_string());
+                        } else {
+                            let msg = resp
+                                .text()
+                                .await
+                                .unwrap_or_else(|_| "Save failed.".to_string());
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(msg));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let link_dep_to_adr = {
+        let alive = alive.clone();
+        move |adr_id: i32| {
+            let tool_key = dep_tool_key.try_get_untracked().unwrap_or_default();
+            let constraint = dep_constraint.try_get_untracked().unwrap_or_default();
+            let capability = dep_capability.try_get_untracked().unwrap_or_default();
+            let satisfied = dep_satisfied.try_get_untracked().unwrap_or(false);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/cms/dependencies")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "adrId": adr_id,
+                        "toolKey": tool_key,
+                        "requiredConstraint": constraint,
+                        "blockingCapability": capability,
+                        "isSatisfied": satisfied,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_dep_capability.try_set(String::new());
+                            reload_cms();
+                            on_toast("Tooling dependency linked to ADR".to_string());
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let run_crates_scan = {
+        let alive = alive.clone();
+        move |_| {
+            let _ = set_busy_msg
+                .try_set(Some("Running deterministic crates.io release scan...".to_string()));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::post("/api/cms/scan")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_busy_msg.try_set(None);
                     if resp.ok() {
-                        set_active_doc_path.set(saved_path);
-                        set_cms_mode.set(CmsMode::ReadAdr);
-                        set_busy_msg.set(None);
                         reload_cms();
-                        on_toast("ADR saved to CMS".to_string());
+                        on_toast("crates.io release catalog updated".to_string());
                     } else {
-                        let msg = resp.text().await.unwrap_or_else(|_| "Save failed.".to_string());
-                        set_busy_msg.set(Some(msg));
+                        let _ = set_busy_msg.try_set(Some("Scan failed.".to_string()));
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let link_dep_to_adr = move |adr_id: i32| {
-        let tool_key = dep_tool_key.get_untracked();
-        let constraint = dep_constraint.get_untracked();
-        let capability = dep_capability.get_untracked();
-        let satisfied = dep_satisfied.get_untracked();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/cms/dependencies")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "adrId": adr_id,
-                    "toolKey": tool_key,
-                    "requiredConstraint": constraint,
-                    "blockingCapability": capability,
-                    "isSatisfied": satisfied,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_dep_capability.set(String::new());
-                        reload_cms();
-                        on_toast("Tooling dependency linked to ADR".to_string());
+    let refresh_models = {
+        let alive = alive.clone();
+        move |_| {
+            let _ = set_busy_msg.try_set(Some(
+                "Refreshing live /v1/models across configured inference runtimes...".to_string(),
+            ));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::post("/api/cms/models/refresh")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
                     }
-                }
-            }
-        });
-    };
-
-    let run_crates_scan = move |_| {
-        set_busy_msg.set(Some("Running deterministic crates.io release scan...".to_string()));
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::post("/api/cms/scan")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                set_busy_msg.set(None);
-                if resp.ok() {
-                    reload_cms();
-                    on_toast("crates.io release catalog updated".to_string());
-                } else {
-                    set_busy_msg.set(Some("Scan failed.".to_string()));
-                }
-            }
-        });
-    };
-
-    let refresh_models = move |_| {
-        set_busy_msg.set(Some(
-            "Refreshing live /v1/models across configured inference runtimes...".to_string(),
-        ));
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::post("/api/cms/models/refresh")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                set_busy_msg.set(None);
-                if resp.ok() {
-                    reload_cms();
-                    on_toast("Live provider models refreshed".to_string());
-                }
-            }
-        });
-    };
-
-    let generate_proposal = move |_| {
-        let tool_key = selected_scan_tool.get_untracked();
-        set_busy_msg.set(Some(format!(
-            "Running active inference proposal analysis... ({tool_key})"
-        )));
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/cms/proposals")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({ "toolKey": tool_key, "adrId": serde_json::Value::Null }))
-            {
-                if let Ok(resp) = req.send().await {
-                    set_busy_msg.set(None);
+                    let _ = set_busy_msg.try_set(None);
                     if resp.ok() {
                         reload_cms();
-                        on_toast("Maturity proposal note generated".to_string());
-                    } else {
-                        let msg = resp.text().await.unwrap_or_default();
-                        set_busy_msg.set(Some(msg));
+                        on_toast("Live provider models refreshed".to_string());
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let update_note_status = move |note_id: i32, status: &'static str| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            let url = format!("/api/cms/proposals/{note_id}");
-            if let Ok(req) = Request::put(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({ "status": status }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        reload_cms();
-                        on_toast("Proposal status updated".to_string());
+    let generate_proposal = {
+        let alive = alive.clone();
+        move |_| {
+            let tool_key = selected_scan_tool.try_get_untracked().unwrap_or_default();
+            let _ = set_busy_msg.try_set(Some(format!(
+                "Running active inference proposal analysis... ({tool_key})"
+            )));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/cms/proposals")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({ "toolKey": tool_key, "adrId": serde_json::Value::Null }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = set_busy_msg.try_set(None);
+                        if resp.ok() {
+                            reload_cms();
+                            on_toast("Maturity proposal note generated".to_string());
+                        } else {
+                            let msg = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(msg));
+                            }
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let add_tool_catalog = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let key = new_tool_key.get_untracked();
-        let name = new_tool_name.get_untracked();
-        let pkg = new_tool_pkg.get_untracked();
-        let ver = new_tool_ver.get_untracked();
-        let purpose = new_tool_purpose.get_untracked();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/cms/tooling")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "toolKey": key,
-                    "name": name,
-                    "ecosystem": "crates.io",
-                    "packageName": pkg,
-                    "installedVersion": ver,
-                    "purpose": purpose,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_new_tool_key.set(String::new());
-                        set_new_tool_name.set(String::new());
-                        set_new_tool_pkg.set(String::new());
-                        set_new_tool_purpose.set(String::new());
-                        reload_cms();
-                        on_toast("Tool added to Maturity Catalog".to_string());
+    let update_note_status = {
+        let alive = alive.clone();
+        move |note_id: i32, status: &'static str| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let url = format!("/api/cms/proposals/{note_id}");
+                if let Ok(req) = Request::put(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({ "status": status }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            reload_cms();
+                            on_toast("Proposal status updated".to_string());
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+    };
+
+    let add_tool_catalog = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let key = new_tool_key.try_get_untracked().unwrap_or_default();
+            let name = new_tool_name.try_get_untracked().unwrap_or_default();
+            let pkg = new_tool_pkg.try_get_untracked().unwrap_or_default();
+            let ver = new_tool_ver.try_get_untracked().unwrap_or_default();
+            let purpose = new_tool_purpose.try_get_untracked().unwrap_or_default();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/cms/tooling")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "toolKey": key,
+                        "name": name,
+                        "ecosystem": "crates.io",
+                        "packageName": pkg,
+                        "installedVersion": ver,
+                        "purpose": purpose,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_new_tool_key.try_set(String::new());
+                            let _ = set_new_tool_name.try_set(String::new());
+                            let _ = set_new_tool_pkg.try_set(String::new());
+                            let _ = set_new_tool_purpose.try_set(String::new());
+                            reload_cms();
+                            on_toast("Tool added to Maturity Catalog".to_string());
+                        }
+                    }
+                }
+            });
+        }
     };
 
     let filtered_adrs = move || {

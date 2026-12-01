@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" role="img" aria-label="ExoNovel Multi-Tenant did:peer, Persona and Security Architecture Overview">
+  <defs>
+    <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#1e293b"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#6d28d9"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0f766e"/>
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#475569"/>
+    </marker>
+    <style>
+      .board-title { font: 700 22px "Virgil", "Comic Sans MS", "Segoe Print", ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
+      .board-sub { font: 500 13px ui-sans-serif, system-ui, sans-serif; fill: #475569; }
+      .zone-hdr { font: 700 15px "Virgil", ui-sans-serif, system-ui, sans-serif; }
+      .box-hdr { font: 700 13.5px ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
+      .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e293b; }
+      .copy { font: 400 12.5px ui-sans-serif, system-ui, sans-serif; fill: #334155; }
+      .edge-lbl { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #334155; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1280" height="560" rx="16" fill="#fafaf8" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="34" y="42" class="board-title">ExoNovel Multi-Tenant did:peer, Persona &amp; Security Architecture</text>
+  <text x="34" y="64" class="board-sub">Root ownership anchored strictly on did:peer · Personas govern attribution only · Zero-trust guards across WASM, Axum, PostgreSQL RLS &amp; Willow</text>
+
+  <!-- Zone 1: Browser / Client Shell -->
+  <rect x="30" y="88" width="376" height="444" rx="14" fill="#eff6ff" stroke="#2563eb" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="48" y="114" class="zone-hdr" fill="#1d4ed8">1. Browser &amp; Leptos WASM Shell (crates/app)</text>
+
+  <rect x="48" y="132" width="340" height="114" rx="10" fill="#dbeafe" stroke="#1e40af" stroke-width="2"/>
+  <text x="64" y="156" class="box-hdr">SessionPhase FSM + identity_epoch (session.rs)</text>
+  <text x="64" y="178" class="mono">AliveGuard (on_cleanup + .try_*) fences async</text>
+  <text x="64" y="198" class="mono">key(session_view_key, SSE) = did_peer first</text>
+  <text x="64" y="218" class="copy">Dual HttpOnly cookies + sequential Add Account sync</text>
+
+  <rect x="48" y="262" width="340" height="122" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
+  <text x="64" y="286" class="box-hdr">Navbar Surface Separation &amp; Public Cache</text>
+  <text x="64" y="308" class="copy">• Brand-adjacent @&lt;Persona&gt;: Intra-tenant attribution</text>
+  <text x="64" y="328" class="copy">• Avatar menu: Account A↔B, Add Account, Sign Out</text>
+  <text x="64" y="348" class="copy">• Root DearWorldCache survives tenant switch</text>
+  <text x="64" y="368" class="copy">• Mobile "Live" placed cleanly right of "Desk"</text>
+
+  <rect x="48" y="400" width="340" height="112" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="2"/>
+  <text x="64" y="424" class="box-hdr">Scratchpad CRDT &amp; Presence Overlay (presence.rs)</text>
+  <text x="64" y="446" class="mono">LoroText::get_cursor + EphemeralStore (30s TTL)</text>
+  <text x="64" y="466" class="copy">Mirror-div paints translucent selection + 2px caret</text>
+  <text x="64" y="486" class="copy">3-state Live dot: Orange off / Calm / Pulse on arrival</text>
+
+  <!-- Zone 2: Axum Gateway -->
+  <rect x="456" y="88" width="368" height="444" rx="14" fill="#ecfdf5" stroke="#047857" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="474" y="114" class="zone-hdr" fill="#065f46">2. Axum Security &amp; Auth Gateway (crates/server)</text>
+
+  <rect x="474" y="132" width="332" height="122" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="490" y="156" class="box-hdr">Authoritative Identity &amp; Cookie Resolution</text>
+  <text x="490" y="178" class="mono">Neon Better Auth JWT / OAuth -&gt; did:peer</text>
+  <text x="490" y="198" class="mono">HMAC-SHA256 exo_device_accounts + active</text>
+  <text x="490" y="218" class="mono">RememberDeviceResponse sets dual cookies</text>
+  <text x="490" y="238" class="copy">Persona aliases resolved inside owner_did only</text>
+
+  <rect x="474" y="270" width="332" height="116" rx="10" fill="#fee2e2" stroke="#dc2626" stroke-width="2"/>
+  <text x="490" y="294" class="box-hdr">Zero-Trust Route &amp; Tenancy Guards</text>
+  <text x="490" y="316" class="mono">expectedDid != caller_did -&gt; HTTP 409 Conflict</text>
+  <text x="490" y="336" class="mono">SSO Email mutation -&gt; HTTP 403 Forbidden</text>
+  <text x="490" y="356" class="mono">role='reader' write -&gt; denied in API &amp; RLS</text>
+  <text x="490" y="376" class="mono">author_persona_did logged per Loro update</text>
+
+  <rect x="474" y="402" width="332" height="110" rx="10" fill="#ede9fe" stroke="#6d28d9" stroke-width="2"/>
+  <text x="490" y="426" class="box-hdr">Realtime Brokers (One-Time Tickets)</text>
+  <text x="490" y="448" class="mono">POST /api/events/ticket -&gt; did:peer Principal</text>
+  <text x="490" y="468" class="mono">GET /api/events/stream (SSE, unbuffered)</text>
+  <text x="490" y="488" class="mono">WS /api/scratchpad/{id}/presence (Room Hub)</text>
+
+  <!-- Zone 3: Data & Storage Isolation -->
+  <rect x="874" y="88" width="376" height="444" rx="14" fill="#f8fafc" stroke="#334155" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="892" y="114" class="zone-hdr" fill="#0f172a">3. Storage Isolation &amp; Sync (Neon / Willow)</text>
+
+  <rect x="892" y="132" width="340" height="138" rx="10" fill="#ccfbf1" stroke="#0f766e" stroke-width="2"/>
+  <text x="908" y="156" class="box-hdr">Neon PgBouncer (-pooler) + with_tenant_tx</text>
+  <text x="908" y="178" class="mono">Role: exonovel_app (NOBYPASSRLS)</text>
+  <text x="908" y="198" class="mono">FORCE ROW LEVEL SECURITY + InitPlan GUC</text>
+  <text x="908" y="218" class="copy">• Cat A: Private (owner_did = current_did)</text>
+  <text x="908" y="238" class="copy">• Cat B: Shared (collaborator vs reader)</text>
+  <text x="908" y="256" class="copy">• Cat C: Public catalogs + SECURITY DEFINER</text>
+
+  <rect x="892" y="286" width="340" height="104" rx="10" fill="#e2e8f0" stroke="#475569" stroke-width="2"/>
+  <text x="908" y="310" class="box-hdr">DATABASE_URL_UNPOOLED (Owner Role)</text>
+  <text x="908" y="332" class="mono">Idempotent DDL Migrations &amp; Policy Setup</text>
+  <text x="908" y="352" class="mono">PgListener LISTEN/NOTIFY fan-out worker</text>
+  <text x="908" y="372" class="copy">Isolated from pooled request execution</text>
+
+  <rect x="892" y="406" width="340" height="106" rx="10" fill="#f3e8ff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="908" y="430" class="box-hdr">Native willow25 + iroh Capability Parity</text>
+  <text x="908" y="452" class="mono">owner_did -&gt; Subspace | Meadowcap Tokens</text>
+  <text x="908" y="472" class="mono">iroh-gossip EphemeralStore mirror topic</text>
+  <text x="908" y="492" class="copy">Zero-Neon offline parity across devices</text>
+
+  <!-- Connectors -->
+  <path d="M 388 188 L 474 188" fill="none" stroke="#1e293b" stroke-width="2" marker-end="url(#arr-dark)"/>
+  <text x="404" y="178" class="edge-lbl">JWT+Cookies</text>
+
+  <path d="M 388 326 L 474 326" fill="none" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-dark)"/>
+  <text x="398" y="316" class="edge-lbl">expectedDid</text>
+
+  <path d="M 388 456 L 474 456" fill="none" stroke="#6d28d9" stroke-width="2" marker-start="url(#arr-purple)" marker-end="url(#arr-purple)"/>
+  <text x="406" y="446" class="edge-lbl">SSE / WS</text>
+
+  <path d="M 806 200 L 892 200" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#arr-teal)"/>
+  <text x="816" y="190" class="edge-lbl">set_config</text>
+
+  <path d="M 892 344 L 806 430" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arr-slate)"/>
+  <text x="822" y="378" class="edge-lbl">pg_notify</text>
+</svg>

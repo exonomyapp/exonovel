@@ -1,6 +1,15 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use gloo_net::http::Request;
 use leptos::prelude::*;
+use loro::{
+    cursor::{Cursor, Side},
+    LoroDoc, LoroText,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use wasm_bindgen::JsCast;
 use web_sys::{RequestCache, RequestCredentials};
 
@@ -125,6 +134,8 @@ pub struct UserPersona {
 pub struct VerifiedUser {
     pub auth_user_id: String,
     pub email: Option<String>,
+    #[serde(default)]
+    pub email_editable: bool,
     pub name: Option<String>,
     pub did_peer: Option<String>,
     pub account_role: String,
@@ -273,6 +284,26 @@ pub struct RememberedAccountView {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceAccountsResponse {
     pub accounts: Vec<RememberedAccountView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberDeviceResponse {
+    pub ok: bool,
+    pub slot_id: String,
+    pub active_slot_id: String,
+    pub did_peer: String,
+    pub accounts: Vec<RememberedAccountView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoroSyncPayload {
+    pub scratchpad_id: String,
+    pub update_b64: String,
+    pub input_locale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_did: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -957,8 +988,11 @@ pub async fn resolve_fresh_jwt(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
 ) -> Option<String> {
-    let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-    let fallback_jwt = initial_jwt.get_untracked();
+    let auth_url = auth_config
+        .try_get_untracked()
+        .flatten()
+        .and_then(|c| c.auth_url);
+    let fallback_jwt = initial_jwt.try_get_untracked().flatten();
     if let Some(url) = auth_url {
         if let Some(fresh) = fetch_session_jwt(&url, None).await {
             return Some(fresh);
@@ -1651,5 +1685,577 @@ pub fn LocaleFlag(#[prop(into)] code: String) -> impl IntoView {
         }.into_any(),
     }
 }
+
+/// Owner-scoped reactive liveness token registered with Leptos `on_cleanup` (ADR 006-stack).
+/// Safe to construct in both Leptos component scopes and pure-Rust tests without a reactive Owner.
+#[derive(Clone, Debug)]
+pub struct AliveGuard(Arc<AtomicBool>);
+
+impl AliveGuard {
+    pub fn new() -> Self {
+        let alive = Arc::new(AtomicBool::new(true));
+        if Owner::current().is_some() {
+            let flag = alive.clone();
+            on_cleanup(move || {
+                flag.store(false, Ordering::SeqCst);
+            });
+        }
+        Self(alive)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_disposed(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Default for AliveGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn use_alive_guard() -> AliveGuard {
+    AliveGuard::new()
+}
+
+/// Explicit session finite-state machine (ADR 001-005 & 001-006).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionPhase {
+    Bootstrapping,
+    Anonymous,
+    Authenticated {
+        owner_did: String,
+        active_persona_did: String,
+        slot_id: String,
+    },
+    SwitchingAccount {
+        from_did: String,
+        target_slot_id: String,
+        epoch: u64,
+    },
+    AddingAccount {
+        return_did: String,
+    },
+}
+
+impl SessionPhase {
+    pub fn owner_did(&self) -> Option<&str> {
+        match self {
+            SessionPhase::Authenticated { owner_did, .. } => Some(owner_did.as_str()),
+            SessionPhase::SwitchingAccount { from_did, .. } => Some(from_did.as_str()),
+            SessionPhase::AddingAccount { return_did } if !return_did.is_empty() => {
+                Some(return_did.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_switching(&self) -> bool {
+        matches!(self, SessionPhase::SwitchingAccount { .. })
+    }
+
+    pub fn is_adding_account(&self) -> bool {
+        matches!(self, SessionPhase::AddingAccount { .. })
+    }
+}
+
+/// Persistent root-shell public Dear World catalog cache (ADR 010-dear-world & 001-005).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DearWorldCache {
+    pub locale: String,
+    pub guides: Vec<GuideChapterSummary>,
+    pub selected_slug: String,
+    pub detail: Option<GuideChapterDetail>,
+    pub detail_locale: String,
+    pub willow_namespace: String,
+}
+
+/// Pure-Rust epoch-fenced session transition model used both by `<App/>` logic and Tier 1 tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EpochSessionModel {
+    pub phase: SessionPhase,
+    pub identity_epoch: u64,
+    pub active_slot_id: Option<String>,
+    pub device_accounts: Vec<RememberedAccountView>,
+    pub dear_world: DearWorldCache,
+}
+
+impl Default for EpochSessionModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EpochSessionModel {
+    pub fn new() -> Self {
+        Self {
+            phase: SessionPhase::Bootstrapping,
+            identity_epoch: 1,
+            active_slot_id: None,
+            device_accounts: Vec::new(),
+            dear_world: DearWorldCache::default(),
+        }
+    }
+
+    pub fn is_epoch_current(&self, captured_epoch: u64) -> bool {
+        self.identity_epoch == captured_epoch
+    }
+
+    pub fn bump_epoch(&mut self) -> u64 {
+        self.identity_epoch = self.identity_epoch.saturating_add(1);
+        self.identity_epoch
+    }
+
+    pub fn set_authenticated(
+        &mut self,
+        owner_did: String,
+        active_persona_did: String,
+        slot_id: String,
+    ) {
+        if !slot_id.trim().is_empty() {
+            self.active_slot_id = Some(slot_id.clone());
+        }
+        self.phase = SessionPhase::Authenticated {
+            owner_did,
+            active_persona_did,
+            slot_id,
+        };
+    }
+
+    pub fn begin_account_switch(&mut self, target_slot_id: &str) -> Result<u64, String> {
+        let trimmed = target_slot_id.trim();
+        if trimmed.is_empty() {
+            return Err("Missing target account slot.".to_string());
+        }
+        if self.phase.is_switching() {
+            return Err("Account switch already in progress.".to_string());
+        }
+        let from_did = self.phase.owner_did().unwrap_or_default().to_string();
+        let next_epoch = self.bump_epoch();
+        self.phase = SessionPhase::SwitchingAccount {
+            from_did,
+            target_slot_id: trimmed.to_string(),
+            epoch: next_epoch,
+        };
+        Ok(next_epoch)
+    }
+
+    pub fn commit_account_switch(
+        &mut self,
+        captured_epoch: u64,
+        owner_did: String,
+        active_persona_did: String,
+        slot_id: String,
+        accounts: Vec<RememberedAccountView>,
+    ) -> bool {
+        if !self.is_epoch_current(captured_epoch) {
+            return false;
+        }
+        self.device_accounts = accounts;
+        self.set_authenticated(owner_did, active_persona_did, slot_id);
+        true
+    }
+
+    pub fn recover_failed_switch(
+        &mut self,
+        captured_epoch: u64,
+        fallback_phase: SessionPhase,
+    ) -> bool {
+        if !self.is_epoch_current(captured_epoch) {
+            return false;
+        }
+        self.phase = fallback_phase;
+        true
+    }
+
+    pub fn begin_add_account(&mut self) -> u64 {
+        let return_did = self.phase.owner_did().unwrap_or_default().to_string();
+        let next_epoch = self.bump_epoch();
+        self.phase = SessionPhase::AddingAccount { return_did };
+        next_epoch
+    }
+
+    pub fn complete_add_account(
+        &mut self,
+        captured_epoch: u64,
+        owner_did: String,
+        active_persona_did: String,
+        remembered: RememberDeviceResponse,
+    ) -> bool {
+        if !self.is_epoch_current(captured_epoch) {
+            return false;
+        }
+        self.device_accounts = remembered.accounts;
+        let resolved_slot = if !remembered.active_slot_id.trim().is_empty() {
+            remembered.active_slot_id
+        } else {
+            remembered.slot_id
+        };
+        self.set_authenticated(owner_did, active_persona_did, resolved_slot);
+        true
+    }
+
+    /// Intra-tenant persona switch keeps `owner_did` and `identity_epoch` intact (ADR 001-006).
+    pub fn switch_persona(&mut self, new_persona_did: String) -> bool {
+        match &mut self.phase {
+            SessionPhase::Authenticated {
+                active_persona_did, ..
+            } => {
+                *active_persona_did = new_persona_did;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn sign_out(&mut self) -> u64 {
+        let next_epoch = self.bump_epoch();
+        self.active_slot_id = None;
+        self.phase = SessionPhase::Anonymous;
+        next_epoch
+    }
+}
+
+/// Wire payload persisted per peer key inside Scratchpad `loro::awareness::EphemeralStore` (ADR 012-scratchpad & 002-005).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadCursorPayload {
+    pub client_id: String,
+    pub did_peer: String,
+    pub persona_did: String,
+    pub display_name: String,
+    pub avatar_thumb_url: String,
+    pub color: String,
+    pub field: String,
+    pub head_cursor_b64: String,
+    pub anchor_cursor_b64: String,
+    pub is_typing: bool,
+    pub updated_at_ms: i64,
+}
+
+const COLLABORATOR_PALETTE: [&str; 8] = [
+    "#1a73e8", // blue
+    "#d93025", // coral red
+    "#188038", // emerald
+    "#b06000", // amber
+    "#8430ce", // violet
+    "#007b83", // teal
+    "#c2185b", // magenta
+    "#455a64", // slate
+];
+
+/// Deterministic WCAG >= 3:1 high-contrast collaborator cursor palette derived from `(did_peer, persona_did)`.
+pub fn collaborator_color_for_did(identity_key: &str) -> &'static str {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in identity_key.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let idx = (hash as usize) % COLLABORATOR_PALETTE.len();
+    COLLABORATOR_PALETTE[idx]
+}
+
+/// Converts a DOM UTF-16 selection offset into a Unicode char offset used by `LoroText`.
+pub fn utf16_to_char_offset(text: &str, utf16_offset: usize) -> usize {
+    let mut u16_acc = 0_usize;
+    let mut char_acc = 0_usize;
+    for ch in text.chars() {
+        let step = ch.len_utf16();
+        if u16_acc + step > utf16_offset {
+            break;
+        }
+        u16_acc += step;
+        char_acc += 1;
+    }
+    char_acc
+}
+
+/// Converts a Unicode char offset from `LoroDoc::get_cursor_pos` into a DOM UTF-16 offset.
+pub fn char_to_utf16_offset(text: &str, char_offset: usize) -> usize {
+    text.chars().take(char_offset).map(|c| c.len_utf16()).sum()
+}
+
+pub fn encode_loro_cursor_b64(text: &LoroText, char_pos: usize, side: Side) -> String {
+    let clamped = char_pos.min(text.len_unicode());
+    match text.get_cursor(clamped, side) {
+        Some(cursor) => B64.encode(cursor.encode()),
+        None => String::new(),
+    }
+}
+
+pub fn decode_loro_cursor_char_pos(doc: &LoroDoc, b64_bytes: &str) -> Option<usize> {
+    let trimmed = b64_bytes.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = B64.decode(trimmed).ok()?;
+    let cursor = Cursor::decode(&raw).ok()?;
+    let resolved = doc.get_cursor_pos(&cursor).ok()?;
+    Some(resolved.current.pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loro::{awareness::EphemeralStore, LoroValue};
+
+    fn sample_guide(slug: &str, locale: &str) -> GuideChapterSummary {
+        GuideChapterSummary {
+            slug: slug.to_string(),
+            chapter_order: 1,
+            locale: locale.to_string(),
+            title: "Your Writing Desk".to_string(),
+            summary: "Intro".to_string(),
+            audience: "Writers".to_string(),
+            reading_minutes: 3,
+            word_count: 250,
+            translation_status: "ready".to_string(),
+            willow_namespace: "exonovel".to_string(),
+            willow_subspace: "public/dear-world".to_string(),
+            willow_path: format!("/dear-world/{slug}"),
+            willow_timestamp_us: 100,
+        }
+    }
+
+    fn sample_account_view(slot_id: &str, did_peer: &str, avatar: &str, current: bool) -> RememberedAccountView {
+        RememberedAccountView {
+            slot_id: slot_id.to_string(),
+            did_peer: did_peer.to_string(),
+            display_name: did_peer.to_string(),
+            email: Some(format!("{slot_id}@example.com")),
+            avatar_thumb_url: avatar.to_string(),
+            is_current: current,
+            last_used_at: "2026-11-30T10:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn tier1_session_fsm_epoch_rejects_stale_a_b_a_responses() {
+        let mut model = EpochSessionModel::new();
+        model.set_authenticated(
+            "did:peer:alice".to_string(),
+            "did:peer:alice-p1".to_string(),
+            "slot-a".to_string(),
+        );
+        let initial_epoch = model.identity_epoch;
+
+        // Start switch A -> B
+        let epoch_b = model.begin_account_switch("slot-b").expect("switch A->B");
+        assert!(epoch_b > initial_epoch);
+        assert!(model.phase.is_switching());
+
+        // Start superseding switch -> A before B finishes (e.g. rapid cancel/override)
+        model.recover_failed_switch(
+            epoch_b,
+            SessionPhase::Authenticated {
+                owner_did: "did:peer:alice".to_string(),
+                active_persona_did: "did:peer:alice-p1".to_string(),
+                slot_id: "slot-a".to_string(),
+            },
+        );
+        let epoch_a2 = model.begin_account_switch("slot-c").expect("switch A->C");
+        assert!(epoch_a2 > epoch_b);
+
+        // Stale B response arrives late -> must be ignored
+        let committed_stale = model.commit_account_switch(
+            epoch_b,
+            "did:peer:bob".to_string(),
+            "did:peer:bob-p1".to_string(),
+            "slot-b".to_string(),
+            vec![],
+        );
+        assert!(!committed_stale);
+        assert_eq!(model.identity_epoch, epoch_a2);
+
+        // Current response C commits cleanly
+        let committed_curr = model.commit_account_switch(
+            epoch_a2,
+            "did:peer:carol".to_string(),
+            "did:peer:carol-p1".to_string(),
+            "slot-c".to_string(),
+            vec![sample_account_view("slot-c", "did:peer:carol", "/api/media/carol", true)],
+        );
+        assert!(committed_curr);
+        assert_eq!(model.phase.owner_did(), Some("did:peer:carol"));
+    }
+
+    #[test]
+    fn tier1_non_sticky_switch_recovery_and_add_account_sequence() {
+        let mut model = EpochSessionModel::new();
+        let prev = SessionPhase::Authenticated {
+            owner_did: "did:peer:alice".to_string(),
+            active_persona_did: "did:peer:alice-p1".to_string(),
+            slot_id: "slot-a".to_string(),
+        };
+        model.phase = prev.clone();
+
+        let err_epoch = model.begin_account_switch("slot-b").expect("begin switch");
+        assert!(model.phase.is_switching());
+        // Failure restores previous valid phase without getting stuck in SwitchingAccount
+        assert!(model.recover_failed_switch(err_epoch, prev.clone()));
+        assert_eq!(model.phase, prev);
+        assert!(!model.phase.is_switching());
+
+        // Add Account -> sequential remember-device updates active slot and avatar list in one commit
+        let add_epoch = model.begin_add_account();
+        assert!(model.phase.is_adding_account());
+        let remembered = RememberDeviceResponse {
+            ok: true,
+            slot_id: "slot-new".to_string(),
+            active_slot_id: "slot-new".to_string(),
+            did_peer: "did:peer:bob".to_string(),
+            accounts: vec![
+                sample_account_view("slot-a", "did:peer:alice", "/api/media/a", false),
+                sample_account_view("slot-new", "did:peer:bob", "/api/media/b", true),
+            ],
+        };
+        assert!(model.complete_add_account(
+            add_epoch,
+            "did:peer:bob".to_string(),
+            "did:peer:bob-p1".to_string(),
+            remembered,
+        ));
+        assert_eq!(model.active_slot_id.as_deref(), Some("slot-new"));
+        assert_eq!(model.device_accounts.len(), 2);
+        assert_eq!(model.device_accounts[1].avatar_thumb_url, "/api/media/b");
+    }
+
+    #[test]
+    fn tier1_persona_switch_preserves_owner_epoch_and_dear_world_cache() {
+        let mut model = EpochSessionModel::new();
+        model.dear_world.locale = "en".to_string();
+        model.dear_world.selected_slug = "01-dear-world".to_string();
+        model.dear_world.guides = vec![sample_guide("01-dear-world", "en")];
+
+        model.set_authenticated(
+            "did:peer:alice".to_string(),
+            "did:peer:alice-p1".to_string(),
+            "slot-a".to_string(),
+        );
+        let epoch_before = model.identity_epoch;
+
+        // Persona switch leaves owner_did, identity_epoch, and DearWorldCache completely untouched
+        assert!(model.switch_persona("did:peer:alice-p2".to_string()));
+        assert_eq!(model.identity_epoch, epoch_before);
+        assert_eq!(model.phase.owner_did(), Some("did:peer:alice"));
+        assert_eq!(
+            model.phase,
+            SessionPhase::Authenticated {
+                owner_did: "did:peer:alice".to_string(),
+                active_persona_did: "did:peer:alice-p2".to_string(),
+                slot_id: "slot-a".to_string(),
+            }
+        );
+
+        // Even full account switch and sign_out preserve root-shell DearWorldCache
+        let switch_epoch = model.begin_account_switch("slot-b").expect("switch");
+        assert!(model.commit_account_switch(
+            switch_epoch,
+            "did:peer:bob".to_string(),
+            "did:peer:bob-p1".to_string(),
+            "slot-b".to_string(),
+            vec![],
+        ));
+        assert_eq!(model.dear_world.guides.len(), 1);
+        assert_eq!(model.dear_world.selected_slug, "01-dear-world");
+
+        model.sign_out();
+        assert_eq!(model.phase, SessionPhase::Anonymous);
+        assert_eq!(model.dear_world.guides.len(), 1);
+    }
+
+    #[test]
+    fn tier1_alive_guard_cleanup_prevents_late_mutation() {
+        let guard = AliveGuard::new();
+        assert!(guard.is_alive());
+        let cloned = guard.clone();
+        guard.mark_disposed();
+        assert!(!guard.is_alive());
+        assert!(!cloned.is_alive());
+    }
+
+    #[test]
+    fn tier1_utf16_char_roundtrip_handles_emoji_and_rtl_persian() {
+        // Surrogate-pair emoji (2 UTF-16 units, 1 Unicode scalar) + Persian RTL text
+        let sample = "Hi 😀 سلام دنیا";
+        let after_emoji_u16 = "Hi 😀".encode_utf16().count(); // 3 + 2 = 5
+        let after_emoji_chars = utf16_to_char_offset(sample, after_emoji_u16);
+        assert_eq!(after_emoji_chars, 4); // 'H', 'i', ' ', '😀'
+        assert_eq!(char_to_utf16_offset(sample, after_emoji_chars), after_emoji_u16);
+
+        let end_chars = sample.chars().count();
+        let end_u16 = sample.encode_utf16().count();
+        assert_eq!(utf16_to_char_offset(sample, end_u16), end_chars);
+        assert_eq!(char_to_utf16_offset(sample, end_chars), end_u16);
+    }
+
+    #[test]
+    fn tier1_loro_cursor_anchors_track_concurrent_prefix_insertions() {
+        let doc_a = LoroDoc::new();
+        let text_a = doc_a.get_text("body");
+        text_a.insert(0, "world").expect("seed text");
+        doc_a.commit();
+
+        // Peer B creates cursor right before 'w' (offset 0, Right affinity) and after 'w' (offset 5)
+        let cursor_b64 = encode_loro_cursor_b64(&text_a, 3, Side::Right);
+        assert!(!cursor_b64.is_empty());
+
+        // Concurrent insertion at offset 0 shifts text by +6 chars
+        text_a.insert(0, "Hello ").expect("prefix insert");
+        doc_a.commit();
+
+        let shifted_pos = decode_loro_cursor_char_pos(&doc_a, &cursor_b64).expect("resolve cursor");
+        assert_eq!(shifted_pos, 9);
+    }
+
+    #[test]
+    fn tier1_ephemeral_store_syncs_and_evicts_collaborator_cursors() {
+        let store_a = EphemeralStore::new(30_000);
+        let store_b = EphemeralStore::new(30_000);
+
+        let payload = ScratchpadCursorPayload {
+            client_id: "peer-a".to_string(),
+            did_peer: "did:peer:alice".to_string(),
+            persona_did: "did:peer:alice-p1".to_string(),
+            display_name: "Alice".to_string(),
+            avatar_thumb_url: String::new(),
+            color: collaborator_color_for_did("did:peer:alice:did:peer:alice-p1").to_string(),
+            field: "body".to_string(),
+            head_cursor_b64: "abc".to_string(),
+            anchor_cursor_b64: "abc".to_string(),
+            is_typing: true,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let key = "did:peer:alice:did:peer:alice-p1";
+        let serialized = serde_json::to_string(&payload).expect("serialize cursor");
+        store_a.set(key, LoroValue::from(serialized));
+
+        let encoded = store_a.encode(key);
+        store_b.apply(&encoded).expect("apply ephemeral cursor frame");
+
+        let states = store_b.get_all_states();
+        let val = states.get(key).expect("cursor present in store B");
+        let parsed_json = match val {
+            LoroValue::String(s) => s.as_str(),
+            _ => panic!("expected string ephemeral value"),
+        };
+        let decoded: ScratchpadCursorPayload =
+            serde_json::from_str(parsed_json).expect("deserialize cursor");
+        assert_eq!(decoded.display_name, "Alice");
+        assert!(decoded.is_typing);
+
+        // Deletion frame removes collaborator caret cleanly
+        store_a.delete(key);
+        let del_bytes = store_a.encode(key);
+        store_b.apply(&del_bytes).expect("apply delete frame");
+        assert!(!store_b.get_all_states().contains_key(key));
+    }
+}
+
 
 

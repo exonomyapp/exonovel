@@ -13,9 +13,9 @@ ExoNovel standardizes its cloud persistence, authentication backend, and file st
 1. **Configuration (`neon.ts`)**:
    - Declare `auth: true` (Managed Better Auth) and `buckets: { assets: { access: "private" } }` (Object Storage).
    - Pull credentials (`DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `NEON_AUTH_BASE_URL`, `NEON_AUTH_JWKS_URL`, `AWS_*` S3 vars) via `neon deploy`.
-2. **Database Driver & Connections**:
-   - Use **pooled** `DATABASE_URL` (`-pooler`) for runtime application queries in `server.ts` via `pg` (`node-postgres`) or `@neondatabase/serverless`.
-   - Use **direct** `DATABASE_URL_UNPOOLED` for schema migrations and DDL.
+2. **Database Driver, Connections & RLS Pooling Discipline**:
+   - Use **pooled** `DATABASE_URL` (`-pooler`, Neon PgBouncer in **transaction pooling** mode) for runtime application queries via a dedicated non-owner, `NOBYPASSRLS` PostgreSQL application role (`002-006`). Never execute session-wide `SET` for tenant context on pooled connections; wrap tenant queries inside an explicit transaction issuing `SELECT set_config('app.current_did_peer', $1, true)`.
+   - Use **direct** `DATABASE_URL_UNPOOLED` for schema migrations, `FORCE ROW LEVEL SECURITY` DDL, and long-lived `LISTEN/NOTIFY` (`PgListener`) sessions.
 3. **Object Storage**:
    - Use S3-compatible client with `forcePathStyle: true` (or `files-sdk/neon`) pointing at `AWS_ENDPOINT_URL_S3`, storing only object keys in Postgres and issuing short-lived presigned URLs on authorized reads.
 4. **Managed Better Auth**:

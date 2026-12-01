@@ -48,14 +48,15 @@ use crate::{
         api_list_connected_apps, ensure_connected_apps_schema,
     },
     db::{
-        claim_invite, connect_pool, create_group, create_invite, create_persona,
-        delete_allowlist_entry, ensure_schema, forget_device_session, get_admin_email,
-        is_authorized_for_docs, list_allowlist, list_device_sessions_for_slots,
-        list_groups_for_user, list_identities, list_invites_and_referrals, list_personas,
-        load_identity_sync_by_did, load_media_variant, preview_invite, remember_device_session,
-        save_avatar_asset, set_group_member_role, touch_device_slot, update_identity_account_role,
-        update_persona, update_user_email, update_user_profile, upsert_allowlist_entry,
-        verify_device_slot, PersonaUpdateInput, ProfileUpdateInput,
+        claim_invite, connect_migration_pool, connect_pool, create_group, create_invite,
+        create_persona, delete_allowlist_entry, ensure_rls_policies, ensure_schema,
+        forget_device_session, get_admin_email, is_authorized_for_docs, list_allowlist,
+        list_device_sessions_for_slots, list_groups_for_user, list_identities,
+        list_invites_and_referrals, list_personas, load_identity_sync_by_did, load_media_variant,
+        preview_invite, remember_device_session, save_avatar_asset, set_group_member_role,
+        touch_device_slot, update_identity_account_role, update_persona, update_user_email,
+        update_user_profile, upsert_allowlist_entry, verify_device_slot, EmailUpdateError,
+        PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
@@ -75,7 +76,7 @@ use crate::{
     scratchpad::{
         api_accept_scratchpad_invite, api_create_work_from_scratchpad, api_get_scratchpad,
         api_invite_scratchpad_collaborator, api_list_works, api_loro_sync_scratchpad,
-        ensure_scratchpad_schema,
+        api_scratchpad_presence_ws, ensure_scratchpad_schema, ScratchpadPresenceHub,
     },
 };
 
@@ -87,6 +88,7 @@ pub struct AppState {
     pub neon_auth_jwks_url: Option<String>,
     pub jwks_cache: JwksCache,
     pub live_bus: LiveBus,
+    pub scratchpad_presence: ScratchpadPresenceHub,
     pub root_dir: PathBuf,
 }
 
@@ -113,7 +115,8 @@ async fn main() {
 
     let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let db = connect_pool().await;
-    if let Some(pool) = &db {
+    let mig_pool_owned = connect_migration_pool().await;
+    if let Some(pool) = mig_pool_owned.as_ref().or(db.as_ref()) {
         if let Err(err) = ensure_schema(pool).await {
             eprintln!("Database schema initialization warning: {err}");
         }
@@ -132,12 +135,19 @@ async fn main() {
         if let Err(err) = ensure_scratchpad_schema(pool).await {
             eprintln!("Scratchpad/works schema warning: {err}");
         }
+        if let Err(err) = ensure_rls_policies(pool).await {
+            eprintln!("PostgreSQL RLS setup warning: {err}");
+        }
         seed_cms_from_disk(pool, &root_dir).await;
         seed_guides_from_disk(pool, &root_dir).await;
+    }
+    if let Some(mp) = mig_pool_owned {
+        mp.close().await;
     }
 
     let live_bus = LiveBus::new();
     spawn_pg_listener(live_bus.clone());
+    let scratchpad_presence = ScratchpadPresenceHub::new();
 
     let neon_auth_base_url = std::env::var("NEON_AUTH_BASE_URL")
         .ok()
@@ -155,6 +165,7 @@ async fn main() {
         neon_auth_jwks_url,
         jwks_cache: JwksCache::new(),
         live_bus,
+        scratchpad_presence,
         root_dir,
     };
 
@@ -204,6 +215,7 @@ async fn main() {
         .route("/api/guides", get(api_list_guides))
         .route("/api/guides/{slug}", get(api_get_guide))
         .route("/api/scratchpad", get(api_get_scratchpad))
+        .route("/api/scratchpad/{id}/presence", get(api_scratchpad_presence_ws))
         .route("/api/scratchpad/loro-sync", post(api_loro_sync_scratchpad))
         .route("/api/scratchpad/invite", post(api_invite_scratchpad_collaborator))
         .route("/api/scratchpad/accept", post(api_accept_scratchpad_invite))
@@ -440,7 +452,24 @@ async fn api_update_account_email(
     };
     let updated_email = update_user_email(pool, did_peer, &body.email)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+        .map_err(|err| match err {
+            EmailUpdateError::SsoImmutable(msg) => (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": msg, "code": "sso_email_immutable" })),
+            ),
+            EmailUpdateError::Invalid(msg) | EmailUpdateError::Duplicate(msg) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            ),
+            EmailUpdateError::NotFound => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Account not found." })),
+            ),
+            EmailUpdateError::Db(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": msg })),
+            ),
+        })?;
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -510,12 +539,31 @@ async fn api_remember_device(
         )
     })?;
     let https = is_https_request(&headers);
-    let cookie_val = build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
+    let slots_cookie_val =
+        build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
+    let signed_active = encode_active_slot(&slot_id);
+    let active_cookie_val =
+        build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed_active, 2_592_000, https);
     let mut resp_headers = axum::http::HeaderMap::new();
-    if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-        resp_headers.insert(header::SET_COOKIE, hv);
+    if let Ok(hv) = HeaderValue::from_str(&slots_cookie_val) {
+        resp_headers.append(header::SET_COOKIE, hv);
     }
-    Ok((resp_headers, Json(serde_json::json!({ "slotId": slot_id, "didPeer": did_peer }))))
+    if let Ok(hv) = HeaderValue::from_str(&active_cookie_val) {
+        resp_headers.append(header::SET_COOKIE, hv);
+    }
+    let accounts = list_device_sessions_for_slots(pool, &slots, Some(did_peer))
+        .await
+        .unwrap_or_default();
+    Ok((
+        resp_headers,
+        Json(serde_json::json!({
+            "ok": true,
+            "slotId": slot_id,
+            "activeSlotId": slot_id,
+            "didPeer": did_peer,
+            "accounts": accounts,
+        })),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -601,6 +649,7 @@ async fn api_switch_account(
             VerifiedSessionUser {
                 auth_user_id: t_auth_id,
                 email: t_email,
+                email_editable: out.email_editable,
                 name: t_name,
                 did_peer: Some(out.did_peer),
                 account_role: out.account_role,

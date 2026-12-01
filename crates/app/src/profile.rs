@@ -8,10 +8,11 @@ use crate::{
         active_persona_for_user, copy_text_to_clipboard, display_name_for_user,
         extract_api_error_message, invite_url_for_code, is_safe_avatar_url,
         load_authenticated_user, resolve_fresh_jwt, save_profile_patch, short_did_preview,
-        upload_avatar_file, ActiveTab, AuthConfigResponse, BillingLedgerItem, BillingResponse,
-        CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView, InvitesResponse,
-        LocaleFlag, NotificationPreferences, NotificationPrefsResponse, PersonasResponse,
-        ProfileTab, ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView, WorksResponse,
+        upload_avatar_file, use_alive_guard, ActiveTab, AuthConfigResponse, BillingLedgerItem,
+        BillingResponse, CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView,
+        InvitesResponse, LocaleFlag, NotificationPreferences, NotificationPrefsResponse,
+        PersonasResponse, ProfileTab, ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView,
+        WorksResponse,
     },
     ui::{
         normalize_split_nav_width, select_opt, use_split_resize, CertificateOwnerIcon,
@@ -34,6 +35,7 @@ pub fn ProfileView(
 ) -> impl IntoView {
     let live = use_live_sync();
     let i18n = use_i18n();
+    let alive = use_alive_guard();
 
     let (active_profile_tab, set_active_profile_tab) = signal(
         initial_tab
@@ -96,70 +98,95 @@ pub fn ProfileView(
         }
     });
 
-    let reload_profile_hub = move || {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(resp) = Request::get("/api/groups")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<GroupsResponse>().await {
-                        set_groups.set(data.groups);
+    let reload_profile_hub = {
+        let alive = alive.clone();
+        move || {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(resp) = Request::get("/api/groups")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<GroupsResponse>().await {
+                            let _ = set_groups.try_set(data.groups);
+                        }
                     }
                 }
-            }
-            if let Ok(resp) = Request::get("/api/invites")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<InvitesResponse>().await {
-                        set_invites.set(data.invites);
-                        set_referrals.set(data.referrals);
-                        set_referred_by.set(data.referred_by);
+                if let Ok(resp) = Request::get("/api/invites")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<InvitesResponse>().await {
+                            let _ = set_invites.try_set(data.invites);
+                            let _ = set_referrals.try_set(data.referrals);
+                            let _ = set_referred_by.try_set(data.referred_by);
+                        }
                     }
                 }
-            }
-            if let Ok(resp) = Request::get("/api/billing")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<BillingResponse>().await {
-                        set_billing_entries.set(data.entries);
-                        set_exo_sync_peer_did.set(data.exonovel_sync_peer_did);
+                if let Ok(resp) = Request::get("/api/billing")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<BillingResponse>().await {
+                            let _ = set_billing_entries.try_set(data.entries);
+                            let _ = set_exo_sync_peer_did.try_set(data.exonovel_sync_peer_did);
+                        }
                     }
                 }
-            }
-            if let Ok(resp) = Request::get("/api/works")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<WorksResponse>().await {
-                        set_works.set(data.works);
+                if let Ok(resp) = Request::get("/api/works")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<WorksResponse>().await {
+                            let _ = set_works.try_set(data.works);
+                        }
                     }
                 }
-            }
-            if let Ok(resp) = Request::get("/api/notifications/preferences")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<NotificationPrefsResponse>().await {
-                        set_notif_prefs.set(data.preferences);
+                if let Ok(resp) = Request::get("/api/notifications/preferences")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<NotificationPrefsResponse>().await {
+                            let _ = set_notif_prefs.try_set(data.preferences);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
     Effect::new(move |_| reload_profile_hub());
@@ -181,342 +208,547 @@ pub fn ProfileView(
         }
     });
 
-    let switch_active_persona = move |persona_did: String, label: String| {
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        let fallback_jwt = initial_jwt.get_untracked();
-        leptos::task::spawn_local(async move {
-            match save_profile_patch(
-                auth_url.as_deref(),
-                fallback_jwt.as_deref(),
-                serde_json::json!({ "activePersonaDid": persona_did }),
-            )
-            .await
-            {
-                Ok(updated) => {
-                    set_current_user.update(|u_opt| {
-                        if let Some(u) = u_opt {
-                            u.profile = Some(updated.profile);
-                            u.personas = updated.personas;
-                            u.active_persona = updated.active_persona;
-                        }
-                    });
-                    let toast_prefix = i18n.tr_untracked("toast_switched_persona", "Switched persona");
-                    on_toast(format!("{toast_prefix}: {label}"));
+    let switch_active_persona = {
+        let alive = alive.clone();
+        move |persona_did: String, label: String| {
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-                Err(e) => set_profile_notice.set(Some(e)),
-            }
-        });
-    };
-
-    let create_new_persona = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let name_val = new_persona_name.get_untracked().trim().to_string();
-        if name_val.is_empty() {
-            return;
-        }
-        let handle_val = new_persona_handle.get_untracked().trim().to_string();
-        let bio_val = new_persona_bio.get_untracked().trim().to_string();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/personas")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "displayName": name_val,
-                    "handle": handle_val,
-                    "bio": bio_val,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Ok(data) = resp.json::<PersonasResponse>().await {
-                            set_current_user.update(|u_opt| {
-                                if let Some(u) = u_opt {
-                                    u.personas = data.personas;
-                                }
-                            });
-                            set_new_persona_name.set(String::new());
-                            set_new_persona_handle.set(String::new());
-                            set_new_persona_bio.set(String::new());
-                            on_toast(i18n.tr_untracked(
-                                "profile_toast_persona_created",
-                                "Persona created",
-                            ));
+                match save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "activePersonaDid": persona_did }),
+                )
+                .await
+                {
+                    Ok(updated) => {
+                        if !alive.is_alive() {
+                            return;
                         }
-                    } else {
-                        let msg = resp.text().await.unwrap_or_default();
-                        set_profile_notice.set(Some(msg));
+                        let _ = set_current_user.try_update(|u_opt| {
+                            if let Some(u) = u_opt {
+                                u.profile = Some(updated.profile);
+                                u.personas = updated.personas;
+                                u.active_persona = updated.active_persona;
+                            }
+                        });
+                        let toast_prefix =
+                            i18n.tr_untracked("toast_switched_persona", "Switched persona");
+                        on_toast(format!("{toast_prefix}: {label}"));
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_profile_notice.try_set(Some(e));
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let save_persona_edits = move |target_did: String| {
-        let name_val = edit_p_name.get_untracked().trim().to_string();
-        let handle_val = edit_p_handle.get_untracked().trim().to_string();
-        let bio_val = edit_p_bio.get_untracked().trim().to_string();
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+    let create_new_persona = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let name_val = new_persona_name
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name_val.is_empty() {
                 return;
-            };
-            if let Ok(req) = Request::put("/api/personas")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "personaDid": target_did,
-                    "displayName": name_val,
-                    "handle": handle_val,
-                    "bio": bio_val,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Some(url) = auth_url.as_deref() {
-                            if let Some((fresh_user, _)) = load_authenticated_user(url, None).await {
-                                set_current_user.set(Some(fresh_user));
+            }
+            let handle_val = new_persona_handle
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let bio_val = new_persona_bio
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/personas")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "displayName": name_val,
+                        "handle": handle_val,
+                        "bio": bio_val,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(data) = resp.json::<PersonasResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let _ = set_current_user.try_update(|u_opt| {
+                                    if let Some(u) = u_opt {
+                                        u.personas = data.personas;
+                                    }
+                                });
+                                let _ = set_new_persona_name.try_set(String::new());
+                                let _ = set_new_persona_handle.try_set(String::new());
+                                let _ = set_new_persona_bio.try_set(String::new());
+                                on_toast(i18n.tr_untracked(
+                                    "profile_toast_persona_created",
+                                    "Persona created",
+                                ));
+                            }
+                        } else {
+                            let msg = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_profile_notice.try_set(Some(msg));
                             }
                         }
-                        set_editing_persona_did.set(None);
-                        on_toast(i18n.tr_untracked(
-                            "profile_toast_persona_updated",
-                            "Persona updated",
-                        ));
                     }
                 }
-            }
-        });
-    };
-
-    let upload_persona_avatar_data_url = move |target_did: String, data_url: String| {
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        let fallback_jwt = initial_jwt.get_untracked();
-        leptos::task::spawn_local(async move {
-            if upload_avatar_file(
-                auth_url.as_deref(),
-                fallback_jwt.as_deref(),
-                data_url,
-                Some(target_did),
-            )
-            .await
-            .is_ok()
-            {
-                if let Some(url) = auth_url.as_deref() {
-                    if let Some((fresh_user, _)) = load_authenticated_user(url, None).await {
-                        set_current_user.set(Some(fresh_user));
-                    }
-                }
-                on_toast(i18n.tr_untracked(
-                    "profile_toast_avatar_done",
-                    "Persona avatar processed",
-                ));
-            }
-        });
-    };
-
-    let create_new_group = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        let name_val = new_group_name.get_untracked().trim().to_string();
-        if name_val.is_empty() {
-            return;
+            });
         }
-        let desc_val = new_group_desc.get_untracked().trim().to_string();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/groups")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "name": name_val,
-                    "description": desc_val,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_new_group_name.set(String::new());
-                        set_new_group_desc.set(String::new());
-                        reload_profile_hub();
+    };
+
+    let save_persona_edits = {
+        let alive = alive.clone();
+        move |target_did: String| {
+            let name_val = edit_p_name
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let handle_val = edit_p_handle
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let bio_val = edit_p_bio
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::put("/api/personas")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "personaDid": target_did,
+                        "displayName": name_val,
+                        "handle": handle_val,
+                        "bio": bio_val,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Some(url) = auth_url.as_deref() {
+                                if let Some((fresh_user, _)) =
+                                    load_authenticated_user(url, None).await
+                                {
+                                    if !alive.is_alive() {
+                                        return;
+                                    }
+                                    let _ = set_current_user.try_set(Some(fresh_user));
+                                }
+                            }
+                            if alive.is_alive() {
+                                let _ = set_editing_persona_did.try_set(None);
+                                on_toast(i18n.tr_untracked(
+                                    "profile_toast_persona_updated",
+                                    "Persona updated",
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let upload_persona_avatar_data_url = {
+        let alive = alive.clone();
+        move |target_did: String, data_url: String| {
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                if upload_avatar_file(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    data_url,
+                    Some(target_did),
+                )
+                .await
+                .is_ok()
+                {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if let Some(url) = auth_url.as_deref() {
+                        if let Some((fresh_user, _)) = load_authenticated_user(url, None).await {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let _ = set_current_user.try_set(Some(fresh_user));
+                        }
+                    }
+                    if alive.is_alive() {
                         on_toast(i18n.tr_untracked(
-                            "profile_toast_group_created",
-                            "Group created",
+                            "profile_toast_avatar_done",
+                            "Persona avatar processed",
                         ));
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let set_member_role = move |group_id: String, member_did: String, next_role: &'static str| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+    let create_new_group = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let name_val = new_group_name
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name_val.is_empty() {
                 return;
-            };
-            if let Ok(req) = Request::put("/api/groups/member-role")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "groupId": group_id,
-                    "memberOwnerDid": member_did,
-                    "role": next_role,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        reload_profile_hub();
-                        let role_disp = i18n.tr_untracked(
-                            if next_role == "manager" {
-                                "status_manager"
-                            } else {
-                                "status_member"
-                            },
-                            next_role,
-                        );
-                        on_toast(format!(
-                            "{}: {role_disp}",
-                            i18n.tr_untracked(
-                                "profile_toast_role_updated",
-                                "Member role updated"
-                            )
-                        ));
-                    }
+            }
+            let desc_val = new_group_desc
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-            }
-        });
-    };
-
-    let create_and_copy_invite = move |group_id_opt: Option<String>, extra_group_ids: Vec<String>| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/invites")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "groupId": group_id_opt,
-                    "extraGroupIds": extra_group_ids,
-                    "targetGroupRole": "member",
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Ok(created) = resp.json::<CreateInviteResponse>().await {
-                            let url = invite_url_for_code(&created.invite.code);
-                            copy_text_to_clipboard(&url);
-                            set_readers_invite_group_id.set(None);
-                            set_readers_extra_group_ids.set(Vec::new());
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/groups")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "name": name_val,
+                        "description": desc_val,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_new_group_name.try_set(String::new());
+                            let _ = set_new_group_desc.try_set(String::new());
                             reload_profile_hub();
                             on_toast(i18n.tr_untracked(
-                                "profile_toast_invite_copied",
-                                "Invite link copied",
+                                "profile_toast_group_created",
+                                "Group created",
                             ));
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let activate_sync_plan = move |plan_tier: &'static str, usd_cents: i64| {
-        let cur = billing_currency.get_untracked();
-        let rail = billing_rail.get_untracked();
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/billing/sync-plan")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "planTier": plan_tier,
-                    "currency": cur,
-                    "localAmountCents": usd_cents,
-                    "paymentRail": rail,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Some(url) = auth_url.as_deref() {
-                            if let Some((fresh_user, _)) = load_authenticated_user(url, None).await {
-                                set_current_user.set(Some(fresh_user));
+    let set_member_role = {
+        let alive = alive.clone();
+        move |group_id: String, member_did: String, next_role: &'static str| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::put("/api/groups/member-role")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "groupId": group_id,
+                        "memberOwnerDid": member_did,
+                        "role": next_role,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            reload_profile_hub();
+                            let role_disp = i18n.tr_untracked(
+                                if next_role == "manager" {
+                                    "status_manager"
+                                } else {
+                                    "status_member"
+                                },
+                                next_role,
+                            );
+                            on_toast(format!(
+                                "{}: {role_disp}",
+                                i18n.tr_untracked(
+                                    "profile_toast_role_updated",
+                                    "Member role updated"
+                                )
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let create_and_copy_invite = {
+        let alive = alive.clone();
+        move |group_id_opt: Option<String>, extra_group_ids: Vec<String>| {
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/invites")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "groupId": group_id_opt,
+                        "extraGroupIds": extra_group_ids,
+                        "targetGroupRole": "member",
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(created) = resp.json::<CreateInviteResponse>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let url = invite_url_for_code(&created.invite.code);
+                                copy_text_to_clipboard(&url);
+                                let _ = set_readers_invite_group_id.try_set(None);
+                                let _ = set_readers_extra_group_ids.try_set(Vec::new());
+                                reload_profile_hub();
+                                on_toast(i18n.tr_untracked(
+                                    "profile_toast_invite_copied",
+                                    "Invite link copied",
+                                ));
                             }
                         }
-                        reload_profile_hub();
-                        on_toast(format!(
-                            "{}: {plan_tier}",
-                            i18n.tr_untracked(
-                                "profile_toast_plan_updated",
-                                "Sync plan updated"
-                            )
-                        ));
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
-    let save_pinned_languages = move |_| {
-        let ui_list = pinned_ui.get_untracked();
-        let in_list = pinned_input.get_untracked();
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        let fallback_jwt = initial_jwt.get_untracked();
-        leptos::task::spawn_local(async move {
-            match save_profile_patch(
-                auth_url.as_deref(),
-                fallback_jwt.as_deref(),
-                serde_json::json!({
-                    "preferredUiLocales": ui_list,
-                    "preferredInputLocales": in_list,
-                }),
-            )
-            .await
-            {
-                Ok(updated) => {
-                    i18n.pinned_ui_locales
-                        .set(updated.profile.preferred_ui_locales.clone());
-                    set_current_user.update(|u_opt| {
-                        if let Some(u) = u_opt {
-                            u.profile = Some(updated.profile);
+    let activate_sync_plan = {
+        let alive = alive.clone();
+        move |plan_tier: &'static str, usd_cents: i64| {
+            let cur = billing_currency.try_get_untracked().unwrap_or_default();
+            let rail = billing_rail.try_get_untracked().unwrap_or_default();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/billing/sync-plan")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "planTier": plan_tier,
+                        "currency": cur,
+                        "localAmountCents": usd_cents,
+                        "paymentRail": rail,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
                         }
-                    });
-                    on_toast(i18n.tr_untracked(
-                        "profile_toast_langs_saved",
-                        "Language quick-switchers saved",
-                    ));
-                }
-                Err(e) => set_profile_notice.set(Some(e)),
-            }
-        });
-    };
-
-    let save_profile_notif_prefs = move |_| {
-        let p = notif_prefs.get_untracked();
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::put("/api/notifications/preferences")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "notifyAuthorEarnings": p.notify_author_earnings,
-                    "notifyReaderPurchases": p.notify_reader_purchases,
-                    "notifyGroupInvites": p.notify_group_invites,
-                    "notifyReferralSignups": p.notify_referral_signups,
-                    "notifyModeratorComments": p.notify_moderator_comments,
-                    "notifyCollaboratorComments": p.notify_collaborator_comments,
-                    "notifyMentionsAndForks": p.notify_mentions_and_forks,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        on_toast(i18n.tr_untracked(
-                            "profile_toast_notif_saved",
-                            "Activity notification preferences saved",
-                        ));
+                        if resp.ok() {
+                            if let Some(url) = auth_url.as_deref() {
+                                if let Some((fresh_user, _)) =
+                                    load_authenticated_user(url, None).await
+                                {
+                                    if !alive.is_alive() {
+                                        return;
+                                    }
+                                    let _ = set_current_user.try_set(Some(fresh_user));
+                                }
+                            }
+                            if alive.is_alive() {
+                                reload_profile_hub();
+                                on_toast(format!(
+                                    "{}: {plan_tier}",
+                                    i18n.tr_untracked(
+                                        "profile_toast_plan_updated",
+                                        "Sync plan updated"
+                                    )
+                                ));
+                            }
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+    };
+
+    let save_pinned_languages = {
+        let alive = alive.clone();
+        move |_| {
+            let ui_list = pinned_ui.try_get_untracked().unwrap_or_default();
+            let in_list = pinned_input.try_get_untracked().unwrap_or_default();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                match save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({
+                        "preferredUiLocales": ui_list,
+                        "preferredInputLocales": in_list,
+                    }),
+                )
+                .await
+                {
+                    Ok(updated) => {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = i18n
+                            .pinned_ui_locales
+                            .try_set(updated.profile.preferred_ui_locales.clone());
+                        let _ = set_current_user.try_update(|u_opt| {
+                            if let Some(u) = u_opt {
+                                u.profile = Some(updated.profile);
+                            }
+                        });
+                        on_toast(i18n.tr_untracked(
+                            "profile_toast_langs_saved",
+                            "Language quick-switchers saved",
+                        ));
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_profile_notice.try_set(Some(e));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let save_profile_notif_prefs = {
+        let alive = alive.clone();
+        move |_| {
+            let p = notif_prefs.try_get_untracked().unwrap_or_default();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::put("/api/notifications/preferences")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "notifyAuthorEarnings": p.notify_author_earnings,
+                        "notifyReaderPurchases": p.notify_reader_purchases,
+                        "notifyGroupInvites": p.notify_group_invites,
+                        "notifyReferralSignups": p.notify_referral_signups,
+                        "notifyModeratorComments": p.notify_moderator_comments,
+                        "notifyCollaboratorComments": p.notify_collaborator_comments,
+                        "notifyMentionsAndForks": p.notify_mentions_and_forks,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            on_toast(i18n.tr_untracked(
+                                "profile_toast_notif_saved",
+                                "Activity notification preferences saved",
+                            ));
+                        }
+                    }
+                }
+            });
+        }
     };
 
     let toggle_pin_code = move |list_sig: WriteSignal<Vec<String>>, code: String| {
@@ -529,53 +761,80 @@ pub fn ProfileView(
         });
     };
 
-    let save_account_email = move |ev: web_sys::SubmitEvent| {
-        ev.prevent_default();
-        if saving_email.get_untracked() {
-            return;
-        }
-        let next_email = email_draft.get_untracked().trim().to_string();
-        if next_email.is_empty() {
-            return;
-        }
-        set_saving_email.set(true);
-        set_profile_notice.set(None);
-        let saved_toast = i18n.tr_untracked("profile_email_toast_saved", "Email updated");
-        let fail_fallback = i18n.tr_untracked("profile_email_save_failed", "Failed to update email.");
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                set_saving_email.set(false);
+    let save_account_email = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            if saving_email.try_get_untracked() == Some(true) {
                 return;
-            };
-            if let Ok(req) = Request::put("/api/account/email")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({ "email": next_email }))
-            {
-                match req.send().await {
-                    Ok(resp) if resp.ok() => {
-                        #[derive(serde::Deserialize)]
-                        struct EmailUpdatedResp {
-                            email: String,
-                        }
-                        if let Ok(body) = resp.json::<EmailUpdatedResp>().await {
-                            set_current_user.update(|u_opt| {
-                                if let Some(u) = u_opt {
-                                    u.email = Some(body.email);
-                                }
-                            });
-                        }
-                        set_editing_email.set(false);
-                        on_toast(saved_toast);
-                    }
-                    Ok(resp) => {
-                        let txt = resp.text().await.unwrap_or_default();
-                        set_profile_notice.set(Some(extract_api_error_message(&txt, &fail_fallback)));
-                    }
-                    Err(e) => set_profile_notice.set(Some(e.to_string())),
-                }
             }
-            set_saving_email.set(false);
-        });
+            let next_email = email_draft
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if next_email.is_empty() {
+                return;
+            }
+            let _ = set_saving_email.try_set(true);
+            let _ = set_profile_notice.try_set(None);
+            let saved_toast = i18n.tr_untracked("profile_email_toast_saved", "Email updated");
+            let fail_fallback =
+                i18n.tr_untracked("profile_email_save_failed", "Failed to update email.");
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_saving_email.try_set(false);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = Request::put("/api/account/email")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({ "email": next_email }))
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            #[derive(serde::Deserialize)]
+                            struct EmailUpdatedResp {
+                                email: String,
+                            }
+                            if let Ok(body) = resp.json::<EmailUpdatedResp>().await {
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let _ = set_current_user.try_update(|u_opt| {
+                                    if let Some(u) = u_opt {
+                                        u.email = Some(body.email);
+                                    }
+                                });
+                            }
+                            if alive.is_alive() {
+                                let _ = set_editing_email.try_set(false);
+                                on_toast(saved_toast);
+                            }
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_profile_notice
+                                    .try_set(Some(extract_api_error_message(&txt, &fail_fallback)));
+                            }
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_profile_notice.try_set(Some(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                let _ = set_saving_email.try_set(false);
+            });
+        }
     };
 
     let plan_badge = move || {
@@ -618,13 +877,22 @@ pub fn ProfileView(
         .and_then(|u| u.profile.as_ref().map(|p| p.profile_nav_collapsed))
         .unwrap_or(false);
 
+    let alive_w = alive.clone();
+    let alive_c = alive.clone();
     let resize = use_split_resize(
         initial_nav_w,
         initial_nav_collapsed,
         Callback::new(move |new_w: i32| {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_w.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
@@ -632,7 +900,10 @@ pub fn ProfileView(
                 )
                 .await
                 {
-                    set_current_user.update(|u_opt| {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_current_user.try_update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);
                             u.personas = updated.personas;
@@ -643,9 +914,16 @@ pub fn ProfileView(
             });
         }),
         Callback::new(move |collapsed: bool| {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_c.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
@@ -653,7 +931,10 @@ pub fn ProfileView(
                 )
                 .await
                 {
-                    set_current_user.update(|u_opt| {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_current_user.try_update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);
                             u.personas = updated.personas;
@@ -883,9 +1164,14 @@ pub fn ProfileView(
 
                             <div class="exo-invite-banner" style="margin-top: 16px; justify-content: space-between; flex-wrap: wrap;">
                                 {move || {
-                                    let current_email = current_user.get().and_then(|u| u.email).unwrap_or_default();
+                                    let user_opt = current_user.get();
+                                    let current_email = user_opt
+                                        .as_ref()
+                                        .and_then(|u| u.email.clone())
+                                        .unwrap_or_default();
+                                    let email_editable = user_opt.is_some_and(|u| u.email_editable);
                                     let draft_init = current_email.clone();
-                                    if editing_email.get() {
+                                    if email_editable && editing_email.get() {
                                         view! {
                                             <form on:submit=save_account_email style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%;">
                                                 <label class="exo-label" style="margin: 0;">{move || i18n.tr("profile_email_label", "Account Email")}</label>
@@ -919,17 +1205,27 @@ pub fn ProfileView(
                                                         }}
                                                     </span>
                                                 </div>
-                                                <button
-                                                    type="button"
-                                                    class="exo-btn"
-                                                    style="min-height: 34px; font-size: 14px;"
-                                                    on:click=move |_| {
-                                                        set_email_draft.set(draft_init.clone());
-                                                        set_editing_email.set(true);
-                                                    }
-                                                >
-                                                    {move || i18n.tr("profile_email_edit", "Edit Email")}
-                                                </button>
+                                                {if email_editable {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="exo-btn"
+                                                            style="min-height: 34px; font-size: 14px;"
+                                                            on:click=move |_| {
+                                                                set_email_draft.set(draft_init.clone());
+                                                                set_editing_email.set(true);
+                                                            }
+                                                        >
+                                                            {move || i18n.tr("profile_email_edit", "Edit Email")}
+                                                        </button>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <span class="exo-email-sso-lock">
+                                                            {move || i18n.tr("profile_email_sso_locked", "Managed by sign-in provider")}
+                                                        </span>
+                                                    }.into_any()
+                                                }}
                                             </>
                                         }.into_any()
                                     }

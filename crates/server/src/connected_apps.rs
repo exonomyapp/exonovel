@@ -16,7 +16,7 @@ use url::{form_urlencoded::byte_serialize, Url};
 
 use crate::{
     auth::AuthUser,
-    db::{now_timestamp_us, open_secret, random_hex_token, seal_secret},
+    db::{begin_tenant_tx, now_timestamp_us, open_secret, random_hex_token, seal_secret},
     docs::resolve_safe_doc_path,
     live::emit_live_patch,
     AppState,
@@ -365,6 +365,9 @@ pub async fn api_list_connected_apps(
         })
         .collect();
 
+    let mut tx = begin_tenant_tx(pool, did_peer, "")
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let app_rows = sqlx::query(
         r#"
         SELECT
@@ -384,9 +387,12 @@ pub async fn api_list_connected_apps(
         "#,
     )
     .bind(did_peer)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let connected_apps: Vec<ConnectedAppItem> = app_rows
         .into_iter()
@@ -712,45 +718,51 @@ pub async fn api_google_oauth_callback(
 
     let ts_us = now_timestamp_us();
     let willow_path = format!("/connected_apps/{GOOGLE_DRIVE_PROVIDER}");
-    let save_res = sqlx::query(
-        r#"
-        INSERT INTO connected_apps (
-            owner_did, provider, provider_account_id, provider_email, scopes,
-            encrypted_access_token, encrypted_refresh_token,
-            token_expires_at, status, connected_at, revoked_at,
-            willow_namespace, willow_subspace, willow_path, willow_timestamp_us, updated_at
+    let save_res: Result<(), sqlx::Error> = async {
+        let mut tx = begin_tenant_tx(pool, &state_payload.did_peer, "").await?;
+        sqlx::query(
+            r#"
+            INSERT INTO connected_apps (
+                owner_did, provider, provider_account_id, provider_email, scopes,
+                encrypted_access_token, encrypted_refresh_token,
+                token_expires_at, status, connected_at, revoked_at,
+                willow_namespace, willow_subspace, willow_path, willow_timestamp_us, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                NOW() + make_interval(secs => $8::double precision),
+                'connected', NOW(), NULL,
+                'exonovel', $1, $9, $10, NOW()
+            )
+            ON CONFLICT (owner_did, provider) DO UPDATE SET
+                provider_account_id = CASE WHEN EXCLUDED.provider_account_id <> '' THEN EXCLUDED.provider_account_id ELSE connected_apps.provider_account_id END,
+                provider_email = CASE WHEN EXCLUDED.provider_email <> '' THEN EXCLUDED.provider_email ELSE connected_apps.provider_email END,
+                scopes = EXCLUDED.scopes,
+                encrypted_access_token = EXCLUDED.encrypted_access_token,
+                encrypted_refresh_token = CASE WHEN EXCLUDED.encrypted_refresh_token <> '' THEN EXCLUDED.encrypted_refresh_token ELSE connected_apps.encrypted_refresh_token END,
+                token_expires_at = EXCLUDED.token_expires_at,
+                status = 'connected',
+                connected_at = NOW(),
+                revoked_at = NULL,
+                willow_timestamp_us = EXCLUDED.willow_timestamp_us,
+                updated_at = NOW()
+            "#,
         )
-        VALUES (
-            $1, $2, $3, $4, $5, $6, $7,
-            NOW() + make_interval(secs => $8::double precision),
-            'connected', NOW(), NULL,
-            'exonovel', $1, $9, $10, NOW()
-        )
-        ON CONFLICT (owner_did, provider) DO UPDATE SET
-            provider_account_id = CASE WHEN EXCLUDED.provider_account_id <> '' THEN EXCLUDED.provider_account_id ELSE connected_apps.provider_account_id END,
-            provider_email = CASE WHEN EXCLUDED.provider_email <> '' THEN EXCLUDED.provider_email ELSE connected_apps.provider_email END,
-            scopes = EXCLUDED.scopes,
-            encrypted_access_token = EXCLUDED.encrypted_access_token,
-            encrypted_refresh_token = CASE WHEN EXCLUDED.encrypted_refresh_token <> '' THEN EXCLUDED.encrypted_refresh_token ELSE connected_apps.encrypted_refresh_token END,
-            token_expires_at = EXCLUDED.token_expires_at,
-            status = 'connected',
-            connected_at = NOW(),
-            revoked_at = NULL,
-            willow_timestamp_us = EXCLUDED.willow_timestamp_us,
-            updated_at = NOW()
-        "#,
-    )
-    .bind(&state_payload.did_peer)
-    .bind(GOOGLE_DRIVE_PROVIDER)
-    .bind(&provider_account_id)
-    .bind(&provider_email)
-    .bind(&scopes)
-    .bind(&sealed_access)
-    .bind(&sealed_refresh)
-    .bind(expires_in as f64)
-    .bind(&willow_path)
-    .bind(ts_us)
-    .execute(pool)
+        .bind(&state_payload.did_peer)
+        .bind(GOOGLE_DRIVE_PROVIDER)
+        .bind(&provider_account_id)
+        .bind(&provider_email)
+        .bind(&scopes)
+        .bind(&sealed_access)
+        .bind(&sealed_refresh)
+        .bind(expires_in as f64)
+        .bind(&willow_path)
+        .bind(ts_us)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     .await;
 
     if let Err(e) = save_res {
@@ -800,6 +812,9 @@ pub async fn api_google_oauth_revoke(
         ));
     };
 
+    let mut tx_read = begin_tenant_tx(pool, did_peer, "")
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let row = sqlx::query(
         r#"
         SELECT encrypted_access_token, encrypted_refresh_token
@@ -810,9 +825,13 @@ pub async fn api_google_oauth_revoke(
     )
     .bind(did_peer)
     .bind(GOOGLE_DRIVE_PROVIDER)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx_read)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx_read
+        .commit()
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut revoked_upstream = false;
     if let Some(r) = row {
@@ -839,6 +858,9 @@ pub async fn api_google_oauth_revoke(
     }
 
     let ts_us = now_timestamp_us();
+    let mut tx_write = begin_tenant_tx(pool, did_peer, "")
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     sqlx::query(
         r#"
         UPDATE connected_apps
@@ -854,9 +876,13 @@ pub async fn api_google_oauth_revoke(
     )
     .bind(did_peer)
     .bind(ts_us)
-    .execute(pool)
+    .execute(&mut *tx_write)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx_write
+        .commit()
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     emit_live_patch(
         Some(pool),
@@ -881,29 +907,35 @@ pub async fn api_google_oauth_revoke(
 
 async fn mark_google_revoked(pool: &PgPool, did_peer: &str) {
     let ts_us = now_timestamp_us();
-    let _ = sqlx::query(
-        r#"
-        UPDATE connected_apps
-        SET status = 'revoked',
-            encrypted_access_token = '',
-            encrypted_refresh_token = '',
-            token_expires_at = NULL,
-            revoked_at = NOW(),
-            willow_timestamp_us = $2,
-            updated_at = NOW()
-        WHERE owner_did = $1 AND provider = 'google_drive'
-        "#,
-    )
-    .bind(did_peer)
-    .bind(ts_us)
-    .execute(pool)
-    .await;
+    if let Ok(mut tx) = begin_tenant_tx(pool, did_peer, "").await {
+        let _ = sqlx::query(
+            r#"
+            UPDATE connected_apps
+            SET status = 'revoked',
+                encrypted_access_token = '',
+                encrypted_refresh_token = '',
+                token_expires_at = NULL,
+                revoked_at = NOW(),
+                willow_timestamp_us = $2,
+                updated_at = NOW()
+            WHERE owner_did = $1 AND provider = 'google_drive'
+            "#,
+        )
+        .bind(did_peer)
+        .bind(ts_us)
+        .execute(&mut *tx)
+        .await;
+        let _ = tx.commit().await;
+    }
 }
 
 async fn get_valid_google_access_token(
     pool: &PgPool,
     did_peer: &str,
 ) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    let mut tx_read = begin_tenant_tx(pool, did_peer, "")
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let row = sqlx::query(
         r#"
         SELECT
@@ -918,9 +950,13 @@ async fn get_valid_google_access_token(
     )
     .bind(did_peer)
     .bind(GOOGLE_DRIVE_PROVIDER)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx_read)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx_read
+        .commit()
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let Some(r) = row else {
         return Err(err_json(
@@ -1006,20 +1042,23 @@ async fn get_valid_google_access_token(
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let _ = sqlx::query(
-        r#"
-        UPDATE connected_apps
-        SET encrypted_access_token = $2,
-            token_expires_at = NOW() + make_interval(secs => $3::double precision),
-            updated_at = NOW()
-        WHERE owner_did = $1 AND provider = 'google_drive'
-        "#,
-    )
-    .bind(did_peer)
-    .bind(&sealed_access)
-    .bind(expires_in as f64)
-    .execute(pool)
-    .await;
+    if let Ok(mut tx_write) = begin_tenant_tx(pool, did_peer, "").await {
+        let _ = sqlx::query(
+            r#"
+            UPDATE connected_apps
+            SET encrypted_access_token = $2,
+                token_expires_at = NOW() + make_interval(secs => $3::double precision),
+                updated_at = NOW()
+            WHERE owner_did = $1 AND provider = 'google_drive'
+            "#,
+        )
+        .bind(did_peer)
+        .bind(&sealed_access)
+        .bind(expires_in as f64)
+        .execute(&mut *tx_write)
+        .await;
+        let _ = tx_write.commit().await;
+    }
 
     Ok(fresh_access)
 }

@@ -6,8 +6,10 @@ mod i18n;
 mod live;
 mod models;
 mod preferences;
+mod presence;
 mod profile;
 mod scratchpad;
+mod session;
 mod ui;
 
 use gloo_net::http::Request;
@@ -28,16 +30,17 @@ use crate::{
         active_persona_for_user, copy_text_to_clipboard, detect_browser_timezone,
         display_name_for_user, is_safe_avatar_url, load_authenticated_user, read_session_storage,
         remove_session_storage, resolve_fresh_jwt, save_profile_patch, short_did_preview,
-        sleep_ms, write_session_storage, ActiveTab, AppearanceMode, AuthConfigResponse, BellIcon,
-        CopyIcon, DeviceAccountsResponse, GitHubLogoIcon, GoogleLogoIcon, GuideChapterDetail,
-        GuideChapterSummary, GuidesListResponse, InvitePreview, LocaleFlag, MonitorIcon,
-        MoonIcon, NotificationItem, NotificationsListResponse, PreferencesSection,
-        ProfilePatchResponse, ProfileTab, RememberedAccountView, SunIcon, SwitchAccountResponse,
-        VerifiedUser,
+        sleep_ms, use_alive_guard, write_session_storage, ActiveTab, AppearanceMode,
+        AuthConfigResponse, BellIcon, CopyIcon, DeviceAccountsResponse, GitHubLogoIcon,
+        GoogleLogoIcon, GuideChapterDetail, GuideChapterSummary, GuidesListResponse, InvitePreview,
+        LocaleFlag, MonitorIcon, MoonIcon, NotificationItem, NotificationsListResponse,
+        PreferencesSection, ProfilePatchResponse, ProfileTab, RememberedAccountView,
+        SessionPhase, SunIcon, SwitchAccountResponse, VerifiedUser,
     },
     preferences::PreferencesView,
     profile::ProfileView,
     scratchpad::ScratchpadEditor,
+    session::{remember_device_account_sync, BrandPersonaMenu, SessionController},
     ui::{
         normalize_split_nav_width, select_opt, use_split_resize, DynamicNavGroup,
         DynamicNavItem, ExoReactiveSplitNav, ExoSelect, ExoSplitPage, SplitNavIcon,
@@ -106,14 +109,23 @@ pub fn App() -> impl IntoView {
     provide_meta_context();
     let i18n = I18nState::new();
     provide_context(i18n);
+    let session_ctrl = SessionController::new();
+    provide_context(session_ctrl);
+    let alive = use_alive_guard();
 
+    let alive_cat = alive.clone();
     Effect::new(move |_| {
+        let alive = alive_cat.clone();
         leptos::task::spawn_local(async move {
+            if !alive.is_alive() {
+                return;
+            }
             fetch_locale_catalog(i18n).await;
         });
     });
 
     // Apply Output UI Locale (<html lang dir="ltr|rtl">) and download .ftl pack
+    let alive_pack = alive.clone();
     Effect::new(move |_| {
         let code = i18n.ui_locale.get();
         let dir = i18n.ui_dir();
@@ -124,7 +136,11 @@ pub fn App() -> impl IntoView {
             let _ = root.set_attribute("lang", &code);
             let _ = root.set_attribute("dir", dir);
         }
+        let alive = alive_pack.clone();
         leptos::task::spawn_local(async move {
+            if !alive.is_alive() {
+                return;
+            }
             fetch_locale_pack(i18n, &code).await;
         });
     });
@@ -149,8 +165,10 @@ fn HomeView(
     #[prop(default = false)] initial_guides: bool,
 ) -> impl IntoView {
     let live = LiveSyncState::new();
-    provide_context(live);
+    provide_context(live.clone());
     let i18n = use_i18n();
+    let session_ctrl = use_context::<SessionController>().unwrap_or_else(SessionController::new);
+    let alive = use_alive_guard();
 
     let (auth_config, set_auth_config) = signal::<Option<AuthConfigResponse>>(None);
     let (loading_session, set_loading_session) = signal(true);
@@ -172,6 +190,7 @@ fn HomeView(
     });
     let (chip_open, set_chip_open) = signal(false);
     let (bell_open, set_bell_open) = signal(false);
+    let persona_menu_open = RwSignal::new(false);
     let (notifications, set_notifications) = signal::<Vec<NotificationItem>>(Vec::new());
     let (unread_count, set_unread_count) = signal(0_usize);
     let (toast_msg, set_toast_msg) = signal::<Option<String>>(None);
@@ -179,7 +198,7 @@ fn HomeView(
     let (pending_invite, set_pending_invite) = signal::<Option<String>>(None);
     let (adding_account, set_adding_account) = signal(false);
     let sse_run_id = RwSignal::new(0_u64);
-    let (last_sse_key, set_last_sse_key) = signal::<Option<(String, Option<String>)>>(None);
+    let (last_sse_key, set_last_sse_key) = signal::<Option<(Option<String>, String)>>(None);
     let preferences_initial_section = RwSignal::new(None::<PreferencesSection>);
     let profile_initial_tab = RwSignal::new(None::<ProfileTab>);
     let active_scratchpad_id = RwSignal::new(None::<String>);
@@ -189,16 +208,23 @@ fn HomeView(
 
     let is_authenticated = Memo::new(move |_| current_user.get().is_some());
 
-    let show_toast = move |msg: String| {
-        set_toast_msg.set(Some(msg));
-        let next_seq = toast_seq.get_untracked() + 1;
-        set_toast_seq.set(next_seq);
-        leptos::task::spawn_local(async move {
-            sleep_ms(3000).await;
-            if toast_seq.get_untracked() == next_seq {
-                set_toast_msg.set(None);
-            }
-        });
+    let show_toast = {
+        let alive = alive.clone();
+        move |msg: String| {
+            let _ = set_toast_msg.try_set(Some(msg));
+            let next_seq = toast_seq.try_get_untracked().unwrap_or(0) + 1;
+            let _ = set_toast_seq.try_set(next_seq);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                sleep_ms(3000).await;
+                if !alive.is_alive() {
+                    return;
+                }
+                if toast_seq.try_get_untracked() == Some(next_seq) {
+                    let _ = set_toast_msg.try_set(None);
+                }
+            });
+        }
     };
 
     let show_did_copied_toast = move |did: String| {
@@ -206,223 +232,358 @@ fn HomeView(
         show_toast(i18n.tr_untracked("toast_did_copied", "did:peer ID copied"));
     };
 
-    let reload_notifications = move || {
-        if current_user.get_untracked().is_none() {
-            return;
-        }
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+    let reload_notifications = {
+        let alive = alive.clone();
+        move || {
+            if current_user.try_get_untracked().flatten().is_none() {
                 return;
-            };
-            let ts = js_sys::Date::now() as u64;
-            let url = format!("/api/notifications?ts={ts}");
-            if let Ok(resp) = Request::get(&url)
-                .cache(RequestCache::NoStore)
-                .credentials(RequestCredentials::Include)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<NotificationsListResponse>().await {
-                        set_notifications.set(data.notifications);
-                        set_unread_count.set(data.unread_count);
-                    }
+            }
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-            }
-        });
-    };
-
-    let persist_profile_patch = move |patch: serde_json::Value| {
-        if current_user.get_untracked().is_none() {
-            return;
-        }
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        let jwt = session_jwt.get_untracked();
-        leptos::task::spawn_local(async move {
-            if let Ok(updated) =
-                save_profile_patch(auth_url.as_deref(), jwt.as_deref(), patch).await
-            {
-                i18n.pinned_ui_locales
-                    .set(updated.profile.preferred_ui_locales.clone());
-                set_current_user.update(|u_opt| {
-                    if let Some(u) = u_opt {
-                        u.profile = Some(updated.profile);
-                        u.personas = updated.personas;
-                        u.active_persona = updated.active_persona;
-                    }
-                });
-            }
-        });
-    };
-
-    let reload_device_accounts = move || {
-        if current_user.get_untracked().is_none() {
-            return;
-        }
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
-                return;
-            };
-            let ts = js_sys::Date::now() as u64;
-            let url = format!("/api/auth/device-accounts?ts={ts}");
-            if let Ok(resp) = Request::get(&url)
-                .cache(RequestCache::NoStore)
-                .credentials(RequestCredentials::Include)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<DeviceAccountsResponse>().await {
-                        set_device_accounts.set(data.accounts);
-                    }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
                 }
-            }
-        });
-    };
-
-    let remember_current_device_account = move |jwt_override: Option<String>| {
-        leptos::task::spawn_local(async move {
-            let jwt = match jwt_override {
-                Some(t) if !t.trim().is_empty() => Some(t),
-                _ => resolve_fresh_jwt(auth_config, session_jwt).await,
-            };
-            let Some(jwt) = jwt else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/auth/remember-device")
-                .cache(RequestCache::NoStore)
-                .credentials(RequestCredentials::Include)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({}))
-            {
-                if let Ok(resp) = req.send().await {
+                let ts = js_sys::Date::now() as u64;
+                let url = format!("/api/notifications?ts={ts}");
+                if let Ok(resp) = Request::get(&url)
+                    .cache(RequestCache::NoStore)
+                    .credentials(RequestCredentials::Include)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
                     if resp.ok() {
-                        reload_device_accounts();
+                        if let Ok(data) = resp.json::<NotificationsListResponse>().await {
+                            if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                                return;
+                            }
+                            let _ = set_notifications.try_set(data.notifications);
+                            let _ = set_unread_count.try_set(data.unread_count);
+                        }
                     }
                 }
+            });
+        }
+    };
+
+    let persist_profile_patch = {
+        let alive = alive.clone();
+        move |patch: serde_json::Value| {
+            let Some(snapshot_user) = current_user.try_get_untracked().flatten() else {
+                return;
+            };
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let owner_did_snap = snapshot_user.did_peer.clone();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let jwt = session_jwt.try_get_untracked().flatten();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(updated) =
+                    save_profile_patch(auth_url.as_deref(), jwt.as_deref(), patch).await
+                {
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    let _ = i18n
+                        .pinned_ui_locales
+                        .try_set(updated.profile.preferred_ui_locales.clone());
+                    let _ = set_current_user.try_update(|u_opt| {
+                        if let Some(u) = u_opt {
+                            if u.did_peer == owner_did_snap {
+                                u.profile = Some(updated.profile);
+                                u.personas = updated.personas;
+                                u.active_persona = updated.active_persona;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    };
+
+    let reload_device_accounts = {
+        let alive = alive.clone();
+        move || {
+            if current_user.try_get_untracked().flatten().is_none() {
+                return;
             }
-        });
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let ts = js_sys::Date::now() as u64;
+                let url = format!("/api/auth/device-accounts?ts={ts}");
+                if let Ok(resp) = Request::get(&url)
+                    .cache(RequestCache::NoStore)
+                    .credentials(RequestCredentials::Include)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<DeviceAccountsResponse>().await {
+                            if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                                return;
+                            }
+                            let _ = set_device_accounts.try_set(data.accounts.clone());
+                            let _ = session_ctrl.model.try_update(|m| {
+                                m.device_accounts = data.accounts;
+                            });
+                        }
+                    }
+                }
+            });
+        }
     };
 
     let apply_user_profile_state = move |user: &VerifiedUser| {
-        i18n.persist_ui_locale.set(Some(Callback::new(move |next_ui: String| {
-            persist_profile_patch(serde_json::json!({ "uiLocale": next_ui }));
-        })));
+        let _ = i18n
+            .persist_ui_locale
+            .try_set(Some(Callback::new(move |next_ui: String| {
+                persist_profile_patch(serde_json::json!({ "uiLocale": next_ui }));
+            })));
         if let Some(prof) = &user.profile {
             if !prof.appearance_mode.is_empty() {
-                set_appearance.set(AppearanceMode::from_str(&prof.appearance_mode));
+                let _ = set_appearance.try_set(AppearanceMode::from_str(&prof.appearance_mode));
             }
             if !prof.ui_locale.is_empty() {
-                i18n.ui_locale.set(prof.ui_locale.clone());
+                let _ = i18n.ui_locale.try_set(prof.ui_locale.clone());
             }
-            i18n.pinned_ui_locales.set(prof.preferred_ui_locales.clone());
+            let _ = i18n
+                .pinned_ui_locales
+                .try_set(prof.preferred_ui_locales.clone());
             if !prof.default_input_locale.is_empty() {
-                i18n.input_locale.set(prof.default_input_locale.clone());
+                let _ = i18n.input_locale.try_set(prof.default_input_locale.clone());
             }
-            if !prof.last_doc_path.is_empty() && active_doc_path.get_untracked().is_empty() {
-                set_active_doc_path.set(prof.last_doc_path.clone());
+            if !prof.last_doc_path.is_empty()
+                && active_doc_path
+                    .try_get_untracked()
+                    .is_some_and(|p| p.is_empty())
+            {
+                let _ = set_active_doc_path.try_set(prof.last_doc_path.clone());
             }
             if !initial_guides {
                 if prof.last_active_tab == "docs" && user.authorized {
-                    set_return_tab.set(ActiveTab::Docs);
+                    let _ = set_return_tab.try_set(ActiveTab::Docs);
                 } else if prof.last_active_tab == "guides" {
-                    set_return_tab.set(ActiveTab::Guides);
+                    let _ = set_return_tab.try_set(ActiveTab::Guides);
                 } else {
-                    set_return_tab.set(ActiveTab::Workspace);
+                    let _ = set_return_tab.try_set(ActiveTab::Workspace);
                 }
             }
         }
     };
 
-    let switch_device_account = move |slot_id: String| {
-        if switching_account.get_untracked() {
-            return;
-        }
-        set_switching_account.set(true);
-        set_chip_open.set(false);
-        set_bell_open.set(false);
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+    let switch_device_account = {
+        let alive = alive.clone();
+        move |slot_id: String| {
+            if switching_account.try_get_untracked() == Some(true) {
+                return;
+            }
+            let prev_phase = session_ctrl.phase();
+            let Ok(captured_epoch) = session_ctrl.begin_account_switch(&slot_id) else {
+                return;
+            };
+            let _ = set_switching_account.try_set(true);
+            let _ = set_chip_open.try_set(false);
+            let _ = set_bell_open.try_set(false);
+            let _ = persona_menu_open.try_set(false);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = session_ctrl.recover_failed_switch(captured_epoch, prev_phase);
+                    show_toast(i18n.tr_untracked(
+                        "device_acct_switch_failed",
+                        "Could not switch account.",
+                    ));
+                    let _ = set_switching_account.try_set(false);
+                    return;
+                };
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    let _ = set_switching_account.try_set(false);
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/auth/switch-account")
+                    .cache(RequestCache::NoStore)
+                    .credentials(RequestCredentials::Include)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({ "slotId": slot_id }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            let _ = set_switching_account.try_set(false);
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(res) = resp.json::<SwitchAccountResponse>().await {
+                                if !alive.is_alive()
+                                    || !session_ctrl.is_epoch_current(captured_epoch)
+                                {
+                                    let _ = set_switching_account.try_set(false);
+                                    return;
+                                }
+                                let owner_did = res.user.did_peer.clone().unwrap_or_default();
+                                let active_p_did = active_persona_for_user(&res.user).persona_did;
+                                session_ctrl.commit_account_switch(
+                                    captured_epoch,
+                                    owner_did,
+                                    active_p_did,
+                                    slot_id.clone(),
+                                    res.accounts.clone(),
+                                );
+                                apply_user_profile_state(&res.user);
+                                let _ = active_scratchpad_id.try_set(None);
+                                let _ = set_notifications.try_set(Vec::new());
+                                let _ = set_unread_count.try_set(0);
+                                if !res.user.authorized
+                                    && active_tab.try_get_untracked() == Some(ActiveTab::Docs)
+                                {
+                                    let _ = set_active_tab.try_set(ActiveTab::Workspace);
+                                }
+                                let _ = set_adding_account.try_set(false);
+                                let _ = set_show_signin.try_set(false);
+                                let _ = set_device_accounts.try_set(res.accounts);
+                                let _ = set_current_user.try_set(Some(res.user));
+                                let _ = set_session_jwt.try_set(Some(jwt));
+                                show_toast(
+                                    i18n.tr_untracked("device_acct_switched", "Switched account"),
+                                );
+                                let _ = set_switching_account.try_set(false);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if !alive.is_alive() {
+                    return;
+                }
+                let _ = session_ctrl.recover_failed_switch(captured_epoch, prev_phase);
                 show_toast(i18n.tr_untracked(
                     "device_acct_switch_failed",
                     "Could not switch account.",
                 ));
-                set_switching_account.set(false);
-                return;
-            };
-            if let Ok(req) = Request::post("/api/auth/switch-account")
-                .cache(RequestCache::NoStore)
-                .credentials(RequestCredentials::Include)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({ "slotId": slot_id }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        if let Ok(res) = resp.json::<SwitchAccountResponse>().await {
-                            apply_user_profile_state(&res.user);
-                            active_scratchpad_id.set(None);
-                            set_notifications.set(Vec::new());
-                            set_unread_count.set(0);
-                            if !res.user.authorized && active_tab.get_untracked() == ActiveTab::Docs {
-                                set_active_tab.set(ActiveTab::Workspace);
-                            }
-                            set_adding_account.set(false);
-                            set_show_signin.set(false);
-                            set_device_accounts.set(res.accounts);
-                            set_current_user.set(Some(res.user));
-                            set_session_jwt.set(Some(jwt));
-                            show_toast(i18n.tr_untracked("device_acct_switched", "Switched account"));
-                            set_switching_account.set(false);
-                            return;
-                        }
-                    }
-                }
-            }
-            show_toast(i18n.tr_untracked(
-                "device_acct_switch_failed",
-                "Could not switch account.",
-            ));
-            set_switching_account.set(false);
-        });
+                let _ = set_switching_account.try_set(false);
+            });
+        }
     };
 
-    let forget_device_account = move |slot_id: String, is_current_slot: bool| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
-                return;
-            };
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            if let Ok(req) = Request::post("/api/auth/forget-device-account")
-                .cache(RequestCache::NoStore)
-                .credentials(RequestCredentials::Include)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({ "slotId": slot_id }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        show_toast(i18n.tr_untracked(
-                            "device_acct_forgotten",
-                            "Removed account from this device",
-                        ));
-                        if is_current_slot {
-                            if let Some(url) = auth_url {
-                                if let Some((primary_user, fresh_jwt)) = load_authenticated_user(&url, None).await {
-                                    apply_user_profile_state(&primary_user);
-                                    active_scratchpad_id.set(None);
-                                    set_notifications.set(Vec::new());
-                                    set_unread_count.set(0);
-                                    set_current_user.set(Some(primary_user));
-                                    set_session_jwt.set(Some(fresh_jwt));
+    let forget_device_account = {
+        let alive = alive.clone();
+        move |slot_id: String, is_current_slot: bool| {
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let auth_url = auth_config
+                    .try_get_untracked()
+                    .flatten()
+                    .and_then(|c| c.auth_url);
+                if let Ok(req) = Request::post("/api/auth/forget-device-account")
+                    .cache(RequestCache::NoStore)
+                    .credentials(RequestCredentials::Include)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({ "slotId": slot_id }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        if resp.ok() {
+                            show_toast(i18n.tr_untracked(
+                                "device_acct_forgotten",
+                                "Removed account from this device",
+                            ));
+                            if is_current_slot {
+                                if let Some(url) = auth_url {
+                                    if let Some((primary_user, fresh_jwt)) =
+                                        load_authenticated_user(&url, None).await
+                                    {
+                                        if !alive.is_alive()
+                                            || !session_ctrl.is_epoch_current(captured_epoch)
+                                        {
+                                            return;
+                                        }
+                                        let owner_did =
+                                            primary_user.did_peer.clone().unwrap_or_default();
+                                        let active_p_did =
+                                            active_persona_for_user(&primary_user).persona_did;
+                                        session_ctrl.set_authenticated(
+                                            owner_did,
+                                            active_p_did,
+                                            String::new(),
+                                        );
+                                        apply_user_profile_state(&primary_user);
+                                        let _ = active_scratchpad_id.try_set(None);
+                                        let _ = set_notifications.try_set(Vec::new());
+                                        let _ = set_unread_count.try_set(0);
+                                        let _ = set_current_user.try_set(Some(primary_user));
+                                        let _ = set_session_jwt.try_set(Some(fresh_jwt));
+                                    }
                                 }
                             }
+                            reload_device_accounts();
                         }
-                        reload_device_accounts();
                     }
                 }
-            }
-        });
+            });
+        }
     };
 
     // Parse URL params (invite/doc/tab/connected) once on mount
@@ -525,11 +686,11 @@ fn HomeView(
         }
     });
 
-    // Manage global real-time stream per active identity (auth_user_id + did_peer)
+    // Manage global real-time stream keyed strictly on did_peer (+ auth_user_id secondary)
     Effect::new(move |_| {
         let next_key = current_user
             .get()
-            .map(|u| (u.auth_user_id, u.did_peer));
+            .map(|u| (u.did_peer, u.auth_user_id));
         if next_key == last_sse_key.get_untracked() {
             return;
         }
@@ -537,9 +698,10 @@ fn HomeView(
         let next_id = sse_run_id.get_untracked().wrapping_add(1);
         sse_run_id.set(next_id);
         live.connected.set(false);
+        live.content_arriving.set(false);
         if next_key.is_some() {
             spawn_live_sse_connector(
-                live,
+                live.clone(),
                 auth_config,
                 session_jwt,
                 Signal::derive(move || sse_run_id.get() == next_id && is_authenticated.get()),
@@ -645,140 +807,334 @@ fn HomeView(
         set_active_tab.set(dest);
     };
 
-    let mark_notification_read = move |id: String| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
-                return;
-            };
-            let url = format!("/api/notifications/{id}/read");
-            if let Ok(resp) = Request::post(&url)
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .send()
-                .await
-            {
-                if resp.ok() {
-                    reload_notifications();
+    let mark_notification_read = {
+        let alive = alive.clone();
+        move |id: String| {
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
                 }
-            }
-        });
+                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let url = format!("/api/notifications/{id}/read");
+                if let Ok(resp) = Request::post(&url)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                {
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    if resp.ok() {
+                        reload_notifications();
+                    }
+                }
+            });
+        }
     };
 
-    let accept_scratchpad_invite = move |pad_id: String, ntf_id: String| {
-        leptos::task::spawn_local(async move {
-            let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
-                return;
-            };
-            if let Ok(req) = Request::post("/api/scratchpad/accept")
-                .header("Authorization", &format!("Bearer {jwt}"))
-                .json(&serde_json::json!({
-                    "scratchpadId": pad_id,
-                    "notificationId": ntf_id,
-                }))
-            {
-                if let Ok(resp) = req.send().await {
-                    if resp.ok() {
-                        set_notifications.update(|list| {
-                            for item in list.iter_mut() {
-                                if item.id == ntf_id
-                                    || ((item.kind == "scratchpad_invite" || item.kind == "reader_invite")
-                                        && item.meta_json.get("scratchpadId").and_then(|v| v.as_str())
-                                            == Some(pad_id.as_str()))
-                                {
-                                    item.is_read = true;
-                                    if let Some(obj) = item.meta_json.as_object_mut() {
-                                        obj.insert(
-                                            "inviteStatus".to_string(),
-                                            serde_json::Value::String("accepted".to_string()),
-                                        );
+    let accept_scratchpad_invite = {
+        let alive = alive.clone();
+        move |pad_id: String, ntf_id: String| {
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/scratchpad/accept")
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&serde_json::json!({
+                        "scratchpadId": pad_id,
+                        "notificationId": ntf_id,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_notifications.try_update(|list| {
+                                for item in list.iter_mut() {
+                                    if item.id == ntf_id
+                                        || ((item.kind == "scratchpad_invite"
+                                            || item.kind == "reader_invite")
+                                            && item
+                                                .meta_json
+                                                .get("scratchpadId")
+                                                .and_then(|v| v.as_str())
+                                                == Some(pad_id.as_str()))
+                                    {
+                                        item.is_read = true;
+                                        if let Some(obj) = item.meta_json.as_object_mut() {
+                                            obj.insert(
+                                                "inviteStatus".to_string(),
+                                                serde_json::Value::String("accepted".to_string()),
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                        });
-                        set_unread_count.set(
-                            notifications
-                                .get_untracked()
+                            });
+                            let unread = notifications
+                                .try_get_untracked()
+                                .unwrap_or_default()
                                 .iter()
                                 .filter(|n| !n.is_read)
-                                .count(),
-                        );
-                        set_bell_open.set(false);
-                        active_scratchpad_id.set(Some(pad_id));
-                        set_active_tab.set(ActiveTab::Workspace);
-                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
-                        reload_notifications();
-                        show_toast("Joined collaborative Scratchpad".to_string());
+                                .count();
+                            let _ = set_unread_count.try_set(unread);
+                            let _ = set_bell_open.try_set(false);
+                            let _ = active_scratchpad_id.try_set(Some(pad_id));
+                            let _ = set_active_tab.try_set(ActiveTab::Workspace);
+                            persist_profile_patch(
+                                serde_json::json!({ "lastActiveTab": "workspace" }),
+                            );
+                            reload_notifications();
+                            show_toast("Joined collaborative Scratchpad".to_string());
+                        }
                     }
                 }
-            }
-        });
-    };
-
-    let complete_authenticated_session = move |(user, jwt): (VerifiedUser, String)| {
-        leptos::task::spawn_local(async move {
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            claim_pending_invite_if_any(&jwt).await;
-            set_pending_invite.set(None);
-            apply_user_profile_state(&user);
-            active_scratchpad_id.set(None);
-            set_notifications.set(Vec::new());
-            set_unread_count.set(0);
-            let tz = detect_browser_timezone();
-            if !tz.is_empty() && user.profile.as_ref().is_some_and(|p| p.timezone.is_empty()) {
-                let _ = save_profile_patch(
-                    auth_url.as_deref(),
-                    Some(&jwt),
-                    serde_json::json!({ "timezone": tz }),
-                )
-                .await;
-            }
-            let jwt_for_device = jwt.clone();
-            set_adding_account.set(false);
-            set_show_signin.set(false);
-            set_current_user.set(Some(user));
-            set_session_jwt.set(Some(jwt));
-            remember_current_device_account(Some(jwt_for_device));
-            set_loading_session.set(false);
-        });
-    };
-
-    Effect::new(move |_| {
-        leptos::task::spawn_local(async move {
-            let cfg_res = Request::get("/api/auth-config")
-                .cache(RequestCache::NoStore)
-                .send()
-                .await;
-            let cfg = match cfg_res {
-                Ok(r) if r.ok() => r.json::<AuthConfigResponse>().await.ok(),
-                _ => None,
-            };
-            set_auth_config.set(cfg.clone());
-
-            let verifier = web_sys::window().and_then(|w| {
-                let search = w.location().search().ok()?;
-                let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
-                let val = params.get("neon_auth_session_verifier");
-                if val.is_some() {
-                    params.delete("neon_auth_session_verifier");
-                    let clean_query = params.to_string().as_string().unwrap_or_default();
-                    let pathname = w.location().pathname().unwrap_or_else(|_| "/".to_string());
-                    let new_url = if clean_query.is_empty() {
-                        pathname
-                    } else {
-                        format!("{pathname}?{clean_query}")
-                    };
-                    if let Ok(history) = w.history() {
-                        let _ = history.replace_state_with_url(
-                            &wasm_bindgen::JsValue::NULL,
-                            "",
-                            Some(&new_url),
-                        );
-                    }
-                }
-                val
             });
+        }
+    };
 
-            if read_session_storage("exo_adding_account").as_deref() == Some("1") {
-                remove_session_storage("exo_adding_account");
+    let complete_authenticated_session = {
+        let alive = alive.clone();
+        move |(user, jwt): (VerifiedUser, String)| {
+            let captured_epoch = session_ctrl.bump_epoch();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let auth_url = auth_config
+                    .try_get_untracked()
+                    .flatten()
+                    .and_then(|c| c.auth_url);
+                claim_pending_invite_if_any(&jwt).await;
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let _ = set_pending_invite.try_set(None);
+                let mut final_user = user;
+                let tz = detect_browser_timezone();
+                if !tz.is_empty()
+                    && final_user
+                        .profile
+                        .as_ref()
+                        .is_some_and(|p| p.timezone.is_empty())
+                {
+                    if let Ok(updated) = save_profile_patch(
+                        auth_url.as_deref(),
+                        Some(&jwt),
+                        serde_json::json!({ "timezone": tz }),
+                    )
+                    .await
+                    {
+                        final_user.profile = Some(updated.profile);
+                        final_user.personas = updated.personas;
+                        final_user.active_persona = updated.active_persona;
+                    }
+                }
+                let remembered = remember_device_account_sync(&jwt).await;
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let owner_did = final_user.did_peer.clone().unwrap_or_default();
+                let active_p_did = active_persona_for_user(&final_user).persona_did;
+                if let Some(rem) = remembered {
+                    let _ = set_device_accounts.try_set(rem.accounts.clone());
+                    session_ctrl.complete_add_account(
+                        captured_epoch,
+                        owner_did,
+                        active_p_did,
+                        rem,
+                    );
+                } else {
+                    session_ctrl.set_authenticated(owner_did, active_p_did, String::new());
+                }
+                apply_user_profile_state(&final_user);
+                let _ = active_scratchpad_id.try_set(None);
+                let _ = set_notifications.try_set(Vec::new());
+                let _ = set_unread_count.try_set(0);
+                let _ = set_adding_account.try_set(false);
+                let _ = set_show_signin.try_set(false);
+                let _ = set_current_user.try_set(Some(final_user));
+                let _ = set_session_jwt.try_set(Some(jwt));
+                let _ = set_loading_session.try_set(false);
+            });
+        }
+    };
+
+    {
+        let alive = alive.clone();
+        Effect::new(move |_| {
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(1);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let cfg_res = Request::get("/api/auth-config")
+                    .cache(RequestCache::NoStore)
+                    .send()
+                    .await;
+                if !alive.is_alive() {
+                    return;
+                }
+                let cfg = match cfg_res {
+                    Ok(r) if r.ok() => r.json::<AuthConfigResponse>().await.ok(),
+                    _ => None,
+                };
+                let _ = set_auth_config.try_set(cfg.clone());
+
+                let verifier = web_sys::window().and_then(|w| {
+                    let search = w.location().search().ok()?;
+                    let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
+                    let val = params.get("neon_auth_session_verifier");
+                    if val.is_some() {
+                        params.delete("neon_auth_session_verifier");
+                        let clean_query = params.to_string().as_string().unwrap_or_default();
+                        let pathname = w.location().pathname().unwrap_or_else(|_| "/".to_string());
+                        let new_url = if clean_query.is_empty() {
+                            pathname
+                        } else {
+                            format!("{pathname}?{clean_query}")
+                        };
+                        if let Ok(history) = w.history() {
+                            let _ = history.replace_state_with_url(
+                                &wasm_bindgen::JsValue::NULL,
+                                "",
+                                Some(&new_url),
+                            );
+                        }
+                    }
+                    val
+                });
+
+                if read_session_storage("exo_adding_account").as_deref() == Some("1") {
+                    remove_session_storage("exo_adding_account");
+                    if let Ok(req) = Request::post("/api/auth/sign-out")
+                        .cache(RequestCache::NoStore)
+                        .credentials(RequestCredentials::Include)
+                        .json(&serde_json::json!({}))
+                    {
+                        let _ = req.send().await;
+                    }
+                }
+
+                let mut authenticated = false;
+                if let Some(AuthConfigResponse {
+                    auth_configured: true,
+                    auth_url: Some(url),
+                    ..
+                }) = cfg
+                {
+                    if let Some((mut user, jwt)) =
+                        load_authenticated_user(&url, verifier.as_deref()).await
+                    {
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        claim_pending_invite_if_any(&jwt).await;
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        let _ = set_pending_invite.try_set(None);
+                        let tz = detect_browser_timezone();
+                        if !tz.is_empty()
+                            && user.profile.as_ref().is_some_and(|p| p.timezone.is_empty())
+                        {
+                            if let Ok(updated) = save_profile_patch(
+                                Some(&url),
+                                Some(&jwt),
+                                serde_json::json!({ "timezone": tz }),
+                            )
+                            .await
+                            {
+                                user.profile = Some(updated.profile);
+                                user.personas = updated.personas;
+                                user.active_persona = updated.active_persona;
+                            }
+                        }
+                        let remembered = remember_device_account_sync(&jwt).await;
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        let owner_did = user.did_peer.clone().unwrap_or_default();
+                        let active_p_did = active_persona_for_user(&user).persona_did;
+                        if let Some(rem) = remembered {
+                            let _ = set_device_accounts.try_set(rem.accounts.clone());
+                            session_ctrl.complete_add_account(
+                                captured_epoch,
+                                owner_did,
+                                active_p_did,
+                                rem,
+                            );
+                        } else {
+                            session_ctrl.set_authenticated(owner_did, active_p_did, String::new());
+                        }
+                        apply_user_profile_state(&user);
+                        let _ = set_adding_account.try_set(false);
+                        let _ = set_show_signin.try_set(false);
+                        let _ = set_current_user.try_set(Some(user));
+                        let _ = set_session_jwt.try_set(Some(jwt));
+                        authenticated = true;
+                    }
+                }
+                if !authenticated && alive.is_alive() && session_ctrl.is_epoch_current(captured_epoch) {
+                    let _ = session_ctrl.model.try_update(|m| {
+                        if matches!(m.phase, SessionPhase::Bootstrapping) {
+                            m.phase = SessionPhase::Anonymous;
+                        }
+                    });
+                }
+                let _ = set_loading_session.try_set(false);
+            });
+        });
+    }
+
+    let sign_out = {
+        let alive = alive.clone();
+        move || {
+            let captured_epoch = session_ctrl.sign_out();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let _ = set_chip_open.try_set(false);
+            let _ = set_bell_open.try_set(false);
+            let _ = persona_menu_open.try_set(false);
+            let _ = set_adding_account.try_set(false);
+            remove_session_storage("exo_adding_account");
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(req) = Request::post("/api/auth/sign-out")
                     .cache(RequestCache::NoStore)
                     .credentials(RequestCredentials::Include)
@@ -786,107 +1142,86 @@ fn HomeView(
                 {
                     let _ = req.send().await;
                 }
-            }
-
-            if let Some(AuthConfigResponse {
-                auth_configured: true,
-                auth_url: Some(url),
-                ..
-            }) = cfg
-            {
-                if let Some((user, jwt)) = load_authenticated_user(&url, verifier.as_deref()).await {
-                    claim_pending_invite_if_any(&jwt).await;
-                    set_pending_invite.set(None);
-                    apply_user_profile_state(&user);
-                    let tz = detect_browser_timezone();
-                    if !tz.is_empty() && user.profile.as_ref().is_some_and(|p| p.timezone.is_empty())
+                if let Some(url) = auth_url {
+                    let endpoint = format!("{}/sign-out", url.trim_end_matches('/'));
+                    if let Ok(req) = Request::post(&endpoint)
+                        .cache(RequestCache::NoStore)
+                        .credentials(RequestCredentials::Include)
+                        .json(&serde_json::json!({}))
                     {
-                        let _ = save_profile_patch(
-                            Some(&url),
-                            Some(&jwt),
-                            serde_json::json!({ "timezone": tz }),
-                        )
-                        .await;
+                        let _ = req.send().await;
                     }
-                    let jwt_for_device = jwt.clone();
-                    set_adding_account.set(false);
-                    set_show_signin.set(false);
-                    set_current_user.set(Some(user));
-                    set_session_jwt.set(Some(jwt));
-                    remember_current_device_account(Some(jwt_for_device));
                 }
-            }
-            set_loading_session.set(false);
-        });
-    });
-
-    let sign_out = move || {
-        let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-        set_chip_open.set(false);
-        set_bell_open.set(false);
-        set_adding_account.set(false);
-        remove_session_storage("exo_adding_account");
-        leptos::task::spawn_local(async move {
-            if let Ok(req) = Request::post("/api/auth/sign-out")
-                .cache(RequestCache::NoStore)
-                .credentials(RequestCredentials::Include)
-                .json(&serde_json::json!({}))
-            {
-                let _ = req.send().await;
-            }
-            if let Some(url) = auth_url {
-                let endpoint = format!("{}/sign-out", url.trim_end_matches('/'));
-                if let Ok(req) = Request::post(&endpoint)
-                    .cache(RequestCache::NoStore)
-                    .credentials(RequestCredentials::Include)
-                    .json(&serde_json::json!({}))
-                {
-                    let _ = req.send().await;
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
                 }
-            }
-            i18n.persist_ui_locale.set(None);
-            i18n.pinned_ui_locales.set(Vec::new());
-            active_scratchpad_id.set(None);
-            set_notifications.set(Vec::new());
-            set_unread_count.set(0);
-            set_current_user.set(None);
-            set_session_jwt.set(None);
-            set_device_accounts.set(Vec::new());
-            set_last_sse_key.set(None);
-            set_show_signin.set(false);
-            set_show_guides.set(false);
-            set_active_tab.set(ActiveTab::Workspace);
-        });
+                let _ = i18n.persist_ui_locale.try_set(None);
+                let _ = i18n.pinned_ui_locales.try_set(Vec::new());
+                let _ = active_scratchpad_id.try_set(None);
+                let _ = set_notifications.try_set(Vec::new());
+                let _ = set_unread_count.try_set(0);
+                let _ = set_current_user.try_set(None);
+                let _ = set_session_jwt.try_set(None);
+                let _ = set_device_accounts.try_set(Vec::new());
+                let _ = set_last_sse_key.try_set(None);
+                let _ = set_show_signin.try_set(false);
+                let _ = set_show_guides.try_set(false);
+                let _ = set_active_tab.try_set(ActiveTab::Workspace);
+            });
+        }
     };
 
     view! {
         <div class="exo-shell">
-            <Show when=move || chip_open.get() || bell_open.get()>
+            <Show when=move || chip_open.get() || bell_open.get() || persona_menu_open.get()>
                 <div
                     class="exo-nav-backdrop"
                     on:click=move |_| {
                         set_chip_open.set(false);
                         set_bell_open.set(false);
+                        persona_menu_open.set(false);
                     }
                 />
             </Show>
 
             <nav class="navbar-solid">
-                <a
-                    href="/"
-                    title="ExoNovel"
-                    class="navbar-brand-link"
-                    on:click=move |_| {
-                        set_show_signin.set(false);
-                        set_show_guides.set(false);
-                        set_chip_open.set(false);
-                        set_bell_open.set(false);
-                        set_active_tab.set(ActiveTab::Workspace);
-                    }
-                >
-                    <img src="/exonovel-logo.png" alt="ExoNovel" class="navbar-logo navbar-logo-light" />
-                    <img src="/exonovel-logo-dark.png" alt="ExoNovel" class="navbar-logo navbar-logo-dark" />
-                </a>
+                <div class="navbar-brand-group">
+                    <a
+                        href="/"
+                        title="ExoNovel"
+                        class="navbar-brand-link"
+                        on:click=move |_| {
+                            set_show_signin.set(false);
+                            set_show_guides.set(false);
+                            set_chip_open.set(false);
+                            set_bell_open.set(false);
+                            persona_menu_open.set(false);
+                            set_active_tab.set(ActiveTab::Workspace);
+                        }
+                    >
+                        <img src="/exonovel-logo.png" alt="ExoNovel" class="navbar-logo navbar-logo-light" />
+                        <img src="/exonovel-logo-dark.png" alt="ExoNovel" class="navbar-logo navbar-logo-dark" />
+                    </a>
+
+                    <BrandPersonaMenu
+                        current_user=current_user
+                        persona_menu_open=persona_menu_open
+                        on_before_open=Callback::new(move |_| {
+                            set_chip_open.set(false);
+                            set_bell_open.set(false);
+                        })
+                        on_select_persona=Callback::new(move |(p_did, p_name): (String, String)| {
+                            session_ctrl.switch_persona(p_did.clone());
+                            persist_profile_patch(serde_json::json!({ "activePersonaDid": p_did }));
+                            let prefix = i18n.tr_untracked("toast_switched_persona", "Switched persona");
+                            show_toast(format!("{prefix}: {p_name}"));
+                        })
+                        on_manage_personas=Callback::new(move |_| {
+                            profile_initial_tab.set(Some(ProfileTab::Personas));
+                            navigate_to_subpage(ActiveTab::Profile);
+                        })
+                    />
+                </div>
 
                 <div class="navbar-menu">
                     {move || match current_user.get() {
@@ -902,13 +1237,12 @@ fn HomeView(
                                 active_p.avatar_url.clone()
                             };
                             let chip_initial = chip_name.chars().next().unwrap_or('W').to_uppercase().to_string();
-                            let active_did_cmp = active_p.persona_did.clone();
-                            let other_personas: Vec<_> = user
-                                .personas
-                                .clone()
-                                .into_iter()
-                                .filter(|p| p.persona_did != active_did_cmp)
-                                .collect();
+                            let avatar_key = format!(
+                                "{}:{}:{}",
+                                user.did_peer.as_deref().unwrap_or(""),
+                                active_p.persona_did,
+                                chip_avatar
+                            );
                             let chip_presence_val = Signal::derive(move || {
                                 current_user
                                     .get()
@@ -1115,14 +1449,26 @@ fn HomeView(
                                             aria-expanded=move || if chip_open.get() { "true" } else { "false" }
                                             on:click=move |_| {
                                                 set_bell_open.set(false);
+                                                persona_menu_open.set(false);
                                                 set_chip_open.update(|v| *v = !*v);
                                             }
                                         >
-                                            {if is_safe_avatar_url(&chip_avatar) {
-                                                view! { <img src=chip_avatar alt=chip_alt class="exo-avatar-sm" /> }.into_any()
-                                            } else {
-                                                view! { <div class="exo-avatar-sm">{chip_initial}</div> }.into_any()
-                                            }}
+                                            <For
+                                                each=move || std::iter::once((
+                                                    avatar_key.clone(),
+                                                    chip_avatar.clone(),
+                                                    chip_alt.clone(),
+                                                    chip_initial.clone(),
+                                                ))
+                                                key=|(k, _, _, _)| k.clone()
+                                                children=|(_, av, alt, init)| {
+                                                    if is_safe_avatar_url(&av) {
+                                                        view! { <img src=av alt=alt class="exo-avatar-sm" /> }.into_any()
+                                                    } else {
+                                                        view! { <div class="exo-avatar-sm">{init}</div> }.into_any()
+                                                    }
+                                                }
+                                            />
                                             <span class="exo-user-chip-name">{chip_name}</span>
                                             <span class="exo-user-chip-caret">"▾"</span>
                                         </button>
@@ -1130,23 +1476,51 @@ fn HomeView(
                                         <Show when=move || chip_open.get()>
                                             <div class="exo-chip-menu" role="menu">
                                                 <div class="exo-mobile-nav-section">
-                                                    <div class="exo-chip-menu-row">
-                                                        <span class="exo-live-indicator">
-                                                            <span class=move || if live.connected.get() { "exo-live-dot exo-live-dot-on" } else { "exo-live-dot" } />
+                                                    <div class="exo-mobile-nav-desk-row">
+                                                        <button
+                                                            type="button"
+                                                            class=move || if active_tab.get() == ActiveTab::Workspace { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
+                                                            on:click=move |_| {
+                                                                set_chip_open.set(false);
+                                                                set_active_tab.set(ActiveTab::Workspace);
+                                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
+                                                            }
+                                                        >
+                                                            <span>{move || i18n.tr("nav_desk", "Desk")}</span>
+                                                        </button>
+                                                        <span
+                                                            class="exo-live-indicator exo-mobile-live"
+                                                            title=move || {
+                                                                if !live.connected.get() {
+                                                                    i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                                                } else if live.content_arriving.get() {
+                                                                    i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                                                } else {
+                                                                    i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                                                }
+                                                            }
+                                                            aria-label=move || {
+                                                                if !live.connected.get() {
+                                                                    i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                                                } else if live.content_arriving.get() {
+                                                                    i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                                                } else {
+                                                                    i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                                                }
+                                                            }
+                                                        >
+                                                            <span class=move || {
+                                                                if !live.connected.get() {
+                                                                    "exo-live-dot exo-live-dot-warn"
+                                                                } else if live.content_arriving.get() {
+                                                                    "exo-live-dot exo-live-dot-pulse"
+                                                                } else {
+                                                                    "exo-live-dot exo-live-dot-on"
+                                                                }
+                                                            } />
                                                             <span>{move || i18n.tr("live_sync_label", "Live")}</span>
                                                         </span>
                                                     </div>
-                                                    <button
-                                                        type="button"
-                                                        class=move || if active_tab.get() == ActiveTab::Workspace { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
-                                                        on:click=move |_| {
-                                                            set_chip_open.set(false);
-                                                            set_active_tab.set(ActiveTab::Workspace);
-                                                            persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
-                                                        }
-                                                    >
-                                                        <span>{move || i18n.tr("nav_desk", "Desk")}</span>
-                                                    </button>
                                                     <button
                                                         type="button"
                                                         class=move || if active_tab.get() == ActiveTab::Guides { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
@@ -1206,73 +1580,6 @@ fn HomeView(
                                                         })
                                                     />
                                                 </div>
-
-                                                <div class="exo-chip-menu-divider" />
-                                                {if other_personas.is_empty() {
-                                                    view! {
-                                                        <div class="exo-chip-menu-row">
-                                                            <span class="exo-chip-menu-row-text">
-                                                                {move || i18n.tr("create_personas_prompt", "Create Personas in your Profile")}
-                                                            </span>
-                                                            <button
-                                                                type="button"
-                                                                class="exo-btn exo-chip-menu-row-btn"
-                                                                on:click=move |_| {
-                                                                    profile_initial_tab.set(Some(ProfileTab::Personas));
-                                                                    navigate_to_subpage(ActiveTab::Profile);
-                                                                }
-                                                            >
-                                                                {move || i18n.tr("tab_personas", "Personas")}
-                                                            </button>
-                                                        </div>
-                                                    }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <>
-                                                            <div class="exo-chip-menu-label">{move || i18n.tr("switch_persona", "Switch Persona")}</div>
-                                                            {other_personas.clone().into_iter().map(|p| {
-                                                                let p_did = p.persona_did.clone();
-                                                                let p_empty = p.display_name.is_empty();
-                                                                let p_raw = p.display_name.clone();
-                                                                let p_name = if p_empty {
-                                                                    i18n.tr_untracked("default_persona_label", "Default Persona")
-                                                                } else {
-                                                                    p.display_name.clone()
-                                                                };
-                                                                let p_avatar = if !p.avatar_thumb_url.is_empty() { p.avatar_thumb_url.clone() } else { p.avatar_url.clone() };
-                                                                let p_init = p_name.chars().next().unwrap_or('W').to_uppercase().to_string();
-                                                                let p_name_toast = p_name.clone();
-                                                                view! {
-                                                                    <button
-                                                                        type="button"
-                                                                        class="exo-chip-menu-item"
-                                                                        on:click=move |_| {
-                                                                            set_chip_open.set(false);
-                                                                            persist_profile_patch(serde_json::json!({ "activePersonaDid": p_did.clone() }));
-                                                                            let prefix = i18n.tr_untracked("toast_switched_persona", "Switched persona");
-                                                                            show_toast(format!("{prefix}: {p_name_toast}"));
-                                                                        }
-                                                                    >
-                                                                        <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
-                                                                            {if is_safe_avatar_url(&p_avatar) {
-                                                                                view! { <img src=p_avatar alt=p_name.clone() class="exo-avatar-inline" /> }.into_any()
-                                                                            } else {
-                                                                                view! { <span class="exo-avatar-inline">{p_init}</span> }.into_any()
-                                                                            }}
-                                                                            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                                                                                {move || if p_empty {
-                                                                                    i18n.tr("default_persona_label", "Default Persona")
-                                                                                } else {
-                                                                                    p_raw.clone()
-                                                                                }}
-                                                                            </span>
-                                                                        </span>
-                                                                    </button>
-                                                                }
-                                                            }).collect_view()}
-                                                        </>
-                                                    }.into_any()
-                                                }}
 
                                                 <div class="exo-chip-menu-divider" />
                                                 {move || {
@@ -1353,8 +1660,10 @@ fn HomeView(
                                                                 type="button"
                                                                 class="exo-chip-menu-item"
                                                                 on:click=move |_| {
+                                                                    session_ctrl.begin_add_account();
                                                                     set_chip_open.set(false);
                                                                     set_bell_open.set(false);
+                                                                    persona_menu_open.set(false);
                                                                     set_show_signin.set(true);
                                                                     set_adding_account.set(true);
                                                                 }
@@ -1384,8 +1693,36 @@ fn HomeView(
                                         </Show>
                                     </div>
 
-                                    <div class="exo-live-indicator exo-desktop-live" title=move || i18n.tr("live_connection_title", "Global Real-Time Stream Connection")>
-                                        <span class=move || if live.connected.get() { "exo-live-dot exo-live-dot-on" } else { "exo-live-dot" } />
+                                    <div
+                                        class="exo-live-indicator exo-desktop-live"
+                                        title=move || {
+                                            if !live.connected.get() {
+                                                i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                            } else if live.content_arriving.get() {
+                                                i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                            } else {
+                                                i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                            }
+                                        }
+                                        aria-label=move || {
+                                            if !live.connected.get() {
+                                                i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                            } else if live.content_arriving.get() {
+                                                i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                            } else {
+                                                i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                            }
+                                        }
+                                    >
+                                        <span class=move || {
+                                            if !live.connected.get() {
+                                                "exo-live-dot exo-live-dot-warn"
+                                            } else if live.content_arriving.get() {
+                                                "exo-live-dot exo-live-dot-pulse"
+                                            } else {
+                                                "exo-live-dot exo-live-dot-on"
+                                            }
+                                        } />
                                         <span>{move || i18n.tr("live_sync_label", "Live")}</span>
                                     </div>
                                 </>
@@ -1465,7 +1802,7 @@ fn HomeView(
                     } else {
                         current_user
                             .get()
-                            .map(|u| (u.auth_user_id, u.did_peer, u.authorized, u.is_admin))
+                            .map(|u| (u.did_peer, u.authorized, u.is_admin, u.auth_user_id))
                     }
                 });
                 move || match session_view_key.get() {
@@ -1507,7 +1844,7 @@ fn HomeView(
                             }.into_any()
                         }
                     }
-                    Some((_uid, _did, authorized, _is_admin)) => {
+                    Some((_did, authorized, _is_admin, _uid)) => {
                         let tab = active_tab.get();
                         match tab {
                             ActiveTab::Guides => view! {
@@ -1638,13 +1975,14 @@ fn WorkspaceHomeView(
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let alive = use_alive_guard();
     let (selected_format, set_selected_format) = signal("novel".to_string());
     let desk_render_key = Memo::new(move |_| {
         current_user.get().map(|u| {
             (
-                u.auth_user_id,
                 u.did_peer,
                 u.active_persona.map(|p| p.persona_did),
+                u.auth_user_id,
             )
         })
     });
@@ -1662,6 +2000,17 @@ fn WorkspaceHomeView(
                 } else {
                     persona.persona_did.clone()
                 };
+                let active_persona_did_prop = persona.persona_did.clone();
+                let author_display_name_prop = if !persona.display_name.trim().is_empty() {
+                    persona.display_name.clone()
+                } else {
+                    display_name_for_user(&user)
+                };
+                let author_avatar_url_prop = if !persona.avatar_thumb_url.is_empty() {
+                    persona.avatar_thumb_url.clone()
+                } else {
+                    persona.avatar_url.clone()
+                };
                 let did_copy = persona_did.clone();
                 let did_title = persona_did.clone();
                 let did_preview = short_did_preview(&persona_did);
@@ -1674,10 +2023,18 @@ fn WorkspaceHomeView(
                     .profile
                     .as_ref()
                     .is_some_and(|p| p.scratchpad_collabs_collapsed);
+                let alive_toggle = alive.clone();
                 let on_toggle_collabs_collapsed = Callback::new(move |collapsed: bool| {
-                    let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-                    let fallback_jwt = initial_jwt.get_untracked();
+                    let auth_url = auth_config
+                        .try_get_untracked()
+                        .flatten()
+                        .and_then(|c| c.auth_url);
+                    let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+                    let alive = alive_toggle.clone();
                     leptos::task::spawn_local(async move {
+                        if !alive.is_alive() {
+                            return;
+                        }
                         if let Ok(updated) = save_profile_patch(
                             auth_url.as_deref(),
                             fallback_jwt.as_deref(),
@@ -1685,7 +2042,10 @@ fn WorkspaceHomeView(
                         )
                         .await
                         {
-                            set_current_user.update(|u_opt| {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            let _ = set_current_user.try_update(|u_opt| {
                                 if let Some(u) = u_opt {
                                     u.profile = Some(updated.profile);
                                 }
@@ -1791,6 +2151,9 @@ fn WorkspaceHomeView(
                                 auth_config=auth_config
                                 initial_jwt=initial_jwt
                                 self_did=user.did_peer.clone().unwrap_or_default()
+                                active_persona_did=active_persona_did_prop
+                                author_display_name=author_display_name_prop
+                                author_avatar_url=author_avatar_url_prop
                                 pinned_codes=pinned_input
                                 selected_format=selected_format
                                 active_scratchpad_id=active_scratchpad_id
@@ -1817,21 +2180,32 @@ fn DearWorldGuidesView(
     on_open_signin: impl Fn() + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let alive = use_alive_guard();
+    let session_ctrl = use_context::<SessionController>();
     let (initial_guides_w, initial_guides_collapsed) = current_user
         .get_untracked()
         .and_then(|u| u.profile)
         .map(|p| (p.guides_nav_width, p.guides_nav_collapsed))
         .unwrap_or((260, false));
+    let alive_w = alive.clone();
+    let alive_c = alive.clone();
     let resize = use_split_resize(
         initial_guides_w,
         initial_guides_collapsed,
         Callback::new(move |new_w: i32| {
-            if current_user.get_untracked().is_none() {
+            if current_user.try_get_untracked().flatten().is_none() {
                 return;
             }
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_w.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
@@ -1839,7 +2213,10 @@ fn DearWorldGuidesView(
                 )
                 .await
                 {
-                    set_current_user.update(|u_opt| {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_current_user.try_update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);
                         }
@@ -1848,12 +2225,19 @@ fn DearWorldGuidesView(
             });
         }),
         Callback::new(move |collapsed: bool| {
-            if current_user.get_untracked().is_none() {
+            if current_user.try_get_untracked().flatten().is_none() {
                 return;
             }
-            let auth_url = auth_config.get_untracked().and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.get_untracked();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_c.clone();
             leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
                 if let Ok(updated) = save_profile_patch(
                     auth_url.as_deref(),
                     fallback_jwt.as_deref(),
@@ -1861,7 +2245,10 @@ fn DearWorldGuidesView(
                 )
                 .await
                 {
-                    set_current_user.update(|u_opt| {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    let _ = set_current_user.try_update(|u_opt| {
                         if let Some(u) = u_opt {
                             u.profile = Some(updated.profile);
                         }
@@ -1882,40 +2269,100 @@ fn DearWorldGuidesView(
         }
     });
 
-    let (guides, set_guides) = signal::<Vec<GuideChapterSummary>>(Vec::new());
-    let (selected_slug, set_selected_slug) = signal("01-dear-world".to_string());
-    let (active_guide, set_active_guide) = signal::<Option<GuideChapterDetail>>(None);
-    let (loading, set_loading) = signal(true);
+    let cached_init = session_ctrl
+        .and_then(|sc| sc.dear_world.try_get_untracked())
+        .unwrap_or_default();
+    let init_slug = if cached_init.selected_slug.is_empty() {
+        "01-dear-world".to_string()
+    } else {
+        cached_init.selected_slug.clone()
+    };
+    let (guides, set_guides) = signal::<Vec<GuideChapterSummary>>(cached_init.guides);
+    let (selected_slug, set_selected_slug) = signal(init_slug);
+    let (active_guide, set_active_guide) = signal::<Option<GuideChapterDetail>>(cached_init.detail);
+    let (loading, set_loading) = signal(false);
 
+    let alive_guides = alive.clone();
     Effect::new(move |_| {
         let loc = i18n.ui_locale.get();
         let slug = selected_slug.get();
-        set_loading.set(true);
+        let cached = session_ctrl
+            .and_then(|sc| sc.dear_world.try_get_untracked())
+            .unwrap_or_default();
+        let has_list_cache = cached.locale == loc && !cached.guides.is_empty();
+        let has_detail_cache = cached.detail_locale == loc
+            && cached
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.slug == slug);
+        if has_list_cache {
+            let _ = set_guides.try_set(cached.guides.clone());
+        }
+        if has_detail_cache {
+            let _ = set_active_guide.try_set(cached.detail.clone());
+        }
+        if has_list_cache && has_detail_cache {
+            let _ = set_loading.try_set(false);
+            return;
+        }
+        let _ = set_loading.try_set(true);
+        let alive = alive_guides.clone();
         leptos::task::spawn_local(async move {
+            if !alive.is_alive() {
+                return;
+            }
             let mut target_slug = slug.clone();
-            let list_url = format!("/api/guides?locale={loc}");
-            if let Ok(resp) = Request::get(&list_url).send().await {
-                if resp.ok() {
-                    if let Ok(data) = resp.json::<GuidesListResponse>().await {
-                        if !data.guides.is_empty()
-                            && !data.guides.iter().any(|g| g.slug == target_slug)
-                        {
-                            target_slug = data.guides[0].slug.clone();
-                            set_selected_slug.set(target_slug.clone());
+            if !has_list_cache {
+                let list_url = format!("/api/guides?locale={loc}");
+                if let Ok(resp) = Request::get(&list_url).send().await {
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    if resp.ok() {
+                        if let Ok(data) = resp.json::<GuidesListResponse>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            if !data.guides.is_empty()
+                                && !data.guides.iter().any(|g| g.slug == target_slug)
+                            {
+                                target_slug = data.guides[0].slug.clone();
+                                let _ = set_selected_slug.try_set(target_slug.clone());
+                            }
+                            let next_guides = data.guides;
+                            let _ = set_guides.try_set(next_guides.clone());
+                            if let Some(sc) = session_ctrl {
+                                let _ = sc.dear_world.try_update(|c| {
+                                    c.locale = loc.clone();
+                                    c.guides = next_guides;
+                                });
+                            }
                         }
-                        set_guides.set(data.guides);
                     }
                 }
             }
             let detail_url = format!("/api/guides/{target_slug}?locale={loc}");
             if let Ok(resp) = Request::get(&detail_url).send().await {
+                if !alive.is_alive() {
+                    return;
+                }
                 if resp.ok() {
                     if let Ok(detail) = resp.json::<GuideChapterDetail>().await {
-                        set_active_guide.set(Some(detail));
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        let _ = set_active_guide.try_set(Some(detail.clone()));
+                        if let Some(sc) = session_ctrl {
+                            let _ = sc.dear_world.try_update(|c| {
+                                c.selected_slug = target_slug.clone();
+                                c.detail = Some(detail);
+                                c.detail_locale = loc.clone();
+                            });
+                        }
                     }
                 }
             }
-            set_loading.set(false);
+            let _ = set_loading.try_set(false);
         });
     });
 
@@ -2357,6 +2804,7 @@ fn SignInView(
     on_authenticated: Callback<(VerifiedUser, String)>,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let alive = use_alive_guard();
     let (is_signup, set_is_signup) = signal(false);
     let (name, set_name) = signal(String::new());
     let (email, set_email) = signal(String::new());
@@ -2365,16 +2813,29 @@ fn SignInView(
     let (error_msg, set_error_msg) = signal::<Option<String>>(None);
     let (invite_preview, set_invite_preview) = signal::<Option<InvitePreview>>(None);
 
+    let alive_inv = alive.clone();
     Effect::new(move |_| {
         if let Some(code) = pending_invite.get() {
+            let alive = alive_inv.clone();
             leptos::task::spawn_local(async move {
-                let encoded = js_sys::encode_uri_component(&code).as_string().unwrap_or(code);
+                if !alive.is_alive() {
+                    return;
+                }
+                let encoded = js_sys::encode_uri_component(&code)
+                    .as_string()
+                    .unwrap_or(code);
                 let url = format!("/api/invites/preview?code={encoded}");
                 if let Ok(resp) = Request::get(&url).send().await {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     if resp.ok() {
                         if let Ok(preview) = resp.json::<InvitePreview>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
                             if preview.valid {
-                                set_invite_preview.set(Some(preview));
+                                let _ = set_invite_preview.try_set(Some(preview));
                             }
                         }
                     }
@@ -2383,22 +2844,35 @@ fn SignInView(
         }
     });
 
+    let alive_social = alive.clone();
     let start_social = move |provider: &'static str| {
-        let Some(auth_url) = auth_config.get_untracked().and_then(|c| c.auth_url) else {
+        let Some(auth_url) = auth_config
+            .try_get_untracked()
+            .flatten()
+            .and_then(|c| c.auth_url)
+        else {
             return;
         };
-        set_error_msg.set(None);
-        set_submitting.set(true);
-        let inv = pending_invite.get_untracked();
-        let adding = is_add_account.get_untracked();
+        let _ = set_error_msg.try_set(None);
+        let _ = set_submitting.try_set(true);
+        let inv = pending_invite.try_get_untracked().flatten();
+        let adding = is_add_account.try_get_untracked().unwrap_or(false);
         if adding {
             write_session_storage("exo_adding_account", "1");
         }
+        let alive = alive_social.clone();
         leptos::task::spawn_local(async move {
-            let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+            if !alive.is_alive() {
+                return;
+            }
+            let origin = web_sys::window()
+                .and_then(|w| w.location().origin().ok())
+                .unwrap_or_default();
             let callback_url = match inv {
                 Some(code) if !origin.is_empty() => {
-                    let encoded = js_sys::encode_uri_component(&code).as_string().unwrap_or(code);
+                    let encoded = js_sys::encode_uri_component(&code)
+                        .as_string()
+                        .unwrap_or(code);
                     format!("{origin}/?invite={encoded}")
                 }
                 _ if !origin.is_empty() => format!("{origin}/"),
@@ -2411,12 +2885,18 @@ fn SignInView(
                 .json(&serde_json::json!({ "provider": provider, "callbackURL": callback_url }))
             {
                 if let Ok(resp) = builder.send().await {
+                    if !alive.is_alive() {
+                        return;
+                    }
                     if resp.ok() {
                         #[derive(Deserialize)]
                         struct SocialRes {
                             url: Option<String>,
                         }
                         if let Ok(body) = resp.json::<SocialRes>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
                             if let Some(redirect_url) = body.url {
                                 if let Some(win) = web_sys::window() {
                                     let _ = win.location().assign(&redirect_url);
@@ -2430,25 +2910,44 @@ fn SignInView(
             if adding {
                 remove_session_storage("exo_adding_account");
             }
-            set_submitting.set(false);
+            if alive.is_alive() {
+                let _ = set_submitting.try_set(false);
+            }
         });
     };
 
+    let alive_email = alive.clone();
     let submit_email = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
-        let Some(auth_url) = auth_config.get_untracked().and_then(|c| c.auth_url) else {
+        let Some(auth_url) = auth_config
+            .try_get_untracked()
+            .flatten()
+            .and_then(|c| c.auth_url)
+        else {
             return;
         };
-        set_error_msg.set(None);
-        set_submitting.set(true);
-        let signup = is_signup.get_untracked();
-        let adding = is_add_account.get_untracked();
-        let user_email = email.get_untracked().trim().to_string();
-        let user_pass = password.get_untracked();
-        let user_name = name.get_untracked().trim().to_string();
+        let _ = set_error_msg.try_set(None);
+        let _ = set_submitting.try_set(true);
+        let signup = is_signup.try_get_untracked().unwrap_or(false);
+        let adding = is_add_account.try_get_untracked().unwrap_or(false);
+        let user_email = email
+            .try_get_untracked()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let user_pass = password.try_get_untracked().unwrap_or_default();
+        let user_name = name
+            .try_get_untracked()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let auth_failed = i18n.tr_untracked("signin_auth_failed", "Authentication failed.");
 
+        let alive = alive_email.clone();
         leptos::task::spawn_local(async move {
+            if !alive.is_alive() {
+                return;
+            }
             let base = auth_url.trim_end_matches('/');
             let (endpoint, payload) = if signup {
                 let fallback = user_email.split('@').next().unwrap_or("Author").to_string();
@@ -2473,6 +2972,9 @@ fn SignInView(
             {
                 Ok(req) => match req.send().await {
                     Ok(resp) if resp.ok() => {
+                        if !alive.is_alive() {
+                            return;
+                        }
                         if adding {
                             if let Ok(so_req) = Request::post("/api/auth/sign-out")
                                 .cache(RequestCache::NoStore)
@@ -2484,17 +2986,23 @@ fn SignInView(
                         }
                         match load_authenticated_user(&auth_url, None).await {
                             Some((user, jwt)) => {
-                                set_submitting.set(false);
+                                if !alive.is_alive() {
+                                    return;
+                                }
+                                let _ = set_submitting.try_set(false);
                                 on_authenticated.run((user, jwt));
                                 return;
                             }
                             None => {
-                                set_error_msg.set(Some(auth_failed));
+                                let _ = set_error_msg.try_set(Some(auth_failed));
                             }
                         }
                     }
                     Ok(resp) => {
                         let raw = resp.text().await.unwrap_or_default();
+                        if !alive.is_alive() {
+                            return;
+                        }
                         let clean = serde_json::from_str::<serde_json::Value>(&raw)
                             .ok()
                             .and_then(|v| {
@@ -2505,17 +3013,23 @@ fn SignInView(
                             })
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(if raw.trim().is_empty() { auth_failed } else { raw });
-                        set_error_msg.set(Some(clean));
+                        let _ = set_error_msg.try_set(Some(clean));
                     }
                     Err(_) => {
-                        set_error_msg.set(Some(auth_failed));
+                        if alive.is_alive() {
+                            let _ = set_error_msg.try_set(Some(auth_failed));
+                        }
                     }
                 },
                 Err(_) => {
-                    set_error_msg.set(Some(auth_failed));
+                    if alive.is_alive() {
+                        let _ = set_error_msg.try_set(Some(auth_failed));
+                    }
                 }
             }
-            set_submitting.set(false);
+            if alive.is_alive() {
+                let _ = set_submitting.try_set(false);
+            }
         });
     };
 

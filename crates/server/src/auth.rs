@@ -208,6 +208,8 @@ pub fn verify_same_origin(headers: &HeaderMap) -> bool {
 pub struct VerifiedSessionUser {
     pub auth_user_id: String,
     pub email: Option<String>,
+    #[serde(default)]
+    pub email_editable: bool,
     pub name: Option<String>,
     pub did_peer: Option<String>,
     pub account_role: String,
@@ -423,7 +425,7 @@ pub async fn verify_neon_auth_token(
         None
     };
 
-    let (did_peer, account_role, account_status, profile, personas, active_persona) =
+    let (did_peer, email_editable, account_role, account_status, profile, personas, active_persona) =
         match sync_out {
             Some(out) => {
                 let active_did = out.profile.active_persona_did.clone();
@@ -435,6 +437,7 @@ pub async fn verify_neon_auth_token(
                     .cloned();
                 (
                     Some(out.did_peer),
+                    out.email_editable,
                     out.account_role,
                     out.account_status,
                     Some(out.profile),
@@ -444,6 +447,7 @@ pub async fn verify_neon_auth_token(
             }
             None => (
                 None,
+                false,
                 "user".to_string(),
                 "active".to_string(),
                 None,
@@ -458,6 +462,7 @@ pub async fn verify_neon_auth_token(
     Ok(VerifiedSessionUser {
         auth_user_id: claims.sub,
         email,
+        email_editable,
         name: claims.name,
         did_peer,
         account_role,
@@ -564,6 +569,7 @@ impl FromRequestParts<AppState> for AuthUser {
                                 user = VerifiedSessionUser {
                                     auth_user_id: t_auth_id,
                                     email: t_email,
+                                    email_editable: out.email_editable,
                                     name: t_name,
                                     did_peer: Some(out.did_peer),
                                     account_role: out.account_role,
@@ -582,6 +588,44 @@ impl FromRequestParts<AppState> for AuthUser {
         }
 
         Ok(AuthUser(user))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+
+    use super::{
+        encode_active_slot, encode_device_slots, parse_active_slot, parse_device_slots,
+        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
+    };
+
+    #[test]
+    fn signed_device_and_active_cookies_round_trip_and_reject_tampering() {
+        let slots = vec![
+            ("dvs_slot_a".to_string(), "tok_alpha_1".to_string()),
+            ("dvs_slot_b".to_string(), "tok_beta_2".to_string()),
+        ];
+        let encoded_slots = encode_device_slots(&slots).expect("encode slots");
+        let encoded_active = encode_active_slot("dvs_slot_b");
+
+        let mut headers = HeaderMap::new();
+        let cookie_str = format!(
+            "{DEVICE_ACCOUNTS_COOKIE}={encoded_slots}; {ACTIVE_ACCOUNT_COOKIE}={encoded_active}"
+        );
+        headers.insert(COOKIE, HeaderValue::from_str(&cookie_str).unwrap());
+
+        assert_eq!(parse_device_slots(&headers), slots);
+        assert_eq!(parse_active_slot(&headers).as_deref(), Some("dvs_slot_b"));
+
+        // Tampered HMAC signature must fail closed
+        let mut bad_headers = HeaderMap::new();
+        let tampered_active = format!("{encoded_active}x");
+        bad_headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{ACTIVE_ACCOUNT_COOKIE}={tampered_active}")).unwrap(),
+        );
+        assert_eq!(parse_active_slot(&bad_headers), None);
     }
 }
 

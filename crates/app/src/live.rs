@@ -1,14 +1,22 @@
 use std::collections::HashMap;
+#[cfg(not(feature = "ssr"))]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Rc,
+};
 
 use leptos::prelude::*;
 
-use crate::models::{AuthConfigResponse, LivePatchEvent};
+use crate::models::{use_alive_guard, AliveGuard, AuthConfigResponse, LivePatchEvent};
 
 /// Global App-Wide Live UI Subscription & Arrival Motion Registry (ADR 009).
 /// Supports store-agnostic "cloud" (PostgreSQL/SSE) and "willow" (local store) origins.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LiveSyncState {
+    pub alive: AliveGuard,
     pub connected: RwSignal<bool>,
+    pub content_arriving: RwSignal<bool>,
+    pub arrival_seq: RwSignal<u64>,
     pub last_event: RwSignal<Option<LivePatchEvent>>,
     #[cfg_attr(feature = "ssr", allow(dead_code))]
     pub last_origin: RwSignal<String>,
@@ -20,7 +28,10 @@ pub struct LiveSyncState {
 impl LiveSyncState {
     pub fn new() -> Self {
         Self {
+            alive: use_alive_guard(),
             connected: RwSignal::new(false),
+            content_arriving: RwSignal::new(false),
+            arrival_seq: RwSignal::new(0),
             last_event: RwSignal::new(None),
             last_origin: RwSignal::new("cloud".to_string()),
             pulse_seq: RwSignal::new(0),
@@ -31,8 +42,8 @@ impl LiveSyncState {
 
     #[cfg_attr(feature = "ssr", allow(dead_code))]
     pub fn bump_resync(&self) {
-        let next = self.resync_seq.get_untracked() + 1;
-        self.resync_seq.set(next);
+        let next = self.resync_seq.try_get_untracked().unwrap_or(0) + 1;
+        let _ = self.resync_seq.try_set(next);
     }
 
     #[cfg_attr(feature = "ssr", allow(dead_code))]
@@ -46,6 +57,9 @@ impl LiveSyncState {
 
     #[cfg_attr(feature = "ssr", allow(dead_code))]
     pub fn record_event(&self, ev: LivePatchEvent) {
+        if !self.alive.is_alive() {
+            return;
+        }
         let should_pulse = Self::should_pulse_entity(&ev);
         let key = format!("{}:{}", ev.entity_kind, ev.entity_id);
         let cls = if ev.op == "insert" {
@@ -53,29 +67,46 @@ impl LiveSyncState {
         } else {
             "exo-live-update"
         };
-        let next_seq = self.pulse_seq.get_untracked() + 1;
-        self.pulse_seq.set(next_seq);
-        self.last_origin.set(ev.origin.clone());
-        self.last_event.set(Some(ev));
+        let next_seq = self.pulse_seq.try_get_untracked().unwrap_or(0) + 1;
+        let _ = self.pulse_seq.try_set(next_seq);
+        let _ = self.last_origin.try_set(ev.origin.clone());
+        let _ = self.last_event.try_set(Some(ev));
 
         if !should_pulse {
             return;
         }
 
-        self.active_animations.update(|map| {
+        let _ = self.active_animations.try_update(|map| {
             map.insert(key.clone(), (cls, next_seq));
         });
 
+        let next_arrival = self.arrival_seq.try_get_untracked().unwrap_or(0) + 1;
+        let _ = self.arrival_seq.try_set(next_arrival);
+        let _ = self.content_arriving.try_set(true);
+
         let anim_map = self.active_animations;
+        let arriving_sig = self.content_arriving;
+        let arrival_seq_sig = self.arrival_seq;
+        let alive = self.alive.clone();
         leptos::task::spawn_local(async move {
             crate::models::sleep_ms(1100).await;
-            anim_map.update(|map| {
+            if !alive.is_alive() {
+                return;
+            }
+            let _ = anim_map.try_update(|map| {
                 if let Some((_, seq)) = map.get(&key) {
                     if *seq == next_seq {
                         map.remove(&key);
                     }
                 }
             });
+            crate::models::sleep_ms(700).await;
+            if !alive.is_alive() {
+                return;
+            }
+            if arrival_seq_sig.try_get_untracked() == Some(next_arrival) {
+                let _ = arriving_sig.try_set(false);
+            }
         });
     }
 
@@ -118,9 +149,10 @@ pub fn spawn_live_sse_connector(
         ticket: String,
     }
 
-    let wake_flag = std::rc::Rc::new(std::cell::Cell::new(false));
-    let active_done_top: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let alive = live.alive.clone();
+    let wake_flag = Rc::new(AtomicBool::new(false));
+    let active_done_top: Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
+        Rc::new(std::cell::RefCell::new(None));
 
     {
         let active_done_eff = active_done_top.clone();
@@ -140,12 +172,14 @@ pub fn spawn_live_sse_connector(
         let wake_conn = {
             let active_done = active_done.clone();
             let immediate_wake = immediate_wake.clone();
+            let live_wake = live.clone();
+            let alive_wake = alive.clone();
             move || {
-                if !active.get_untracked() {
+                if !alive_wake.is_alive() || !active.try_get_untracked().unwrap_or(false) {
                     return;
                 }
-                immediate_wake.set(true);
-                live.bump_resync();
+                immediate_wake.store(true, Ordering::Relaxed);
+                live_wake.bump_resync();
                 if let Some(done) = active_done.borrow_mut().take() {
                     done();
                 }
@@ -189,14 +223,17 @@ pub fn spawn_live_sse_connector(
         }
 
         let mut backoff_ms = 1500_i32;
-        while active.get_untracked() {
-            immediate_wake.set(false);
+        while alive.is_alive() && active.try_get_untracked().unwrap_or(false) {
+            immediate_wake.store(false, Ordering::Relaxed);
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                live.connected.set(false);
+                let _ = live.connected.try_set(false);
                 sleep_ms(backoff_ms).await;
                 backoff_ms = (backoff_ms * 2).min(15_000);
                 continue;
             };
+            if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+                break;
+            }
 
             let ticket_opt = match Request::post("/api/events/ticket")
                 .header("Authorization", &format!("Bearer {jwt}"))
@@ -206,9 +243,12 @@ pub fn spawn_live_sse_connector(
                 Ok(resp) if resp.ok() => resp.json::<TicketResponse>().await.ok().map(|t| t.ticket),
                 _ => None,
             };
+            if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+                break;
+            }
 
             let Some(ticket) = ticket_opt else {
-                live.connected.set(false);
+                let _ = live.connected.try_set(false);
                 sleep_ms(backoff_ms).await;
                 backoff_ms = (backoff_ms * 2).min(15_000);
                 continue;
@@ -216,26 +256,34 @@ pub fn spawn_live_sse_connector(
 
             let stream_url = format!("/api/events/stream?ticket={ticket}");
             let Ok(es) = EventSource::new(&stream_url) else {
-                live.connected.set(false);
+                let _ = live.connected.try_set(false);
                 sleep_ms(backoff_ms).await;
                 continue;
             };
 
             let (done_tx, done_rx) = futures_channel_oneshot();
             *active_done.borrow_mut() = Some(done_tx);
-            let opened_ok = std::rc::Rc::new(std::cell::Cell::new(false));
+            let opened_ok = Rc::new(AtomicBool::new(false));
 
-            let live_open = live;
+            let live_open = live.clone();
+            let alive_open = alive.clone();
             let opened_flag = opened_ok.clone();
             let on_open = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
-                opened_flag.set(true);
-                live_open.connected.set(true);
+                if !alive_open.is_alive() {
+                    return;
+                }
+                opened_flag.store(true, Ordering::Relaxed);
+                let _ = live_open.connected.try_set(true);
                 live_open.bump_resync();
             }) as Box<dyn FnMut(web_sys::Event)>);
             let _ = es.add_event_listener_with_callback("open", on_open.as_ref().unchecked_ref());
 
-            let live_patch = live;
+            let live_patch = live.clone();
+            let alive_patch = alive.clone();
             let on_patch = Closure::wrap(Box::new(move |ev: MessageEvent| {
+                if !alive_patch.is_alive() {
+                    return;
+                }
                 if let Some(raw) = ev.data().as_string() {
                     if let Ok(parsed) = serde_json::from_str::<LivePatchEvent>(&raw) {
                         live_patch.record_event(parsed);
@@ -247,11 +295,14 @@ pub fn spawn_live_sse_connector(
                 on_patch.as_ref().unchecked_ref(),
             );
 
-            let live_err = live;
+            let live_err = live.clone();
+            let alive_err = alive.clone();
             let es_err_close = es.clone();
             let done_err = active_done.clone();
             let on_err = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
-                live_err.connected.set(false);
+                if alive_err.is_alive() {
+                    let _ = live_err.connected.try_set(false);
+                }
                 es_err_close.close();
                 if let Some(notify) = done_err.borrow_mut().take() {
                     notify();
@@ -266,16 +317,18 @@ pub fn spawn_live_sse_connector(
             drop(on_open);
             drop(on_patch);
             drop(on_err);
-            live.connected.set(false);
+            if alive.is_alive() {
+                let _ = live.connected.try_set(false);
+            }
 
-            if !active.get_untracked() {
+            if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
                 break;
             }
-            if opened_ok.get() {
+            if opened_ok.load(Ordering::Relaxed) {
                 backoff_ms = 1500;
             }
-            if immediate_wake.get() {
-                immediate_wake.set(false);
+            if immediate_wake.load(Ordering::Relaxed) {
+                immediate_wake.store(false, Ordering::Relaxed);
                 backoff_ms = 1500;
                 sleep_ms(120).await;
             } else {
@@ -311,13 +364,13 @@ pub fn spawn_live_sse_connector(
 
 #[cfg(not(feature = "ssr"))]
 fn futures_channel_oneshot() -> (Box<dyn FnOnce()>, std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) {
-    let resolved = std::rc::Rc::new(std::cell::Cell::new(false));
-    let waker: std::rc::Rc<std::cell::RefCell<Option<std::task::Waker>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let resolved = Rc::new(AtomicBool::new(false));
+    let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> =
+        Rc::new(std::cell::RefCell::new(None));
 
     struct SimpleOneshot {
-        resolved: std::rc::Rc<std::cell::Cell<bool>>,
-        waker: std::rc::Rc<std::cell::RefCell<Option<std::task::Waker>>>,
+        resolved: Rc<AtomicBool>,
+        waker: Rc<std::cell::RefCell<Option<std::task::Waker>>>,
     }
     impl std::future::Future for SimpleOneshot {
         type Output = ();
@@ -325,7 +378,7 @@ fn futures_channel_oneshot() -> (Box<dyn FnOnce()>, std::pin::Pin<Box<dyn std::f
             self: std::pin::Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<()> {
-            if self.resolved.get() {
+            if self.resolved.load(Ordering::SeqCst) {
                 std::task::Poll::Ready(())
             } else {
                 *self.waker.borrow_mut() = Some(cx.waker().clone());
@@ -337,7 +390,7 @@ fn futures_channel_oneshot() -> (Box<dyn FnOnce()>, std::pin::Pin<Box<dyn std::f
     let r_trig = resolved.clone();
     let w_trig = waker.clone();
     let trigger = Box::new(move || {
-        r_trig.set(true);
+        r_trig.store(true, Ordering::SeqCst);
         if let Some(w) = w_trig.borrow_mut().take() {
             w.wake();
         }

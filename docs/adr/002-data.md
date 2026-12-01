@@ -13,7 +13,7 @@ ExoNovel spans a web application and native installations across **Linux, macOS,
 ## High-Level Story
 
 1. **Managed Cloud Persistence with Willow-Ready Portability (Neon)**:
-   - **PostgreSQL**: Authoritative centralized relational store for `did:peer` identities, `user_personas`, `user_profiles`, `media_assets`, `groups`, `group_members`, `invites`, `referrals`, SSO links, project metadata, story architecture parts, and multi-level access control.
+   - **PostgreSQL & Row-Level Security (`002-006`)**: Authoritative centralized relational store for `did:peer` identities, `user_personas`, `user_profiles`, `media_assets`, `groups`, `group_members`, `invites`, `referrals`, SSO links, project metadata, story architecture parts, and multi-level access control—isolated under PgBouncer transaction pooling via non-owner `FORCE ROW LEVEL SECURITY` policies keyed on `did:peer`.
    - **Willow Protocol Coordinates**: Centralized tables store deterministic Willow coordinates (`willow_namespace`, `willow_subspace`, `willow_path`, `willow_timestamp_us`, plus SHA-256 `payload_digest` and `byte_length` on binary payloads) under each owner's `did:peer` subspace so users can relocate their complete data set into a local Rust Willow store for mobile/offline collaboration.
    - **Multi-Size Media Assets**: Image uploads up to 2 MB are decoded server-side into UI-appropriate sizes (`thumb` 64×64, `medium` 256×256, `large` <= 1024px WebP/JPEG) stored with content digests so navigation chips and lists never load 2 MB originals.
    - **Neon Better Auth**: Managed authentication tables in `neon_auth` branching with the database.
@@ -34,3 +34,4 @@ ExoNovel spans a web application and native installations across **Linux, macOS,
 - [003-crdt-report](002-data/003-crdt-report.md) — Decision Report: Global Open-Source Real-Time Co-Editing Engines (`Loro` Selected)
 - [004-db-prefs](002-data/004-db-prefs.md) — Eliminating Redundant Browser `localStorage` in Favor of Neon PostgreSQL `user_profiles`
 - [005-loro](002-data/005-loro.md) — Loro CRDT Real-Time Co-Editing, Movable Trees & History Architecture
+- [006-rls-tenancy](002-data/006-rls-tenancy.md) — PostgreSQL Row-Level Security, PgBouncer transaction context & shared-content authorization
