@@ -336,6 +336,44 @@ def check_show_move_capture(path: str, masked: str) -> list[str]:
     return errors
 
 
+def check_std_sync_rc(path: str, masked: str) -> list[str]:
+    """Flag invalid `std::sync::...Rc` imports or paths that fail on wasm32/Rust."""
+    errors: list[str] = []
+    for m in re.finditer(r"\buse\s+std::sync::(?:\{[^;]*\bRc\b[^;]*\}|Rc\b)\s*;", masked):
+        ln = masked[: m.start()].count("\n") + 1
+        errors.append(
+            f"{path}:{ln}: `Rc` imported from `std::sync`; use `std::rc::Rc` instead"
+        )
+    for m in re.finditer(r"\bstd::sync::Rc\b", masked):
+        ln = masked[: m.start()].count("\n") + 1
+        errors.append(
+            f"{path}:{ln}: invalid `std::sync::Rc` path; use `std::rc::Rc` instead"
+        )
+    return errors
+
+
+def check_alive_guard_copy(path: str, src: str) -> list[str]:
+    """Verify AliveGuard in models.rs derives Copy and does not wrap Arc/Rc."""
+    if path != "crates/app/src/models.rs":
+        return []
+    m = re.search(
+        r"(#\s*\[\s*derive\(([^\)]*)\)\s*\]\s*pub\s+struct\s+AliveGuard\b([^;{]*(?:\{[^}]*\}|;)))",
+        src,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return [f"{path}: could not locate `#[derive(...)] pub struct AliveGuard`"]
+    errors: list[str] = []
+    derives = {d.strip() for d in m.group(2).split(",")}
+    if "Copy" not in derives:
+        ln = src[: m.start()].count("\n") + 1
+        errors.append(f"{path}:{ln}: `AliveGuard` must derive `Copy` to avoid closure E0525/E0382 moves")
+    if re.search(r"\b(?:Arc|Rc)\b", m.group(3)):
+        ln = src[: m.start()].count("\n") + 1
+        errors.append(f"{path}:{ln}: `AliveGuard` must not wrap non-Copy `Arc` or `Rc`")
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -348,13 +386,15 @@ def main() -> int:
         issues.extend(check_view_attribute_clone_move(p, masked))
         issues.extend(check_show_move_capture(p, masked))
         issues.extend(check_wasm_spawn_local_cleanup(p, masked))
+        issues.extend(check_std_sync_rc(p, masked))
+        issues.extend(check_alive_guard_copy(p, raw))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, i18n keys, and workspace boundaries clean.")
     return 0
 
 

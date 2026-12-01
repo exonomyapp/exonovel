@@ -174,10 +174,14 @@ jobs:
 
       - name: Install package and restart exonovel systemd service
         uses: appleboy/ssh-action@v1.2.5
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -203,6 +207,20 @@ jobs:
                 printf '%s="%s"\n' "$key" "$val" | sudo tee -a /opt/exonovel/env >/dev/null
               fi
             }
+            upsert_env_value() {
+              local key="$1"
+              local val="$2"
+              [ -n "$val" ] || return 0
+              local tmp
+              tmp=$(mktemp)
+              sudo grep -vE "^${key}=" /opt/exonovel/env > "$tmp" || true
+              printf '%s="%s"\n' "$key" "$val" >> "$tmp"
+              sudo install -m 600 "$tmp" /opt/exonovel/env
+              rm -f "$tmp"
+            }
+            upsert_env_value "DATABASE_URL" "${DATABASE_URL:-}"
+            upsert_env_value "DATABASE_URL_UNPOOLED" "${DATABASE_URL_UNPOOLED:-}"
+            upsert_env_value "DATABASE_RUNTIME_ROLE" "exonovel_app"
             ensure_env_default "BREVO_SENDER_NOTES_EMAIL" "notes@exosystems.net"
             ensure_env_default "BREVO_SENDER_NOTES_NAME" "Notes from ExoNovel"
             ensure_env_default "BREVO_SENDER_NOREPLY_EMAIL" "noreply@exosystems.net"

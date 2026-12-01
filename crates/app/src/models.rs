@@ -6,9 +6,10 @@ use loro::{
     LoroDoc, LoroText,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicU64, Ordering},
+    Mutex, OnceLock,
 };
 use wasm_bindgen::JsCast;
 use web_sys::{RequestCache, RequestCredentials};
@@ -1686,29 +1687,48 @@ pub fn LocaleFlag(#[prop(into)] code: String) -> impl IntoView {
     }
 }
 
-/// Owner-scoped reactive liveness token registered with Leptos `on_cleanup` (ADR 006-stack).
+static NEXT_ALIVE_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_ALIVE_GUARDS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn live_alive_guards() -> &'static Mutex<HashSet<u64>> {
+    LIVE_ALIVE_GUARDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Owner-scoped Copy reactive liveness token registered with Leptos `on_cleanup` (ADR 006-stack).
 /// Safe to construct in both Leptos component scopes and pure-Rust tests without a reactive Owner.
-#[derive(Clone, Debug)]
-pub struct AliveGuard(Arc<AtomicBool>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AliveGuard(u64);
 
 impl AliveGuard {
     pub fn new() -> Self {
-        let alive = Arc::new(AtomicBool::new(true));
+        let id = NEXT_ALIVE_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+        live_alive_guards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
         if Owner::current().is_some() {
-            let flag = alive.clone();
             on_cleanup(move || {
-                flag.store(false, Ordering::SeqCst);
+                live_alive_guards()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
             });
         }
-        Self(alive)
+        Self(id)
     }
 
     pub fn is_alive(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        live_alive_guards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&self.0)
     }
 
     pub fn mark_disposed(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        live_alive_guards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 

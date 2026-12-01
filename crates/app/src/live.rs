@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 #[cfg(not(feature = "ssr"))]
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Rc,
-};
+use std::rc::Rc;
+#[cfg(not(feature = "ssr"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use leptos::prelude::*;
 

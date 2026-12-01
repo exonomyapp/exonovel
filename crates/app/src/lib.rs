@@ -2844,8 +2844,8 @@ fn SignInView(
         }
     });
 
-    let alive_social = alive.clone();
-    let start_social = move |provider: &'static str| {
+    let alive_social = alive;
+    let start_social = Callback::new(move |provider: &'static str| {
         let Some(auth_url) = auth_config
             .try_get_untracked()
             .flatten()
@@ -2860,7 +2860,7 @@ fn SignInView(
         if adding {
             write_session_storage("exo_adding_account", "1");
         }
-        let alive = alive_social.clone();
+        let alive = alive_social;
         leptos::task::spawn_local(async move {
             if !alive.is_alive() {
                 return;
@@ -2914,7 +2914,7 @@ fn SignInView(
                 let _ = set_submitting.try_set(false);
             }
         });
-    };
+    });
 
     let alive_email = alive.clone();
     let submit_email = move |ev: web_sys::SubmitEvent| {
@@ -3101,11 +3101,11 @@ fn SignInView(
                         }}
                     </h2>
                     <div class="exo-social-grid">
-                        <button type="button" class="exo-btn exo-btn-google" disabled=move || submitting.get() on:click=move |_| start_social("google")>
+                        <button type="button" class="exo-btn exo-btn-google" disabled=move || submitting.get() on:click=move |_| start_social.run("google")>
                             <GoogleLogoIcon />
                             <span>"Google"</span>
                         </button>
-                        <button type="button" class="exo-btn exo-btn-github" disabled=move || submitting.get() on:click=move |_| start_social("github")>
+                        <button type="button" class="exo-btn exo-btn-github" disabled=move || submitting.get() on:click=move |_| start_social.run("github")>
                             <GitHubLogoIcon />
                             <span>"GitHub"</span>
                         </button>
