@@ -432,6 +432,21 @@ def check_tenant_tx_result_error(path: str, masked: str) -> list[str]:
     return errors
 
 
+def check_axum_error_double_wrap(path: str, masked: str) -> list[str]:
+    """Flag `.map_err(|e| ... serde_json::json!({ \"error\": e }))` on helpers already returning `(StatusCode, Json<Value>)`."""
+    if not path.startswith("crates/server/"):
+        return []
+    errors: list[str] = []
+    helpers = r"(?:build_verified_user_from_did|resolve_active_device_user|verify_neon_auth_token)"
+    pattern = rf"(?<!fn\s)\b{helpers}\s*\([^;{{}}]*?\)\s*\.await\s*\.map_err\("
+    for m in re.finditer(pattern, masked, flags=re.S):
+        ln = masked[: m.start()].count("\n") + 1
+        errors.append(
+            f"{path}:{ln}: auth helper already returns `(StatusCode, Json<Value>)`; propagate with `?` instead of `.map_err(...)`"
+        )
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -448,13 +463,14 @@ def main() -> int:
         issues.extend(check_alive_guard_copy(p, raw))
         issues.extend(check_live_sync_state_copy(p, raw))
         issues.extend(check_tenant_tx_result_error(p, masked))
+        issues.extend(check_axum_error_double_wrap(p, masked))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, tenant_tx error parity, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
     return 0
 
 
