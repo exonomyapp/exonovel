@@ -392,6 +392,27 @@ def check_live_sync_state_copy(path: str, src: str) -> list[str]:
     return []
 
 
+def check_tenant_tx_result_error(path: str, masked: str) -> list[str]:
+    """Flag `Result<..., sqlx::Error>` blocks calling `begin_tenant_tx` / `with_tenant_tx` with bare `?`."""
+    if not path.startswith("crates/server/"):
+        return []
+    errors: list[str] = []
+    for m in re.finditer(r"Result<\s*[^,>]+\s*,\s*sqlx::Error\s*>", masked):
+        open_brace = masked.find("{", m.end())
+        if open_brace == -1:
+            continue
+        close_brace = find_matching_brace(masked, open_brace, "{", "}")
+        if close_brace == -1:
+            continue
+        body = masked[open_brace + 1 : close_brace]
+        for tx_m in re.finditer(r"\b(?:begin_tenant_tx|with_tenant_tx)\s*\([^;]*?\)\s*\.await\s*\?", body, flags=re.S):
+            ln = masked[: open_brace + 1 + tx_m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: `begin_tenant_tx`/`with_tenant_tx` returns `Result<_, String>` and cannot use `?` inside `Result<_, sqlx::Error>`"
+            )
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -407,13 +428,14 @@ def main() -> int:
         issues.extend(check_std_sync_rc(p, masked))
         issues.extend(check_alive_guard_copy(p, raw))
         issues.extend(check_live_sync_state_copy(p, raw))
+        issues.extend(check_tenant_tx_result_error(p, masked))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, tenant_tx error parity, i18n keys, and workspace boundaries clean.")
     return 0
 
 

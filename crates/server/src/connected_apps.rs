@@ -718,7 +718,7 @@ pub async fn api_google_oauth_callback(
 
     let ts_us = now_timestamp_us();
     let willow_path = format!("/connected_apps/{GOOGLE_DRIVE_PROVIDER}");
-    let save_res: Result<(), sqlx::Error> = async {
+    let save_res: Result<(), String> = async {
         let mut tx = begin_tenant_tx(pool, &state_payload.did_peer, "").await?;
         sqlx::query(
             r#"
@@ -759,8 +759,9 @@ pub async fn api_google_oauth_callback(
         .bind(&willow_path)
         .bind(ts_us)
         .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
     .await;
