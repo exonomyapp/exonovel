@@ -475,6 +475,131 @@ pub async fn verify_neon_auth_token(
     })
 }
 
+pub async fn build_verified_user_from_did(
+    pool: &sqlx::PgPool,
+    target_did: &str,
+) -> Result<Option<VerifiedSessionUser>, (StatusCode, Json<serde_json::Value>)> {
+    let loaded = load_identity_sync_by_did(pool, target_did)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    let Some((t_auth_id, t_email, t_name, out)) = loaded else {
+        return Ok(None);
+    };
+    let (authorized, is_admin) =
+        is_authorized_for_docs(Some(pool), Some(&out.did_peer), t_email.as_deref()).await;
+    let active_did = out.profile.active_persona_did.clone();
+    let active_p = out
+        .personas
+        .iter()
+        .find(|p| p.persona_did == active_did)
+        .or_else(|| out.personas.first())
+        .cloned();
+    Ok(Some(VerifiedSessionUser {
+        auth_user_id: t_auth_id,
+        email: t_email,
+        email_editable: out.email_editable,
+        name: t_name,
+        did_peer: Some(out.did_peer),
+        account_role: out.account_role,
+        account_status: out.account_status,
+        authorized,
+        is_admin,
+        profile: Some(out.profile),
+        personas: out.personas,
+        active_persona: active_p,
+    }))
+}
+
+pub async fn resolve_active_device_user(
+    pool: &sqlx::PgPool,
+    headers: &HeaderMap,
+    require_same_origin: bool,
+) -> Result<Option<(String, VerifiedSessionUser)>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(active_slot) = parse_active_slot(headers) else {
+        return Ok(None);
+    };
+    let slots = parse_device_slots(headers);
+    let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == &active_slot) else {
+        return Ok(None);
+    };
+    if require_same_origin && !verify_same_origin(headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    let Ok(Some((_, target_did))) = verify_device_slot(pool, &active_slot, raw_token).await else {
+        return Ok(None);
+    };
+    let Some(user) = build_verified_user_from_did(pool, &target_did).await? else {
+        return Ok(None);
+    };
+    touch_device_slot(pool, &active_slot).await;
+    Ok(Some((active_slot, user)))
+}
+
+pub async fn verify_any_device_slot(
+    pool: &sqlx::PgPool,
+    headers: &HeaderMap,
+) -> Option<(String, String)> {
+    let slots = parse_device_slots(headers);
+    for (sid, raw_token) in slots {
+        if let Ok(Some((_, did))) = verify_device_slot(pool, &sid, &raw_token).await {
+            return Some((sid, did));
+        }
+    }
+    None
+}
+
+async fn try_bearer_primary_user(
+    parts: &Parts,
+    state: &AppState,
+) -> Option<Result<VerifiedSessionUser, (StatusCode, Json<serde_json::Value>)>> {
+    let header_val = parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = header_val
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .unwrap_or("");
+
+    if token.is_empty() || token == "cookie-session" {
+        return None;
+    }
+
+    let ip_address = parts
+        .headers
+        .get("x-forwarded-for")
+        .or_else(|| parts.headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let user_agent = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let accept_language = parts
+        .headers
+        .get(ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    Some(verify_neon_auth_token(state, token, ip_address, user_agent, accept_language).await)
+}
+
 pub struct PrimaryAuthUser(pub VerifiedSessionUser);
 
 impl FromRequestParts<AppState> for PrimaryAuthUser {
@@ -484,49 +609,30 @@ impl FromRequestParts<AppState> for PrimaryAuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let header_val = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let token = header_val
-            .strip_prefix("Bearer ")
-            .map(str::trim)
-            .unwrap_or("");
-
-        if token.is_empty() {
-            return Err((
+        match try_bearer_primary_user(parts, state).await {
+            Some(res) => res.map(PrimaryAuthUser),
+            None => Err((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": "Authentication required." })),
-            ));
+            )),
         }
+    }
+}
 
-        let ip_address = parts
-            .headers
-            .get("x-forwarded-for")
-            .or_else(|| parts.headers.get("x-real-ip"))
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
+pub struct OptionalPrimaryAuthUser(pub Option<VerifiedSessionUser>);
 
-        let user_agent = parts
-            .headers
-            .get(USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+impl FromRequestParts<AppState> for OptionalPrimaryAuthUser {
+    type Rejection = (StatusCode, Json<serde_json::Value>);
 
-        let accept_language = parts
-            .headers
-            .get(ACCEPT_LANGUAGE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-
-        let user =
-            verify_neon_auth_token(state, token, ip_address, user_agent, accept_language).await?;
-        Ok(PrimaryAuthUser(user))
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let user = match try_bearer_primary_user(parts, state).await {
+            Some(Ok(u)) => Some(u),
+            _ => None,
+        };
+        Ok(OptionalPrimaryAuthUser(user))
     }
 }
 
@@ -539,65 +645,53 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let PrimaryAuthUser(mut user) = PrimaryAuthUser::from_request_parts(parts, state).await?;
+        let is_mutation = !matches!(
+            parts.method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        );
+        let bearer_attempt = try_bearer_primary_user(parts, state).await;
 
-        if let Some(pool) = &state.db {
-            if let Some(active_slot) = parse_active_slot(&parts.headers) {
-                let slots = parse_device_slots(&parts.headers);
-                if let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == &active_slot) {
-                    if let Ok(Some((_, target_did))) =
-                        verify_device_slot(pool, &active_slot, raw_token).await
-                    {
-                        if Some(target_did.as_str()) != user.did_peer.as_deref() {
-                            if let Ok(Some((t_auth_id, t_email, t_name, out))) =
-                                load_identity_sync_by_did(pool, &target_did).await
-                            {
-                                touch_device_slot(pool, &active_slot).await;
-                                let (authorized, is_admin) = is_authorized_for_docs(
-                                    Some(pool),
-                                    Some(&out.did_peer),
-                                    t_email.as_deref(),
-                                )
-                                .await;
-                                let active_did = out.profile.active_persona_did.clone();
-                                let active_p = out
-                                    .personas
-                                    .iter()
-                                    .find(|p| p.persona_did == active_did)
-                                    .or_else(|| out.personas.first())
-                                    .cloned();
-                                user = VerifiedSessionUser {
-                                    auth_user_id: t_auth_id,
-                                    email: t_email,
-                                    email_editable: out.email_editable,
-                                    name: t_name,
-                                    did_peer: Some(out.did_peer),
-                                    account_role: out.account_role,
-                                    account_status: out.account_status,
-                                    authorized,
-                                    is_admin,
-                                    profile: Some(out.profile),
-                                    personas: out.personas,
-                                    active_persona: active_p,
-                                };
-                            }
-                        }
+        if let Some(Ok(primary_user)) = bearer_attempt {
+            if let Some(pool) = &state.db {
+                if let Some((_, switched_user)) =
+                    resolve_active_device_user(pool, &parts.headers, is_mutation).await?
+                {
+                    if switched_user.did_peer != primary_user.did_peer {
+                        return Ok(AuthUser(switched_user));
                     }
                 }
             }
+            return Ok(AuthUser(primary_user));
         }
 
-        Ok(AuthUser(user))
+        if let Some(pool) = &state.db {
+            if let Some((_, cookie_user)) =
+                resolve_active_device_user(pool, &parts.headers, is_mutation).await?
+            {
+                return Ok(AuthUser(cookie_user));
+            }
+        }
+
+        match bearer_attempt {
+            Some(Err(err)) => Err(err),
+            _ => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Authentication required." })),
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+    use axum::http::{
+        header::{COOKIE, HOST, ORIGIN},
+        HeaderMap, HeaderValue,
+    };
 
     use super::{
         encode_active_slot, encode_device_slots, parse_active_slot, parse_device_slots,
-        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
+        verify_same_origin, ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
     };
 
     #[test]
@@ -627,5 +721,19 @@ mod tests {
         );
         assert_eq!(parse_active_slot(&bad_headers), None);
     }
+
+    #[test]
+    fn verify_same_origin_accepts_matching_and_rejects_foreign_origin() {
+        let mut same = HeaderMap::new();
+        same.insert(HOST, HeaderValue::from_static("exonovel.exosystems.net"));
+        same.insert(ORIGIN, HeaderValue::from_static("https://exonovel.exosystems.net"));
+        assert!(verify_same_origin(&same));
+
+        let mut foreign = HeaderMap::new();
+        foreign.insert(HOST, HeaderValue::from_static("exonovel.exosystems.net"));
+        foreign.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!verify_same_origin(&foreign));
+    }
 }
+
 

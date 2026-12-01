@@ -71,6 +71,25 @@ def strip_comments_and_strings(src: str) -> str:
                 else:
                     out.append("\n" if src[i] == "\n" else " ")
                     i += 1
+        elif ch == "'" and i + 2 < n:
+            if nxt == "\\":
+                end_q = i + 2
+                while end_q < n and src[end_q] != "\n":
+                    if src[end_q] == "'" and src[end_q - 1] != "\\":
+                        break
+                    if src[end_q] == "'" and end_q >= i + 3 and src[end_q - 1] == "\\" and src[end_q - 2] == "\\":
+                        break
+                    end_q += 1
+                if end_q < n and src[end_q] == "'":
+                    out.extend(" " * (end_q - i + 1))
+                    i = end_q + 1
+                    continue
+            elif nxt not in ("'", "\n") and src[i + 2] == "'":
+                out.extend("   ")
+                i += 3
+                continue
+            out.append(ch)
+            i += 1
         else:
             out.append(ch)
             i += 1

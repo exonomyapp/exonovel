@@ -28,14 +28,14 @@ use crate::{
     live::{spawn_live_sse_connector, LiveSyncState},
     models::{
         active_persona_for_user, copy_text_to_clipboard, detect_browser_timezone,
-        display_name_for_user, is_safe_avatar_url, load_authenticated_user, read_session_storage,
-        remove_session_storage, resolve_fresh_jwt, save_profile_patch, short_did_preview,
-        sleep_ms, use_alive_guard, write_session_storage, ActiveTab, AppearanceMode,
-        AuthConfigResponse, BellIcon, CopyIcon, DeviceAccountsResponse, GitHubLogoIcon,
-        GoogleLogoIcon, GuideChapterDetail, GuideChapterSummary, GuidesListResponse, InvitePreview,
-        LocaleFlag, MonitorIcon, MoonIcon, NotificationItem, NotificationsListResponse,
-        PreferencesSection, ProfilePatchResponse, ProfileTab, RememberedAccountView,
-        SessionPhase, SunIcon, SwitchAccountResponse, VerifiedUser,
+        display_name_for_user, invalidate_jwt_cache, is_safe_avatar_url, load_authenticated_user,
+        read_session_storage, remove_session_storage, resolve_fresh_jwt, save_profile_patch,
+        short_did_preview, sleep_ms, use_alive_guard, write_session_storage, ActiveTab,
+        AppearanceMode, AuthConfigResponse, BellIcon, CopyIcon, DeviceAccountsResponse,
+        GitHubLogoIcon, GoogleLogoIcon, GuideChapterDetail, GuideChapterSummary,
+        GuidesListResponse, InvitePreview, LocaleFlag, MonitorIcon, MoonIcon, NotificationItem,
+        NotificationsListResponse, PreferencesSection, ProfilePatchResponse, ProfileTab,
+        RememberedAccountView, SessionPhase, SunIcon, SwitchAccountResponse, VerifiedUser,
     },
     preferences::PreferencesView,
     profile::ProfileView,
@@ -196,6 +196,7 @@ fn HomeView(
     let (toast_msg, set_toast_msg) = signal::<Option<String>>(None);
     let (toast_seq, set_toast_seq) = signal(0_u64);
     let (pending_invite, set_pending_invite) = signal::<Option<String>>(None);
+    let (pending_scratchpad, set_pending_scratchpad) = signal::<Option<String>>(None);
     let (adding_account, set_adding_account) = signal(false);
     let sse_run_id = RwSignal::new(0_u64);
     let (last_sse_key, set_last_sse_key) = signal::<Option<(Option<String>, String)>>(None);
@@ -432,18 +433,10 @@ fn HomeView(
                 if !alive.is_alive() {
                     return;
                 }
-                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
-                    if !alive.is_alive() {
-                        return;
-                    }
-                    let _ = session_ctrl.recover_failed_switch(captured_epoch, prev_phase);
-                    show_toast(i18n.tr_untracked(
-                        "device_acct_switch_failed",
-                        "Could not switch account.",
-                    ));
-                    let _ = set_switching_account.try_set(false);
-                    return;
-                };
+                let jwt_opt = resolve_fresh_jwt(auth_config, session_jwt).await;
+                let jwt_header = jwt_opt
+                    .clone()
+                    .unwrap_or_else(|| "cookie-session".to_string());
                 if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
                     let _ = set_switching_account.try_set(false);
                     return;
@@ -451,7 +444,7 @@ fn HomeView(
                 if let Ok(req) = Request::post("/api/auth/switch-account")
                     .cache(RequestCache::NoStore)
                     .credentials(RequestCredentials::Include)
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .header("Authorization", &format!("Bearer {jwt_header}"))
                     .json(&serde_json::json!({ "slotId": slot_id }))
                 {
                     if let Ok(resp) = req.send().await {
@@ -489,7 +482,7 @@ fn HomeView(
                                 let _ = set_show_signin.try_set(false);
                                 let _ = set_device_accounts.try_set(res.accounts);
                                 let _ = set_current_user.try_set(Some(res.user));
-                                let _ = set_session_jwt.try_set(Some(jwt));
+                                let _ = set_session_jwt.try_set(Some(jwt_header));
                                 show_toast(
                                     i18n.tr_untracked("device_acct_switched", "Switched account"),
                                 );
@@ -525,9 +518,9 @@ fn HomeView(
                 if !alive.is_alive() {
                     return;
                 }
-                let Some(jwt) = resolve_fresh_jwt(auth_config, session_jwt).await else {
-                    return;
-                };
+                let jwt_header = resolve_fresh_jwt(auth_config, session_jwt)
+                    .await
+                    .unwrap_or_else(|| "cookie-session".to_string());
                 if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
                     return;
                 }
@@ -538,7 +531,7 @@ fn HomeView(
                 if let Ok(req) = Request::post("/api/auth/forget-device-account")
                     .cache(RequestCache::NoStore)
                     .credentials(RequestCredentials::Include)
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .header("Authorization", &format!("Bearer {jwt_header}"))
                     .json(&serde_json::json!({ "slotId": slot_id }))
                 {
                     if let Ok(resp) = req.send().await {
@@ -551,31 +544,39 @@ fn HomeView(
                                 "Removed account from this device",
                             ));
                             if is_current_slot {
-                                if let Some(url) = auth_url {
-                                    if let Some((primary_user, fresh_jwt)) =
-                                        load_authenticated_user(&url, None).await
+                                invalidate_jwt_cache();
+                                if let Some((next_user, fresh_jwt)) =
+                                    load_authenticated_user(auth_url.as_deref().unwrap_or(""), None).await
+                                {
+                                    if !alive.is_alive()
+                                        || !session_ctrl.is_epoch_current(captured_epoch)
                                     {
-                                        if !alive.is_alive()
-                                            || !session_ctrl.is_epoch_current(captured_epoch)
-                                        {
-                                            return;
-                                        }
-                                        let owner_did =
-                                            primary_user.did_peer.clone().unwrap_or_default();
-                                        let active_p_did =
-                                            active_persona_for_user(&primary_user).persona_did;
-                                        session_ctrl.set_authenticated(
-                                            owner_did,
-                                            active_p_did,
-                                            String::new(),
-                                        );
-                                        apply_user_profile_state(&primary_user);
-                                        let _ = active_scratchpad_id.try_set(None);
-                                        let _ = set_notifications.try_set(Vec::new());
-                                        let _ = set_unread_count.try_set(0);
-                                        let _ = set_current_user.try_set(Some(primary_user));
-                                        let _ = set_session_jwt.try_set(Some(fresh_jwt));
+                                        return;
                                     }
+                                    let owner_did =
+                                        next_user.did_peer.clone().unwrap_or_default();
+                                    let active_p_did =
+                                        active_persona_for_user(&next_user).persona_did;
+                                    session_ctrl.set_authenticated(
+                                        owner_did,
+                                        active_p_did,
+                                        String::new(),
+                                    );
+                                    apply_user_profile_state(&next_user);
+                                    let _ = active_scratchpad_id.try_set(None);
+                                    let _ = set_notifications.try_set(Vec::new());
+                                    let _ = set_unread_count.try_set(0);
+                                    let _ = set_current_user.try_set(Some(next_user));
+                                    let _ = set_session_jwt.try_set(Some(fresh_jwt));
+                                } else {
+                                    session_ctrl.sign_out();
+                                    let _ = active_scratchpad_id.try_set(None);
+                                    let _ = set_notifications.try_set(Vec::new());
+                                    let _ = set_unread_count.try_set(0);
+                                    let _ = set_current_user.try_set(None);
+                                    let _ = set_session_jwt.try_set(None);
+                                    let _ = set_device_accounts.try_set(Vec::new());
+                                    return;
                                 }
                             }
                             reload_device_accounts();
@@ -586,7 +587,7 @@ fn HomeView(
         }
     };
 
-    // Parse URL params (invite/doc/tab/connected) once on mount
+    // Parse URL params (invite/accept_scratchpad/doc/tab/section/connected) once on mount
     Effect::new(move |_| {
         if let Some(win) = web_sys::window() {
             if let Ok(search) = win.location().search() {
@@ -619,8 +620,22 @@ fn HomeView(
                         if sec_param == "connected-apps" {
                             preferences_initial_section.set(Some(PreferencesSection::ConnectedApps));
                             set_active_tab.set(ActiveTab::Preferences);
+                        } else if sec_param == "notification-channels" {
+                            preferences_initial_section
+                                .set(Some(PreferencesSection::NotificationChannels));
+                            set_active_tab.set(ActiveTab::Preferences);
                         }
                         params.delete("section");
+                        should_clean = true;
+                    }
+                    if let Some(pad_param) = params
+                        .get("accept_scratchpad")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        write_session_storage("exo_pending_scratchpad", &pad_param);
+                        set_pending_scratchpad.set(Some(pad_param));
+                        params.delete("accept_scratchpad");
                         should_clean = true;
                     }
                     if let Some(conn) = params.get("connected") {
@@ -673,7 +688,91 @@ fn HomeView(
                 }
             }
         }
+        if pending_scratchpad.get_untracked().is_none() {
+            if let Some(saved_pad) = read_session_storage("exo_pending_scratchpad") {
+                let trimmed = saved_pad.trim().to_string();
+                if !trimmed.is_empty() {
+                    set_pending_scratchpad.set(Some(trimmed));
+                }
+            }
+        }
     });
+
+    // Auto-handle ?accept_scratchpad=<id> deep links once bootstrap completes
+    {
+        let alive = alive.clone();
+        Effect::new(move |_| {
+            let loading = loading_session.get();
+            let authed = is_authenticated.get();
+            let Some(pad_id) = pending_scratchpad.get() else {
+                return;
+            };
+            if loading {
+                return;
+            }
+            if !authed {
+                set_show_signin.set(true);
+                return;
+            }
+            set_pending_scratchpad.set(None);
+            remove_session_storage("exo_pending_scratchpad");
+            let captured_epoch = session_ctrl
+                .model
+                .try_get_untracked()
+                .map(|m| m.identity_epoch)
+                .unwrap_or(0);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let jwt_header = resolve_fresh_jwt(auth_config, session_jwt)
+                    .await
+                    .unwrap_or_else(|| "cookie-session".to_string());
+                if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                    return;
+                }
+                if let Ok(req) = Request::post("/api/scratchpad/accept")
+                    .credentials(RequestCredentials::Include)
+                    .header("Authorization", &format!("Bearer {jwt_header}"))
+                    .json(&serde_json::json!({ "scratchpadId": pad_id }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_show_signin.try_set(false);
+                            let _ = set_show_guides.try_set(false);
+                            let _ = active_scratchpad_id.try_set(Some(pad_id));
+                            let _ = set_active_tab.try_set(ActiveTab::Workspace);
+                            persist_profile_patch(
+                                serde_json::json!({ "lastActiveTab": "workspace" }),
+                            );
+                            reload_notifications();
+                            show_toast(i18n.tr_untracked(
+                                "scratchpad_joined_toast",
+                                "Joined collaborative Scratchpad",
+                            ));
+                        } else {
+                            let err_msg = resp
+                                .text()
+                                .await
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    i18n.tr_untracked(
+                                        "scratchpad_invite_unavailable",
+                                        "Could not open Scratchpad invitation.",
+                                    )
+                                });
+                            show_toast(err_msg);
+                        }
+                    }
+                }
+            });
+        });
+    }
 
     // Apply selected theme cleanly to <html>
     Effect::new(move |_| {
@@ -920,6 +1019,7 @@ fn HomeView(
     let complete_authenticated_session = {
         let alive = alive.clone();
         move |(user, jwt): (VerifiedUser, String)| {
+            invalidate_jwt_cache();
             let captured_epoch = session_ctrl.bump_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
@@ -955,9 +1055,14 @@ fn HomeView(
                         final_user.active_persona = updated.active_persona;
                     }
                 }
-                let remembered = remember_device_account_sync(&jwt).await;
+                let remembered = remember_device_account_sync(&jwt, true).await;
                 if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
                     return;
+                }
+                if let Some(ref rem) = remembered {
+                    if let Some(ref au) = rem.active_user {
+                        final_user = au.clone();
+                    }
                 }
                 let owner_did = final_user.did_peer.clone().unwrap_or_default();
                 let active_p_did = active_persona_for_user(&final_user).persona_did;
@@ -1035,75 +1140,109 @@ fn HomeView(
                     val
                 });
 
-                if read_session_storage("exo_adding_account").as_deref() == Some("1") {
+                let adding_return =
+                    read_session_storage("exo_adding_account").as_deref() == Some("1");
+                if adding_return {
                     remove_session_storage("exo_adding_account");
-                    if let Ok(req) = Request::post("/api/auth/sign-out")
-                        .cache(RequestCache::NoStore)
-                        .credentials(RequestCredentials::Include)
-                        .json(&serde_json::json!({}))
-                    {
-                        let _ = req.send().await;
-                    }
+                    invalidate_jwt_cache();
                 }
 
                 let mut authenticated = false;
-                if let Some(AuthConfigResponse {
-                    auth_configured: true,
-                    auth_url: Some(url),
-                    ..
-                }) = cfg
-                {
-                    if let Some((mut user, jwt)) =
-                        load_authenticated_user(&url, verifier.as_deref()).await
-                    {
-                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
-                            return;
-                        }
-                        claim_pending_invite_if_any(&jwt).await;
-                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
-                            return;
-                        }
-                        let _ = set_pending_invite.try_set(None);
-                        let tz = detect_browser_timezone();
-                        if !tz.is_empty()
-                            && user.profile.as_ref().is_some_and(|p| p.timezone.is_empty())
+                let auth_url_opt = cfg
+                    .as_ref()
+                    .filter(|c| c.auth_configured)
+                    .and_then(|c| c.auth_url.clone());
+
+                let mut loaded: Option<(VerifiedUser, String)> = None;
+                let mut initial_remembered = None;
+
+                if adding_return || verifier.is_some() {
+                    if let Some(ref url) = auth_url_opt {
+                        if let Some(new_jwt) =
+                            crate::models::fetch_session_jwt(url, verifier.as_deref()).await
                         {
-                            if let Ok(updated) = save_profile_patch(
-                                Some(&url),
-                                Some(&jwt),
-                                serde_json::json!({ "timezone": tz }),
-                            )
-                            .await
-                            {
-                                user.profile = Some(updated.profile);
-                                user.personas = updated.personas;
-                                user.active_persona = updated.active_persona;
+                            if let Some(rem) = remember_device_account_sync(&new_jwt, true).await {
+                                if let Some(au) = rem.active_user.clone() {
+                                    loaded = Some((au, new_jwt));
+                                    initial_remembered = Some(rem);
+                                } else if let Some(res) = load_authenticated_user(url, None).await {
+                                    loaded = Some(res);
+                                    initial_remembered = Some(rem);
+                                }
+                            } else {
+                                loaded = load_authenticated_user(url, None).await;
                             }
                         }
-                        let remembered = remember_device_account_sync(&jwt).await;
-                        if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
-                            return;
-                        }
-                        let owner_did = user.did_peer.clone().unwrap_or_default();
-                        let active_p_did = active_persona_for_user(&user).persona_did;
-                        if let Some(rem) = remembered {
-                            let _ = set_device_accounts.try_set(rem.accounts.clone());
-                            session_ctrl.complete_add_account(
-                                captured_epoch,
-                                owner_did,
-                                active_p_did,
-                                rem,
-                            );
-                        } else {
-                            session_ctrl.set_authenticated(owner_did, active_p_did, String::new());
-                        }
-                        apply_user_profile_state(&user);
-                        let _ = set_adding_account.try_set(false);
-                        let _ = set_show_signin.try_set(false);
-                        let _ = set_current_user.try_set(Some(user));
-                        let _ = set_session_jwt.try_set(Some(jwt));
-                        authenticated = true;
                     }
+                }
+
+                if loaded.is_none() {
+                    loaded = load_authenticated_user(
+                        auth_url_opt.as_deref().unwrap_or(""),
+                        verifier.as_deref(),
+                    )
+                    .await;
+                }
+
+                if let Some((mut user, jwt)) = loaded {
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    claim_pending_invite_if_any(&jwt).await;
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    let _ = set_pending_invite.try_set(None);
+                    let tz = detect_browser_timezone();
+                    if !tz.is_empty()
+                        && user.profile.as_ref().is_some_and(|p| p.timezone.is_empty())
+                    {
+                        if let Ok(updated) = save_profile_patch(
+                            auth_url_opt.as_deref(),
+                            Some(&jwt),
+                            serde_json::json!({ "timezone": tz }),
+                        )
+                        .await
+                        {
+                            user.profile = Some(updated.profile);
+                            user.personas = updated.personas;
+                            user.active_persona = updated.active_persona;
+                        }
+                    }
+                    let remembered = if initial_remembered.is_some() {
+                        initial_remembered
+                    } else if jwt != "cookie-session" {
+                        remember_device_account_sync(&jwt, false).await
+                    } else {
+                        None
+                    };
+                    if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    if let Some(ref rem) = remembered {
+                        if let Some(ref au) = rem.active_user {
+                            user = au.clone();
+                        }
+                    }
+                    let owner_did = user.did_peer.clone().unwrap_or_default();
+                    let active_p_did = active_persona_for_user(&user).persona_did;
+                    if let Some(rem) = remembered {
+                        let _ = set_device_accounts.try_set(rem.accounts.clone());
+                        session_ctrl.complete_add_account(
+                            captured_epoch,
+                            owner_did,
+                            active_p_did,
+                            rem,
+                        );
+                    } else {
+                        session_ctrl.set_authenticated(owner_did, active_p_did, String::new());
+                    }
+                    apply_user_profile_state(&user);
+                    let _ = set_adding_account.try_set(false);
+                    let _ = set_show_signin.try_set(false);
+                    let _ = set_current_user.try_set(Some(user));
+                    let _ = set_session_jwt.try_set(Some(jwt));
+                    authenticated = true;
                 }
                 if !authenticated && alive.is_alive() && session_ctrl.is_epoch_current(captured_epoch) {
                     let _ = session_ctrl.model.try_update(|m| {
@@ -1120,6 +1259,7 @@ fn HomeView(
     let sign_out = {
         let alive = alive.clone();
         move || {
+            invalidate_jwt_cache();
             let captured_epoch = session_ctrl.sign_out();
             let auth_url = auth_config
                 .try_get_untracked()
@@ -1190,13 +1330,19 @@ fn HomeView(
                         href="/"
                         title="ExoNovel"
                         class="navbar-brand-link"
-                        on:click=move |_| {
+                        on:click=move |ev: web_sys::MouseEvent| {
+                            ev.prevent_default();
                             set_show_signin.set(false);
                             set_show_guides.set(false);
                             set_chip_open.set(false);
                             set_bell_open.set(false);
                             persona_menu_open.set(false);
                             set_active_tab.set(ActiveTab::Workspace);
+                            if current_user.get_untracked().is_some() {
+                                persist_profile_patch(
+                                    serde_json::json!({ "lastActiveTab": "workspace" }),
+                                );
+                            }
                         }
                     >
                         <img src="/exonovel-logo.png" alt="ExoNovel" class="navbar-logo navbar-logo-light" />
@@ -1660,6 +1806,7 @@ fn HomeView(
                                                                 type="button"
                                                                 class="exo-chip-menu-item"
                                                                 on:click=move |_| {
+                                                                    invalidate_jwt_cache();
                                                                     session_ctrl.begin_add_account();
                                                                     set_chip_open.set(false);
                                                                     set_bell_open.set(false);
@@ -1815,6 +1962,12 @@ fn HomeView(
                                     loading_session=loading_session
                                     is_add_account=Signal::derive(move || adding_account.get())
                                     on_back_home=move || {
+                                        let u_opt = current_user.get_untracked();
+                                        let odid = u_opt.as_ref().and_then(|u| u.did_peer.clone());
+                                        let pdid = u_opt
+                                            .as_ref()
+                                            .map(|u| active_persona_for_user(u).persona_did);
+                                        session_ctrl.cancel_add_account(odid, pdid);
                                         set_adding_account.set(false);
                                         set_show_signin.set(false);
                                     }
@@ -1882,6 +2035,11 @@ fn HomeView(
                                     on_copy_did=show_did_copied_toast
                                     on_toast=show_toast
                                     initial_tab=profile_initial_tab
+                                    on_open_scratchpad=Callback::new(move |pad_id: String| {
+                                        active_scratchpad_id.set(Some(pad_id));
+                                        set_active_tab.set(ActiveTab::Workspace);
+                                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
+                                    })
                                     on_back=move || {
                                         let dest = return_tab.get_untracked();
                                         let is_auth = current_user.get_untracked().is_some_and(|u| u.authorized);
@@ -2975,6 +3133,7 @@ fn SignInView(
                         if !alive.is_alive() {
                             return;
                         }
+                        crate::models::invalidate_jwt_cache();
                         if adding {
                             if let Ok(so_req) = Request::post("/api/auth/sign-out")
                                 .cache(RequestCache::NoStore)

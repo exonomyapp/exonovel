@@ -261,10 +261,28 @@ pub struct ReferrerInfo {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReceivedScratchpadInviteView {
+    pub scratchpad_id: String,
+    pub scratchpad_title: String,
+    pub role: String,
+    pub invite_note: String,
+    pub invited_by_did: String,
+    pub inviter_display_name: String,
+    #[serde(default)]
+    pub inviter_avatar_thumb_url: String,
+    #[serde(default)]
+    pub notification_id: Option<String>,
+    pub invited_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InvitesResponse {
     pub invites: Vec<InviteView>,
     pub referrals: Vec<ReferralView>,
     pub referred_by: Option<ReferrerInfo>,
+    #[serde(default)]
+    pub scratchpad_invites: Vec<ReceivedScratchpadInviteView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -294,6 +312,8 @@ pub struct RememberDeviceResponse {
     pub slot_id: String,
     pub active_slot_id: String,
     pub did_peer: String,
+    #[serde(default)]
+    pub active_user: Option<VerifiedUser>,
     pub accounts: Vec<RememberedAccountView>,
 }
 
@@ -942,9 +962,48 @@ impl AppearanceMode {
     }
 }
 
+static JWT_CACHE: OnceLock<Mutex<Option<(String, String, f64)>>> = OnceLock::new();
+const JWT_CACHE_TTL_MS: f64 = 25_000.0;
+
+pub fn invalidate_jwt_cache() {
+    if let Some(cell) = JWT_CACHE.get() {
+        if let Ok(mut guard) = cell.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn cache_jwt(base: &str, jwt: &str, now_ms: f64) {
+    if jwt.trim().is_empty() || base.trim().is_empty() {
+        return;
+    }
+    let cell = JWT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((base.to_string(), jwt.to_string(), now_ms));
+    }
+}
+
 pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option<String> {
-    let base = auth_url.trim_end_matches('/');
-    let ts = js_sys::Date::now() as u64;
+    let base = auth_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let now_ms = js_sys::Date::now();
+    if verifier.is_none() {
+        if let Some(cell) = JWT_CACHE.get() {
+            if let Ok(guard) = cell.lock() {
+                if let Some((c_base, c_jwt, c_ts)) = guard.as_ref() {
+                    if c_base == base
+                        && JWT_CACHE_TTL_MS > (now_ms - *c_ts)
+                        && !c_jwt.trim().is_empty()
+                    {
+                        return Some(c_jwt.clone());
+                    }
+                }
+            }
+        }
+    }
+    let ts = now_ms as u64;
     let session_url = match verifier {
         Some(v) => format!("{base}/get-session?neon_auth_session_verifier={v}&ts={ts}"),
         None => format!("{base}/get-session?ts={ts}"),
@@ -962,6 +1021,7 @@ pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
             {
+                cache_jwt(base, &hdr_jwt, js_sys::Date::now());
                 return Some(hdr_jwt);
             }
         }
@@ -982,7 +1042,9 @@ pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option
         token: Option<String>,
     }
     let body = resp.json::<TokenBody>().await.ok()?;
-    body.token.filter(|t| !t.trim().is_empty())
+    let tok = body.token.filter(|t| !t.trim().is_empty())?;
+    cache_jwt(base, &tok, js_sys::Date::now());
+    Some(tok)
 }
 
 pub async fn resolve_fresh_jwt(
@@ -1006,21 +1068,27 @@ pub async fn load_authenticated_user(
     auth_url: &str,
     verifier: Option<&str>,
 ) -> Option<(VerifiedUser, String)> {
-    let jwt = fetch_session_jwt(auth_url, verifier).await?;
+    let jwt_opt = fetch_session_jwt(auth_url, verifier).await;
+    if verifier.is_some() && jwt_opt.is_none() {
+        return None;
+    }
     let ts = js_sys::Date::now() as u64;
     let me_url = format!("/api/me?ts={ts}");
-    let resp = Request::get(&me_url)
+    let mut req = Request::get(&me_url)
         .cache(RequestCache::NoStore)
-        .credentials(RequestCredentials::Include)
-        .header("Authorization", &format!("Bearer {jwt}"))
-        .send()
-        .await
-        .ok()?;
+        .credentials(RequestCredentials::Include);
+    if let Some(ref jwt) = jwt_opt {
+        req = req.header("Authorization", &format!("Bearer {jwt}"));
+    }
+    let resp = req.send().await.ok()?;
     if !resp.ok() {
         return None;
     }
     let me = resp.json::<MeResponse>().await.ok()?;
-    Some((me.user, jwt))
+    Some((
+        me.user,
+        jwt_opt.unwrap_or_else(|| "cookie-session".to_string()),
+    ))
 }
 
 pub async fn save_profile_patch(
@@ -1920,6 +1988,21 @@ impl EpochSessionModel {
         true
     }
 
+    pub fn cancel_add_account(
+        &mut self,
+        owner_did: Option<String>,
+        active_persona_did: Option<String>,
+    ) -> u64 {
+        let next_epoch = self.bump_epoch();
+        if let (Some(odid), Some(pdid)) = (owner_did.filter(|s| !s.is_empty()), active_persona_did) {
+            let slot_id = self.active_slot_id.clone().unwrap_or_default();
+            self.set_authenticated(odid, pdid, slot_id);
+        } else {
+            self.phase = SessionPhase::Anonymous;
+        }
+        next_epoch
+    }
+
     /// Intra-tenant persona switch keeps `owner_did` and `identity_epoch` intact (ADR 001-006).
     pub fn switch_persona(&mut self, new_persona_did: String) -> bool {
         match &mut self.phase {
@@ -2210,6 +2293,7 @@ mod tests {
             slot_id: "slot-new".to_string(),
             active_slot_id: "slot-new".to_string(),
             did_peer: "did:peer:bob".to_string(),
+            active_user: None,
             accounts: vec![
                 sample_account_view("slot-a", "did:peer:alice", "/api/media/a", false),
                 sample_account_view("slot-new", "did:peer:bob", "/api/media/b", true),
@@ -2224,6 +2308,16 @@ mod tests {
         assert_eq!(model.active_slot_id.as_deref(), Some("slot-new"));
         assert_eq!(model.device_accounts.len(), 2);
         assert_eq!(model.device_accounts[1].avatar_thumb_url, "/api/media/b");
+
+        // Cancelling Add Account restores Authenticated phase cleanly without getting stuck
+        let _cancel_begin = model.begin_add_account();
+        assert!(model.phase.is_adding_account());
+        model.cancel_add_account(
+            Some("did:peer:bob".to_string()),
+            Some("did:peer:bob-p1".to_string()),
+        );
+        assert_eq!(model.phase.owner_did(), Some("did:peer:bob"));
+        assert!(!model.phase.is_adding_account());
     }
 
     #[test]

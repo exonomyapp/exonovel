@@ -288,6 +288,172 @@ impl BrevoSenderRole {
     }
 }
 
+pub fn resolve_public_app_url() -> String {
+    for key in ["PRODUCTION_APP_URL", "APP_URL"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if !trimmed.is_empty()
+                && trimmed != "MY_APP_URL"
+                && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "https://exonovel.exosystems.net".to_string()
+}
+
+pub fn resolve_absolute_app_url(action_url: &str) -> String {
+    let base = resolve_public_app_url();
+    let trimmed = action_url.trim();
+    if trimmed.is_empty() {
+        return base;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with('/') {
+        format!("{base}{trimmed}")
+    } else {
+        format!("{base}/{trimmed}")
+    }
+}
+
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub struct BrandedEmailOpts<'a> {
+    pub category_eyebrow: &'a str,
+    pub heading: &'a str,
+    pub body: &'a str,
+    pub quote_note: Option<&'a str>,
+    pub cta_label: &'a str,
+    pub action_url: &'a str,
+}
+
+pub fn build_branded_email(opts: &BrandedEmailOpts<'_>) -> (String, String) {
+    let app_base = resolve_public_app_url();
+    let abs_cta_url = resolve_absolute_app_url(opts.action_url);
+    let prefs_url = format!("{app_base}/?tab=preferences&section=notification-channels");
+    let guides_url = format!("{app_base}/?tab=guides");
+    let logo_url = format!("{app_base}/exonovel-logo.png");
+
+    let safe_eyebrow = html_escape(opts.category_eyebrow.trim());
+    let safe_heading = html_escape(opts.heading.trim());
+    let safe_body_html = html_escape(opts.body.trim()).replace('\n', "<br/>");
+    let safe_cta_label = html_escape(opts.cta_label.trim());
+    let safe_cta_url = html_escape(&abs_cta_url);
+    let safe_prefs_url = html_escape(&prefs_url);
+    let safe_guides_url = html_escape(&guides_url);
+    let safe_app_base = html_escape(&app_base);
+    let safe_logo_url = html_escape(&logo_url);
+
+    let clean_note = opts
+        .quote_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let note_html = match clean_note {
+        Some(n) => {
+            let safe_note = html_escape(n).replace('\n', "<br/>");
+            format!(
+                r#"<div style="margin:18px 0 0;padding:12px 14px;background-color:#f6f5f1;border-left:3px solid #2b6cb0;border-radius:6px;color:#1f2937;font-size:14px;line-height:1.55;">"{safe_note}"</div>"#
+            )
+        }
+        None => String::new(),
+    };
+
+    let cta_html = if !safe_cta_label.is_empty() {
+        format!(
+            r#"<div style="margin:24px 0 8px;">
+                <a href="{safe_cta_url}" style="display:inline-block;background-color:#1d4ed8;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;line-height:1.2;padding:12px 22px;border-radius:8px;">{safe_cta_label}</a>
+              </div>
+              <p style="margin:10px 0 0;font-size:12px;line-height:1.5;color:#6b7280;word-break:break-all;">Or open this link directly: <a href="{safe_cta_url}" style="color:#1d4ed8;text-decoration:underline;">{safe_cta_url}</a></p>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>{safe_heading}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#ece9e3;color:#111827;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background-color:#ece9e3;padding:28px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:580px;background-color:#ffffff;border:1px solid #e3e7ee;border-radius:12px;overflow:hidden;">
+          <tr>
+            <td style="padding:22px 28px 16px;border-bottom:1px solid #eef0f4;background-color:#fcfbf9;">
+              <a href="{safe_app_base}" style="text-decoration:none;display:inline-block;">
+                <img src="{safe_logo_url}" alt="ExoNovel" width="132" style="display:block;height:auto;max-width:132px;border:0;" />
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:26px 28px 24px;">
+              <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#1d4ed8;margin:0 0 8px;">{safe_eyebrow}</div>
+              <h1 style="margin:0 0 14px;font-size:21px;line-height:1.3;font-weight:700;color:#111827;">{safe_heading}</h1>
+              <p style="margin:0;font-size:15px;line-height:1.65;color:#374151;">{safe_body_html}</p>
+              {note_html}
+              {cta_html}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 28px 22px;background-color:#f9f8f5;border-top:1px solid #eef0f4;font-size:12px;line-height:1.6;color:#6b7280;">
+              <div style="font-weight:600;color:#374151;margin-bottom:4px;">ExoNovel · Exosystems</div>
+              <div>
+                <a href="{safe_prefs_url}" style="color:#1d4ed8;text-decoration:underline;">Manage Email Preferences</a>
+                &nbsp;·&nbsp;
+                <a href="{safe_guides_url}" style="color:#1d4ed8;text-decoration:underline;">Dear World Guides</a>
+                &nbsp;·&nbsp;
+                <a href="mailto:support@exosystems.net" style="color:#1d4ed8;text-decoration:underline;">support@exosystems.net</a>
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"#
+    );
+
+    let mut text = format!(
+        "{}\n{}\n\n{}",
+        opts.category_eyebrow.trim(),
+        opts.heading.trim(),
+        opts.body.trim()
+    );
+    if let Some(n) = clean_note {
+        text.push_str(&format!("\n\nPersonal note:\n\"{n}\""));
+    }
+    if !opts.cta_label.trim().is_empty() {
+        text.push_str(&format!("\n\n{}: {}", opts.cta_label.trim(), abs_cta_url));
+    }
+    text.push_str(&format!(
+        "\n\n--\nExoNovel · Exosystems ({app_base})\nManage Email Preferences: {prefs_url}\nSupport: support@exosystems.net\n"
+    ));
+
+    (html, text)
+}
+
 pub async fn send_brevo_email(
     to_email: &str,
     to_name: &str,
@@ -304,6 +470,17 @@ pub async fn send_brevo_email_as(
     subject: &str,
     html_content: &str,
 ) -> Result<bool, String> {
+    send_brevo_email_full(role, to_email, to_name, subject, html_content, "").await
+}
+
+pub async fn send_brevo_email_full(
+    role: BrevoSenderRole,
+    to_email: &str,
+    to_name: &str,
+    subject: &str,
+    html_content: &str,
+    text_content: &str,
+) -> Result<bool, String> {
     let api_key = std::env::var("BREVO_API_KEY")
         .ok()
         .map(|s| s.trim().to_string())
@@ -315,7 +492,7 @@ pub async fn send_brevo_email_as(
     let (sender_email, sender_name) = role.resolve();
 
     let client = reqwest::Client::new();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "sender": {
             "name": sender_name,
             "email": sender_email
@@ -327,6 +504,14 @@ pub async fn send_brevo_email_as(
         "subject": subject,
         "htmlContent": html_content
     });
+    if !text_content.trim().is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "textContent".to_string(),
+                serde_json::Value::String(text_content.to_string()),
+            );
+        }
+    }
 
     let resp = client
         .post("https://api.brevo.com/v3/smtp/email")
@@ -433,16 +618,30 @@ pub async fn dispatch_notification_full(
             let email: Option<String> = row.try_get("email").unwrap_or(None);
             let name: String = row.try_get("display_name").unwrap_or_default();
             if let Some(to_addr) = email.filter(|s| s.contains('@')) {
-                let html = format!(
-                    "<div style=\"font-family:sans-serif;max-width:560px;margin:0 auto;padding:20px;\">\
-                     <h2 style=\"margin:0 0 12px;\">{}</h2>\
-                     <p style=\"line-height:1.6;color:#222;\">{}</p>\
-                     <p style=\"margin-top:20px;font-size:13px;color:#666;\">ExoNovel · ExoSystems</p>\
-                     </div>",
-                    title.replace('<', "&lt;").replace('>', "&gt;"),
-                    body.replace('<', "&lt;").replace('>', "&gt;"),
-                );
-                if let Ok(sent) = send_brevo_email(&to_addr, &name, title, &html).await {
+                let (category_eyebrow, cta_label) = match kind {
+                    "scratchpad_invite" => ("Scratchpad Collaboration", "Accept Invitation"),
+                    "reader_invite" => ("Scratchpad Reader Invitation", "Accept & Read"),
+                    "work_created" => ("Collaborative Work", "Open ExoNovel"),
+                    "security_signin" => ("Account & Delivery", "Open ExoNovel"),
+                    _ => ("ExoNovel Notification", "Open ExoNovel"),
+                };
+                let quote_note = meta_json
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (html, text) = build_branded_email(&BrandedEmailOpts {
+                    category_eyebrow,
+                    heading: title,
+                    body,
+                    quote_note,
+                    cta_label,
+                    action_url,
+                });
+                if let Ok(sent) =
+                    send_brevo_email_full(BrevoSenderRole::Notes, &to_addr, &name, title, &html, &text)
+                        .await
+                {
                     email_sent = sent;
                 }
             }
@@ -1203,3 +1402,35 @@ pub async fn api_activate_sync_plan(
         "willowSyncEnabled": willow_enabled,
     })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_branded_email_escapes_html_and_builds_absolute_urls() {
+        let (html, text) = build_branded_email(&BrandedEmailOpts {
+            category_eyebrow: "Collaboration Invite <Test>",
+            heading: "Write <script>alert(1)</script> together",
+            body: "Tamir invited you to \"Draft & Notes\".",
+            quote_note: Some("Read <b>chapter 1</b> before edits"),
+            cta_label: "Accept Invitation",
+            action_url: "/?accept_scratchpad=pad-123",
+        });
+
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<b>chapter 1</b>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;b&gt;chapter 1&lt;/b&gt;"));
+        assert!(html.contains("https://exonovel.exosystems.net/exonovel-logo.png"));
+        assert!(html.contains("https://exonovel.exosystems.net/?accept_scratchpad=pad-123"));
+        assert!(html.contains(
+            "https://exonovel.exosystems.net/?tab=preferences&amp;section=notification-channels"
+        ));
+        assert!(text.contains("https://exonovel.exosystems.net/?accept_scratchpad=pad-123"));
+        assert!(text.contains(
+            "https://exonovel.exosystems.net/?tab=preferences&section=notification-channels"
+        ));
+    }
+}
+

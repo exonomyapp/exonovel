@@ -11,8 +11,8 @@ use crate::{
         upload_avatar_file, use_alive_guard, ActiveTab, AuthConfigResponse, BillingLedgerItem,
         BillingResponse, CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView,
         InvitesResponse, LocaleFlag, NotificationPreferences, NotificationPrefsResponse,
-        PersonasResponse, ProfileTab, ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView,
-        WorksResponse,
+        PersonasResponse, ProfileTab, ReceivedScratchpadInviteView, ReferralView, ReferrerInfo,
+        VerifiedUser, WorkSummaryView, WorksResponse,
     },
     ui::{
         normalize_split_nav_width, select_opt, use_split_resize, CertificateOwnerIcon,
@@ -32,6 +32,7 @@ pub fn ProfileView(
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
     on_back: impl Fn() + Copy + Send + Sync + 'static,
     #[prop(optional)] initial_tab: Option<RwSignal<Option<ProfileTab>>>,
+    #[prop(optional)] on_open_scratchpad: Option<Callback<String>>,
 ) -> impl IntoView {
     let live = use_live_sync();
     let i18n = use_i18n();
@@ -53,6 +54,9 @@ pub fn ProfileView(
     let (groups, set_groups) = signal::<Vec<GroupView>>(Vec::new());
     let (works, set_works) = signal::<Vec<WorkSummaryView>>(Vec::new());
     let (invites, set_invites) = signal::<Vec<InviteView>>(Vec::new());
+    let (scratchpad_invites, set_scratchpad_invites) =
+        signal::<Vec<ReceivedScratchpadInviteView>>(Vec::new());
+    let (accepting_pad_id, set_accepting_pad_id) = signal::<Option<String>>(None);
     let (referrals, set_referrals) = signal::<Vec<ReferralView>>(Vec::new());
     let (referred_by, set_referred_by) = signal::<Option<ReferrerInfo>>(None);
     let (readers_invite_group_id, set_readers_invite_group_id) = signal::<Option<String>>(None);
@@ -137,6 +141,7 @@ pub fn ProfileView(
                     if resp.ok() {
                         if let Ok(data) = resp.json::<InvitesResponse>().await {
                             let _ = set_invites.try_set(data.invites);
+                            let _ = set_scratchpad_invites.try_set(data.scratchpad_invites);
                             let _ = set_referrals.try_set(data.referrals);
                             let _ = set_referred_by.try_set(data.referred_by);
                         }
@@ -189,7 +194,72 @@ pub fn ProfileView(
         }
     };
 
-    Effect::new(move |_| reload_profile_hub());
+    Effect::new(move |_| {
+        let _did = current_user.get().and_then(|u| u.did_peer);
+        reload_profile_hub();
+    });
+
+    let accept_received_scratchpad_invite = {
+        let alive = alive.clone();
+        move |pad_id: String, ntf_id: Option<String>| {
+            if accepting_pad_id.try_get_untracked().flatten().is_some() {
+                return;
+            }
+            let _ = set_accepting_pad_id.try_set(Some(pad_id.clone()));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let jwt = resolve_fresh_jwt(auth_config, initial_jwt)
+                    .await
+                    .unwrap_or_else(|| "cookie-session".to_string());
+                if !alive.is_alive() {
+                    return;
+                }
+                let mut payload = serde_json::json!({ "scratchpadId": pad_id });
+                if let Some(nid) = ntf_id.filter(|s| !s.trim().is_empty()) {
+                    payload["notificationId"] = serde_json::Value::String(nid);
+                }
+                if let Ok(req) = Request::post("/api/scratchpad/accept")
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .header("Authorization", &format!("Bearer {jwt}"))
+                    .json(&payload)
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_scratchpad_invites.try_update(|list| {
+                                list.retain(|x| x.scratchpad_id != pad_id);
+                            });
+                            reload_profile_hub();
+                            on_toast(i18n.tr_untracked(
+                                "scratchpad_joined_toast",
+                                "Joined collaborative Scratchpad",
+                            ));
+                            if let Some(cb) = on_open_scratchpad {
+                                cb.run(pad_id);
+                            }
+                        } else {
+                            let txt = resp.text().await.unwrap_or_default();
+                            let _ = set_profile_notice.try_set(Some(extract_api_error_message(
+                                &txt,
+                                &i18n.tr_untracked(
+                                    "scratchpad_invite_unavailable",
+                                    "Could not open Scratchpad invitation.",
+                                ),
+                            )));
+                        }
+                    }
+                }
+                if alive.is_alive() {
+                    let _ = set_accepting_pad_id.try_set(None);
+                }
+            });
+        }
+    };
 
     Effect::new(move |_| {
         let _seq = live.pulse_seq.get();
@@ -1275,6 +1345,28 @@ pub fn ProfileView(
                                     </div>
                                 }
                             })}
+                            {move || {
+                                let pending_count = scratchpad_invites.get().len();
+                                (pending_count > 0).then(|| view! {
+                                    <div class="exo-invite-banner" style="margin-top: 12px; justify-content: space-between; flex-wrap: wrap;">
+                                        <span>
+                                            <strong class="tabular-nums">{pending_count}</strong> " "
+                                            {move || i18n.tr(
+                                                "profile_overview_invites_banner",
+                                                "Pending collaboration and reader invitations awaiting your response",
+                                            )}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="exo-btn exo-btn-primary"
+                                            style="min-height: 34px; font-size: 14px;"
+                                            on:click=move |_| set_active_profile_tab.set(ProfileTab::Groups)
+                                        >
+                                            {move || i18n.tr("profile_overview_invites_btn", "Review in Groups & Invites")}
+                                        </button>
+                                    </div>
+                                })
+                            }}
                             <div class="exo-grid-3" style="margin-top: 18px;">
                                 <div class="exo-format-tile">
                                     <h3>{move || i18n.tr("personas_label", "Personas")}</h3>
@@ -1377,6 +1469,94 @@ pub fn ProfileView(
 
                 ProfileTab::Groups => view! {
                     <div>
+                        <div class="exo-card">
+                            <h2 class="exo-h2">{move || i18n.tr("profile_incoming_title", "Incoming Scratchpad & Reader Invitations")}</h2>
+                            <p class="exo-sub">
+                                {move || i18n.tr(
+                                    "profile_incoming_sub",
+                                    "Accept invitations to collaborate on a live Scratchpad or follow as a Reader.",
+                                )}
+                            </p>
+                            {move || {
+                                let incoming = scratchpad_invites.get();
+                                if incoming.is_empty() {
+                                    view! {
+                                        <p class="exo-sub" style="margin-top: 12px;">
+                                            {move || i18n.tr(
+                                                "profile_incoming_empty",
+                                                "No pending collaboration or reader invitations right now.",
+                                            )}
+                                        </p>
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <div style="margin-top: 12px;">
+                                            {incoming.into_iter().map(|inv| {
+                                                let pad_id = inv.scratchpad_id.clone();
+                                                let pad_id_sv = StoredValue::new(pad_id.clone());
+                                                let ntf_id = inv.notification_id.clone();
+                                                let inv_name = inv.inviter_display_name.clone();
+                                                let inv_av = inv.inviter_avatar_thumb_url.clone();
+                                                let inv_init = inv_name
+                                                    .chars()
+                                                    .next()
+                                                    .unwrap_or('W')
+                                                    .to_uppercase()
+                                                    .to_string();
+                                                let is_collab = inv.role != "reader";
+                                                let note = inv.invite_note.clone();
+                                                let accept_fn = accept_received_scratchpad_invite.clone();
+                                                view! {
+                                                    <div class="exo-group-card">
+                                                        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+                                                            <div style="min-width: 0; flex: 1;">
+                                                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                                                    {if is_safe_avatar_url(&inv_av) {
+                                                                        view! { <img src=inv_av alt=inv_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                                    } else {
+                                                                        view! { <span class="exo-avatar-inline">{inv_init}</span> }.into_any()
+                                                                    }}
+                                                                    <strong style="font-size: 16px;">{inv.scratchpad_title}</strong>
+                                                                    <span class=if is_collab { "exo-tag exo-tag-accent" } else { "exo-tag" }>
+                                                                        {move || if is_collab {
+                                                                            i18n.tr("profile_incoming_role_collaborator", "Collaborator")
+                                                                        } else {
+                                                                            i18n.tr("profile_incoming_role_reader", "Reader")
+                                                                        }}
+                                                                    </span>
+                                                                </div>
+                                                                <div class="exo-sub" style="margin: 4px 0 0; font-size: 13.5px;">
+                                                                    {inv_name} " · " {inv.invited_at}
+                                                                </div>
+                                                                {(!note.trim().is_empty()).then(|| view! {
+                                                                    <p class="exo-sub" style="margin: 6px 0 0; font-style: italic;">
+                                                                        {format!("\"{note}\"")}
+                                                                    </p>
+                                                                })}
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                class="exo-btn exo-btn-primary"
+                                                                disabled=move || {
+                                                                    accepting_pad_id
+                                                                        .get()
+                                                                        .as_deref()
+                                                                        .is_some_and(|x| pad_id_sv.with_value(|p| x == p))
+                                                                }
+                                                                on:click=move |_| accept_fn(pad_id.clone(), ntf_id.clone())
+                                                            >
+                                                                {move || i18n.tr("profile_incoming_accept_btn", "Accept & Open")}
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            }).collect_view()}
+                                        </div>
+                                    }.into_any()
+                                }
+                            }}
+                        </div>
+
                         <div class="exo-card">
                             <h2 class="exo-h2">{move || i18n.tr("groups_title", "Groups & Managers")}</h2>
                             <InputLocaleBar

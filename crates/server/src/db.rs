@@ -3101,6 +3101,69 @@ pub async fn list_invites_and_referrals(
     Ok((invites, referrals, referred_by))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceivedScratchpadInviteView {
+    pub scratchpad_id: String,
+    pub scratchpad_title: String,
+    pub role: String,
+    pub invite_note: String,
+    pub invited_by_did: String,
+    pub inviter_display_name: String,
+    pub inviter_avatar_thumb_url: String,
+    pub notification_id: Option<String>,
+    pub invited_at: String,
+}
+
+pub async fn list_received_scratchpad_invites(
+    pool: &PgPool,
+    caller_did: &str,
+) -> Result<Vec<ReceivedScratchpadInviteView>, String> {
+    let mut tx = begin_tenant_tx(pool, caller_did, "").await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            sc.scratchpad_id,
+            COALESCE(NULLIF(trim(s.title), ''), 'Untitled Scratchpad') AS scratchpad_title,
+            sc.role,
+            sc.invite_note,
+            sc.invited_by_did,
+            COALESCE(NULLIF(wd.display_name, ''), sc.invited_by_did) AS inviter_display_name,
+            COALESCE(wd.avatar_thumb_url, '') AS inviter_avatar_thumb_url,
+            NULLIF(sc.notification_id, '') AS notification_id,
+            to_char(sc.invited_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS invited_at
+        FROM scratchpad_collaborators sc
+        JOIN scratchpads s ON s.scratchpad_id = sc.scratchpad_id
+        LEFT JOIN LATERAL exo_writer_display(sc.invited_by_did, s.owner_persona_did) wd ON TRUE
+        WHERE sc.collaborator_did = $1
+          AND sc.status = 'invited'
+        ORDER BY sc.invited_at DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(caller_did)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| ReceivedScratchpadInviteView {
+            scratchpad_id: r.try_get("scratchpad_id").unwrap_or_default(),
+            scratchpad_title: r.try_get("scratchpad_title").unwrap_or_default(),
+            role: r.try_get("role").unwrap_or_else(|_| "collaborator".to_string()),
+            invite_note: r.try_get("invite_note").unwrap_or_default(),
+            invited_by_did: r.try_get("invited_by_did").unwrap_or_default(),
+            inviter_display_name: r.try_get("inviter_display_name").unwrap_or_default(),
+            inviter_avatar_thumb_url: r.try_get("inviter_avatar_thumb_url").unwrap_or_default(),
+            notification_id: r.try_get("notification_id").unwrap_or(None),
+            invited_at: r.try_get("invited_at").unwrap_or_default(),
+        })
+        .collect())
+}
+
+
 fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());

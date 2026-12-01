@@ -1350,7 +1350,7 @@ pub async fn api_invite_scratchpad_collaborator(
             "scratchpad_invite",
             &notif_title,
             &notif_body,
-            "/",
+            &format!("/?accept_scratchpad={pad_id}"),
             serde_json::json!({
                 "scratchpadId": pad_id,
                 "inviterDid": caller_did,
@@ -1432,7 +1432,7 @@ pub async fn api_invite_scratchpad_collaborator(
             "reader_invite",
             &notif_title,
             &notif_body,
-            "/",
+            &format!("/?accept_scratchpad={pad_id}"),
             serde_json::json!({
                 "scratchpadId": pad_id,
                 "inviterDid": caller_did,
@@ -1484,6 +1484,17 @@ pub async fn api_invite_scratchpad_collaborator(
             "update",
             vec!["members".to_string()],
             serde_json::json!({ "targetDid": target_did }),
+        )
+        .await;
+        emit_live_patch(
+            Some(pool),
+            &state.live_bus,
+            format!("user:{scope_did}"),
+            "invite",
+            pad_id,
+            "insert",
+            vec!["scratchpadId".to_string()],
+            serde_json::json!({ "scratchpadId": pad_id, "targetDid": target_did }),
         )
         .await;
     }

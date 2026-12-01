@@ -139,19 +139,35 @@ impl SessionController {
         });
         next
     }
+
+    pub fn cancel_add_account(
+        &self,
+        owner_did: Option<String>,
+        active_persona_did: Option<String>,
+    ) -> u64 {
+        let mut next = 0_u64;
+        self.model.try_update(|m| {
+            next = m.cancel_add_account(owner_did, active_persona_did);
+        });
+        next
+    }
 }
 
 /// Issues `POST /api/auth/remember-device` synchronously within the login/bootstrap handshake
 /// so `device_accounts`, `active_slot_id`, and dual cookies match before rendering the workspace.
-pub async fn remember_device_account_sync(jwt: &str) -> Option<RememberDeviceResponse> {
-    if jwt.trim().is_empty() {
+pub async fn remember_device_account_sync(
+    jwt: &str,
+    activate_primary: bool,
+) -> Option<RememberDeviceResponse> {
+    let trimmed = jwt.trim();
+    if trimmed.is_empty() || trimmed == "cookie-session" {
         return None;
     }
     let req = Request::post("/api/auth/remember-device")
         .cache(RequestCache::NoStore)
         .credentials(RequestCredentials::Include)
-        .header("Authorization", &format!("Bearer {jwt}"))
-        .json(&serde_json::json!({}))
+        .header("Authorization", &format!("Bearer {trimmed}"))
+        .json(&serde_json::json!({ "activatePrimary": activate_primary }))
         .ok()?;
     let resp = req.send().await.ok()?;
     if !resp.ok() {

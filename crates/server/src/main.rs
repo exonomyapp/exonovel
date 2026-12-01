@@ -31,9 +31,10 @@ use sqlx::PgPool;
 
 use crate::{
     auth::{
-        build_cookie_header, encode_active_slot, encode_device_slots, is_https_request,
-        parse_device_slots, verify_same_origin, AuthUser, PrimaryAuthUser, VerifiedSessionUser,
-        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
+        build_cookie_header, build_verified_user_from_did, encode_active_slot, encode_device_slots,
+        is_https_request, parse_active_slot, parse_device_slots, verify_any_device_slot,
+        verify_same_origin, AuthUser, OptionalPrimaryAuthUser, PrimaryAuthUser,
+        VerifiedSessionUser, ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
     },
     cms::{
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
@@ -52,11 +53,11 @@ use crate::{
         create_persona, delete_allowlist_entry, ensure_rls_policies, ensure_schema,
         forget_device_session, get_admin_email, is_authorized_for_docs, list_allowlist,
         list_device_sessions_for_slots, list_groups_for_user, list_identities,
-        list_invites_and_referrals, list_personas, load_identity_sync_by_did, load_media_variant,
-        preview_invite, remember_device_session, save_avatar_asset, set_group_member_role,
-        touch_device_slot, update_identity_account_role, update_persona, update_user_email,
-        update_user_profile, upsert_allowlist_entry, verify_device_slot, EmailUpdateError,
-        PersonaUpdateInput, ProfileUpdateInput,
+        list_invites_and_referrals, list_personas, list_received_scratchpad_invites,
+        load_media_variant, preview_invite, remember_device_session, save_avatar_asset,
+        set_group_member_role, touch_device_slot, update_identity_account_role, update_persona,
+        update_user_email, update_user_profile, upsert_allowlist_entry, verify_device_slot,
+        EmailUpdateError, PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
@@ -504,10 +505,18 @@ async fn api_list_device_accounts(
     Ok(Json(serde_json::json!({ "accounts": accounts })))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RememberDeviceBody {
+    #[serde(default)]
+    activate_primary: bool,
+}
+
 async fn api_remember_device(
     State(state): State<AppState>,
     PrimaryAuthUser(user): PrimaryAuthUser,
     headers: axum::http::HeaderMap,
+    body: Option<Json<RememberDeviceBody>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     if !verify_same_origin(&headers) {
         return Err((
@@ -522,6 +531,7 @@ async fn api_remember_device(
             Json(serde_json::json!({ "error": "did:peer identity unavailable." })),
         ));
     };
+    let activate_primary = body.map(|b| b.activate_primary).unwrap_or(false);
     let mut slots = parse_device_slots(&headers);
     let (slot_id, slot_token) =
         remember_device_session(pool, &user.auth_user_id, did_peer, &slots)
@@ -543,7 +553,28 @@ async fn api_remember_device(
     let https = is_https_request(&headers);
     let slots_cookie_val =
         build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
-    let signed_active = encode_active_slot(&slot_id);
+
+    let mut chosen_slot = slot_id.clone();
+    let mut chosen_did = did_peer.to_string();
+    let mut chosen_user = user.clone();
+
+    if !activate_primary {
+        if let Some(cur_sid) = parse_active_slot(&headers) {
+            if let Some((_, raw_cur)) = slots.iter().find(|(id, _)| id == &cur_sid) {
+                if let Ok(Some((_, cur_did))) = verify_device_slot(pool, &cur_sid, raw_cur).await {
+                    if cur_did != did_peer {
+                        if let Ok(Some(cur_user)) = build_verified_user_from_did(pool, &cur_did).await {
+                            chosen_slot = cur_sid;
+                            chosen_did = cur_did;
+                            chosen_user = cur_user;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let signed_active = encode_active_slot(&chosen_slot);
     let active_cookie_val =
         build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed_active, 2_592_000, https);
     let mut resp_headers = axum::http::HeaderMap::new();
@@ -553,16 +584,17 @@ async fn api_remember_device(
     if let Ok(hv) = HeaderValue::from_str(&active_cookie_val) {
         resp_headers.append(header::SET_COOKIE, hv);
     }
-    let accounts = list_device_sessions_for_slots(pool, &slots, Some(did_peer))
+    let accounts = list_device_sessions_for_slots(pool, &slots, Some(chosen_did.as_str()))
         .await
         .unwrap_or_default();
     Ok((
         resp_headers,
         Json(serde_json::json!({
             "ok": true,
-            "slotId": slot_id,
-            "activeSlotId": slot_id,
-            "didPeer": did_peer,
+            "slotId": chosen_slot,
+            "activeSlotId": chosen_slot,
+            "didPeer": chosen_did,
+            "activeUser": chosen_user,
             "accounts": accounts,
         })),
     ))
@@ -576,7 +608,7 @@ struct SwitchAccountBody {
 
 async fn api_switch_account(
     State(state): State<AppState>,
-    PrimaryAuthUser(primary): PrimaryAuthUser,
+    OptionalPrimaryAuthUser(primary_opt): OptionalPrimaryAuthUser,
     headers: axum::http::HeaderMap,
     Json(body): Json<SwitchAccountBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
@@ -618,10 +650,10 @@ async fn api_switch_account(
         if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
-        if Some(target_did.as_str()) == primary.did_peer.as_deref() {
-            primary
+        if let Some(p) = primary_opt.filter(|u| u.did_peer.as_deref() == Some(target_did.as_str())) {
+            p
         } else {
-            let (t_auth_id, t_email, t_name, out) = load_identity_sync_by_did(pool, &target_did)
+            build_verified_user_from_did(pool, &target_did)
                 .await
                 .map_err(|e| {
                     (
@@ -634,41 +666,40 @@ async fn api_switch_account(
                         StatusCode::UNAUTHORIZED,
                         Json(serde_json::json!({ "error": "Remembered account identity unavailable." })),
                     )
-                })?;
-            let (authorized, is_admin) = is_authorized_for_docs(
-                Some(pool),
-                Some(&out.did_peer),
-                t_email.as_deref(),
-            )
-            .await;
-            let active_did = out.profile.active_persona_did.clone();
-            let active_p = out
-                .personas
-                .iter()
-                .find(|p| p.persona_did == active_did)
-                .or_else(|| out.personas.first())
-                .cloned();
-            VerifiedSessionUser {
-                auth_user_id: t_auth_id,
-                email: t_email,
-                email_editable: out.email_editable,
-                name: t_name,
-                did_peer: Some(out.did_peer),
-                account_role: out.account_role,
-                account_status: out.account_status,
-                authorized,
-                is_admin,
-                profile: Some(out.profile),
-                personas: out.personas,
-                active_persona: active_p,
-            }
+                })?
         }
-    } else {
+    } else if let Some(p) = primary_opt {
         let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
         if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
-        primary
+        p
+    } else if let Some((fallback_sid, fallback_did)) = verify_any_device_slot(pool, &headers).await {
+        touch_device_slot(pool, &fallback_sid).await;
+        let signed = encode_active_slot(&fallback_sid);
+        let cookie_val = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https);
+        if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+            resp_headers.insert(header::SET_COOKIE, hv);
+        }
+        build_verified_user_from_did(pool, &fallback_did)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Remembered account identity unavailable." })),
+                )
+            })?
+    } else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentication required." })),
+        ));
     };
     let accounts = list_device_sessions_for_slots(pool, &slots, resolved_user.did_peer.as_deref())
         .await
@@ -710,7 +741,7 @@ struct ForgetAccountBody {
 
 async fn api_forget_device_account(
     State(state): State<AppState>,
-    PrimaryAuthUser(_primary): PrimaryAuthUser,
+    OptionalPrimaryAuthUser(primary_opt): OptionalPrimaryAuthUser,
     headers: axum::http::HeaderMap,
     Json(body): Json<ForgetAccountBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
@@ -721,6 +752,12 @@ async fn api_forget_device_account(
         ));
     }
     let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    if primary_opt.is_none() && verify_any_device_slot(pool, &headers).await.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentication required." })),
+        ));
+    }
     let sid = body.slot_id.trim();
     let mut slots = parse_device_slots(&headers);
     if let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == sid) {
@@ -739,9 +776,24 @@ async fn api_forget_device_account(
     if let Ok(hv) = HeaderValue::from_str(&slots_cookie) {
         resp_headers.append(header::SET_COOKIE, hv);
     }
-    if crate::auth::parse_active_slot(&headers).as_deref() == Some(sid) {
-        let clear_active = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
-        if let Ok(hv) = HeaderValue::from_str(&clear_active) {
+    if parse_active_slot(&headers).as_deref() == Some(sid) {
+        let mut next_active: Option<String> = None;
+        if primary_opt.is_none() {
+            for (cand_sid, raw_tok) in &slots {
+                if let Ok(Some(_)) = verify_device_slot(pool, cand_sid, raw_tok).await {
+                    next_active = Some(cand_sid.clone());
+                    break;
+                }
+            }
+        }
+        let active_hdr = match next_active {
+            Some(ref next_sid) => {
+                let signed = encode_active_slot(next_sid);
+                build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https)
+            }
+            None => build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https),
+        };
+        if let Ok(hv) = HeaderValue::from_str(&active_hdr) {
             resp_headers.append(header::SET_COOKIE, hv);
         }
     }
@@ -1032,10 +1084,14 @@ async fn api_list_invites(
     let (invites, referrals, referred_by) = list_invites_and_referrals(pool, owner_did)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))))?;
+    let scratchpad_invites = list_received_scratchpad_invites(pool, owner_did)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))))?;
     Ok(Json(serde_json::json!({
         "invites": invites,
         "referrals": referrals,
         "referredBy": referred_by,
+        "scratchpadInvites": scratchpad_invites,
     })))
 }
 

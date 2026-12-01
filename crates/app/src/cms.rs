@@ -383,6 +383,7 @@ pub fn DocsCmsView(
     };
 
     Effect::new(move |_| {
+        let _did = current_user.get().and_then(|u| u.did_peer);
         reload_cms();
     });
 
