@@ -20,6 +20,7 @@ import {
   unignoreFileInGitignore,
   updateSyncConsoleUiPrefs,
 } from './githubSync.ts';
+import { hydrateSyncBaselinesFromDb } from './neonDb.ts';
 import {
   claimWorkspacePasscode,
   clearWorkspaceSessionCookie,
@@ -44,6 +45,10 @@ if (fs.existsSync(envPath)) {
 const PORT = Number(process.env.PORT || 3000);
 
 async function startServer() {
+  await hydrateSyncBaselinesFromDb().catch((err) => {
+    console.warn('Skipped initial Neon baseline hydration:', err);
+    return 0;
+  });
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));

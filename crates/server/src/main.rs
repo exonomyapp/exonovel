@@ -173,7 +173,26 @@ async fn main() {
 
     let routes = generate_route_list(App);
 
-    let app = Router::new()
+    let app = build_api_routes()
+        .leptos_routes(&state, routes, {
+            let options = state.leptos_options.clone();
+            move || shell(options.clone())
+        })
+        .fallback(leptos_axum::file_and_error_handler::<AppState, _>(shell))
+        .layer(middleware::from_fn(cache_control_headers))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .expect("Failed to bind TCP listener");
+    println!("ExoNovel Rust + Leptos server listening on http://{addr}");
+    axum::serve(listener, app.into_make_service())
+        .await
+        .expect("Server error");
+}
+
+pub fn build_api_routes() -> Router<AppState> {
+    Router::new()
         .route("/api/health", get(api_health))
         .route("/api/auth-config", get(api_auth_config))
         .route("/api/me", get(api_me))
@@ -257,21 +276,13 @@ async fn main() {
             "/api/admin/identities/profile",
             put(api_admin_update_identity_profile),
         )
-        .leptos_routes(&state, routes, {
-            let options = state.leptos_options.clone();
-            move || shell(options.clone())
-        })
-        .fallback(leptos_axum::file_and_error_handler::<AppState, _>(shell))
-        .layer(middleware::from_fn(cache_control_headers))
-        .with_state(state);
+}
 
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .expect("Failed to bind TCP listener");
-    println!("ExoNovel Rust + Leptos server listening on http://{addr}");
-    axum::serve(listener, app.into_make_service())
-        .await
-        .expect("Server error");
+#[cfg(test)]
+pub fn build_api_test_router(state: AppState) -> Router {
+    build_api_routes()
+        .layer(middleware::from_fn(cache_control_headers))
+        .with_state(state)
 }
 
 async fn cache_control_headers(
@@ -574,6 +585,7 @@ async fn api_remember_device(
         }
     }
 
+    chosen_user.is_primary_session = chosen_did == did_peer;
     let signed_active = encode_active_slot(&chosen_slot);
     let active_cookie_val =
         build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed_active, 2_592_000, https);
@@ -594,6 +606,7 @@ async fn api_remember_device(
             "slotId": chosen_slot,
             "activeSlotId": chosen_slot,
             "didPeer": chosen_did,
+            "matchesPrimarySession": chosen_did == did_peer,
             "activeUser": chosen_user,
             "accounts": accounts,
         })),
@@ -623,7 +636,7 @@ async fn api_switch_account(
     let mut resp_headers = axum::http::HeaderMap::new();
     let slots = parse_device_slots(&headers);
     let target_slot = body.slot_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let resolved_user = if let Some(sid) = target_slot {
+    let mut resolved_user = if let Some(sid) = target_slot {
         let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == sid) else {
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -650,23 +663,29 @@ async fn api_switch_account(
         if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
-        if let Some(p) = primary_opt.filter(|u| u.did_peer.as_deref() == Some(target_did.as_str())) {
+        if let Some(mut p) =
+            primary_opt.filter(|u| u.did_peer.as_deref() == Some(target_did.as_str()))
+        {
+            p.is_primary_session = true;
             p
         } else {
-            build_verified_user_from_did(pool, &target_did)
+            let mut u = build_verified_user_from_did(pool, &target_did)
                 .await?
                 .ok_or_else(|| {
                     (
                         StatusCode::UNAUTHORIZED,
                         Json(serde_json::json!({ "error": "Remembered account identity unavailable." })),
                     )
-                })?
+                })?;
+            u.is_primary_session = false;
+            u
         }
-    } else if let Some(p) = primary_opt {
+    } else if let Some(mut p) = primary_opt {
         let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
         if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
+        p.is_primary_session = true;
         p
     } else if let Some((fallback_sid, fallback_did)) = verify_any_device_slot(pool, &headers).await {
         touch_device_slot(pool, &fallback_sid).await;
@@ -675,28 +694,33 @@ async fn api_switch_account(
         if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
             resp_headers.insert(header::SET_COOKIE, hv);
         }
-        build_verified_user_from_did(pool, &fallback_did)
+        let mut u = build_verified_user_from_did(pool, &fallback_did)
             .await?
             .ok_or_else(|| {
                 (
                     StatusCode::UNAUTHORIZED,
                     Json(serde_json::json!({ "error": "Remembered account identity unavailable." })),
                 )
-            })?
+            })?;
+        u.is_primary_session = false;
+        u
     } else {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Authentication required." })),
         ));
     };
+    let matches_primary = resolved_user.is_primary_session;
     let accounts = list_device_sessions_for_slots(pool, &slots, resolved_user.did_peer.as_deref())
         .await
         .unwrap_or_default();
+    resolved_user.is_primary_session = matches_primary;
     Ok((
         resp_headers,
         Json(serde_json::json!({
             "ok": true,
             "authenticated": true,
+            "matchesPrimarySession": matches_primary,
             "user": resolved_user,
             "accounts": accounts,
         })),
@@ -1499,4 +1523,123 @@ async fn api_admin_delete(
     )
     .await;
     Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        AppState {
+            leptos_options: LeptosOptions::builder().output_name("exonovel").build(),
+            db: None,
+            neon_auth_base_url: None,
+            neon_auth_jwks_url: None,
+            jwks_cache: JwksCache::new(),
+            live_bus: LiveBus::new(),
+            scratchpad_presence: ScratchpadPresenceHub::new(),
+            root_dir: PathBuf::from("."),
+        }
+    }
+
+    #[tokio::test]
+    async fn api_endpoint_matrix_denies_unverified_cookie_session_and_sets_no_store() {
+        let protected_routes: &[(&str, &str, &str)] = &[
+            ("GET", "/api/me", ""),
+            ("GET", "/api/auth/device-accounts", ""),
+            ("POST", "/api/auth/remember-device", "{}"),
+            ("POST", "/api/auth/switch-account", "{}"),
+            ("POST", "/api/auth/forget-device-account", r#"{"slotId":"x"}"#),
+            ("POST", "/api/events/ticket", "{}"),
+            ("PUT", "/api/profile", "{}"),
+            ("PUT", "/api/account/email", r#"{"email":"a@b.com"}"#),
+            ("POST", "/api/media/avatar", r#"{"dataUrl":""}"#),
+            ("GET", "/api/personas", ""),
+            ("POST", "/api/personas", r#"{"displayName":"Pen"}"#),
+            ("PUT", "/api/personas", r#"{"personaDid":"p1","displayName":"Pen"}"#),
+            ("GET", "/api/groups", ""),
+            ("POST", "/api/groups", r#"{"name":"G"}"#),
+            ("PUT", "/api/groups/member-role", r#"{"groupId":"g","memberOwnerDid":"d","role":"reader"}"#),
+            ("GET", "/api/invites", ""),
+            ("POST", "/api/invites", "{}"),
+            ("POST", "/api/invites/claim", r#"{"code":"c"}"#),
+            ("GET", "/api/notifications", ""),
+            ("GET", "/api/notifications/preferences", ""),
+            ("PUT", "/api/notifications/preferences", "{}"),
+            ("GET", "/api/billing", ""),
+            ("GET", "/api/scratchpad", ""),
+            ("POST", "/api/scratchpad/loro-sync", r#"{"scratchpadId":"s","updateB64":""}"#),
+            ("POST", "/api/scratchpad/presence", r#"{"scratchpadId":"s"}"#),
+            ("POST", "/api/scratchpad/invite", r#"{"scratchpadId":"s","targetDid":"d"}"#),
+            ("POST", "/api/scratchpad/accept", r#"{"scratchpadId":"s"}"#),
+            ("POST", "/api/scratchpad/create-work", r#"{"scratchpadId":"s","format":"novel"}"#),
+            ("GET", "/api/works", ""),
+            ("GET", "/api/docs", ""),
+            ("GET", "/api/doc?path=README.md", ""),
+            ("GET", "/api/cms/adrs", ""),
+            ("GET", "/api/connected-apps", ""),
+            ("GET", "/api/drive/files", ""),
+            ("GET", "/api/admin/allowlist", ""),
+        ];
+
+        for &(method, uri, body_json) in protected_routes {
+            let app = build_api_test_router(test_state());
+            let mut builder = axum::extract::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer cookie-session")
+                .header("x-expected-did", "did:peer:alice");
+            let body = if body_json.is_empty() {
+                Body::empty()
+            } else {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body_json.to_string())
+            };
+            let req = builder.body(body).unwrap();
+            let resp = app.oneshot(req).await.expect("router oneshot");
+            assert!(
+                !resp.status().is_success(),
+                "{method} {uri} must not succeed without verified auth, got {}",
+                resp.status()
+            );
+            let cache_hdr = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                cache_hdr.contains("no-store"),
+                "{method} {uri} missing Cache-Control no-store header: {cache_hdr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cookie_auth_routes_enforce_same_origin_against_foreign_origin() {
+        let mutating_auth_routes: &[(&str, &str)] = &[
+            ("/api/auth/remember-device", "{}"),
+            ("/api/auth/switch-account", "{}"),
+            ("/api/auth/forget-device-account", r#"{"slotId":"x"}"#),
+            ("/api/auth/sign-out", "{}"),
+        ];
+        for &(uri, body_json) in mutating_auth_routes {
+            let app = build_api_test_router(test_state());
+            let req = axum::extract::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "exonovel.exosystems.net")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_json.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.expect("router oneshot");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "POST {uri} must reject cross-origin requests with 403"
+            );
+        }
+    }
 }

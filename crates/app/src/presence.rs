@@ -9,8 +9,6 @@ use std::sync::{
     Arc,
 };
 
-#[cfg(not(feature = "ssr"))]
-use gloo_net::http::Request;
 use leptos::prelude::*;
 use loro::{awareness::EphemeralStore, LoroDoc, LoroValue};
 #[cfg(not(feature = "ssr"))]
@@ -437,8 +435,7 @@ impl PresenceClientHandle {
                         if !alive.is_alive() || !active_flag.load(Ordering::SeqCst) {
                             return;
                         }
-                        if let Ok(req) = Request::post("/api/scratchpad/presence")
-                            .header("Authorization", &format!("Bearer {jwt}"))
+                        if let Ok(req) = crate::models::authed_post("/api/scratchpad/presence", Some(&jwt))
                             .json(&serde_json::json!({
                                 "scratchpadId": pad_id,
                                 "expectedDid": expected_did,
@@ -547,15 +544,22 @@ pub fn spawn_scratchpad_presence_ws(
                 break;
             }
 
-            let ticket_opt = match Request::post("/api/events/ticket")
-                .header("Authorization", &format!("Bearer {jwt}"))
+            let mut auth_conflict = false;
+            let ticket_opt = match crate::models::authed_post("/api/events/ticket", Some(&jwt))
                 .send()
                 .await
             {
                 Ok(resp) if resp.ok() => resp.json::<TicketResponse>().await.ok().map(|t| t.ticket),
+                Ok(resp) if matches!(resp.status(), 401 | 403 | 409) => {
+                    auth_conflict = true;
+                    None
+                }
                 _ => None,
             };
 
+            if auth_conflict {
+                break;
+            }
             let Some(ticket) = ticket_opt else {
                 sleep_ms(backoff_ms).await;
                 backoff_ms = (backoff_ms * 2).min(60_000);

@@ -3,15 +3,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { diffPatch, mergeDigIn } from 'node-diff3';
 
-const ROOT_DIR = process.cwd();
-const SYNC_BASE_DIR = path.join(ROOT_DIR, '.aistudio', 'sync-base');
-const SYNC_BASE_BLOBS_DIR = path.join(SYNC_BASE_DIR, 'blobs');
-const SYNC_BASE_INDEX_FILE = path.join(SYNC_BASE_DIR, 'index.json');
+export function getSyncRootDir(): string {
+  const envRoot = process.env.SYNC_CONSOLE_ROOT_DIR?.trim();
+  return envRoot ? path.resolve(envRoot) : process.cwd();
+}
+
+function getSyncPaths(rootDir?: string) {
+  const root = rootDir ? path.resolve(rootDir) : getSyncRootDir();
+  const baseDir = path.join(root, '.aistudio', 'sync-base');
+  return {
+    root,
+    baseDir,
+    blobsDir: path.join(baseDir, 'blobs'),
+    indexFile: path.join(baseDir, 'index.json'),
+  };
+}
 
 export type SyncBaseSource = 'seed' | 'pull' | 'push' | 'merge';
 
 export interface SyncBaseRecord {
   blobSha: string;
+  headSha?: string | null;
   updatedAt: string;
   source: SyncBaseSource;
 }
@@ -19,6 +31,7 @@ export interface SyncBaseRecord {
 export interface SyncBaseSnapshot {
   relPath: string;
   blobSha: string;
+  headSha: string | null;
   buffer: Buffer;
   source: SyncBaseSource;
   updatedAt: string;
@@ -33,28 +46,31 @@ function normalizeRelPath(relPath: string): string {
   return relPath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-function getBlobStoragePath(relPath: string): string {
+function getBlobStoragePath(relPath: string, rootDir?: string): string {
+  const { blobsDir } = getSyncPaths(rootDir);
   const key = crypto
     .createHash('sha256')
     .update(normalizeRelPath(relPath), 'utf8')
     .digest('hex');
-  const resolved = path.resolve(SYNC_BASE_BLOBS_DIR, `${key}.bin`);
-  if (!resolved.startsWith(SYNC_BASE_BLOBS_DIR + path.sep)) {
+  const resolved = path.resolve(blobsDir, `${key}.bin`);
+  if (!resolved.startsWith(blobsDir + path.sep)) {
     throw new Error('Invalid baseline snapshot storage path.');
   }
   return resolved;
 }
 
-function ensureStorageDirs(): void {
-  fs.mkdirSync(SYNC_BASE_BLOBS_DIR, { recursive: true, mode: 0o700 });
+function ensureStorageDirs(rootDir?: string): void {
+  const { blobsDir } = getSyncPaths(rootDir);
+  fs.mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
 }
 
-export function loadSyncBaseIndex(): Record<string, SyncBaseRecord> {
+export function loadSyncBaseIndex(rootDir?: string): Record<string, SyncBaseRecord> {
+  const { indexFile } = getSyncPaths(rootDir);
   try {
-    if (!fs.existsSync(SYNC_BASE_INDEX_FILE)) {
+    if (!fs.existsSync(indexFile)) {
       return {};
     }
-    const raw = fs.readFileSync(SYNC_BASE_INDEX_FILE, 'utf8');
+    const raw = fs.readFileSync(indexFile, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return {};
@@ -65,24 +81,31 @@ export function loadSyncBaseIndex(): Record<string, SyncBaseRecord> {
   }
 }
 
-function writeSyncBaseIndex(index: Record<string, SyncBaseRecord>): void {
-  ensureStorageDirs();
-  fs.writeFileSync(SYNC_BASE_INDEX_FILE, `${JSON.stringify(index, null, 2)}\n`, {
+function writeSyncBaseIndex(
+  index: Record<string, SyncBaseRecord>,
+  rootDir?: string
+): void {
+  const { indexFile } = getSyncPaths(rootDir);
+  ensureStorageDirs(rootDir);
+  fs.writeFileSync(indexFile, `${JSON.stringify(index, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
   });
 }
 
-export function getSyncBaseSnapshot(relPath: string): SyncBaseSnapshot | null {
+export function getSyncBaseSnapshot(
+  relPath: string,
+  rootDir?: string
+): SyncBaseSnapshot | null {
   const normalized = normalizeRelPath(relPath);
-  const index = loadSyncBaseIndex();
+  const index = loadSyncBaseIndex(rootDir);
   const entry = index[normalized];
   if (!entry || typeof entry.blobSha !== 'string' || !entry.blobSha) {
     return null;
   }
 
   try {
-    const blobPath = getBlobStoragePath(normalized);
+    const blobPath = getBlobStoragePath(normalized, rootDir);
     if (!fs.existsSync(blobPath)) {
       return null;
     }
@@ -90,6 +113,7 @@ export function getSyncBaseSnapshot(relPath: string): SyncBaseSnapshot | null {
     return {
       relPath: normalized,
       blobSha: entry.blobSha,
+      headSha: typeof entry.headSha === 'string' ? entry.headSha : null,
       buffer,
       source: entry.source || 'seed',
       updatedAt: entry.updatedAt || '',
@@ -103,40 +127,50 @@ export function saveSyncBaseSnapshot(
   relPath: string,
   blobSha: string,
   buffer: Buffer,
-  source: SyncBaseSource
+  source: SyncBaseSource,
+  headSha?: string | null,
+  rootDir?: string
 ): void {
   const normalized = normalizeRelPath(relPath);
   if (!normalized || !/^[a-f0-9]{40}$/i.test(blobSha)) {
     return;
   }
-  ensureStorageDirs();
-  const blobPath = getBlobStoragePath(normalized);
-  const index = loadSyncBaseIndex();
+  ensureStorageDirs(rootDir);
+  const blobPath = getBlobStoragePath(normalized, rootDir);
+  const index = loadSyncBaseIndex(rootDir);
   const existing = index[normalized];
+  const nextHeadSha =
+    headSha !== undefined ? headSha : existing?.headSha ?? null;
 
-  if (existing && existing.blobSha === blobSha && fs.existsSync(blobPath)) {
+  if (
+    existing &&
+    existing.blobSha === blobSha &&
+    (existing.headSha ?? null) === nextHeadSha &&
+    fs.existsSync(blobPath)
+  ) {
     return;
   }
 
   fs.writeFileSync(blobPath, buffer, { mode: 0o600 });
   index[normalized] = {
     blobSha,
+    headSha: nextHeadSha,
     source,
     updatedAt: new Date().toISOString(),
   };
-  writeSyncBaseIndex(index);
+  writeSyncBaseIndex(index, rootDir);
 }
 
-export function removeSyncBaseSnapshot(relPath: string): void {
+export function removeSyncBaseSnapshot(relPath: string, rootDir?: string): void {
   const normalized = normalizeRelPath(relPath);
   if (!normalized) return;
-  const index = loadSyncBaseIndex();
+  const index = loadSyncBaseIndex(rootDir);
   if (normalized in index) {
     delete index[normalized];
-    writeSyncBaseIndex(index);
+    writeSyncBaseIndex(index, rootDir);
   }
   try {
-    const blobPath = getBlobStoragePath(normalized);
+    const blobPath = getBlobStoragePath(normalized, rootDir);
     if (fs.existsSync(blobPath)) {
       fs.unlinkSync(blobPath);
     }

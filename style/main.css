@@ -212,7 +212,7 @@ button {
 .navbar-solid {
   position: sticky;
   top: 0;
-  z-index: 40;
+  z-index: 60;
   width: 100%;
   background: var(--nav-bg);
   padding: 12px 28px;
@@ -408,7 +408,7 @@ html[data-appearance="dark"] .navbar-logo-dark {
   position: fixed;
   inset: 0;
   background: transparent;
-  z-index: 35;
+  z-index: 50;
 }
 
 .exo-lang-wrap {
@@ -3302,6 +3302,37 @@ html[data-appearance="dark"] .exo-btn-google {
 
 .exo-scratch-title-input:focus {
   border-bottom-color: var(--accent);
+}
+
+.exo-scratch-doc-role-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.exo-scratch-readonly-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.exo-scratch-readonly {
+  cursor: default;
+}
+
+.exo-scratch-readonly:focus {
+  border-bottom-color: var(--border);
 }
 
 .exo-scratch-body-wrap {

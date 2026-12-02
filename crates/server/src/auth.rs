@@ -168,13 +168,42 @@ pub fn build_cookie_header(name: &str, value: &str, max_age_secs: i64, is_https:
         format!("{name}={value}"),
         "Path=/".to_string(),
         "HttpOnly".to_string(),
-        "SameSite=Lax".to_string(),
+        if is_https {
+            "SameSite=None".to_string()
+        } else {
+            "SameSite=Lax".to_string()
+        },
         format!("Max-Age={max_age_secs}"),
     ];
     if is_https {
         parts.push("Secure".to_string());
+        parts.push("Partitioned".to_string());
     }
     parts.join("; ")
+}
+
+pub fn verify_expected_did_header(
+    headers: &HeaderMap,
+    active_did: Option<&str>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(expected) = headers
+        .get("x-expected-did")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if active_did != Some(expected) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "Active session account changed on this device. Reloading active account.",
+                "code": "tenant_mismatch",
+            })),
+        ));
+    }
+    Ok(())
 }
 
 pub fn verify_same_origin(headers: &HeaderMap) -> bool {
@@ -212,6 +241,8 @@ pub struct VerifiedSessionUser {
     pub email_editable: bool,
     pub name: Option<String>,
     pub did_peer: Option<String>,
+    #[serde(default)]
+    pub is_primary_session: bool,
     pub account_role: String,
     pub account_status: String,
     pub authorized: bool,
@@ -465,6 +496,7 @@ pub async fn verify_neon_auth_token(
         email_editable,
         name: claims.name,
         did_peer,
+        is_primary_session: true,
         account_role,
         account_status,
         authorized,
@@ -505,6 +537,7 @@ pub async fn build_verified_user_from_did(
         email_editable: out.email_editable,
         name: t_name,
         did_peer: Some(out.did_peer),
+        is_primary_session: false,
         account_role: out.account_role,
         account_status: out.account_status,
         authorized,
@@ -651,16 +684,20 @@ impl FromRequestParts<AppState> for AuthUser {
         );
         let bearer_attempt = try_bearer_primary_user(parts, state).await;
 
-        if let Some(Ok(primary_user)) = bearer_attempt {
+        if let Some(Ok(mut primary_user)) = bearer_attempt {
             if let Some(pool) = &state.db {
-                if let Some((_, switched_user)) =
+                if let Some((_, mut switched_user)) =
                     resolve_active_device_user(pool, &parts.headers, is_mutation).await?
                 {
                     if switched_user.did_peer != primary_user.did_peer {
+                        switched_user.is_primary_session = false;
+                        verify_expected_did_header(&parts.headers, switched_user.did_peer.as_deref())?;
                         return Ok(AuthUser(switched_user));
                     }
                 }
             }
+            primary_user.is_primary_session = true;
+            verify_expected_did_header(&parts.headers, primary_user.did_peer.as_deref())?;
             return Ok(AuthUser(primary_user));
         }
 
@@ -668,6 +705,7 @@ impl FromRequestParts<AppState> for AuthUser {
             if let Some((_, cookie_user)) =
                 resolve_active_device_user(pool, &parts.headers, is_mutation).await?
             {
+                verify_expected_did_header(&parts.headers, cookie_user.did_peer.as_deref())?;
                 return Ok(AuthUser(cookie_user));
             }
         }
@@ -684,15 +722,36 @@ impl FromRequestParts<AppState> for AuthUser {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{
-        header::{COOKIE, HOST, ORIGIN},
-        HeaderMap, HeaderValue,
+    use std::path::PathBuf;
+
+    use axum::{
+        extract::FromRequestParts,
+        http::{
+            header::{AUTHORIZATION, COOKIE, HOST, ORIGIN},
+            HeaderMap, HeaderValue, Request, StatusCode,
+        },
     };
+    use leptos::prelude::LeptosOptions;
 
     use super::{
-        encode_active_slot, encode_device_slots, parse_active_slot, parse_device_slots,
-        verify_same_origin, ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
+        build_cookie_header, encode_active_slot, encode_device_slots, parse_active_slot,
+        parse_device_slots, verify_expected_did_header, verify_same_origin, AuthUser, JwksCache,
+        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
     };
+    use crate::{live::LiveBus, scratchpad::ScratchpadPresenceHub, AppState};
+
+    fn test_app_state() -> AppState {
+        AppState {
+            leptos_options: LeptosOptions::builder().output_name("exonovel").build(),
+            db: None,
+            neon_auth_base_url: None,
+            neon_auth_jwks_url: None,
+            jwks_cache: JwksCache::new(),
+            live_bus: LiveBus::new(),
+            scratchpad_presence: ScratchpadPresenceHub::new(),
+            root_dir: PathBuf::from("."),
+        }
+    }
 
     #[test]
     fn signed_device_and_active_cookies_round_trip_and_reject_tampering() {
@@ -723,6 +782,22 @@ mod tests {
     }
 
     #[test]
+    fn chips_cookie_attributes_require_samesite_none_secure_partitioned_over_https_and_lax_over_http() {
+        let https_hdr = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "signed_val", 3600, true);
+        assert!(https_hdr.contains("HttpOnly"), "missing HttpOnly: {https_hdr}");
+        assert!(https_hdr.contains("Path=/"), "missing Path=/: {https_hdr}");
+        assert!(https_hdr.contains("SameSite=None"), "missing SameSite=None: {https_hdr}");
+        assert!(https_hdr.contains("Secure"), "missing Secure: {https_hdr}");
+        assert!(https_hdr.contains("Partitioned"), "missing Partitioned: {https_hdr}");
+        assert!(!https_hdr.contains("SameSite=Lax"), "unexpected SameSite=Lax: {https_hdr}");
+
+        let http_hdr = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "signed_val", 3600, false);
+        assert!(http_hdr.contains("SameSite=Lax"), "local HTTP should use SameSite=Lax: {http_hdr}");
+        assert!(!http_hdr.contains("Secure"));
+        assert!(!http_hdr.contains("Partitioned"));
+    }
+
+    #[test]
     fn verify_same_origin_accepts_matching_and_rejects_foreign_origin() {
         let mut same = HeaderMap::new();
         same.insert(HOST, HeaderValue::from_static("exonovel.exosystems.net"));
@@ -733,6 +808,40 @@ mod tests {
         foreign.insert(HOST, HeaderValue::from_static("exonovel.exosystems.net"));
         foreign.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
         assert!(!verify_same_origin(&foreign));
+    }
+
+    #[test]
+    fn verify_expected_did_header_rejects_mismatch_with_409_conflict() {
+        let empty = HeaderMap::new();
+        assert!(verify_expected_did_header(&empty, Some("did:peer:alice")).is_ok());
+
+        let mut matched = HeaderMap::new();
+        matched.insert("x-expected-did", HeaderValue::from_static("did:peer:alice"));
+        assert!(verify_expected_did_header(&matched, Some("did:peer:alice")).is_ok());
+
+        let mut mismatch = HeaderMap::new();
+        mismatch.insert("x-expected-did", HeaderValue::from_static("did:peer:bob"));
+        let err = verify_expected_did_header(&mismatch, Some("did:peer:alice"))
+            .expect_err("mismatched x-expected-did must reject");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1 .0["code"], "tenant_mismatch");
+    }
+
+    #[tokio::test]
+    async fn auth_user_rejects_cookie_session_bearer_without_valid_device_cookie() {
+        let state = test_app_state();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/me")
+            .header(AUTHORIZATION, "Bearer cookie-session")
+            .body(())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        let res = AuthUser::from_request_parts(&mut parts, &state).await;
+        match res {
+            Err((status, _)) => assert_eq!(status, StatusCode::UNAUTHORIZED),
+            Ok(_) => panic!("cookie-session Bearer token must never authenticate without a verified device cookie"),
+        }
     }
 }
 

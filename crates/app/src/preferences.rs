@@ -1,4 +1,3 @@
-use gloo_net::http::Request;
 use leptos::prelude::*;
 
 use crate::{
@@ -6,16 +5,19 @@ use crate::{
     i18n::use_i18n,
     live::use_live_sync,
     models::{
-        account_role_key, account_status_key, allowlist_status_key, detect_browser_timezone,
-        display_name_for_user, is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt,
-        save_profile_patch, upload_avatar_file, use_alive_guard, ActiveTab, AliveGuard,
-        AllowlistEntry, AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse,
-        IdentityRecord, LocaleFlag, NotificationDevice, NotificationPreferences,
-        NotificationPrefsResponse, PreferencesSection, ProfilePatchResponse, VerifiedUser,
+        account_role_key, account_status_key, allowlist_status_key, authed_delete, authed_get,
+        authed_post, authed_put, detect_browser_timezone, display_name_for_user,
+        is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt, save_profile_patch,
+        upload_avatar_file, use_alive_guard, ActiveTab, AliveGuard, AllowlistEntry,
+        AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse, IdentityRecord,
+        LocaleFlag, NotificationDevice, NotificationPreferences, NotificationPrefsResponse,
+        PreferencesSection, ProfilePatchResponse, VerifiedUser,
     },
+    session::SessionController,
     ui::{
-        select_opt, ExoFileButton, ExoSelect, ExoSplitPage, ExoSplitNav, SplitNavGroup,
-        SplitNavIcon, SplitNavItem, use_split_resize,
+        normalize_split_nav_width, select_opt, use_split_resize, DynamicNavGroup,
+        DynamicNavItem, ExoFileButton, ExoReactiveSplitNav, ExoSelect, ExoSplitPage,
+        SplitNavIcon,
     },
 };
 
@@ -58,7 +60,7 @@ fn request_browser_notification_permission(
 pub fn PreferencesView(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
-    user: VerifiedUser,
+    current_user: ReadSignal<Option<VerifiedUser>>,
     return_tab: ReadSignal<ActiveTab>,
     on_copy_did: impl Fn(String) + Copy + Send + Sync + 'static,
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
@@ -70,14 +72,26 @@ pub fn PreferencesView(
     let live = use_live_sync();
     let i18n = use_i18n();
     let alive = use_alive_guard();
+    let session_ctrl = use_context::<SessionController>();
 
-    let prof = user.profile.clone().unwrap_or_default();
-    let user_did_str = user
-        .did_peer
-        .clone()
-        .unwrap_or_else(|| prof.did_peer.clone());
-    let user_did = StoredValue::new(user_did_str);
-    let is_admin = user.is_admin;
+    let init_user = current_user.get_untracked().unwrap_or_default();
+    let prof = init_user.profile.clone().unwrap_or_default();
+    let user_did = Memo::new(move |_| {
+        current_user
+            .get()
+            .and_then(|u| u.did_peer.or_else(|| u.profile.map(|p| p.did_peer)))
+            .unwrap_or_default()
+    });
+    let is_admin = Memo::new(move |_| current_user.get().is_some_and(|u| u.is_admin));
+    let current_epoch = move || -> u64 {
+        session_ctrl
+            .and_then(|sc| sc.model.try_get_untracked())
+            .map(|m| m.identity_epoch)
+            .unwrap_or(0)
+    };
+    let is_epoch_current = move |captured_epoch: u64| -> bool {
+        session_ctrl.is_none_or(|sc| sc.is_epoch_current(captured_epoch))
+    };
 
     let (active_section, set_active_section) = signal(
         initial_section
@@ -95,7 +109,7 @@ pub fn PreferencesView(
 
     // Account & Appearance Signals
     let (display_name, set_display_name) = signal(if prof.display_name.is_empty() {
-        display_name_for_user(&user)
+        display_name_for_user(&init_user)
     } else {
         prof.display_name.clone()
     });
@@ -176,81 +190,255 @@ pub fn PreferencesView(
     let (edit_bio, set_edit_bio) = signal(String::new());
     let (edit_msg, set_edit_msg) = signal::<Option<String>>(None);
 
+    let alive_w = alive.clone();
+    let alive_c = alive.clone();
+    let resize = use_split_resize(
+        prof.preferences_nav_width,
+        prof.preferences_nav_collapsed,
+        Callback::new(move |new_w: i32| {
+            let captured_epoch = current_epoch();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_w.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "preferencesNavWidth": new_w }),
+                )
+                .await
+                {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    on_profile_updated(updated);
+                }
+            });
+        }),
+        Callback::new(move |collapsed: bool| {
+            let captured_epoch = current_epoch();
+            let auth_url = auth_config
+                .try_get_untracked()
+                .flatten()
+                .and_then(|c| c.auth_url);
+            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+            let alive = alive_c.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                if let Ok(updated) = save_profile_patch(
+                    auth_url.as_deref(),
+                    fallback_jwt.as_deref(),
+                    serde_json::json!({ "preferencesNavCollapsed": collapsed }),
+                )
+                .await
+                {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    on_profile_updated(updated);
+                }
+            });
+        }),
+    );
+
     let reload_channels_and_admin = {
         let alive = alive.clone();
         move || {
+            let captured_epoch = current_epoch();
+            let admin_flag = is_admin.try_get_untracked().unwrap_or(false);
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = Request::get("/api/notifications/preferences")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(resp) = authed_get("/api/notifications/preferences", Some(&jwt))
                     .send()
                     .await
                 {
-                    if !alive.is_alive() {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<NotificationPrefsResponse>().await {
+                            if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                                return;
+                            }
                             let _ = set_notif_prefs.try_set(data.preferences);
                             let _ = set_devices.try_set(data.devices);
                             let _ = set_email_configured.try_set(data.email_configured);
                         }
                     }
                 }
-                if is_admin {
-                    if let Ok(resp) = Request::get("/api/admin/allowlist")
-                        .header("Authorization", &format!("Bearer {jwt}"))
+                if admin_flag {
+                    if let Ok(resp) = authed_get("/api/admin/allowlist", Some(&jwt))
                         .send()
                         .await
                     {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
                             if let Ok(data) = resp.json::<AllowlistResponse>().await {
+                                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                                    return;
+                                }
                                 let _ = set_entries.try_set(data.entries);
                             }
                         }
                     }
-                    if let Ok(resp) = Request::get("/api/admin/identities")
-                        .header("Authorization", &format!("Bearer {jwt}"))
+                    if let Ok(resp) = authed_get("/api/admin/identities", Some(&jwt))
                         .send()
                         .await
                     {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
                             if let Ok(data) = resp.json::<IdentitiesResponse>().await {
+                                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                                    return;
+                                }
                                 let _ = set_identities.try_set(data.identities);
                             }
                         }
                     }
+                } else {
+                    let _ = set_entries.try_set(Vec::new());
+                    let _ = set_identities.try_set(Vec::new());
                 }
             });
         }
     };
 
-    Effect::new(move |_| reload_channels_and_admin());
+    let last_did = StoredValue::new(
+        current_user
+            .get_untracked()
+            .and_then(|u| u.did_peer.or_else(|| u.profile.map(|p| p.did_peer))),
+    );
+    let initial_loaded = StoredValue::new(false);
+    Effect::new(move |_| {
+        let next_user = current_user.get();
+        let next_did = next_user.as_ref().and_then(|u| {
+            u.did_peer
+                .clone()
+                .or_else(|| u.profile.as_ref().map(|p| p.did_peer.clone()))
+        });
+        let prev_did = last_did.get_value();
+        if !initial_loaded.get_value() {
+            initial_loaded.set_value(true);
+            last_did.set_value(next_did.clone());
+            if next_did.is_some() {
+                reload_channels_and_admin();
+            }
+            return;
+        }
+        if next_did != prev_did {
+            last_did.set_value(next_did.clone());
+            set_entries.set(Vec::new());
+            set_identities.set(Vec::new());
+            set_notif_prefs.set(NotificationPreferences::default());
+            set_devices.set(Vec::new());
+            set_email_configured.set(false);
+            set_expanded_did.set(None);
+            set_profile_msg.set(None);
+            set_admin_msg.set(None);
+            set_edit_msg.set(None);
+            if let Some(u) = next_user {
+                let p = u.profile.clone().unwrap_or_default();
+                let disp = if p.display_name.is_empty() {
+                    display_name_for_user(&u)
+                } else {
+                    p.display_name.clone()
+                };
+                set_display_name.set(disp);
+                set_pen_name.set(p.pen_name.clone());
+                set_bio.set(p.bio.clone());
+                set_avatar_url.set(p.avatar_url.clone());
+                set_avatar_thumb_url.set(p.avatar_thumb_url.clone());
+                set_avatar_asset_id.set(p.avatar_asset_id.clone());
+                set_website.set(p.website.clone());
+                set_location.set(p.location.clone());
+                set_timezone.set(if p.timezone.is_empty() {
+                    detect_browser_timezone()
+                } else {
+                    p.timezone.clone()
+                });
+                set_preferred_format.set(if p.preferred_format.is_empty() {
+                    "novel".to_string()
+                } else {
+                    p.preferred_format.clone()
+                });
+                set_ui_loc.set(if p.ui_locale.is_empty() {
+                    i18n.ui_locale.get_untracked()
+                } else {
+                    p.ui_locale.clone()
+                });
+                set_in_loc.set(if p.default_input_locale.is_empty() {
+                    i18n.input_locale.get_untracked()
+                } else {
+                    p.default_input_locale.clone()
+                });
+                set_pinned_ui_locs.set(p.preferred_ui_locales.clone());
+                set_pinned_in_locs.set(p.preferred_input_locales.clone());
+                set_presence_status.set(if p.presence_status.trim().is_empty() {
+                    "Writing".to_string()
+                } else {
+                    p.presence_status.clone()
+                });
+                set_show_presence_status.set(p.show_presence_status);
+                set_presence_statuses.set(if p.presence_statuses.is_empty() {
+                    vec![
+                        "Writing".to_string(),
+                        "Working".to_string(),
+                        "Away".to_string(),
+                        "Offline".to_string(),
+                    ]
+                } else {
+                    p.presence_statuses.clone()
+                });
+                if !u.is_admin
+                    && active_section.get_untracked() == PreferencesSection::AdminDocsAndMaturity
+                {
+                    set_active_section.set(PreferencesSection::Account);
+                }
+                if !resize.dragging.get_untracked() {
+                    resize
+                        .width
+                        .set(normalize_split_nav_width(p.preferences_nav_width));
+                    resize.collapsed.set(p.preferences_nav_collapsed);
+                }
+                if next_did.is_some() {
+                    reload_channels_and_admin();
+                }
+            }
+        }
+    });
 
     Effect::new(move |_| {
         let _seq = live.pulse_seq.get();
-        if live.matches_kind(&[
-            "notification_prefs",
-            "notification_device",
-            "allowlist",
-            "identity",
-            "system",
-        ]) {
+        if current_user.get_untracked().is_some()
+            && live.matches_kind(&[
+                "notification_prefs",
+                "notification_device",
+                "allowlist",
+                "identity",
+                "system",
+            ])
+        {
             reload_channels_and_admin();
         }
     });
@@ -258,19 +446,20 @@ pub fn PreferencesView(
     let handle_avatar_data_url = {
         let alive = alive.clone();
         move |data_url: String| {
+            let captured_epoch = current_epoch();
             let auth_url = auth_config
                 .try_get_untracked()
                 .flatten()
                 .and_then(|c| c.auth_url);
             let fallback_jwt = initial_jwt.try_get_untracked().flatten();
-            let target_did = user_did.get_value();
+            let target_did = user_did.try_get_untracked().unwrap_or_default();
             let _ = set_profile_msg.try_set(Some(i18n.tr_untracked(
                 "preferences_msg_avatar_processing",
                 "Processing avatar derivatives...",
             )));
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 match upload_avatar_file(
@@ -282,7 +471,7 @@ pub fn PreferencesView(
                 .await
                 {
                     Ok(uploaded) => {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         let _ = set_avatar_asset_id.try_set(uploaded.asset_id);
@@ -295,7 +484,7 @@ pub fn PreferencesView(
                         )
                         .await
                         {
-                            if !alive.is_alive() {
+                            if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                                 return;
                             }
                             on_profile_updated(updated);
@@ -306,7 +495,7 @@ pub fn PreferencesView(
                         )));
                     }
                     Err(e) => {
-                        if alive.is_alive() {
+                        if alive.is_alive() && is_epoch_current(captured_epoch) {
                             let _ = set_profile_msg.try_set(Some(e));
                         }
                     }
@@ -318,6 +507,7 @@ pub fn PreferencesView(
     let save_preferences_profile = {
         let alive = alive.clone();
         move || {
+            let captured_epoch = current_epoch();
             let _ = set_saving_profile.try_set(true);
             let _ = set_profile_msg.try_set(None);
             let auth_url = auth_config
@@ -354,14 +544,14 @@ pub fn PreferencesView(
 
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 match save_profile_patch(auth_url.as_deref(), fallback_jwt.as_deref(), patch)
                     .await
                 {
                     Ok(updated) => {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         on_profile_updated(updated);
@@ -372,7 +562,7 @@ pub fn PreferencesView(
                         on_toast(i18n.tr_untracked("preferences_toast_saved", "Preferences saved"));
                     }
                     Err(e) => {
-                        if alive.is_alive() {
+                        if alive.is_alive() && is_epoch_current(captured_epoch) {
                             let _ = set_profile_msg.try_set(Some(e));
                         }
                     }
@@ -385,20 +575,20 @@ pub fn PreferencesView(
     let save_notif_channels = {
         let alive = alive.clone();
         move || {
+            let captured_epoch = current_epoch();
             let p = notif_prefs.try_get_untracked().unwrap_or_default();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::put("/api/notifications/preferences")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_put("/api/notifications/preferences", Some(&jwt))
                     .json(&serde_json::json!({
                         "inAppEnabled": p.in_app_enabled,
                         "webPushEnabled": p.web_push_enabled,
@@ -412,7 +602,7 @@ pub fn PreferencesView(
                     }))
                 {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -431,23 +621,23 @@ pub fn PreferencesView(
         let alive = alive.clone();
         move |ev: web_sys::SubmitEvent| {
             ev.prevent_default();
+            let captured_epoch = current_epoch();
             let platform = dev_platform.try_get_untracked().unwrap_or_default();
             let transport = dev_transport.try_get_untracked().unwrap_or_default();
             let tok = dev_token.try_get_untracked().unwrap_or_default();
             let label = dev_label.try_get_untracked().unwrap_or_default();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/notifications/devices")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_post("/api/notifications/devices", Some(&jwt))
                     .json(&serde_json::json!({
                         "platform": platform,
                         "transport": transport,
@@ -456,7 +646,7 @@ pub fn PreferencesView(
                     }))
                 {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -476,23 +666,23 @@ pub fn PreferencesView(
     let send_test_notification = {
         let alive = alive.clone();
         move |_| {
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = Request::post("/api/notifications/test")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(resp) = authed_post("/api/notifications/test", Some(&jwt))
                     .send()
                     .await
                 {
-                    if !alive.is_alive() {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
@@ -502,7 +692,7 @@ pub fn PreferencesView(
                         ));
                     } else {
                         let msg = resp.text().await.unwrap_or_default();
-                        if alive.is_alive() {
+                        if alive.is_alive() && is_epoch_current(captured_epoch) {
                             let _ = set_profile_msg.try_set(Some(msg));
                         }
                     }
@@ -516,6 +706,7 @@ pub fn PreferencesView(
         let alive = alive.clone();
         move |ev: web_sys::SubmitEvent| {
             ev.prevent_default();
+            let captured_epoch = current_epoch();
             let val = grant_did
                 .try_get_untracked()
                 .unwrap_or_default()
@@ -532,13 +723,13 @@ pub fn PreferencesView(
                 .to_string();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let payload = if val.starts_with("did:peer:") {
@@ -546,12 +737,9 @@ pub fn PreferencesView(
                 } else {
                     serde_json::json!({ "email": val, "status": status, "note": note })
                 };
-                if let Ok(req) = Request::post("/api/admin/allowlist")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&payload)
-                {
+                if let Ok(req) = authed_post("/api/admin/allowlist", Some(&jwt)).json(&payload) {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -572,19 +760,19 @@ pub fn PreferencesView(
     let update_entry_status = {
         let alive = alive.clone();
         move |did_opt: Option<String>, email: String, next_status: String| {
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/admin/allowlist")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_post("/api/admin/allowlist", Some(&jwt))
                     .json(&serde_json::json!({
                         "didPeer": did_opt,
                         "email": email,
@@ -592,7 +780,7 @@ pub fn PreferencesView(
                     }))
                 {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -611,15 +799,16 @@ pub fn PreferencesView(
     let remove_entry = {
         let alive = alive.clone();
         move |did_opt: Option<String>, email: String| {
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let query = if let Some(d) = did_opt.filter(|s| !s.is_empty()) {
@@ -632,12 +821,8 @@ pub fn PreferencesView(
                     format!("email={enc}")
                 };
                 let url = format!("/api/admin/allowlist?{query}");
-                if let Ok(resp) = Request::delete(&url)
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_delete(&url, Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
@@ -655,6 +840,7 @@ pub fn PreferencesView(
     let save_identity_accordion = {
         let alive = alive.clone();
         move |target_did: String| {
+            let captured_epoch = current_epoch();
             let disp = edit_display_name.try_get_untracked().unwrap_or_default();
             let pen = edit_pen_name.try_get_untracked().unwrap_or_default();
             let web = edit_website.try_get_untracked().unwrap_or_default();
@@ -665,17 +851,16 @@ pub fn PreferencesView(
             let b = edit_bio.try_get_untracked().unwrap_or_default();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::put("/api/admin/identities/profile")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_put("/api/admin/identities/profile", Some(&jwt))
                     .json(&serde_json::json!({
                         "didPeer": target_did,
                         "displayName": disp,
@@ -689,7 +874,7 @@ pub fn PreferencesView(
                     }))
                 {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -861,156 +1046,88 @@ pub fn PreferencesView(
         ]
     });
 
-    let alive_w = alive.clone();
-    let alive_c = alive.clone();
-    let resize = use_split_resize(
-        prof.preferences_nav_width,
-        prof.preferences_nav_collapsed,
-        Callback::new(move |new_w: i32| {
-            let auth_url = auth_config
-                .try_get_untracked()
-                .flatten()
-                .and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
-            let alive = alive_w.clone();
-            leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
-                    return;
-                }
-                if let Ok(updated) = save_profile_patch(
-                    auth_url.as_deref(),
-                    fallback_jwt.as_deref(),
-                    serde_json::json!({ "preferencesNavWidth": new_w }),
-                )
-                .await
-                {
-                    if !alive.is_alive() {
-                        return;
-                    }
-                    on_profile_updated(updated);
-                }
+    let nav_groups = Signal::derive(move || {
+        let sec = active_section.get();
+        let mut groups = vec![
+            DynamicNavGroup {
+                divider_before: false,
+                heading: Some(i18n.tr("nav_group_account", "Account")),
+                items: vec![
+                    DynamicNavItem {
+                        icon: SplitNavIcon::User,
+                        label: i18n.tr("sec_account", "Account & Sovereign Identity"),
+                        meta: String::new(),
+                        is_active: sec == PreferencesSection::Account,
+                        on_click: Callback::new(move |_| {
+                            set_active_section.set(PreferencesSection::Account)
+                        }),
+                    },
+                    DynamicNavItem {
+                        icon: SplitNavIcon::Apps,
+                        label: i18n.tr("sec_connected_apps", "Connected Apps & Google Docs"),
+                        meta: String::new(),
+                        is_active: sec == PreferencesSection::ConnectedApps,
+                        on_click: Callback::new(move |_| {
+                            set_active_section.set(PreferencesSection::ConnectedApps)
+                        }),
+                    },
+                ],
+            },
+            DynamicNavGroup {
+                divider_before: true,
+                heading: Some(i18n.tr("nav_group_workspace", "Workspace & Delivery")),
+                items: vec![
+                    DynamicNavItem {
+                        icon: SplitNavIcon::Globe,
+                        label: i18n.tr_count(
+                            "sec_appearance_langs",
+                            "Languages ({ $count })",
+                            i18n.catalog.get().len(),
+                        ),
+                        meta: String::new(),
+                        is_active: sec == PreferencesSection::AppearanceAndLanguages,
+                        on_click: Callback::new(move |_| {
+                            set_active_section.set(PreferencesSection::AppearanceAndLanguages)
+                        }),
+                    },
+                    DynamicNavItem {
+                        icon: SplitNavIcon::Sync,
+                        label: i18n.tr("sec_sync_storage", "Web, Device & Collaboration Sync"),
+                        meta: String::new(),
+                        is_active: sec == PreferencesSection::SyncAndStorage,
+                        on_click: Callback::new(move |_| {
+                            set_active_section.set(PreferencesSection::SyncAndStorage)
+                        }),
+                    },
+                    DynamicNavItem {
+                        icon: SplitNavIcon::Bell,
+                        label: i18n.tr("sec_notifications", "Notification Channels"),
+                        meta: String::new(),
+                        is_active: sec == PreferencesSection::NotificationChannels,
+                        on_click: Callback::new(move |_| {
+                            set_active_section.set(PreferencesSection::NotificationChannels)
+                        }),
+                    },
+                ],
+            },
+        ];
+        if is_admin.get() {
+            groups.push(DynamicNavGroup {
+                divider_before: true,
+                heading: Some(i18n.tr("nav_group_admin", "Administration")),
+                items: vec![DynamicNavItem {
+                    icon: SplitNavIcon::Shield,
+                    label: i18n.tr("sec_admin_allowlist", "Docs Allowlist & Accounts"),
+                    meta: String::new(),
+                    is_active: sec == PreferencesSection::AdminDocsAndMaturity,
+                    on_click: Callback::new(move |_| {
+                        set_active_section.set(PreferencesSection::AdminDocsAndMaturity)
+                    }),
+                }],
             });
-        }),
-        Callback::new(move |collapsed: bool| {
-            let auth_url = auth_config
-                .try_get_untracked()
-                .flatten()
-                .and_then(|c| c.auth_url);
-            let fallback_jwt = initial_jwt.try_get_untracked().flatten();
-            let alive = alive_c.clone();
-            leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
-                    return;
-                }
-                if let Ok(updated) = save_profile_patch(
-                    auth_url.as_deref(),
-                    fallback_jwt.as_deref(),
-                    serde_json::json!({ "preferencesNavCollapsed": collapsed }),
-                )
-                .await
-                {
-                    if !alive.is_alive() {
-                        return;
-                    }
-                    on_profile_updated(updated);
-                }
-            });
-        }),
-    );
-
-    let nav_groups = vec![
-        SplitNavGroup {
-            divider_before: false,
-            heading: Some(("nav_group_account", "Account")),
-            visible: true,
-            items: vec![
-                SplitNavItem {
-                    icon: SplitNavIcon::User,
-                    label_key: "sec_account",
-                    label_fallback: "Account & Sovereign Identity",
-                    label_count: None,
-                    is_active: Signal::derive(move || {
-                        active_section.get() == PreferencesSection::Account
-                    }),
-                    on_click: Callback::new(move |_| {
-                        set_active_section.set(PreferencesSection::Account)
-                    }),
-                },
-                SplitNavItem {
-                    icon: SplitNavIcon::Apps,
-                    label_key: "sec_connected_apps",
-                    label_fallback: "Connected Apps & Google Docs",
-                    label_count: None,
-                    is_active: Signal::derive(move || {
-                        active_section.get() == PreferencesSection::ConnectedApps
-                    }),
-                    on_click: Callback::new(move |_| {
-                        set_active_section.set(PreferencesSection::ConnectedApps)
-                    }),
-                },
-            ],
-        },
-        SplitNavGroup {
-            divider_before: true,
-            heading: Some(("nav_group_workspace", "Workspace & Delivery")),
-            visible: true,
-            items: vec![
-                SplitNavItem {
-                    icon: SplitNavIcon::Globe,
-                    label_key: "sec_appearance_langs",
-                    label_fallback: "Languages ({ $count })",
-                    label_count: Some(Signal::derive(move || i18n.catalog.get().len())),
-                    is_active: Signal::derive(move || {
-                        active_section.get() == PreferencesSection::AppearanceAndLanguages
-                    }),
-                    on_click: Callback::new(move |_| {
-                        set_active_section.set(PreferencesSection::AppearanceAndLanguages)
-                    }),
-                },
-                SplitNavItem {
-                    icon: SplitNavIcon::Sync,
-                    label_key: "sec_sync_storage",
-                    label_fallback: "Web, Device & Collaboration Sync",
-                    label_count: None,
-                    is_active: Signal::derive(move || {
-                        active_section.get() == PreferencesSection::SyncAndStorage
-                    }),
-                    on_click: Callback::new(move |_| {
-                        set_active_section.set(PreferencesSection::SyncAndStorage)
-                    }),
-                },
-                SplitNavItem {
-                    icon: SplitNavIcon::Bell,
-                    label_key: "sec_notifications",
-                    label_fallback: "Notification Channels",
-                    label_count: None,
-                    is_active: Signal::derive(move || {
-                        active_section.get() == PreferencesSection::NotificationChannels
-                    }),
-                    on_click: Callback::new(move |_| {
-                        set_active_section.set(PreferencesSection::NotificationChannels)
-                    }),
-                },
-            ],
-        },
-        SplitNavGroup {
-            divider_before: true,
-            heading: Some(("nav_group_admin", "Administration")),
-            visible: is_admin,
-            items: vec![SplitNavItem {
-                icon: SplitNavIcon::Shield,
-                label_key: "sec_admin_allowlist",
-                label_fallback: "Docs Allowlist & Accounts",
-                label_count: None,
-                is_active: Signal::derive(move || {
-                    active_section.get() == PreferencesSection::AdminDocsAndMaturity
-                }),
-                on_click: Callback::new(move |_| {
-                    set_active_section.set(PreferencesSection::AdminDocsAndMaturity)
-                }),
-            }],
-        },
-    ];
+        }
+        groups
+    });
 
     view! {
         <ExoSplitPage resize=resize>
@@ -1036,7 +1153,7 @@ pub fn PreferencesView(
                 </button>
             </div>
 
-            <ExoSplitNav
+            <ExoReactiveSplitNav
                 resize=resize
                 nav_aria_label=Signal::derive(move || i18n.tr("preferences_nav_aria", "Preferences sections"))
                 groups=nav_groups
@@ -1044,7 +1161,6 @@ pub fn PreferencesView(
                     {move || match active_section.get() {
                         PreferencesSection::Account => {
                             let avatar_preview = avatar_url.get();
-                            let did_display = user_did.get_value();
                             let av_alt = display_name.get();
                             let av_init = av_alt.chars().next().unwrap_or('W').to_uppercase().to_string();
                             view! {
@@ -1069,10 +1185,10 @@ pub fn PreferencesView(
                                     <div class="exo-field">
                                         <label class="exo-label">{move || i18n.tr("root_identity_label", "Root Identity (did:peer)")}</label>
                                         <div class="exo-id-cell">
-                                            <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(user_did.get_value())>
+                                            <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(user_did.get_untracked())>
                                                 <CopyIcon />
                                             </button>
-                                            <span class="exo-mono">{did_display}</span>
+                                            <span class="exo-mono">{move || user_did.get()}</span>
                                         </div>
                                     </div>
 
@@ -1254,6 +1370,7 @@ pub fn PreferencesView(
                             <ConnectedAppsPreferencesPanel
                                 auth_config=auth_config
                                 initial_jwt=initial_jwt
+                                current_user=current_user
                                 on_toast=on_toast
                             />
                         }.into_any(),

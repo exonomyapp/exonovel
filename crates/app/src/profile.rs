@@ -1,23 +1,24 @@
-use gloo_net::http::Request;
 use leptos::prelude::*;
 
 use crate::{
     i18n::{use_i18n, InputLocaleBar},
     live::use_live_sync,
     models::{
-        active_persona_for_user, copy_text_to_clipboard, display_name_for_user,
-        extract_api_error_message, invite_url_for_code, is_safe_avatar_url,
-        load_authenticated_user, resolve_fresh_jwt, save_profile_patch, short_did_preview,
-        upload_avatar_file, use_alive_guard, ActiveTab, AuthConfigResponse, BillingLedgerItem,
-        BillingResponse, CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView,
-        InvitesResponse, LocaleFlag, NotificationPreferences, NotificationPrefsResponse,
-        PersonasResponse, ProfileTab, ReceivedScratchpadInviteView, ReferralView, ReferrerInfo,
-        VerifiedUser, WorkSummaryView, WorksResponse,
+        active_persona_for_user, apply_persona_to_user, authed_get, authed_post, authed_put,
+        copy_text_to_clipboard, display_name_for_user, extract_api_error_message,
+        invite_url_for_code, is_safe_avatar_url, load_authenticated_user, resolve_fresh_jwt,
+        save_profile_patch, short_did_preview, upload_avatar_file, use_alive_guard, ActiveTab,
+        AuthConfigResponse, BillingLedgerItem, BillingResponse, CopyIcon, CreateInviteResponse,
+        GroupView, GroupsResponse, InviteView, InvitesResponse, LocaleFlag,
+        NotificationPreferences, NotificationPrefsResponse, PersonasResponse, ProfileTab,
+        ReceivedScratchpadInviteView, ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView,
+        WorksResponse,
     },
+    session::SessionController,
     ui::{
         normalize_split_nav_width, select_opt, use_split_resize, CertificateOwnerIcon,
-        ExoFileButton, ExoSelect, ExoSplitPage, ExoSplitNav, SplitNavGroup,
-        SplitNavIcon, SplitNavItem,
+        ExoFileButton, ExoSelect, ExoSplitNav, ExoSplitPage, SplitNavGroup, SplitNavIcon,
+        SplitNavItem,
     },
 };
 
@@ -37,6 +38,17 @@ pub fn ProfileView(
     let live = use_live_sync();
     let i18n = use_i18n();
     let alive = use_alive_guard();
+    let session_ctrl = use_context::<SessionController>();
+    let current_epoch = move || -> u64 {
+        session_ctrl
+            .and_then(|sc| sc.model.try_get_untracked())
+            .map(|m| m.identity_epoch)
+            .unwrap_or(0)
+    };
+    let is_epoch_current = move |captured_epoch: u64| -> bool {
+        session_ctrl.is_none_or(|sc| sc.is_epoch_current(captured_epoch))
+    };
+    let last_tenant_did = StoredValue::new(None::<String>);
 
     let (active_profile_tab, set_active_profile_tab) = signal(
         initial_tab
@@ -105,88 +117,82 @@ pub fn ProfileView(
     let reload_profile_hub = {
         let alive = alive.clone();
         move || {
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = Request::get("/api/groups")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/groups", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<GroupsResponse>().await {
-                            let _ = set_groups.try_set(data.groups);
+                            if is_epoch_current(captured_epoch) {
+                                let _ = set_groups.try_set(data.groups);
+                            }
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/invites")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/invites", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<InvitesResponse>().await {
-                            let _ = set_invites.try_set(data.invites);
-                            let _ = set_scratchpad_invites.try_set(data.scratchpad_invites);
-                            let _ = set_referrals.try_set(data.referrals);
-                            let _ = set_referred_by.try_set(data.referred_by);
+                            if is_epoch_current(captured_epoch) {
+                                let _ = set_invites.try_set(data.invites);
+                                let _ = set_scratchpad_invites.try_set(data.scratchpad_invites);
+                                let _ = set_referrals.try_set(data.referrals);
+                                let _ = set_referred_by.try_set(data.referred_by);
+                            }
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/billing")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/billing", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<BillingResponse>().await {
-                            let _ = set_billing_entries.try_set(data.entries);
-                            let _ = set_exo_sync_peer_did.try_set(data.exonovel_sync_peer_did);
+                            if is_epoch_current(captured_epoch) {
+                                let _ = set_billing_entries.try_set(data.entries);
+                                let _ = set_exo_sync_peer_did.try_set(data.exonovel_sync_peer_did);
+                            }
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/works")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/works", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<WorksResponse>().await {
-                            let _ = set_works.try_set(data.works);
+                            if is_epoch_current(captured_epoch) {
+                                let _ = set_works.try_set(data.works);
+                            }
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/notifications/preferences")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(resp) = authed_get("/api/notifications/preferences", Some(&jwt))
                     .send()
                     .await
                 {
-                    if !alive.is_alive() {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<NotificationPrefsResponse>().await {
-                            let _ = set_notif_prefs.try_set(data.preferences);
+                            if is_epoch_current(captured_epoch) {
+                                let _ = set_notif_prefs.try_set(data.preferences);
+                            }
                         }
                     }
                 }
@@ -195,7 +201,22 @@ pub fn ProfileView(
     };
 
     Effect::new(move |_| {
-        let _did = current_user.get().and_then(|u| u.did_peer);
+        let next_did = current_user.get().and_then(|u| u.did_peer);
+        if next_did != last_tenant_did.get_value() {
+            last_tenant_did.set_value(next_did);
+            let _ = set_groups.try_set(Vec::new());
+            let _ = set_works.try_set(Vec::new());
+            let _ = set_invites.try_set(Vec::new());
+            let _ = set_scratchpad_invites.try_set(Vec::new());
+            let _ = set_accepting_pad_id.try_set(None);
+            let _ = set_referrals.try_set(Vec::new());
+            let _ = set_referred_by.try_set(None);
+            let _ = set_billing_entries.try_set(Vec::new());
+            let _ = set_notif_prefs.try_set(NotificationPreferences::default());
+            let _ = set_profile_notice.try_set(None);
+            let _ = set_editing_persona_did.try_set(None);
+            let _ = set_editing_email.try_set(false);
+        }
         reload_profile_hub();
     });
 
@@ -205,29 +226,26 @@ pub fn ProfileView(
             if accepting_pad_id.try_get_untracked().flatten().is_some() {
                 return;
             }
+            let captured_epoch = current_epoch();
             let _ = set_accepting_pad_id.try_set(Some(pad_id.clone()));
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let jwt = resolve_fresh_jwt(auth_config, initial_jwt)
                     .await
                     .unwrap_or_else(|| "cookie-session".to_string());
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let mut payload = serde_json::json!({ "scratchpadId": pad_id });
                 if let Some(nid) = ntf_id.filter(|s| !s.trim().is_empty()) {
                     payload["notificationId"] = serde_json::Value::String(nid);
                 }
-                if let Ok(req) = Request::post("/api/scratchpad/accept")
-                    .credentials(web_sys::RequestCredentials::Include)
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&payload)
-                {
+                if let Ok(req) = authed_post("/api/scratchpad/accept", Some(&jwt)).json(&payload) {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -237,7 +255,7 @@ pub fn ProfileView(
                             reload_profile_hub();
                             on_toast(i18n.tr_untracked(
                                 "scratchpad_joined_toast",
-                                "Joined collaborative Scratchpad",
+                                "Joined collaborative document",
                             ));
                             if let Some(cb) = on_open_scratchpad {
                                 cb.run(pad_id);
@@ -248,13 +266,13 @@ pub fn ProfileView(
                                 &txt,
                                 &i18n.tr_untracked(
                                     "scratchpad_invite_unavailable",
-                                    "Could not open Scratchpad invitation.",
+                                    "Could not open document invitation.",
                                 ),
                             )));
                         }
                     }
                 }
-                if alive.is_alive() {
+                if alive.is_alive() && is_epoch_current(captured_epoch) {
                     let _ = set_accepting_pad_id.try_set(None);
                 }
             });
@@ -281,6 +299,15 @@ pub fn ProfileView(
     let switch_active_persona = {
         let alive = alive.clone();
         move |persona_did: String, label: String| {
+            let captured_epoch = current_epoch();
+            if let Some(sc) = session_ctrl {
+                sc.switch_persona(persona_did.clone());
+            }
+            let _ = set_current_user.try_update(|u_opt| {
+                if let Some(u) = u_opt {
+                    let _ = apply_persona_to_user(u, &persona_did);
+                }
+            });
             let auth_url = auth_config
                 .try_get_untracked()
                 .flatten()
@@ -288,7 +315,7 @@ pub fn ProfileView(
             let fallback_jwt = initial_jwt.try_get_untracked().flatten();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 match save_profile_patch(
@@ -299,7 +326,7 @@ pub fn ProfileView(
                 .await
                 {
                     Ok(updated) => {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         let _ = set_current_user.try_update(|u_opt| {
@@ -314,7 +341,7 @@ pub fn ProfileView(
                         on_toast(format!("{toast_prefix}: {label}"));
                     }
                     Err(e) => {
-                        if alive.is_alive() {
+                        if alive.is_alive() && is_epoch_current(captured_epoch) {
                             let _ = set_profile_notice.try_set(Some(e));
                         }
                     }
@@ -345,32 +372,32 @@ pub fn ProfileView(
                 .unwrap_or_default()
                 .trim()
                 .to_string();
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/personas")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/personas", Some(&jwt)).json(
+                    &serde_json::json!({
                         "displayName": name_val,
                         "handle": handle_val,
                         "bio": bio_val,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
                             if let Ok(data) = resp.json::<PersonasResponse>().await {
-                                if !alive.is_alive() {
+                                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                                     return;
                                 }
                                 let _ = set_current_user.try_update(|u_opt| {
@@ -420,28 +447,28 @@ pub fn ProfileView(
                 .try_get_untracked()
                 .flatten()
                 .and_then(|c| c.auth_url);
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::put("/api/personas")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_put("/api/personas", Some(&jwt)).json(
+                    &serde_json::json!({
                         "personaDid": target_did,
                         "displayName": name_val,
                         "handle": handle_val,
                         "bio": bio_val,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -449,13 +476,13 @@ pub fn ProfileView(
                                 if let Some((fresh_user, _)) =
                                     load_authenticated_user(url, None).await
                                 {
-                                    if !alive.is_alive() {
+                                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                                         return;
                                     }
                                     let _ = set_current_user.try_set(Some(fresh_user));
                                 }
                             }
-                            if alive.is_alive() {
+                            if alive.is_alive() && is_epoch_current(captured_epoch) {
                                 let _ = set_editing_persona_did.try_set(None);
                                 on_toast(i18n.tr_untracked(
                                     "profile_toast_persona_updated",
@@ -541,13 +568,12 @@ pub fn ProfileView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/groups")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/groups", Some(&jwt)).json(
+                    &serde_json::json!({
                         "name": name_val,
                         "description": desc_val,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -581,14 +607,13 @@ pub fn ProfileView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::put("/api/groups/member-role")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_put("/api/groups/member-role", Some(&jwt)).json(
+                    &serde_json::json!({
                         "groupId": group_id,
                         "memberOwnerDid": member_did,
                         "role": next_role,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -631,14 +656,13 @@ pub fn ProfileView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/invites")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/invites", Some(&jwt)).json(
+                    &serde_json::json!({
                         "groupId": group_id_opt,
                         "extraGroupIds": extra_group_ids,
                         "targetGroupRole": "member",
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -674,28 +698,28 @@ pub fn ProfileView(
                 .try_get_untracked()
                 .flatten()
                 .and_then(|c| c.auth_url);
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/billing/sync-plan")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/billing/sync-plan", Some(&jwt)).json(
+                    &serde_json::json!({
                         "planTier": plan_tier,
                         "currency": cur,
                         "localAmountCents": usd_cents,
                         "paymentRail": rail,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                             return;
                         }
                         if resp.ok() {
@@ -703,13 +727,13 @@ pub fn ProfileView(
                                 if let Some((fresh_user, _)) =
                                     load_authenticated_user(url, None).await
                                 {
-                                    if !alive.is_alive() {
+                                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                                         return;
                                     }
                                     let _ = set_current_user.try_set(Some(fresh_user));
                                 }
                             }
-                            if alive.is_alive() {
+                            if alive.is_alive() && is_epoch_current(captured_epoch) {
                                 reload_profile_hub();
                                 on_toast(format!(
                                     "{}: {plan_tier}",
@@ -793,9 +817,8 @@ pub fn ProfileView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::put("/api/notifications/preferences")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_put("/api/notifications/preferences", Some(&jwt)).json(
+                    &serde_json::json!({
                         "notifyAuthorEarnings": p.notify_author_earnings,
                         "notifyReaderPurchases": p.notify_reader_purchases,
                         "notifyGroupInvites": p.notify_group_invites,
@@ -803,8 +826,8 @@ pub fn ProfileView(
                         "notifyModeratorComments": p.notify_moderator_comments,
                         "notifyCollaboratorComments": p.notify_collaborator_comments,
                         "notifyMentionsAndForks": p.notify_mentions_and_forks,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -863,8 +886,7 @@ pub fn ProfileView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::put("/api/account/email")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_put("/api/account/email", Some(&jwt))
                     .json(&serde_json::json!({ "email": next_email }))
                 {
                     match req.send().await {
@@ -1397,7 +1419,7 @@ pub fn ProfileView(
                             if list.is_empty() {
                                 view! {
                                     <p class="exo-sub" style="margin-top: 12px;">
-                                        {move || i18n.tr("works_shared_empty", "No collaborative works created from a Scratchpad yet.")}
+                                        {move || i18n.tr("works_shared_empty", "No collaborative works created yet.")}
                                     </p>
                                 }.into_any()
                             } else {
@@ -1470,11 +1492,11 @@ pub fn ProfileView(
                 ProfileTab::Groups => view! {
                     <div>
                         <div class="exo-card">
-                            <h2 class="exo-h2">{move || i18n.tr("profile_incoming_title", "Incoming Scratchpad & Reader Invitations")}</h2>
+                            <h2 class="exo-h2">{move || i18n.tr("profile_incoming_title", "Collaborator & Reader Alerts")}</h2>
                             <p class="exo-sub">
                                 {move || i18n.tr(
                                     "profile_incoming_sub",
-                                    "Accept invitations to collaborate on a live Scratchpad or follow as a Reader.",
+                                    "Accept alerts to collaborate on a live document or follow as a Reader.",
                                 )}
                             </p>
                             {move || {

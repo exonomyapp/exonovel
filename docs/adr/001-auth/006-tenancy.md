@@ -52,26 +52,29 @@ Client authentication orchestration models session transitions explicitly via a 
 
 Every tenant-scoped asynchronous request captures the current `identity_epoch: u64`. Responses returning with `captured_epoch != current_epoch` are discarded silently before touching any client signal.
 
-### 4. Content Boundaries, Optimistic Tenant Fencing (`expectedDid`) & Capability Alignment
+### 4. Content Boundaries, Optimistic & Request-Header Tenant Fencing (`expectedDid` / `X-Expected-Did`) & Capability Alignment
 
-1. **Client Write Fencing (`expectedDid`)**:
-   - Mutating content payloads—starting with `POST /api/scratchpad/loro-sync` and collaborative work/group mutations—include `expectedDid` equal to the tenant `did:peer` loaded in the active editor.
-   - The server compares `expectedDid` against the authenticated `caller_did`; any mismatch caused by a queued debounce flushing across an account boundary returns **`HTTP 409 Conflict` (`code: "tenant_mismatch"`)** without writing bytes to `scratchpad_updates` or `loro_snapshot`.
+1. **Client Write & Request-Header Fencing (`expectedDid` + `X-Expected-Did`)**:
+   - Mutating content payloads—starting with `POST /api/scratchpad/loro-sync` and collaborative work/group mutations—include `expectedDid` equal to the tenant `did:peer` loaded in the active editor, while **every authenticated client HTTP call** flows through `authed_*` (`models.rs`) carrying `X-Expected-Did` (`set_client_expected_did`).
+   - `AuthUser` and `api_loro_sync_scratchpad` compare the pinned DID against the authenticated `caller_did`; any mismatch caused by a queued debounce or uncancelled request crossing an account boundary returns **`HTTP 409 Conflict` (`code: "tenant_mismatch"`)** fail-closed without reading or mutating cross-tenant rows.
+   - Switching to or booting on a non-primary device slot normalizes its client session token to `"cookie-session"` (`should_fetch_primary_jwt_for_slot`) so the primary account's upstream auth JWT is never sent against a secondary tenant.
 2. **Persona Attribution Without Ownership Fragmentation**:
-   - `scratchpad_updates` and live Loro `EphemeralStore` cursor frames store both `author_did` (`owner_did`) and `author_persona_did` (`persona_did`) so readers see **which Persona** authored each beat or live cursor while ownership, billing, and revocation stay bound to `owner_did`.
+   - `scratchpad_updates`, synchronous persona switches (`apply_persona_to_user`), and live Loro `EphemeralStore` cursor frames store both `author_did` (`owner_did`) and `author_persona_did` (`persona_did`) so readers see **which Persona** authored each beat or live cursor while ownership, billing, and revocation stay bound to `owner_did`—updating Desk and document views in place without remounting `ScratchpadEditor`.
 3. **Database & Decentralized Capability Parity**:
    - On PostgreSQL (`002-006`), every tenant-scoped query runs inside an explicit transaction setting transaction-local `app.current_did_peer` and `app.current_persona_did` guarded by `FORCE ROW LEVEL SECURITY`.
    - On native offline devices (`002-002`), the exact same `owner_did` and `persona_did` bounds map to signed UCAN / `willow25` Meadowcap `AuthorisationToken` capabilities restricting subspace reads and writes strictly to owned namespaces or explicitly delegated collaborative areas.
 
-### 5. Three-Tier Automated Verification Architecture
+### 5. Four-Layer Extensible Verification Architecture
 
-Because full Rust compilation runs in GitHub Actions while static auditing runs inside the preview container (`AGENTS.md` Rule 12), multi-tenancy and session switching require three enforceable verification layers:
-1. **Tier 1 — Client State Machine Unit Tests (`crates/app`, `cargo test`)**:
-   - Pure Rust tests covering `SessionPhase` transitions, `identity_epoch` rejection of out-of-order `A -> B -> A` responses, non-sticky recovery from failed switches, account-switch vs. persona-switch state invariants, and `Dear World` root-cache survival across switches.
-2. **Tier 2 — Server Boundary & Isolation Tests (`crates/server`, `cargo test`)**:
-   - Unit/integration tests verifying `did:peer` primacy in `resolve_effective_session` and `SseTicketPrincipal`, HMAC-signed `exo_device_accounts` / `exo_active_account` cookie validation, dual-cookie issuance in `api_remember_device`, `HTTP 409 Conflict` `expectedDid` rejection on `api_loro_sync_scratchpad`, `HTTP 403 Forbidden` rejection when editing an SSO-sourced email (`PUT /api/account/email`), and cross-tenant PostgreSQL RLS isolation inside `with_tenant_tx`.
-3. **Tier 3 — Static WASM Async-Safety Audit (`.agents/skills/exonovel-rust-audit/scripts/audit.py`)**:
-   - Automated static check inspecting `crates/app/src/**/*.rs` for unguarded `.set()`, `.update()`, `.get()`, or `.get_untracked()` calls inside `spawn_local` blocks lacking `Owner::on_cleanup` liveness guards or `.try_*` variants.
+Because full Rust compilation runs in GitHub Actions while static auditing runs inside the preview container (`AGENTS.md` Rule 12), multi-tenancy and session switching enforce four automated verification layers covering every feature:
+1. **Tier 1 — Client State Machine & Identity Unit Tests (`crates/app`, `cargo test`)**:
+   - Pure Rust tests covering `SessionPhase` transitions, `identity_epoch` rejection of out-of-order `A -> B -> A` responses, non-sticky recovery from failed switches, primary vs. secondary `"cookie-session"` JWT selection, synchronous `apply_persona_to_user` updates, and `Dear World` root-cache survival across switches.
+2. **Tier 2 — Server Boundary, HTTP Router & Isolation Tests (`crates/server`, `cargo test`)**:
+   - Unit and `tower::ServiceExt::oneshot` HTTP router integration tests verifying `did:peer` primacy in `resolve_effective_session` and `SseTicketPrincipal`, HMAC-signed `exo_device_accounts` / `exo_active_account` cookie validation, fail-closed `HTTP 409 Conflict` `X-Expected-Did` / `expectedDid` rejection, `HTTP 403 Forbidden` SSO email locks, Reader write rejection, and cross-tenant PostgreSQL RLS isolation inside `with_tenant_tx`.
+3. **Tier 3 — Static WASM Async-Safety & Pinning Audit (`.agents/skills/exonovel-rust-audit/scripts/audit.py`)**:
+   - Automated static gate verifying `spawn_local` `AliveGuard`/`.try_*` liveness, zero raw `Request::*` bypasses of `authed_*` (`X-Expected-Did`), and zero static `user: VerifiedUser` view snapshots across `crates/app/src/*.rs`.
+4. **Tier 4 — Cross-Viewport Playwright Registry & Feature Matrix (`tests/e2e/switching.spec.ts`)**:
+   - Extensible `FEATURE_SWITCH_CONTRACTS` Playwright suite executing across both Desktop (`1280×800`) and Mobile (`390×844` touch) Chromium contexts to verify responsive navbar dropdown stacking (`elementFromPoint` hit-testing above `.exo-footer`) and tenant switching contracts as new features ship.
 
 ## Consequences
 

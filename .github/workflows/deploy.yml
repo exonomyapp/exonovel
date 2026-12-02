@@ -30,6 +30,45 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install workspace verification dependencies
+        run: npm ci 2>&1 | tee -a /tmp/ci-build.log
+
+      - name: Run static Rust/WASM/tenancy audit
+        run: python3 .agents/skills/exonovel-rust-audit/scripts/audit.py 2>&1 | tee -a /tmp/ci-build.log
+
+      - name: Run Sync Console durable baseline unit tests
+        run: npm run test:sync 2>&1 | tee -a /tmp/ci-build.log
+
+      - name: Read Playwright version for Chromium cache key
+        id: playwright-version
+        run: echo "VERSION=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-version.outputs.VERSION }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-chromium-
+
+      - name: Install Playwright Chromium & system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium 2>&1 | tee -a /tmp/ci-build.log
+
+      - name: Install Playwright Chromium OS dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium 2>&1 | tee -a /tmp/ci-build.log
+
+      - name: Run Playwright responsive stacking & switching matrix
+        run: npx playwright test --project=desktop --project=mobile 2>&1 | tee -a /tmp/ci-build.log
+
       - name: Install stable Rust toolchain with WASM target
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -1,12 +1,10 @@
-use gloo_net::http::Request;
 use leptos::prelude::*;
-use web_sys::{RequestCache, RequestCredentials};
 
 use crate::{
     i18n::use_i18n,
     models::{
-        active_persona_for_user, is_safe_avatar_url, DearWorldCache, EpochSessionModel,
-        RememberDeviceResponse, VerifiedUser,
+        active_persona_for_user, is_safe_avatar_url, unpinned_authed_post, DearWorldCache,
+        EpochSessionModel, RememberDeviceResponse, VerifiedUser,
     },
 };
 
@@ -163,10 +161,7 @@ pub async fn remember_device_account_sync(
     if trimmed.is_empty() || trimmed == "cookie-session" {
         return None;
     }
-    let req = Request::post("/api/auth/remember-device")
-        .cache(RequestCache::NoStore)
-        .credentials(RequestCredentials::Include)
-        .header("Authorization", &format!("Bearer {trimmed}"))
+    let req = unpinned_authed_post("/api/auth/remember-device", Some(trimmed))
         .json(&serde_json::json!({ "activatePrimary": activate_primary }))
         .ok()?;
     let resp = req.send().await.ok()?;

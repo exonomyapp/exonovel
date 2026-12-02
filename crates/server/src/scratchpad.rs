@@ -132,12 +132,20 @@ pub struct CollaboratorCandidate {
     pub scratchpad_status: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScratchpadStateView {
     pub scratchpad_id: String,
     pub owner_did: String,
     pub is_owner: bool,
+    #[serde(default = "default_true")]
+    pub can_edit: bool,
+    #[serde(default)]
+    pub my_role: String,
     pub title: String,
     pub body: String,
     pub input_locale: String,
@@ -538,6 +546,7 @@ async fn list_scratchpads_for_user(
             CASE
                 WHEN s.owner_did = $1 THEN 'owner'
                 WHEN sc.status = 'active' AND COALESCE(sc.role, 'collaborator') = 'reader' THEN 'reader'
+                WHEN sc.status = 'active' THEN 'collaborator'
                 ELSE COALESCE(sc.status, 'invited')
             END AS my_status,
             to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
@@ -668,27 +677,50 @@ async fn load_scratchpad_state(
     .await
     .map_err(|e| e.to_string())?;
 
+    let mut caller_role = if owner_did == caller_did {
+        "owner".to_string()
+    } else {
+        "invited".to_string()
+    };
+    let mut caller_can_edit = owner_did == caller_did;
+
     for r in collab_rows {
+        let collab_did: String = r.try_get("collaborator_did").unwrap_or_default();
         let role: String = r
             .try_get("role")
             .unwrap_or_else(|_| "collaborator".to_string());
+        let status: String = r.try_get("status").unwrap_or_else(|_| "invited".to_string());
+        if collab_did == caller_did && owner_did != caller_did {
+            if status == "active" {
+                if role == "reader" {
+                    caller_role = "reader".to_string();
+                    caller_can_edit = false;
+                } else {
+                    caller_role = "collaborator".to_string();
+                    caller_can_edit = true;
+                }
+            } else {
+                caller_role = status.clone();
+                caller_can_edit = false;
+            }
+        }
         if role == "reader" {
             readers.push(ScratchpadReaderView {
-                did_peer: r.try_get("collaborator_did").unwrap_or_default(),
+                did_peer: collab_did,
                 display_name: r.try_get("display_name").unwrap_or_default(),
                 handle: r.try_get("handle").unwrap_or_default(),
                 avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
-                status: r.try_get("status").unwrap_or_else(|_| "invited".to_string()),
+                status,
                 note: r.try_get("invite_note").unwrap_or_default(),
             });
         } else {
             collaborators.push(ScratchpadCollaboratorView {
-                did_peer: r.try_get("collaborator_did").unwrap_or_default(),
+                did_peer: collab_did,
                 persona_did: r.try_get("collaborator_persona_did").unwrap_or_default(),
                 display_name: r.try_get("display_name").unwrap_or_default(),
                 handle: r.try_get("handle").unwrap_or_default(),
                 avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
-                status: r.try_get("status").unwrap_or_else(|_| "invited".to_string()),
+                status,
                 note: r.try_get("invite_note").unwrap_or_default(),
             });
         }
@@ -723,6 +755,8 @@ async fn load_scratchpad_state(
         scratchpad_id: row.try_get("scratchpad_id").unwrap_or_default(),
         owner_did: owner_did.clone(),
         is_owner: owner_did == caller_did,
+        can_edit: caller_can_edit,
+        my_role: caller_role,
         title,
         body,
         input_locale: row
@@ -2246,5 +2280,29 @@ mod tests {
         assert!(matches!(got_a1, PresenceWireMsg::Binary { sender_conn: 1, .. }));
         assert!(matches!(got_a2, PresenceWireMsg::Binary { sender_conn: 1, .. }));
         assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn scratchpad_state_view_exposes_can_edit_and_my_role_for_reader_vs_collaborator() {
+        let json = serde_json::json!({
+            "scratchpadId": "pad_1",
+            "ownerDid": "did:peer:owner",
+            "isOwner": false,
+            "canEdit": false,
+            "myRole": "reader",
+            "title": "Brainstorm",
+            "body": "Notes",
+            "inputLocale": "en",
+            "snapshotB64": "",
+            "promotedWorkId": null,
+            "promotedWorkTitle": null,
+            "collaborators": [],
+            "readers": [],
+            "candidates": [],
+            "updatedAt": "2026-12-01T00:00:00Z"
+        });
+        let parsed: ScratchpadStateView = serde_json::from_value(json).expect("deserialize view");
+        assert!(!parsed.can_edit);
+        assert_eq!(parsed.my_role, "reader");
     }
 }

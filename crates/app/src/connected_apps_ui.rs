@@ -1,15 +1,15 @@
-use gloo_net::http::Request;
 use leptos::prelude::*;
 
 use crate::{
     i18n::use_i18n,
     live::use_live_sync,
     models::{
-        copy_text_to_clipboard, extract_api_error_message, resolve_fresh_jwt,
-        start_google_connect_flow, use_alive_guard, AuthConfigResponse, ConnectedAppItem,
-        ConnectedAppsResponse, CopyIcon, DriveContentResponse, DriveFileItem, DriveFilesResponse,
-        DriveSaveResponse, GoogleLogoIcon,
+        authed_get, authed_post, copy_text_to_clipboard, extract_api_error_message,
+        resolve_fresh_jwt, start_google_connect_flow, use_alive_guard, AuthConfigResponse,
+        ConnectedAppItem, ConnectedAppsResponse, CopyIcon, DriveContentResponse, DriveFileItem,
+        DriveFilesResponse, DriveSaveResponse, GoogleLogoIcon, VerifiedUser,
     },
+    session::SessionController,
     ui::{select_opt, ExoSelect},
 };
 
@@ -33,11 +33,13 @@ fn is_https_url(raw: &str) -> bool {
 pub fn ConnectedAppsPreferencesPanel(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
+    current_user: ReadSignal<Option<VerifiedUser>>,
     on_toast: impl Fn(String) + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let live = use_live_sync();
     let i18n = use_i18n();
     let alive = use_alive_guard();
+    let session_ctrl = use_context::<SessionController>();
 
     let (apps_data, set_apps_data) = signal::<Option<ConnectedAppsResponse>>(None);
     let (loading_apps, set_loading_apps) = signal(true);
@@ -88,6 +90,9 @@ pub fn ConnectedAppsPreferencesPanel(
 
             let _ = set_loading_files.try_set(true);
             let _ = set_error_msg.try_set(None);
+            let captured_epoch = session_ctrl
+                .and_then(|sc| sc.model.try_get_untracked())
+                .map(|m| m.identity_epoch);
 
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
@@ -98,7 +103,11 @@ pub fn ConnectedAppsPreferencesPanel(
                     let _ = set_loading_files.try_set(false);
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive()
+                    || captured_epoch.is_some_and(|e| {
+                        session_ctrl.is_some_and(|sc| !sc.is_epoch_current(e))
+                    })
+                {
                     return;
                 }
                 let enc_folder = js_sys::encode_uri_component(&folder_id)
@@ -115,13 +124,13 @@ pub fn ConnectedAppsPreferencesPanel(
                     url.push_str(&format!("&q={enc_q}"));
                 }
 
-                match Request::get(&url)
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
+                match authed_get(&url, Some(&jwt)).send().await {
                     Ok(resp) => {
-                        if !alive.is_alive() {
+                        if !alive.is_alive()
+                            || captured_epoch.is_some_and(|e| {
+                                session_ctrl.is_some_and(|sc| !sc.is_epoch_current(e))
+                            })
+                        {
                             return;
                         }
                         if resp.ok() {
@@ -156,6 +165,9 @@ pub fn ConnectedAppsPreferencesPanel(
         let alive = alive.clone();
         move || {
             let _ = set_loading_apps.try_set(true);
+            let captured_epoch = session_ctrl
+                .and_then(|sc| sc.model.try_get_untracked())
+                .map(|m| m.identity_epoch);
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() {
@@ -165,21 +177,29 @@ pub fn ConnectedAppsPreferencesPanel(
                     let _ = set_loading_apps.try_set(false);
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive()
+                    || captured_epoch.is_some_and(|e| {
+                        session_ctrl.is_some_and(|sc| !sc.is_epoch_current(e))
+                    })
+                {
                     return;
                 }
-                match Request::get("/api/connected-apps")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
+                match authed_get("/api/connected-apps", Some(&jwt)).send().await {
                     Ok(resp) => {
-                        if !alive.is_alive() {
+                        if !alive.is_alive()
+                            || captured_epoch.is_some_and(|e| {
+                                session_ctrl.is_some_and(|sc| !sc.is_epoch_current(e))
+                            })
+                        {
                             return;
                         }
                         if resp.ok() {
                             if let Ok(parsed) = resp.json::<ConnectedAppsResponse>().await {
-                                if !alive.is_alive() {
+                                if !alive.is_alive()
+                                    || captured_epoch.is_some_and(|e| {
+                                        session_ctrl.is_some_and(|sc| !sc.is_epoch_current(e))
+                                    })
+                                {
                                     return;
                                 }
                                 let is_google_connected = parsed
@@ -217,7 +237,27 @@ pub fn ConnectedAppsPreferencesPanel(
         }
     };
 
-    Effect::new(move |_| reload_connected_apps());
+    let last_tenant_did = StoredValue::new(Option::<Option<String>>::None);
+    Effect::new(move |_| {
+        let cur_did = current_user.get().and_then(|u| u.did_peer);
+        let changed = last_tenant_did.with_value(|prev| prev.as_ref() != Some(&cur_did));
+        if changed {
+            last_tenant_did.set_value(Some(cur_did));
+            set_apps_data.set(None);
+            set_drive_files.set(Vec::new());
+            set_preview_doc.set(None);
+            set_last_saved_link.set(None);
+            set_error_msg.set(None);
+            set_status_msg.set(None);
+            set_renaming_id.set(None);
+            set_delete_confirm_id.set(None);
+            set_folder_stack.set(vec![(
+                "root".to_string(),
+                i18n.tr_untracked("drive_my_drive_root", "My Drive"),
+            )]);
+            reload_connected_apps();
+        }
+    });
 
     Effect::new(move |_| {
         let _seq = live.pulse_seq.get();
@@ -275,8 +315,7 @@ pub fn ConnectedAppsPreferencesPanel(
                 if !alive.is_alive() {
                     return;
                 }
-                match Request::post("/api/oauth/google/revoke")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                match authed_post("/api/oauth/google/revoke", Some(&jwt))
                     .send()
                     .await
                 {
@@ -356,8 +395,7 @@ pub fn ConnectedAppsPreferencesPanel(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/drive/folders")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_post("/api/drive/folders", Some(&jwt))
                     .json(&serde_json::json!({
                         "name": name,
                         "parentId": parent_id,
@@ -462,8 +500,7 @@ pub fn ConnectedAppsPreferencesPanel(
                     payload["parentId"] = serde_json::json!(cur_folder);
                 }
 
-                if let Ok(req) = Request::post("/api/drive/save-doc")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_post("/api/drive/save-doc", Some(&jwt))
                     .json(&payload)
                 {
                     match req.send().await {
@@ -543,10 +580,7 @@ pub fn ConnectedAppsPreferencesPanel(
                     .as_string()
                     .unwrap_or_else(|| file.mime_type.clone());
                 let url = format!("/api/drive/files/{enc_id}/content?mimeType={enc_mime}");
-                match Request::get(&url)
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
+                match authed_get(&url, Some(&jwt)).send().await
                 {
                     Ok(resp) if resp.ok() => {
                         if let Ok(parsed) = resp.json::<DriveContentResponse>().await {
@@ -601,8 +635,7 @@ pub fn ConnectedAppsPreferencesPanel(
                     .as_string()
                     .unwrap_or(file_id);
                 let url = format!("/api/drive/files/{enc_id}/action");
-                if let Ok(req) = Request::post(&url)
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_post(&url, Some(&jwt))
                     .json(&serde_json::json!({
                         "action": action,
                         "name": name,

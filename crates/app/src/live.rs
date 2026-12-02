@@ -137,8 +137,7 @@ pub fn spawn_live_sse_connector(
     initial_jwt: ReadSignal<Option<String>>,
     active: Signal<bool>,
 ) {
-    use crate::models::{resolve_fresh_jwt, sleep_ms};
-    use gloo_net::http::Request;
+    use crate::models::{authed_post, resolve_fresh_jwt, sleep_ms};
     use serde::Deserialize;
     use wasm_bindgen::{closure::Closure, JsCast};
     use web_sys::{EventSource, MessageEvent};
@@ -234,15 +233,23 @@ pub fn spawn_live_sse_connector(
                 break;
             }
 
-            let ticket_opt = match Request::post("/api/events/ticket")
-                .header("Authorization", &format!("Bearer {jwt}"))
+            let mut auth_conflict = false;
+            let ticket_opt = match authed_post("/api/events/ticket", Some(&jwt))
                 .send()
                 .await
             {
                 Ok(resp) if resp.ok() => resp.json::<TicketResponse>().await.ok().map(|t| t.ticket),
+                Ok(resp) if matches!(resp.status(), 401 | 403 | 409) => {
+                    auth_conflict = true;
+                    None
+                }
                 _ => None,
             };
             if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+                break;
+            }
+            if auth_conflict {
+                let _ = live.connected.try_set(false);
                 break;
             }
 

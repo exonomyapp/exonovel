@@ -4,12 +4,19 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
   getSyncBaseSnapshot,
+  getSyncRootDir,
   isRemoteAncestorIncluded,
   loadSyncBaseIndex,
   removeSyncBaseSnapshot,
   runThreeWayMergeText,
   saveSyncBaseSnapshot,
+  type SyncBaseSource,
 } from './syncMerge.ts';
+import {
+  deleteSyncBaselineInDb,
+  hydrateSyncBaselinesFromDb,
+  saveSyncBaselineInDb,
+} from './neonDb.ts';
 
 const require = createRequire(import.meta.url);
 const ignoreFactory = require('ignore') as (options?: {
@@ -25,9 +32,14 @@ const ignoreFactory = require('ignore') as (options?: {
   };
 };
 
-const ROOT_DIR = process.cwd();
-const GITIGNORE_PATH = path.join(ROOT_DIR, '.gitignore');
-const PENDING_COMMIT_PATH = path.join(ROOT_DIR, '.local', 'pending-commit.json');
+function getGitignorePath(): string {
+  return path.join(getSyncRootDir(), '.gitignore');
+}
+
+function getPendingCommitPath(): string {
+  return path.join(getSyncRootDir(), '.local', 'pending-commit.json');
+}
+
 const PRODUCTION_SITE_URL = 'https://exonovel.exosystems.net';
 
 export {
@@ -49,6 +61,54 @@ function rememberNonAncestorCheck(key: string): void {
     nonAncestorRemoteCheckCache.clear();
   }
   nonAncestorRemoteCheckCache.add(key);
+}
+
+export function invalidateNonAncestorCacheForPath(relPath: string): void {
+  const normalized = normalizeRelativePath(relPath);
+  if (!normalized || normalized === '*') {
+    nonAncestorRemoteCheckCache.clear();
+    return;
+  }
+  const prefix = `${normalized}|`;
+  for (const key of Array.from(nonAncestorRemoteCheckCache)) {
+    if (key.startsWith(prefix)) {
+      nonAncestorRemoteCheckCache.delete(key);
+    }
+  }
+}
+
+async function persistBaselineSnapshot(
+  relPath: string,
+  blobSha: string,
+  buffer: Buffer,
+  source: SyncBaseSource,
+  headSha: string | null = null
+): Promise<void> {
+  const normalized = normalizeRelativePath(relPath);
+  saveSyncBaseSnapshot(normalized, blobSha, buffer, source, headSha);
+  invalidateNonAncestorCacheForPath(normalized);
+  try {
+    await saveSyncBaselineInDb({
+      relPath: normalized,
+      blobSha,
+      headSha,
+      source,
+      content: buffer,
+    });
+  } catch (err) {
+    console.warn(`Unable to persist baseline in Neon for ${normalized}:`, err);
+  }
+}
+
+async function removeBaselineSnapshotAndDb(relPath: string): Promise<void> {
+  const normalized = normalizeRelativePath(relPath);
+  removeSyncBaseSnapshot(normalized);
+  invalidateNonAncestorCacheForPath(normalized);
+  try {
+    await deleteSyncBaselineInDb(normalized);
+  } catch (err) {
+    console.warn(`Unable to delete baseline in Neon for ${normalized}:`, err);
+  }
 }
 
 // Permanent structural/secret boundaries that must never be walked, un-ignored, or exposed.
@@ -312,19 +372,21 @@ function resolveSafeSyncPath(
   ) {
     return null;
   }
+  const rootDir = getSyncRootDir();
   const normalized = normalizeRelativePath(trimmed);
-  const resolved = path.resolve(ROOT_DIR, normalized);
-  if (!resolved.startsWith(ROOT_DIR + path.sep)) {
+  const resolved = path.resolve(rootDir, normalized);
+  if (!resolved.startsWith(rootDir + path.sep)) {
     return null;
   }
   return { relPath: normalized, absPath: resolved };
 }
 
 function readGitignoreLines(): { rawLines: string[]; rulePatterns: string[] } {
-  if (!fs.existsSync(GITIGNORE_PATH)) {
+  const gitignorePath = getGitignorePath();
+  if (!fs.existsSync(gitignorePath)) {
     return { rawLines: [], rulePatterns: [] };
   }
-  const content = fs.readFileSync(GITIGNORE_PATH, 'utf8');
+  const content = fs.readFileSync(gitignorePath, 'utf8');
   const rawLines = content.split(/\r?\n/);
   const rulePatterns: string[] = [];
   for (const line of rawLines) {
@@ -376,7 +438,7 @@ export function addGitignorePattern(rawPattern: string): { pattern: string } {
     nextLines.pop();
   }
   nextLines.push(pattern, '');
-  fs.writeFileSync(GITIGNORE_PATH, nextLines.join('\n'), 'utf8');
+  fs.writeFileSync(getGitignorePath(), nextLines.join('\n'), 'utf8');
   return { pattern };
 }
 
@@ -385,7 +447,8 @@ export function removeGitignorePattern(rawPattern: string): { pattern: string } 
   if (LOCKED_GITIGNORE_PATTERNS.has(pattern)) {
     throw new Error(`Core safety rule "${pattern}" cannot be removed.`);
   }
-  if (!fs.existsSync(GITIGNORE_PATH)) {
+  const gitignorePath = getGitignorePath();
+  if (!fs.existsSync(gitignorePath)) {
     throw new Error('.gitignore file does not exist.');
   }
 
@@ -408,7 +471,7 @@ export function removeGitignorePattern(rawPattern: string): { pattern: string } 
     filtered.pop();
   }
   const output = filtered.length > 0 ? `${filtered.join('\n')}\n` : '';
-  fs.writeFileSync(GITIGNORE_PATH, output, 'utf8');
+  fs.writeFileSync(gitignorePath, output, 'utf8');
   return { pattern };
 }
 
@@ -553,8 +616,9 @@ function loadPendingCommitMeta(): {
   prBody?: string;
 } | null {
   try {
-    if (!fs.existsSync(PENDING_COMMIT_PATH)) return null;
-    const raw = JSON.parse(fs.readFileSync(PENDING_COMMIT_PATH, 'utf8')) as {
+    const pendingPath = getPendingCommitPath();
+    if (!fs.existsSync(pendingPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(pendingPath, 'utf8')) as {
       commitMessage?: unknown;
       branchName?: unknown;
       prTitle?: unknown;
@@ -577,8 +641,9 @@ function loadPendingCommitMeta(): {
 
 function clearPendingCommitMeta(): void {
   try {
-    if (fs.existsSync(PENDING_COMMIT_PATH)) {
-      fs.unlinkSync(PENDING_COMMIT_PATH);
+    const pendingPath = getPendingCommitPath();
+    if (fs.existsSync(pendingPath)) {
+      fs.unlinkSync(pendingPath);
     }
   } catch {
     // Ignore cleanup errors
@@ -920,8 +985,14 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
 
   const { headSha, remoteBlobs } = await fetchMainTreeSnapshot(token);
   const { rulePatterns, matcher } = buildGitignoreMatcher();
-  const baseIndex = loadSyncBaseIndex();
-  const localPaths = collectWorkspaceFiles(ROOT_DIR);
+  let baseIndex = loadSyncBaseIndex();
+  if (Object.keys(baseIndex).length === 0) {
+    const restored = await hydrateSyncBaselinesFromDb().catch(() => 0);
+    if (restored > 0) {
+      baseIndex = loadSyncBaseIndex();
+    }
+  }
+  const localPaths = collectWorkspaceFiles(getSyncRootDir());
   const localPathSet = new Set(localPaths);
 
   const changed: WorkspaceDiffEntry[] = [];
@@ -1018,7 +1089,7 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
       }
     } else {
       if (!baseRecord || baseRecord.blobSha !== remote.sha) {
-        saveSyncBaseSnapshot(relPath, remote.sha, content, 'seed');
+        await persistBaselineSnapshot(relPath, remote.sha, content, 'seed', headSha);
       }
     }
   }
@@ -1056,7 +1127,7 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
           remoteBuf.toString('utf8')
         );
         if (included) {
-          saveSyncBaseSnapshot(cand.relPath, cand.remoteSha, remoteBuf, 'merge');
+          await persistBaselineSnapshot(cand.relPath, cand.remoteSha, remoteBuf, 'merge', headSha);
           cand.entry.remoteUpdatedSinceBase = false;
           cand.entry.canPull = false;
           cand.entry.canPush = cand.entry.category !== 'superseded';
@@ -1417,7 +1488,7 @@ export async function pullFilesFromGitHub(
     const existsLocal =
       fs.existsSync(delTarget.absPath) && fs.statSync(delTarget.absPath).isFile();
     if (!existsLocal) {
-      removeSyncBaseSnapshot(delTarget.relPath);
+      await removeBaselineSnapshotAndDb(delTarget.relPath);
       continue;
     }
 
@@ -1425,7 +1496,7 @@ export async function pullFilesFromGitHub(
     const localSha = computeGitBlobSha(localBuf);
     if (overwriteSet.has(delTarget.relPath) || localSha === delTarget.baseSha) {
       fs.unlinkSync(delTarget.absPath);
-      removeSyncBaseSnapshot(delTarget.relPath);
+      await removeBaselineSnapshotAndDb(delTarget.relPath);
       deletedLocalPaths.push(delTarget.relPath);
       continue;
     }
@@ -1455,7 +1526,7 @@ export async function pullFilesFromGitHub(
 
     if (!existsLocal || overwriteSet.has(file.relPath)) {
       fs.writeFileSync(file.absPath, file.buffer);
-      saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'pull');
+      await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'pull', headSha);
       pulledPaths.push(file.relPath);
       continue;
     }
@@ -1463,7 +1534,7 @@ export async function pullFilesFromGitHub(
     const localBuf = fs.readFileSync(file.absPath);
     const localSha = computeGitBlobSha(localBuf);
     if (localSha === file.sha) {
-      saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'seed');
+      await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'seed', headSha);
       keptLocalPaths.push(file.relPath);
       continue;
     }
@@ -1471,11 +1542,12 @@ export async function pullFilesFromGitHub(
     const baseSnapshot = getSyncBaseSnapshot(file.relPath);
     if (baseSnapshot && localSha === baseSnapshot.blobSha) {
       fs.writeFileSync(file.absPath, file.buffer);
-      saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'pull');
+      await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'pull', headSha);
       pulledPaths.push(file.relPath);
       continue;
     }
     if (baseSnapshot && baseSnapshot.blobSha === file.sha) {
+      invalidateNonAncestorCacheForPath(file.relPath);
       keptLocalPaths.push(file.relPath);
       continue;
     }
@@ -1490,7 +1562,7 @@ export async function pullFilesFromGitHub(
       const baseText = baseSnapshot.buffer.toString('utf8');
       const remoteText = file.buffer.toString('utf8');
       if (isRemoteAncestorIncluded(localText, baseText, remoteText)) {
-        saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'merge');
+        await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'merge', headSha);
         keptLocalPaths.push(file.relPath);
         continue;
       }
@@ -1498,7 +1570,7 @@ export async function pullFilesFromGitHub(
 
       if (!merged.hasConflict) {
         fs.writeFileSync(file.absPath, Buffer.from(merged.text, 'utf8'));
-        saveSyncBaseSnapshot(file.relPath, file.sha, file.buffer, 'merge');
+        await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'merge', headSha);
         pulledPaths.push(file.relPath);
         autoMergedPaths.push(file.relPath);
       } else {
@@ -1568,7 +1640,7 @@ export async function resolveWorkspaceMerge(
     if (fs.existsSync(resolved.absPath) && fs.statSync(resolved.absPath).isFile()) {
       fs.unlinkSync(resolved.absPath);
     }
-    removeSyncBaseSnapshot(resolved.relPath);
+    await removeBaselineSnapshotAndDb(resolved.relPath);
     return { path: resolved.relPath, baseSha: null };
   }
 
@@ -1577,7 +1649,35 @@ export async function resolveWorkspaceMerge(
       fs.mkdirSync(path.dirname(resolved.absPath), { recursive: true });
       fs.writeFileSync(resolved.absPath, Buffer.from(params.resolvedContent, 'utf8'));
     }
-    removeSyncBaseSnapshot(resolved.relPath);
+    let anchorRemoteSha =
+      typeof params.remoteSha === 'string' && /^[a-f0-9]{40}$/i.test(params.remoteSha)
+        ? params.remoteSha
+        : null;
+    let currentHeadSha: string | null = null;
+    if (!anchorRemoteSha) {
+      const snapshot = await fetchMainTreeSnapshot(token);
+      currentHeadSha = snapshot.headSha;
+      anchorRemoteSha = snapshot.remoteBlobs.get(resolved.relPath)?.sha || null;
+    }
+    if (anchorRemoteSha) {
+      const blobRes = await githubRequest<{ content: string; encoding: string }>(
+        `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/blobs/${anchorRemoteSha}`,
+        { token }
+      );
+      const remoteBuf = Buffer.from(
+        blobRes.data.content.replace(/\n/g, ''),
+        blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
+      );
+      await persistBaselineSnapshot(
+        resolved.relPath,
+        anchorRemoteSha,
+        remoteBuf,
+        'merge',
+        currentHeadSha
+      );
+      return { path: resolved.relPath, baseSha: anchorRemoteSha };
+    }
+    await removeBaselineSnapshotAndDb(resolved.relPath);
     return { path: resolved.relPath, baseSha: null };
   }
 
@@ -1599,7 +1699,7 @@ export async function resolveWorkspaceMerge(
 
   fs.mkdirSync(path.dirname(resolved.absPath), { recursive: true });
   fs.writeFileSync(resolved.absPath, Buffer.from(params.resolvedContent, 'utf8'));
-  saveSyncBaseSnapshot(resolved.relPath, params.remoteSha, remoteBuf, 'merge');
+  await persistBaselineSnapshot(resolved.relPath, params.remoteSha, remoteBuf, 'merge');
 
   return { path: resolved.relPath, baseSha: params.remoteSha };
 }
@@ -1770,7 +1870,7 @@ export async function syncWorkspaceToGitHub(
           const baseText = item.baseSnapshot.buffer.toString('utf8');
           const remoteText = remoteBuf.toString('utf8');
           if (isRemoteAncestorIncluded(localText, baseText, remoteText)) {
-            saveSyncBaseSnapshot(item.file.relPath, item.remoteSha, remoteBuf, 'merge');
+            await persistBaselineSnapshot(item.file.relPath, item.remoteSha, remoteBuf, 'merge', headSha);
             return null;
           }
           const merged = runThreeWayMergeText(localText, baseText, remoteText);
@@ -1948,10 +2048,10 @@ export async function syncWorkspaceToGitHub(
     );
 
     for (const item of uploadedTreeEntries) {
-      saveSyncBaseSnapshot(item.path, item.uploadedSha, item.rawContent, 'push');
+      await persistBaselineSnapshot(item.path, item.uploadedSha, item.rawContent, 'push', commitSha);
     }
     for (const delPath of resolvedDeletePaths) {
-      removeSyncBaseSnapshot(delPath);
+      await removeBaselineSnapshotAndDb(delPath);
     }
     clearPendingCommitMeta();
 
@@ -2071,12 +2171,12 @@ export async function mergeGitHubPullRequest(params: {
 
   if (res.data.merged && prFiles.length > 0) {
     try {
-      const { remoteBlobs } = await fetchMainTreeSnapshot(token);
+      const { headSha: mergedHeadSha, remoteBlobs } = await fetchMainTreeSnapshot(token);
       await runWithConcurrency(prFiles, 6, async (prFile) => {
         if (prFile.previous_filename) {
           const prevResolved = resolveSafeSyncPath(prFile.previous_filename);
           if (prevResolved && !remoteBlobs.has(prevResolved.relPath)) {
-            removeSyncBaseSnapshot(prevResolved.relPath);
+            await removeBaselineSnapshotAndDb(prevResolved.relPath);
           }
         }
 
@@ -2088,7 +2188,7 @@ export async function mergeGitHubPullRequest(params: {
         const remoteMeta = remoteBlobs.get(resolved.relPath);
         if (!remoteMeta) {
           if (prFile.status === 'removed' && !fs.existsSync(resolved.absPath)) {
-            removeSyncBaseSnapshot(resolved.relPath);
+            await removeBaselineSnapshotAndDb(resolved.relPath);
           }
           return;
         }
@@ -2099,11 +2199,11 @@ export async function mergeGitHubPullRequest(params: {
           const localBuf = fs.readFileSync(resolved.absPath);
           const localSha = computeGitBlobSha(localBuf);
           if (localSha === remoteMeta.sha) {
-            saveSyncBaseSnapshot(resolved.relPath, remoteMeta.sha, localBuf, 'push');
+            await persistBaselineSnapshot(resolved.relPath, remoteMeta.sha, localBuf, 'push', mergedHeadSha);
             return;
           }
           if (prFile.sha && localSha === prFile.sha) {
-            saveSyncBaseSnapshot(resolved.relPath, prFile.sha, localBuf, 'push');
+            await persistBaselineSnapshot(resolved.relPath, prFile.sha, localBuf, 'push', mergedHeadSha);
             return;
           }
         }
@@ -2117,7 +2217,7 @@ export async function mergeGitHubPullRequest(params: {
             blobRes.data.content.replace(/\n/g, ''),
             blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
           );
-          saveSyncBaseSnapshot(resolved.relPath, remoteMeta.sha, remoteBuf, 'push');
+          await persistBaselineSnapshot(resolved.relPath, remoteMeta.sha, remoteBuf, 'push', mergedHeadSha);
         }
       });
     } catch {

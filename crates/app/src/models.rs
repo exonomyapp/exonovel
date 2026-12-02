@@ -143,6 +143,8 @@ pub struct VerifiedUser {
     pub account_status: String,
     pub authorized: bool,
     pub is_admin: bool,
+    #[serde(default = "default_true")]
+    pub is_primary_session: bool,
     pub profile: Option<UserProfile>,
     pub personas: Vec<UserPersona>,
     pub active_persona: Option<UserPersona>,
@@ -159,6 +161,8 @@ pub struct MeResponse {
 pub struct SwitchAccountResponse {
     pub ok: bool,
     pub authenticated: bool,
+    #[serde(default = "default_true")]
+    pub matches_primary_session: bool,
     pub user: VerifiedUser,
     pub accounts: Vec<RememberedAccountView>,
 }
@@ -312,6 +316,8 @@ pub struct RememberDeviceResponse {
     pub slot_id: String,
     pub active_slot_id: String,
     pub did_peer: String,
+    #[serde(default = "default_true")]
+    pub matches_primary_session: bool,
     #[serde(default)]
     pub active_user: Option<VerifiedUser>,
     pub accounts: Vec<RememberedAccountView>,
@@ -608,6 +614,10 @@ pub struct ScratchpadStateView {
     pub scratchpad_id: String,
     pub owner_did: String,
     pub is_owner: bool,
+    #[serde(default = "default_true")]
+    pub can_edit: bool,
+    #[serde(default)]
+    pub my_role: String,
     pub title: String,
     pub body: String,
     pub input_locale: String,
@@ -619,6 +629,12 @@ pub struct ScratchpadStateView {
     pub readers: Vec<ScratchpadReaderView>,
     pub candidates: Vec<CollaboratorCandidate>,
     pub updated_at: String,
+}
+
+impl ScratchpadStateView {
+    pub fn is_read_only(&self) -> bool {
+        !self.can_edit
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1047,6 +1063,79 @@ pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option
     Some(tok)
 }
 
+static CLIENT_EXPECTED_DID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn set_client_expected_did(did: Option<&str>) {
+    let cell = CLIENT_EXPECTED_DID.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = did
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+}
+
+pub fn current_client_expected_did() -> Option<String> {
+    CLIENT_EXPECTED_DID
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+/// Switched device slots authenticate exclusively via HttpOnly partition cookies (`"cookie-session"`)
+/// and must never fetch Neon Auth's primary-account JWT as fallback.
+pub fn should_fetch_primary_jwt_for_slot(fallback_jwt: Option<&str>) -> bool {
+    !matches!(fallback_jwt.map(str::trim), Some("cookie-session"))
+}
+
+fn apply_authed_headers(
+    mut req: gloo_net::http::RequestBuilder,
+    jwt: Option<&str>,
+    expected_did: Option<&str>,
+) -> gloo_net::http::RequestBuilder {
+    req = req
+        .cache(RequestCache::NoStore)
+        .credentials(RequestCredentials::Include);
+    if let Some(tok) = jwt
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != "cookie-session")
+    {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    if let Some(did) = expected_did.map(str::trim).filter(|d| !d.is_empty()) {
+        req = req.header("X-Expected-Did", did);
+    }
+    req
+}
+
+pub fn authed_get(url: &str, jwt: Option<&str>) -> gloo_net::http::RequestBuilder {
+    let did = current_client_expected_did();
+    apply_authed_headers(Request::get(url), jwt, did.as_deref())
+}
+
+pub fn authed_post(url: &str, jwt: Option<&str>) -> gloo_net::http::RequestBuilder {
+    let did = current_client_expected_did();
+    apply_authed_headers(Request::post(url), jwt, did.as_deref())
+}
+
+pub fn authed_put(url: &str, jwt: Option<&str>) -> gloo_net::http::RequestBuilder {
+    let did = current_client_expected_did();
+    apply_authed_headers(Request::put(url), jwt, did.as_deref())
+}
+
+pub fn authed_delete(url: &str, jwt: Option<&str>) -> gloo_net::http::RequestBuilder {
+    let did = current_client_expected_did();
+    apply_authed_headers(Request::delete(url), jwt, did.as_deref())
+}
+
+pub fn unpinned_authed_get(url: &str, jwt: Option<&str>) -> gloo_net::http::RequestBuilder {
+    apply_authed_headers(Request::get(url), jwt, None)
+}
+
+pub fn unpinned_authed_post(url: &str, jwt: Option<&str>) -> gloo_net::http::RequestBuilder {
+    apply_authed_headers(Request::post(url), jwt, None)
+}
+
 pub async fn resolve_fresh_jwt(
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
@@ -1056,6 +1145,9 @@ pub async fn resolve_fresh_jwt(
         .flatten()
         .and_then(|c| c.auth_url);
     let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+    if !should_fetch_primary_jwt_for_slot(fallback_jwt.as_deref()) {
+        return Some("cookie-session".to_string());
+    }
     if let Some(url) = auth_url {
         if let Some(fresh) = fetch_session_jwt(&url, None).await {
             return Some(fresh);
@@ -1074,21 +1166,20 @@ pub async fn load_authenticated_user(
     }
     let ts = js_sys::Date::now() as u64;
     let me_url = format!("/api/me?ts={ts}");
-    let mut req = Request::get(&me_url)
-        .cache(RequestCache::NoStore)
-        .credentials(RequestCredentials::Include);
-    if let Some(ref jwt) = jwt_opt {
-        req = req.header("Authorization", &format!("Bearer {jwt}"));
-    }
+    let req = unpinned_authed_get(&me_url, jwt_opt.as_deref());
     let resp = req.send().await.ok()?;
     if !resp.ok() {
         return None;
     }
     let me = resp.json::<MeResponse>().await.ok()?;
-    Some((
-        me.user,
-        jwt_opt.unwrap_or_else(|| "cookie-session".to_string()),
-    ))
+    set_client_expected_did(me.user.did_peer.as_deref());
+    let resolved_token = if !me.user.is_primary_session {
+        invalidate_jwt_cache();
+        "cookie-session".to_string()
+    } else {
+        jwt_opt.unwrap_or_else(|| "cookie-session".to_string())
+    };
+    Some((me.user, resolved_token))
 }
 
 pub async fn save_profile_patch(
@@ -1096,15 +1187,18 @@ pub async fn save_profile_patch(
     fallback_jwt: Option<&str>,
     patch: serde_json::Value,
 ) -> Result<ProfilePatchResponse, String> {
-    let fresh = match auth_url {
-        Some(url) => fetch_session_jwt(url, None).await,
-        None => None,
+    let fresh = if should_fetch_primary_jwt_for_slot(fallback_jwt) {
+        match auth_url {
+            Some(url) => fetch_session_jwt(url, None).await,
+            None => None,
+        }
+    } else {
+        Some("cookie-session".to_string())
     };
     let Some(jwt) = fresh.or_else(|| fallback_jwt.map(str::to_string)) else {
         return Err("Missing session token.".to_string());
     };
-    let req = Request::put("/api/profile")
-        .header("Authorization", &format!("Bearer {jwt}"))
+    let req = authed_put("/api/profile", Some(&jwt))
         .json(&patch)
         .map_err(|e| e.to_string())?;
     let resp = req.send().await.map_err(|e| e.to_string())?;
@@ -1126,15 +1220,18 @@ pub async fn upload_avatar_file(
     data_url: String,
     persona_did: Option<String>,
 ) -> Result<AvatarUploadResponse, String> {
-    let fresh = match auth_url {
-        Some(url) => fetch_session_jwt(url, None).await,
-        None => None,
+    let fresh = if should_fetch_primary_jwt_for_slot(fallback_jwt) {
+        match auth_url {
+            Some(url) => fetch_session_jwt(url, None).await,
+            None => None,
+        }
+    } else {
+        Some("cookie-session".to_string())
     };
     let Some(jwt) = fresh.or_else(|| fallback_jwt.map(str::to_string)) else {
         return Err("Missing session token.".to_string());
     };
-    let req = Request::post("/api/media/avatar")
-        .header("Authorization", &format!("Bearer {jwt}"))
+    let req = authed_post("/api/media/avatar", Some(&jwt))
         .json(&serde_json::json!({
             "dataUrl": data_url,
             "personaDid": persona_did,
@@ -1182,8 +1279,7 @@ pub async fn start_google_connect_flow(
     let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
         return Err("Missing active session token. Please sign in again.".to_string());
     };
-    let req = Request::post("/api/oauth/google/start")
-        .header("Authorization", &format!("Bearer {jwt}"))
+    let req = authed_post("/api/oauth/google/start", Some(&jwt))
         .json(&serde_json::json!({
             "returnTab": return_tab,
             "returnDocPath": return_doc_path,
@@ -1353,6 +1449,64 @@ pub fn display_name_for_user(user: &VerifiedUser) -> String {
         return email.clone();
     }
     "Writer".to_string()
+}
+
+pub fn apply_persona_to_user(user: &mut VerifiedUser, new_persona_did: &str) -> bool {
+    let target = new_persona_did.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let Some(persona) = user
+        .personas
+        .iter()
+        .find(|p| p.persona_did == target)
+        .cloned()
+    else {
+        return false;
+    };
+    user.active_persona = Some(persona);
+    if let Some(prof) = user.profile.as_mut() {
+        prof.active_persona_did = target.to_string();
+    }
+    true
+}
+
+pub fn format_document_header_title(
+    base_title: &str,
+    is_owner: bool,
+    can_edit: bool,
+    owner_name: &str,
+    reading_prefix: &str,
+    writing_with_prefix: &str,
+) -> String {
+    let clean_title = base_title.trim();
+    let effective_title = if clean_title.is_empty() {
+        "Untitled"
+    } else {
+        clean_title
+    };
+    if is_owner {
+        return effective_title.to_string();
+    }
+    let owner = owner_name.trim();
+    let owner_label = if owner.is_empty() { "Owner" } else { owner };
+    if !can_edit {
+        let rp = reading_prefix.trim();
+        if rp.is_empty() {
+            format!("Reading {owner_label} - {effective_title}")
+        } else {
+            format!("{rp} {owner_label} - {effective_title}")
+        }
+    } else {
+        let wp = writing_with_prefix.trim();
+        if wp.is_empty() {
+            format!("Writing w/{owner_label} - {effective_title}")
+        } else if wp.ends_with('/') {
+            format!("{wp}{owner_label} - {effective_title}")
+        } else {
+            format!("{wp} {owner_label} - {effective_title}")
+        }
+    }
 }
 
 pub fn invite_url_for_code(code: &str) -> String {
@@ -2293,6 +2447,7 @@ mod tests {
             slot_id: "slot-new".to_string(),
             active_slot_id: "slot-new".to_string(),
             did_peer: "did:peer:bob".to_string(),
+            matches_primary_session: true,
             active_user: None,
             accounts: vec![
                 sample_account_view("slot-a", "did:peer:alice", "/api/media/a", false),
@@ -2465,6 +2620,125 @@ mod tests {
             );
             used.push(next);
         }
+    }
+
+    fn sample_verified_user(did_peer: &str, active_persona_did: &str, is_primary: bool) -> VerifiedUser {
+        let p1 = UserPersona {
+            persona_did: format!("{did_peer}:p1"),
+            owner_did: did_peer.to_string(),
+            display_name: "Primary Pen".to_string(),
+            is_default: true,
+            ..Default::default()
+        };
+        let p2 = UserPersona {
+            persona_did: format!("{did_peer}:p2"),
+            owner_did: did_peer.to_string(),
+            display_name: "Mystery Alias".to_string(),
+            is_default: false,
+            ..Default::default()
+        };
+        let active = if active_persona_did == p2.persona_did {
+            p2.clone()
+        } else {
+            p1.clone()
+        };
+        VerifiedUser {
+            auth_user_id: format!("auth-{did_peer}"),
+            email: Some(format!("{did_peer}@example.com")),
+            email_editable: true,
+            name: Some(active.display_name.clone()),
+            did_peer: Some(did_peer.to_string()),
+            account_role: "user".to_string(),
+            account_status: "active".to_string(),
+            authorized: true,
+            is_admin: false,
+            is_primary_session: is_primary,
+            profile: Some(UserProfile {
+                did_peer: did_peer.to_string(),
+                active_persona_did: active.persona_did.clone(),
+                display_name: active.display_name.clone(),
+                ..Default::default()
+            }),
+            personas: vec![p1, p2],
+            active_persona: Some(active),
+        }
+    }
+
+    #[test]
+    fn feature_switch_contracts_pin_slot_b_and_block_primary_jwt_fallback() {
+        assert!(!should_fetch_primary_jwt_for_slot(Some("cookie-session")));
+        assert!(should_fetch_primary_jwt_for_slot(None));
+        assert!(should_fetch_primary_jwt_for_slot(Some("jwt-primary-token")));
+
+        set_client_expected_did(Some("did:peer:bob"));
+        assert_eq!(current_client_expected_did().as_deref(), Some("did:peer:bob"));
+        set_client_expected_did(None);
+        assert_eq!(current_client_expected_did(), None);
+    }
+
+    #[test]
+    fn feature_switch_contracts_persona_updates_active_persona_without_touching_tenant_did() {
+        let mut user = sample_verified_user("did:peer:bob", "did:peer:bob:p1", false);
+        assert_eq!(display_name_for_user(&user), "Primary Pen");
+        assert!(apply_persona_to_user(&mut user, "did:peer:bob:p2"));
+        assert_eq!(user.did_peer.as_deref(), Some("did:peer:bob"));
+        assert_eq!(display_name_for_user(&user), "Mystery Alias");
+        assert_eq!(
+            user.profile.as_ref().map(|p| p.active_persona_did.as_str()),
+            Some("did:peer:bob:p2")
+        );
+        assert!(!apply_persona_to_user(&mut user, "did:peer:bob:missing"));
+    }
+
+    #[test]
+    fn feature_switch_contracts_document_header_titles_distinguish_owner_collaborator_and_reader() {
+        assert_eq!(
+            format_document_header_title(
+                "Scratchpad",
+                true,
+                true,
+                "Tamir Halperin",
+                "Reading",
+                "Writing w/",
+            ),
+            "Scratchpad"
+        );
+        assert_eq!(
+            format_document_header_title(
+                "Scratchpad",
+                false,
+                true,
+                "Tamir Halperin",
+                "Reading",
+                "Writing w/",
+            ),
+            "Writing w/Tamir Halperin - Scratchpad"
+        );
+        assert_eq!(
+            format_document_header_title(
+                "Brainstorm my website",
+                false,
+                false,
+                "Isabella",
+                "Reading",
+                "Writing w/",
+            ),
+            "Reading Isabella - Brainstorm my website"
+        );
+
+        let reader_state = ScratchpadStateView {
+            can_edit: false,
+            my_role: "reader".to_string(),
+            ..Default::default()
+        };
+        assert!(reader_state.is_read_only());
+
+        let collab_state = ScratchpadStateView {
+            can_edit: true,
+            my_role: "collaborator".to_string(),
+            ..Default::default()
+        };
+        assert!(!collab_state.is_read_only());
     }
 }
 

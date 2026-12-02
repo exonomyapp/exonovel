@@ -447,6 +447,81 @@ def check_axum_error_double_wrap(path: str, masked: str) -> list[str]:
     return errors
 
 
+def strip_comments_keep_strings(src: str) -> str:
+    """Strip C-style comments cleanly while keeping string literals intact and preserving line count."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.extend("  ")
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.extend("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.extend("  ")
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def check_unpinned_client_requests(path: str, raw: str) -> list[str]:
+    """Ensure client modules use authed_*/unpinned_authed_* (X-Expected-Did) instead of raw Request:: for authenticated APIs."""
+    if not path.startswith("crates/app/src/") or path == "crates/app/src/models.rs":
+        return []
+    no_comments = strip_comments_keep_strings(raw)
+    scan_txt = strip_cfg_tests(no_comments)
+    errors: list[str] = []
+    public_ok = re.compile(
+        r"/api/(?:auth-config|i18n|guides|invites/preview)|sign-in|sign-up|sign-out"
+    )
+    for m in re.finditer(r"\bRequest::(?:get|post|put|delete)\s*\(", scan_txt):
+        win_start = max(0, m.start() - 260)
+        win_end = min(len(scan_txt), m.end() + 140)
+        snippet = scan_txt[win_start:win_end]
+        if not public_ok.search(snippet):
+            ln = scan_txt[: m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: raw `Request::*` outside `models.rs` on non-public endpoint; use `authed_*` or `unpinned_authed_*`"
+            )
+    return errors
+
+
+def check_static_user_props(path: str, masked: str) -> list[str]:
+    """Flag `*View` components accepting non-reactive `user: VerifiedUser` snapshots instead of `ReadSignal<Option<VerifiedUser>>`."""
+    if not path.startswith("crates/app/src/"):
+        return []
+    errors: list[str] = []
+    for m in re.finditer(r"\b(?:pub\s+)?fn\s+[A-Za-z0-9_]*View\s*\(", masked):
+        open_idx = m.end() - 1
+        close_idx = find_matching_brace(masked, open_idx, "(", ")")
+        if close_idx == -1:
+            continue
+        sig = masked[open_idx : close_idx + 1]
+        if re.search(r"\b[A-Za-z0-9_]*user\s*:\s*VerifiedUser\b", sig):
+            ln = masked[: m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: View component takes non-reactive `VerifiedUser` snapshot; pass `ReadSignal<Option<VerifiedUser>>` instead"
+            )
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
@@ -464,13 +539,15 @@ def main() -> int:
         issues.extend(check_live_sync_state_copy(p, raw))
         issues.extend(check_tenant_tx_result_error(p, masked))
         issues.extend(check_axum_error_double_wrap(p, masked))
+        issues.extend(check_unpinned_client_requests(p, raw))
+        issues.extend(check_static_user_props(p, masked))
     issues.extend(check_ftl_keys())
     if issues:
         print("AUDIT FAILED:")
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
     return 0
 
 

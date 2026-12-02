@@ -1,17 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use gloo_net::http::Request;
 use leptos::prelude::*;
 
 use crate::{
     live::use_live_sync,
     models::{
-        copy_text_to_clipboard, extract_api_error_message, resolve_fresh_jwt, save_profile_patch,
-        start_google_connect_flow, use_alive_guard, AdrRecord, AuthConfigResponse, CmsAdrsResponse,
-        CmsTasksResponse, CmsToolingResponse, ConnectedAppsResponse, DriveBackupResponse,
-        DriveSaveResponse, MaturityNoteItem, OwnerExternalTask, ProviderModelInfo, ToolCatalogItem,
-        VerifiedUser,
+        authed_get, authed_post, authed_put, copy_text_to_clipboard, extract_api_error_message,
+        resolve_fresh_jwt, save_profile_patch, start_google_connect_flow, use_alive_guard,
+        AdrRecord, AuthConfigResponse, CmsAdrsResponse, CmsTasksResponse, CmsToolingResponse,
+        ConnectedAppsResponse, DriveBackupResponse, DriveSaveResponse, MaturityNoteItem,
+        OwnerExternalTask, ProviderModelInfo, ToolCatalogItem, VerifiedUser,
     },
+    session::SessionController,
     ui::{
         normalize_split_nav_width, select_opt, use_split_resize, ExoSelect,
         ExoSplitAsideShell, ExoSplitContentShell, ExoSplitPage,
@@ -115,6 +115,17 @@ pub fn DocsCmsView(
 ) -> impl IntoView {
     let live = use_live_sync();
     let alive = use_alive_guard();
+    let session_ctrl = use_context::<SessionController>();
+    let current_epoch = move || -> u64 {
+        session_ctrl
+            .and_then(|sc| sc.model.try_get_untracked())
+            .map(|m| m.identity_epoch)
+            .unwrap_or(0)
+    };
+    let is_epoch_current = move |captured_epoch: u64| -> bool {
+        session_ctrl.is_none_or(|sc| sc.is_epoch_current(captured_epoch))
+    };
+    let last_tenant_did = StoredValue::new(None::<String>);
 
     let initial_docs_w = current_user
         .get_untracked()
@@ -263,28 +274,25 @@ pub fn DocsCmsView(
     let reload_google_status = {
         let alive = alive.clone();
         move || {
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = Request::get("/api/connected-apps")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/connected-apps", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(parsed) = resp.json::<ConnectedAppsResponse>().await {
-                            if !alive.is_alive() {
+                            if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                                 return;
                             }
                             if let Some(app) = parsed
@@ -309,28 +317,25 @@ pub fn DocsCmsView(
         let alive = alive.clone();
         move || {
             reload_google_status();
+            let captured_epoch = current_epoch();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                     return;
                 };
-                if !alive.is_alive() {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = Request::get("/api/cms/adrs?locale=en")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/cms/adrs?locale=en", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
                         if let Ok(data) = resp.json::<CmsAdrsResponse>().await {
-                            if !alive.is_alive() {
+                            if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                                 return;
                             }
                             let cur = active_doc_path.try_get_untracked().unwrap_or_default();
@@ -348,12 +353,8 @@ pub fn DocsCmsView(
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/cms/tooling")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/cms/tooling", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
@@ -364,12 +365,8 @@ pub fn DocsCmsView(
                         }
                     }
                 }
-                if let Ok(resp) = Request::get("/api/cms/tasks")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
-                    if !alive.is_alive() {
+                if let Ok(resp) = authed_get("/api/cms/tasks", Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
                     if resp.ok() {
@@ -383,7 +380,19 @@ pub fn DocsCmsView(
     };
 
     Effect::new(move |_| {
-        let _did = current_user.get().and_then(|u| u.did_peer);
+        let next_did = current_user.get().and_then(|u| u.did_peer);
+        if next_did != last_tenant_did.get_value() {
+            last_tenant_did.set_value(next_did);
+            let _ = set_adrs.try_set(Vec::new());
+            let _ = set_tools.try_set(Vec::new());
+            let _ = set_notes.try_set(Vec::new());
+            let _ = set_models.try_set(Vec::new());
+            let _ = set_tasks.try_set(Vec::new());
+            let _ = set_google_connected.try_set(false);
+            let _ = set_google_email.try_set(String::new());
+            let _ = set_drive_link.try_set(None);
+            let _ = set_busy_msg.try_set(None);
+        }
         reload_cms();
     });
 
@@ -443,14 +452,13 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/drive/save-doc")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/drive/save-doc", Some(&jwt)).json(
+                    &serde_json::json!({
                         "relPath": rel_path,
                         "folderName": "ExoNovel Docs",
                         "format": format,
-                    }))
-                {
+                    }),
+                ) {
                     match req.send().await {
                         Ok(resp) if resp.ok() => {
                             if let Ok(saved) = resp.json::<DriveSaveResponse>().await {
@@ -510,13 +518,12 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/drive/backup-archive")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/drive/backup-archive", Some(&jwt)).json(
+                    &serde_json::json!({
                         "rootFolderName": "ExoNovel Docs",
                         "format": fmt,
-                    }))
-                {
+                    }),
+                ) {
                     match req.send().await {
                         Ok(resp) if resp.ok() => {
                             if let Ok(res) = resp.json::<DriveBackupResponse>().await {
@@ -576,8 +583,7 @@ pub fn DocsCmsView(
                     return;
                 }
                 let url = format!("/api/cms/tasks/{task_key}/toggle");
-                if let Ok(req) = Request::post(&url)
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_post(&url, Some(&jwt))
                     .json(&serde_json::json!({ "isDone": next_done }))
                 {
                     if let Ok(resp) = req.send().await {
@@ -670,10 +676,7 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/cms/adrs")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&payload)
-                {
+                if let Ok(req) = authed_post("/api/cms/adrs", Some(&jwt)).json(&payload) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -717,16 +720,15 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/cms/dependencies")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/cms/dependencies", Some(&jwt)).json(
+                    &serde_json::json!({
                         "adrId": adr_id,
                         "toolKey": tool_key,
                         "requiredConstraint": constraint,
                         "blockingCapability": capability,
                         "isSatisfied": satisfied,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -758,11 +760,7 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(resp) = Request::post("/api/cms/scan")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .send()
-                    .await
-                {
+                if let Ok(resp) = authed_post("/api/cms/scan", Some(&jwt)).send().await {
                     if !alive.is_alive() {
                         return;
                     }
@@ -795,8 +793,7 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(resp) = Request::post("/api/cms/models/refresh")
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(resp) = authed_post("/api/cms/models/refresh", Some(&jwt))
                     .send()
                     .await
                 {
@@ -831,10 +828,9 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/cms/proposals")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({ "toolKey": tool_key, "adrId": serde_json::Value::Null }))
-                {
+                if let Ok(req) = authed_post("/api/cms/proposals", Some(&jwt)).json(
+                    &serde_json::json!({ "toolKey": tool_key, "adrId": serde_json::Value::Null }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
@@ -870,8 +866,7 @@ pub fn DocsCmsView(
                     return;
                 }
                 let url = format!("/api/cms/proposals/{note_id}");
-                if let Ok(req) = Request::put(&url)
-                    .header("Authorization", &format!("Bearer {jwt}"))
+                if let Ok(req) = authed_put(&url, Some(&jwt))
                     .json(&serde_json::json!({ "status": status }))
                 {
                     if let Ok(resp) = req.send().await {
@@ -908,17 +903,16 @@ pub fn DocsCmsView(
                 if !alive.is_alive() {
                     return;
                 }
-                if let Ok(req) = Request::post("/api/cms/tooling")
-                    .header("Authorization", &format!("Bearer {jwt}"))
-                    .json(&serde_json::json!({
+                if let Ok(req) = authed_post("/api/cms/tooling", Some(&jwt)).json(
+                    &serde_json::json!({
                         "toolKey": key,
                         "name": name,
                         "ecosystem": "crates.io",
                         "packageName": pkg,
                         "installedVersion": ver,
                         "purpose": purpose,
-                    }))
-                {
+                    }),
+                ) {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() {
                             return;
