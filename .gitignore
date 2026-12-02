@@ -8,3 +8,6 @@ target/
 .env*
 !.env.example
 .neon
+__pycache__/
+*.pyc
+.venv/

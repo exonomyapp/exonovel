@@ -42,6 +42,18 @@ const subscribers = new Set<Response>();
 let pollTimer: NodeJS.Timeout | null = null;
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let pollInFlight = false;
+let onRemoteBranchChanged: (() => void) | null = null;
+let initialMemoryProgressProvider: (() => Record<string, unknown>) | null = null;
+
+export function setOnRemoteBranchChanged(cb: (() => void) | null): void {
+  onRemoteBranchChanged = cb;
+}
+
+export function setInitialMemoryProgressProvider(
+  cb: (() => Record<string, unknown>) | null
+): void {
+  initialMemoryProgressProvider = cb;
+}
 
 function broadcastEvent(eventName: string, payload: Record<string, unknown>): void {
   const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -51,6 +63,12 @@ function broadcastEvent(eventName: string, payload: Record<string, unknown>): vo
     } catch {
       subscribers.delete(res);
     }
+  }
+}
+
+export function broadcastMemoryEvent(payload: Record<string, unknown>): void {
+  if (subscribers.size > 0) {
+    broadcastEvent('memory', payload);
   }
 }
 
@@ -145,6 +163,9 @@ async function pollGitHubChanges(): Promise<void> {
     }
 
     if (changedKeys.length > 0) {
+      if (changedKeys.includes('branch') && onRemoteBranchChanged) {
+        onRemoteBranchChanged();
+      }
       broadcastEvent('update', {
         source: 'github',
         changed: changedKeys,
@@ -193,6 +214,15 @@ export function subscribeGitHubEvents(req: Request, res: Response): void {
   res.write(
     `event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`
   );
+  if (initialMemoryProgressProvider) {
+    try {
+      res.write(
+        `event: memory\ndata: ${JSON.stringify(initialMemoryProgressProvider())}\n\n`
+      );
+    } catch {
+      // Ignore initial memory snapshot error
+    }
+  }
   ensureMonitorLoops();
 
   req.on('close', () => {

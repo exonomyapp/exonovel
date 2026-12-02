@@ -1,0 +1,52 @@
+{
+  "upstream": {
+    "repo": "adamosophy/Excalidraw-rs",
+    "branch": "main",
+    "commit_sha": "5168e103c0ef244dd98b91cc1c448e59efe6a68e",
+    "commit_date": "2026-12-01T19:10:51Z",
+    "commit_message": "Force push to sync work environment setup with Cole Medin's AI Factory in concert with his Archon workflow manager.",
+    "synced_at": "2026-12-02T12:22:54.511957Z"
+  },
+  "scope": {
+    "included_paths": [
+      "scripts/factory/rehydrate.sh",
+      "scripts/factory/ladybug_memory_mcp.py",
+      "scripts/factory/sync_ladybug_memory.py",
+      "scripts/factory/opencode.jsonc",
+      "scripts/factory/archon-config.yaml"
+    ],
+    "excluded_components": [
+      "archon runtime/web",
+      "factory/",
+      "excalidraw-upstream",
+      "excalidraw crates"
+    ]
+  },
+  "watched_blob_shas": {
+    "scripts/factory/rehydrate.sh": "1c5db96e2ee5755c6bec4a51eb2b1bb53f702c50",
+    "scripts/factory/ladybug_memory_mcp.py": "8eb6c5d74f33ef0261d5acb49b6bad50d558513b",
+    "scripts/factory/sync_ladybug_memory.py": "33ec0f65c042e50b21f4954ac1fed1c88e6f8e92",
+    "scripts/factory/opencode.jsonc": "f0479e1199e52413b11c9157e2e162de6d1c4111",
+    "scripts/factory/archon-config.yaml": "703dd8b0bca520544faf2ba787d9faed3d6e5a53"
+  },
+  "tooling": {
+    "codebase_memory_version": "v0.12.1",
+    "codebase_memory_tar_url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-linux-amd64-portable.tar.gz",
+    "codebase_memory_checksum_url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/checksums.txt",
+    "opencode_version": "2.4.3",
+    "opencode_sha256": "1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7",
+    "opencode_tar_url": "https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-linux-x64.tar.gz",
+    "uv_installer_url": "https://astral.sh/uv/install.sh",
+    "ladybug_pip_specs": [
+      "mcp-server-ladybug==0.1.3",
+      "ladybug==0.23.0"
+    ]
+  },
+  "model_tiers": {
+    "L": "opencode/hy4-flash-free",
+    "M": "opencode/deepseek-v4.1-flash-free",
+    "S": "opencode/nemotron-3.5-lightning-free",
+    "D": "opencode/hy4-flash-free"
+  },
+  "extra_schema_ddl": []
+}

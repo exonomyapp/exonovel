@@ -3,7 +3,13 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { notifyWorkspaceChange, subscribeGitHubEvents } from './githubMonitor.ts';
+import {
+  broadcastMemoryEvent,
+  notifyWorkspaceChange,
+  setInitialMemoryProgressProvider,
+  setOnRemoteBranchChanged,
+  subscribeGitHubEvents,
+} from './githubMonitor.ts';
 import {
   addGitignorePattern,
   computeWorkspaceDiff,
@@ -31,6 +37,14 @@ import {
   setWorkspaceSessionCookie,
   unlockWithWorkspacePasscode,
 } from './workspaceAuth.ts';
+import {
+  checkMemoryIfChanged,
+  getMemoryBridgeStatus,
+  getMemoryProgress,
+  onMemoryProgress,
+  startMemoryBridge,
+  triggerMemoryRefresh,
+} from './memoryBridge.ts';
 
 const ROOT_DIR = process.cwd();
 const envLocalPath = path.join(ROOT_DIR, '.env.local');
@@ -164,6 +178,7 @@ async function startServer() {
 
   app.get('/api/admin/github/status', requireWorkspaceSession, async (_req, res) => {
     try {
+      void checkMemoryIfChanged('sync-console-status');
       const status = await getGitHubSyncStatus();
       res.setHeader('Cache-Control', 'no-store');
       res.json(status);
@@ -220,8 +235,33 @@ async function startServer() {
     }
   );
 
+  app.get('/api/admin/memory/status', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const status = await getMemoryBridgeStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to query memory status.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/sync', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const result = await triggerMemoryRefresh('manual-admin');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to refresh memory indexes.',
+      });
+    }
+  });
+
   app.get('/api/admin/github/diff', requireWorkspaceSession, async (_req, res) => {
     try {
+      void checkMemoryIfChanged('sync-console-diff');
       const diff = await computeWorkspaceDiff();
       res.setHeader('Cache-Control', 'no-store');
       res.json(diff);
@@ -265,18 +305,21 @@ async function startServer() {
       if (action === 'add') {
         const result = addGitignorePattern(value);
         notifyWorkspaceChange('gitignore');
+        void checkMemoryIfChanged('gitignore');
         res.json({ ok: true, ...result });
         return;
       }
       if (action === 'remove') {
         const result = removeGitignorePattern(value);
         notifyWorkspaceChange('gitignore');
+        void checkMemoryIfChanged('gitignore');
         res.json({ ok: true, ...result });
         return;
       }
       if (action === 'unignore') {
         const result = unignoreFileInGitignore(value);
         notifyWorkspaceChange('gitignore');
+        void checkMemoryIfChanged('gitignore');
         res.json({ ok: true, ...result });
         return;
       }
@@ -309,6 +352,7 @@ async function startServer() {
         overwritePaths,
       });
       notifyWorkspaceChange('pull');
+      void triggerMemoryRefresh('github-pull');
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -365,6 +409,7 @@ async function startServer() {
           action,
         });
         notifyWorkspaceChange('resolve-merge');
+        void triggerMemoryRefresh('resolve-merge');
         res.setHeader('Cache-Control', 'no-store');
         res.json({ ok: true, ...result });
       } catch (err) {
@@ -416,6 +461,7 @@ async function startServer() {
         knownRemoteShas,
       });
       notifyWorkspaceChange('sync');
+      void checkMemoryIfChanged('github-push');
       res.json(result);
     } catch (err) {
       if (err instanceof GitHubSyncConflictError) {
@@ -441,6 +487,7 @@ async function startServer() {
         mergeMethod: 'merge',
       });
       notifyWorkspaceChange('merge');
+      void checkMemoryIfChanged('github-pr-merge');
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -463,8 +510,17 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
+  setInitialMemoryProgressProvider(() => ({ ...getMemoryProgress() }));
+  setOnRemoteBranchChanged(() => {
+    void checkMemoryIfChanged('remote-main-update');
+  });
+  onMemoryProgress((progress) => {
+    broadcastMemoryEvent({ ...progress });
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ExoNovel Sync Console listening on http://0.0.0.0:${PORT}`);
+    void startMemoryBridge();
   });
 }
 

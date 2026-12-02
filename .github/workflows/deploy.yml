@@ -31,13 +31,23 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '24'
-          cache: 'npm'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
 
       - name: Install workspace verification dependencies
-        run: npm ci 2>&1 | tee -a /tmp/ci-build.log
+        run: bun install --frozen-lockfile 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Run static Rust/WASM/tenancy audit
         run: python3 .agents/skills/exonovel-rust-audit/scripts/audit.py 2>&1 | tee -a /tmp/ci-build.log
@@ -60,14 +70,14 @@ jobs:
 
       - name: Install Playwright Chromium & system dependencies
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium 2>&1 | tee -a /tmp/ci-build.log
+        run: ./node_modules/.bin/playwright install --with-deps chromium 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Install Playwright Chromium OS dependencies (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium 2>&1 | tee -a /tmp/ci-build.log
+        run: ./node_modules/.bin/playwright install-deps chromium 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Run Playwright responsive stacking & switching matrix
-        run: npx playwright test --project=desktop --project=mobile 2>&1 | tee -a /tmp/ci-build.log
+        run: ./node_modules/.bin/playwright test --project=desktop --project=mobile 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Install stable Rust toolchain with WASM target
         uses: dtolnay/rust-toolchain@stable

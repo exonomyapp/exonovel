@@ -20,6 +20,7 @@ import {
   GitPullRequest,
   Globe,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -128,6 +129,33 @@ interface ProductionProbeResult {
   checkedAt: string;
   allHealthy: boolean;
   results: ProductionProbeItem[];
+}
+
+interface MemoryProgressPayload {
+  active: boolean;
+  percent: number;
+  phase: string;
+  description: string;
+  reason: string;
+  updatedAt: string | null;
+  error: string | null;
+}
+
+interface MemoryModelRepair {
+  requested: string;
+  resolved: string;
+  reason: string;
+}
+
+interface MemoryStatusSnapshot {
+  bootstrapping: boolean;
+  progress: MemoryProgressPayload;
+  ladybugHealthy: boolean;
+  codebaseMemoryInstalled: boolean;
+  opencodeInstalled: boolean;
+  modelTiers: Record<string, string>;
+  upstreamModelTiers: Record<string, string>;
+  modelTiersRepaired: Record<string, MemoryModelRepair>;
 }
 
 type SyncFileCategory = 'app' | 'console' | 'superseded';
@@ -361,6 +389,9 @@ export function GitHubSyncPanel({
   const [statusPanelExpanded, setStatusPanelExpanded] = useState(false);
   const prefsLoadedRef = useRef(false);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [memoryProgress, setMemoryProgress] = useState<MemoryProgressPayload | null>(null);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatusSnapshot | null>(null);
+  const [memorySyncing, setMemorySyncing] = useState(false);
 
   const [mergeQueue, setMergeQueue] = useState<MergeConflictEntry[]>([]);
   const [mergeDrafts, setMergeDrafts] = useState<Record<string, string>>({});
@@ -432,14 +463,25 @@ export function GitHubSyncPanel({
     setError(null);
     setConfirmDirectPush(false);
     try {
-      const [statusRes, diffRes, probeRes, prefsRes] = await Promise.all([
+      const [statusRes, diffRes, probeRes, prefsRes, memoryRes] = await Promise.all([
         authFetch('/api/admin/github/status'),
         authFetch('/api/admin/github/diff'),
         authFetch('/api/admin/github/prod-probe').catch(() => null),
         !prefsLoadedRef.current
           ? authFetch('/api/admin/github/ui-prefs').catch(() => null)
           : Promise.resolve(null),
+        authFetch('/api/admin/memory/status').catch(() => null),
       ]);
+
+      if (memoryRes && memoryRes.ok) {
+        const memData = (await memoryRes.json().catch(() => null)) as MemoryStatusSnapshot | null;
+        if (memData) {
+          setMemoryStatus(memData);
+          if (memData.progress) {
+            setMemoryProgress(memData.progress);
+          }
+        }
+      }
 
       if (prefsRes && prefsRes.ok) {
         const prefsData = (await prefsRes.json().catch(() => null)) as {
@@ -587,6 +629,7 @@ export function GitHubSyncPanel({
         const decoder = new TextDecoder();
         let buffer = '';
         let currentEvent = 'message';
+        let dataLines: string[] = [];
 
         while (active) {
           const { done, value } = await reader.read();
@@ -600,10 +643,28 @@ export function GitHubSyncPanel({
             if (line === '') {
               if (currentEvent === 'update') {
                 void loadGitHubSync();
+              } else if (currentEvent === 'memory' && dataLines.length > 0) {
+                try {
+                  const parsed = JSON.parse(dataLines.join('\n')) as MemoryProgressPayload;
+                  setMemoryProgress(parsed);
+                  if (!parsed.active) {
+                    void authFetch('/api/admin/memory/status')
+                      .then((r) => (r.ok ? r.json() : null))
+                      .then((memData: MemoryStatusSnapshot | null) => {
+                        if (memData) setMemoryStatus(memData);
+                      })
+                      .catch(() => {});
+                  }
+                } catch {
+                  // Ignore malformed SSE memory payload
+                }
               }
               currentEvent = 'message';
+              dataLines = [];
             } else if (line.startsWith('event:')) {
               currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
             }
             lineEnd = buffer.indexOf('\n');
           }
@@ -1494,6 +1555,130 @@ export function GitHubSyncPanel({
                 );
               })()}
             </div>
+
+            {(() => {
+              const active = Boolean(memoryProgress?.active || memoryStatus?.bootstrapping);
+              const rawPercent = memoryProgress?.percent ?? (active ? 8 : 100);
+              const pct = Math.max(0, Math.min(100, rawPercent));
+              const hasError = Boolean(memoryProgress?.error);
+              const tiers = memoryStatus?.modelTiers || {};
+              const repairedCount = Object.keys(memoryStatus?.modelTiersRepaired || {}).length;
+              const shortModel = (id?: string) =>
+                id ? id.replace(/^opencode\//, '') : '—';
+
+              const triggerManualMemorySync = async () => {
+                if (memorySyncing) return;
+                setMemorySyncing(true);
+                setMemoryProgress({
+                  active: true,
+                  percent: 12,
+                  phase: 'checking',
+                  description: 'Checking Excalidraw-rs upstream, L/M/S/D models & local memory indexes...',
+                  reason: 'manual-admin',
+                  updatedAt: new Date().toISOString(),
+                  error: null,
+                });
+                try {
+                  await authFetch('/api/admin/memory/sync', { method: 'POST' });
+                  const memRes = await authFetch('/api/admin/memory/status');
+                  if (memRes.ok) {
+                    const memData = (await memRes.json()) as MemoryStatusSnapshot;
+                    setMemoryStatus(memData);
+                    if (memData.progress) setMemoryProgress(memData.progress);
+                  }
+                } finally {
+                  setMemorySyncing(false);
+                }
+              };
+
+              return (
+                <div
+                  aria-live="polite"
+                  className="border border-[#E5E0D5] dark:border-[#262B36] rounded-md bg-[#FAF8F4] dark:bg-[#111317] px-3 py-1.5 text-xs space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 leading-tight">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0 flex-1">
+                      <span className="font-medium text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap">
+                        {active
+                          ? 'Memory & Model Sync'
+                          : hasError
+                            ? 'Memory Sync Issue'
+                            : 'Memory & OpenCode Free'}
+                      </span>
+                      <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
+                      {active || hasError ? (
+                        <span
+                          className={`truncate min-w-0 ${
+                            hasError
+                              ? 'text-red-700 dark:text-red-400'
+                              : 'text-[#57534E] dark:text-[#9CA3AF]'
+                          }`}
+                        >
+                          {memoryProgress?.description || 'Updating memory & models...'}
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate min-w-0">
+                          L:{shortModel(tiers.L)} · M:{shortModel(tiers.M)} · S:
+                          {shortModel(tiers.S)} · D:{shortModel(tiers.D)}
+                          {repairedCount > 0 ? ` (${repairedCount} auto-repaired)` : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      {active && memoryProgress?.reason && (
+                        <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                          {memoryProgress.reason}
+                        </span>
+                      )}
+                      <span
+                        className={`font-mono tabular-nums text-[11px] font-medium ${
+                          hasError
+                            ? 'text-red-700 dark:text-red-400'
+                            : active
+                              ? 'text-[#1D4ED8] dark:text-[#60A5FA]'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {pct}%
+                      </span>
+                      <button
+                        type="button"
+                        disabled={active || memorySyncing}
+                        onClick={() => void triggerManualMemorySync()}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[11px] leading-tight text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${active || memorySyncing ? 'animate-spin' : ''}`}
+                        />
+                        <span>{active || memorySyncing ? 'Syncing' : 'Check'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {active && (
+                    <div
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pct}
+                      aria-label={memoryProgress?.description || 'Memory and model hot-swap progress'}
+                      className="h-1.5 w-full rounded-[3px] overflow-hidden bg-[#E5E0D5]/80 dark:bg-[#262B36]"
+                    >
+                      <div
+                        style={{ width: `${Math.max(4, pct)}%` }}
+                        className="relative h-full rounded-[3px] bg-[#1D4ED8] dark:bg-[#3B82F6] transition-[width] duration-500 ease-out overflow-hidden"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="exo-progress-shimmer absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/40 to-transparent"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {githubStatus.checkRuns.length > 0 && (
               <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
