@@ -38,10 +38,17 @@ import {
   unlockWithWorkspacePasscode,
 } from './workspaceAuth.ts';
 import {
+  addOrUpdateMemoryLesson,
   checkMemoryIfChanged,
+  evaluateDecisionModel,
+  getMemoryActivityPayload,
   getMemoryBridgeStatus,
+  getMemoryGraphPayload,
   getMemoryProgress,
   onMemoryProgress,
+  readIndexedDocContent,
+  reconcileMemoryLessons,
+  runReadOnlyMemoryQuery,
   startMemoryBridge,
   triggerMemoryRefresh,
 } from './memoryBridge.ts';
@@ -59,10 +66,16 @@ if (fs.existsSync(envPath)) {
 const PORT = Number(process.env.PORT || 3000);
 
 async function startServer() {
-  await hydrateSyncBaselinesFromDb().catch((err) => {
-    console.warn('Skipped initial Neon baseline hydration:', err);
-    return 0;
-  });
+  await Promise.all([
+    hydrateSyncBaselinesFromDb().catch((err) => {
+      console.warn('Skipped initial Neon baseline hydration:', err);
+      return 0;
+    }),
+    reconcileMemoryLessons(false).catch((err) => {
+      console.warn('Skipped initial Neon lesson sync:', err);
+      return null;
+    }),
+  ]);
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
@@ -255,6 +268,125 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to refresh memory indexes.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/graph', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const ghStatus = await getGitHubSyncStatus().catch(() => null);
+      const ciGreen = Boolean(
+        ghStatus?.checkRuns?.some(
+          (r) =>
+            r.status === 'completed' &&
+            r.conclusion === 'success' &&
+            r.name.toLowerCase().includes('ci')
+        )
+      );
+      const payload = await getMemoryGraphPayload(ciGreen);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(payload.ok ? 200 : 503).json(payload);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to query memory graph.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/activity', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const ghStatus = await getGitHubSyncStatus().catch(() => null);
+      const ciGreen = Boolean(
+        ghStatus?.checkRuns?.some(
+          (r) =>
+            r.status === 'completed' &&
+            r.conclusion === 'success' &&
+            r.name.toLowerCase().includes('ci')
+        )
+      );
+      const payload = await getMemoryActivityPayload(ciGreen);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load memory activity.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/lessons', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const result = await reconcileMemoryLessons(false);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to synchronize lessons.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/lessons', requireWorkspaceSession, async (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id : '';
+    const category = typeof req.body?.category === 'string' ? req.body.category : 'general';
+    const summary = typeof req.body?.summary === 'string' ? req.body.summary : '';
+    const status = typeof req.body?.status === 'string' ? req.body.status : 'verified';
+    try {
+      const result = await addOrUpdateMemoryLesson({ id, category, summary, status });
+      notifyWorkspaceChange('memory-lesson');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to persist lesson.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/doc', requireWorkspaceSession, (req, res) => {
+    const rawPath = typeof req.query?.path === 'string' ? req.query.path : '';
+    try {
+      const doc = readIndexedDocContent(rawPath);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(doc);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to open document.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/decision-eval', requireWorkspaceSession, async (req, res) => {
+    try {
+      const result = await evaluateDecisionModel({
+        state: typeof req.body?.state === 'string' ? req.body.state : '',
+        question: typeof req.body?.question === 'string' ? req.body.question : '',
+        options: Array.isArray(req.body?.options) ? req.body.options : [],
+        type: typeof req.body?.type === 'string' ? req.body.type : 'choice',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to run Julia-1-ONNX evaluation.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/query', requireWorkspaceSession, async (req, res) => {
+    const engine = req.body?.engine === 'code' ? 'code' : 'docs';
+    const query = typeof req.body?.query === 'string' ? req.body.query : '';
+    try {
+      const result = await runReadOnlyMemoryQuery(engine, query);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, engine, query, result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Memory search failed.',
       });
     }
   });

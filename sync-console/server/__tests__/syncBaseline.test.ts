@@ -388,6 +388,107 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.equal(snapshot.headSha, headSha);
     assert.equal(snapshot.buffer.toString('utf8'), content.toString('utf8'));
   });
+
+  it('merges memory lessons bidirectionally between Neon and docs/memory-lessons.json across accounts', async () => {
+    const syncLessonsDb = neonDb.syncMemoryLessonsWithDb as
+      | ((rootDir?: string) => Promise<{
+          neonAvailable: boolean;
+          totalCount: number;
+          writtenToDisk: boolean;
+          pushedToDb: number;
+          pulledFromDb: number;
+          lessons: Array<{ id: string; category: string; summary: string; status: string; created_at: string }>;
+        }>)
+      | undefined;
+    const readLocal = neonDb.readLocalMemoryLessons as
+      | ((rootDir?: string) => Array<{ id: string; category: string; summary: string; status: string; created_at: string }>)
+      | undefined;
+
+    assert.equal(typeof syncLessonsDb, 'function', 'neonDb must export syncMemoryLessonsWithDb');
+    assert.equal(typeof readLocal, 'function', 'neonDb must export readLocalMemoryLessons');
+
+    const dbLessons = new Map<
+      string,
+      { lesson_id: string; category: string; summary: string; status: string; created_at: string; updated_at: string }
+    >();
+    // Sibling AI Studio account already recorded a lesson directly in Neon without pushing GitHub yet.
+    dbLessons.set('sibling-account-lesson', {
+      lesson_id: 'sibling-account-lesson',
+      category: 'security',
+      summary: 'Lesson discovered in sibling account session.',
+      status: 'verified',
+      created_at: '2026-12-03',
+      updated_at: '2026-12-03T12:00:00.000Z',
+    });
+
+    const mockPool = {
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('SELECT lesson_id, category, summary, status, created_at, updated_at')) {
+          return { rows: Array.from(dbLessons.values()) };
+        }
+        if (sql.includes('INSERT INTO sync_console.memory_lessons')) {
+          const [lessonId, category, summary, status, createdAt, updatedAt] = params as [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+          ];
+          dbLessons.set(lessonId, {
+            lesson_id: lessonId,
+            category,
+            summary,
+            status,
+            created_at: createdAt,
+            updated_at: updatedAt,
+          });
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+    };
+    const setMockPool = neonDb.__setSyncNeonPoolForTests as ((pool: unknown) => void);
+    setMockPool(mockPool);
+
+    writeWorkspaceFile(
+      'docs/memory-lessons.json',
+      JSON.stringify(
+        [
+          {
+            id: 'local-account-lesson',
+            category: 'leptos',
+            summary: 'Local session lesson before Git push.',
+            status: 'verified',
+            created_at: '2026-12-04',
+            updated_at: '2026-12-04T01:00:00.000Z',
+          },
+        ],
+        null,
+        2
+      )
+    );
+
+    const mergeResult = await syncLessonsDb!(TEMP_ROOT);
+    assert.equal(mergeResult.neonAvailable, true);
+    assert.equal(mergeResult.pushedToDb, 1);
+    assert.equal(mergeResult.pulledFromDb, 1);
+    assert.equal(mergeResult.writtenToDisk, true);
+    assert.equal(mergeResult.totalCount, 2);
+    assert.ok(dbLessons.has('local-account-lesson'), 'local lesson pushed to Neon');
+
+    const diskAfterMerge = readLocal!(TEMP_ROOT);
+    assert.deepEqual(
+      diskAfterMerge.map((l) => l.id),
+      ['local-account-lesson', 'sibling-account-lesson']
+    );
+
+    // Simulate wiped container / fresh import with missing docs/memory-lessons.json
+    fs.rmSync(path.join(TEMP_ROOT, 'docs', 'memory-lessons.json'), { force: true });
+    const recovered = await syncLessonsDb!(TEMP_ROOT);
+    assert.equal(recovered.writtenToDisk, true);
+    assert.equal(recovered.totalCount, 2);
+  });
 });
 
 process.on('exit', () => {

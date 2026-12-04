@@ -1,6 +1,6 @@
 # ExoNovel Sync Console (`sync-console/`)
 
-The **Sync Console** is a segregated Node.js + Express + React/Vite web utility used exclusively inside AI Studio preview containers to inspect workspace differences against `exonomyapp/exonovel@main`, perform protected 3-way merges, manage `.gitignore` visibility rules, monitor CI/production status, and push or merge changes cleanly to GitHub.
+The **Sync Console** is a segregated Node.js + Express + React/Vite web utility used exclusively inside AI Studio preview containers to inspect workspace differences against `exonomyapp/exonovel@main`, perform protected 3-way merges, manage `.gitignore` visibility rules, monitor CI/production status, inspect the **Dual-Memory & Decision Engine**, and push or merge changes cleanly to GitHub.
 
 > **Security & Runtime Boundary**: Sync Console runs strictly inside AI Studio preview hosts (`/`). Requests arriving from public external hostnames receive `HTTP 403`. Sync Console is never built into or deployed with the ExoNovel production Rust binary.
 
@@ -13,42 +13,48 @@ server.ts                               Root Express + Vite dev/prod server moun
 index.html                              Sync Console HTML entry point
 sync-console/
   src/
-    App.tsx                             Sticky header (`Refresh Diff`, `Report`, `Light`/`Dark` theme, `Lock`), passcode gate & layout shell
+    App.tsx                             Sticky header (`Refresh Diff`, `Report`, `Light`/`Dark` theme, `Lock`), passcode gate, dual-tab navigation (`Inspect differences against...` | `Memory Tooling`), and layout shell
     components/
-      GitHubSyncPanel.tsx               Status summary, live production probe, CI run logs, file diff table, `.gitignore` manager, PR/push form, Merge Review UI
+      GitHubSyncPanel.tsx               Status summary, live production probe, CI run logs, file diff table, `.gitignore` manager, PR/push form, Merge Review UI, and SSE memory progress indicator
+      MemoryToolingPanel.tsx            Dual-Memory & Decision Engine tab (`Activity & Services` with 6 header-collapsible analytics/bench cards + explanation dropdowns, `Architecture Map` SVG + module inspector, `Indexed Docs` reader, `Lessons & Cross-Account` manager)
       LineDiffViewer.tsx                Line-by-line unified/split diff inspector
   server/
-    index.ts                            Sync Console Express API routes (`/api/admin/github/*`, `/api/workspace/ui-prefs`)
+    index.ts                            Sync Console Express API routes (`/api/admin/github/*`, `/api/admin/memory/*`, `/api/workspace/ui-prefs`)
     workspaceAuth.ts                    7-day `scrypt` passcode gate (`HttpOnly; Secure; SameSite=None; Partitioned` cookie + Bearer token + lockout + CSRF checks)
     githubSync.ts                       GitHub API integration, category classification, `.gitignore` enforcement, Direct Push, Pull & Merge, Create PR & Merge PR
-    syncMerge.ts                        `.aistudio/sync-base/` baseline hashing/storage, `node-diff3` 3-way merge & automatic stale-baseline convergence
-    githubMonitor.ts                    Zero-cost ETag GitHub branch poller powering SSE `/api/admin/github/events` and live site probes
-    neonDb.ts                           Isolated `sync_console.settings` PostgreSQL UI preference persistence
+    syncMerge.ts                        3-way merge helpers, `node-diff3` text merging & automatic stale-baseline convergence (`isRemoteAncestorIncluded`)
+    githubMonitor.ts                    Zero-cost ETag GitHub branch poller & live site probes powering SSE `/api/admin/github/events` (including `event: memory`)
+    memoryBridge.ts                     Event-triggered (`fs.watch` + GitHub/startup) orchestrator for `LadybugDB` (`:3177`), `decision-model` (`:3178`), `codebase-memory-mcp`, `OpenCode` Free tiers, and Neon lesson sync
+    neonDb.ts                           Isolated PostgreSQL persistence (`sync_console.settings`, `sync_console.baselines`, and `sync_console.memory_lessons`)
+    __tests__/syncBaseline.test.ts      Regression suite for baseline convergence, Neon baseline restore, and cross-account lesson sync
 ```
 
 ---
 
 ## Key Features
 
-- **3-Way Merge Baselines (`.aistudio/sync-base/`)**: Tracks SHA-256-keyed local baseline snapshots per workspace so **Pull & Merge**, **Merge Review**, **Push Directly to `main`**, and **Merge PR** update baselines automatically without overwriting concurrent edits from other sessions. Non-overlapping stale baselines converge automatically.
-- **Symmetric File Classification & Gating**: Classifies changes into **ExoNovel App & CI**, **Sync Console**, **Superseded on `main`**, and **Ignored (`.gitignore`)** tabs; distinguishes `Edited here`, `Add to GitHub`, `Updated on GitHub`, `New on GitHub`, `Both changed · merge`, `Removed here`, and `Deleted on GitHub`; and guards managed lockfiles (`Cargo.lock`).
+- **Dual-Tab Workspace (`Inspect differences against...` & `Memory Tooling`)**: Renders both tabs directly below **`Sync Console`**, keeps `GitHubSyncPanel` mounted when switching tabs, persists the active tab server-side, and provides **`Dual-Memory & Decision Engine`** telemetry (`LadybugDB`, `Codebase AST`, `OpenCode` `L/M/S` Free tiers, and `D: local/julia-1-onnx` decision query bench).
+- **Durable 3-Way Merge Baselines (`.aistudio/sync-base/` & `sync_console.baselines`)**: Mirrors SHA-256 baseline snapshots between local container storage and Neon PostgreSQL so **Pull & Merge**, **Merge Review**, **Push Directly to `main`**, and **Merge PR** survive container restarts and cross-account switches. Non-overlapping stale baselines converge automatically.
+- **Cross-Account Lesson Sync (`sync_console.memory_lessons`)**: Synchronizes verified engineering lessons bi-directionally by newest timestamp between Neon PostgreSQL, Git-tracked `docs/memory-lessons.json`, and local `LadybugDB` (`:3177`).
+- **Symmetric File Classification & Gating**: Classifies changes into **ExoNovel App & CI**, **Sync Console**, **Superseded on `main`**, and **Ignored (`.gitignore`)** tabs; distinguishes `Edited here`, `Add to GitHub`, `Updated on GitHub`, `New on GitHub`, `Both changed · merge`, `Removed here`, and `Deleted on GitHub`; and protects remote-managed lockfiles (`Cargo.lock`) and local container lockfiles (`bun.lock` gitignored in favor of `package-lock.json`).
 - **Shareable `Report` Export**: The **`Report`** button in the sticky header (between **Refresh Diff** and the theme toggle) saves a complete Markdown + JSON snapshot of all currently visible Sync Console state (repo/branch status, CI logs, probe health, all file statuses, filters, selections, merge review queue, and draft commit/PR inputs—excluding secrets) to disk for sharing across sessions.
-- **Persistent Server Preferences (`sync_console.settings`)**: Stores `theme` and `statusPanelExpanded` in PostgreSQL rather than browser `localStorage` so UI state survives container restarts and account switches.
-- **Live ETag Events & Inline CI Diagnostics**: Automatically refreshes when `exonomyapp/exonovel@main` advances and renders inline `ExoNovel CI Failure Diagnostic` and `ExoNovel Deploy Failure Diagnostic` logs alongside live health checks for `https://exonovel.exosystems.net`.
+- **Persistent Server Preferences (`sync_console.settings`)**: Stores `theme`, `statusPanelExpanded`, and `activeTab` in PostgreSQL rather than browser `localStorage` so UI state survives container restarts and account switches.
+- **Live ETag Events, Memory Progress & Inline CI Diagnostics**: Automatically refreshes when `exonomyapp/exonovel@main` advances, streams live `%` progress during memory runtime bootstrap/hot-swaps, and renders inline `ExoNovel CI Failure Diagnostic` and `ExoNovel Deploy Failure Diagnostic` logs alongside live health checks for `https://exonovel.exosystems.net`.
 
 ---
 
 ## Local Verification Commands
 
-Run TypeScript type-checking and Vite bundling inside the container:
+Run TypeScript type-checking, baseline tests, and Vite bundling inside the container:
 
 ```bash
-npm run lint    # tsc --noEmit
-npm run build   # vite build (outputs to dist/)
-npm run dev     # tsx server.ts (dev server with Vite middleware on port 3000)
+npm run lint       # tsc --noEmit
+npm run test:sync  # tsx --test sync-console/server/__tests__/syncBaseline.test.ts
+npm run build      # vite build (outputs to dist/)
+npm run dev        # tsx server.ts (dev server with Vite middleware on port 3000)
 ```
 
 Environment variable names used by Sync Console (set via server secrets / `.env`, never committed):
 - `GITHUB_PAT` — GitHub personal access token with repo push/PR access to `exonomyapp/exonovel`
 - `ADMIN_PASSCODE` — Optional pre-configured workspace passcode hash/value
-- `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credential for `sync_console.settings` persistence
+- `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credential for `sync_console.{settings,baselines,memory_lessons}` persistence

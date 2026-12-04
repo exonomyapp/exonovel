@@ -29,15 +29,19 @@ CACHE_DIR = MEM_ROOT / "cache"
 RUNTIME_DIR = MEM_ROOT / "runtime"
 LOGS_DIR = MEM_ROOT / "logs"
 VENV_DIR = MEM_ROOT / "ladybug-venv"
+DECISION_VENV_DIR = MEM_ROOT / "decision-venv"
+DECISION_MODEL_DIR = MEM_ROOT / "decision-model" / "julia-1-onnx"
 OPENCODE_CFG_DIR = MEM_ROOT / "opencode-config"
 OPENCODE_CFG_FILE = OPENCODE_CFG_DIR / "opencode.jsonc"
 STATE_FILE = RUNTIME_DIR / "state.json"
 PROGRESS_FILE = RUNTIME_DIR / "progress.json"
 SCHEMA_EXT_FILE = RUNTIME_DIR / "upstream_schema.json"
 PID_FILE = Path("/tmp/exonovel-ladybug-mcp.pid")
+DECISION_PID_FILE = Path("/tmp/exonovel-decision-mcp.pid")
 LOCK_FILE = Path("/tmp/exonovel-memory-bootstrap.lock")
 LADYBUG_HOST = os.environ.get("LADYBUG_HOST", "127.0.0.1")
 LADYBUG_PORT = int(os.environ.get("LADYBUG_PORT", "3177"))
+DECISION_PORT = int(os.environ.get("DECISION_PORT", "3178"))
 MANIFEST_PATH = APPLET_ROOT / "docs" / "memory-upstream.json"
 VENDORED_DIR = APPLET_ROOT / "scripts" / "memory" / "upstream"
 
@@ -45,7 +49,7 @@ DEFAULT_MODEL_TIERS: dict[str, str] = {
     "L": "opencode/hy4-flash-free",
     "M": "opencode/deepseek-v4.1-flash-free",
     "S": "opencode/nemotron-3.5-lightning-free",
-    "D": "opencode/hy4-flash-free",
+    "D": "local/julia-1-onnx",
 }
 
 TIER_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
@@ -69,13 +73,6 @@ TIER_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
         "opencode/deepseek-v4.1-flash-free",
         "opencode/hy4-flash-free",
         "opencode/minimax-m2.5-free",
-    ),
-    "D": (
-        "opencode/hy4-flash-free",
-        "opencode/big-pickle",
-        "opencode/deepseek-v4.1-flash-free",
-        "opencode/minimax-m2.5-free",
-        "opencode/nemotron-3.5-lightning-free",
     ),
 }
 
@@ -134,6 +131,7 @@ def _local_tooling_digest() -> str:
         APPLET_ROOT / "scripts" / "memory" / "upstream_parser.py",
         APPLET_ROOT / "scripts" / "memory" / "bootstrap_memory.py",
         APPLET_ROOT / "scripts" / "memory" / "run_ladybug_server.py",
+        APPLET_ROOT / "scripts" / "memory" / "run_decision_server.py",
         APPLET_ROOT / "scripts" / "memory" / "sync_ladybug_memory.py",
         APPLET_ROOT / "scripts" / "memory" / "mem.py",
         APPLET_ROOT / "docs" / "memory-upstream.json",
@@ -174,11 +172,11 @@ def _http_ok(url: str, timeout: float = 1.5) -> bool:
         return False
 
 
-def _stop_pid_if_running() -> None:
-    if not PID_FILE.is_file():
+def _stop_pid_if_running(pid_file: Path = PID_FILE) -> None:
+    if not pid_file.is_file():
         return
     try:
-        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
     except Exception:
         return
     if pid <= 1 or pid == os.getpid():
@@ -327,6 +325,10 @@ def _ensure_opencode(specs: dict) -> tuple[bool, str]:
         specs.get("opencode_tar_url")
         or f"https://github.com/anomalyco/opencode/releases/download/v{target_ver}/opencode-linux-x64.tar.gz"
     )
+    checksum_url = str(
+        specs.get("opencode_checksum_url")
+        or f"https://github.com/anomalyco/opencode/releases/download/v{target_ver}/SHA256SUMS"
+    )
     bin_path = BIN_DIR / "opencode"
     sys_link = Path("/usr/local/bin/opencode")
 
@@ -348,6 +350,14 @@ def _ensure_opencode(specs: dict) -> tuple[bool, str]:
             sys_link.unlink(missing_ok=True)
             sys_link.symlink_to(bin_path)
         return False, cur_ver
+
+    if not expected_sha and checksum_url:
+        try:
+            expected_sha = up.resolve_release_sha256(
+                checksum_url, "opencode-linux-x64.tar.gz"
+            )
+        except Exception:
+            expected_sha = ""
 
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
@@ -471,25 +481,22 @@ def _reconcile_tier_models(
     raw_tiers: dict[str, str],
     free_models: list[str],
 ) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-    """Verify L/M/S/D tiers against live Free models and auto-heal retired slots."""
+    """Verify OpenCode Free L/M/S models and keep D locked to local/julia-1-onnx."""
     available_set = set(free_models)
     resolved: dict[str, str] = {}
     repaired: dict[str, dict[str, str]] = {}
 
-    for tier in ("L", "M", "S", "D"):
+    for tier in ("L", "M", "S"):
         requested = _normalize_model_id(raw_tiers.get(tier) or DEFAULT_MODEL_TIERS[tier])
         if requested and requested in available_set:
             resolved[tier] = requested
             continue
 
         chosen = ""
-        if tier == "D" and resolved.get("L") and _normalize_model_id(raw_tiers.get("D", "")) == _normalize_model_id(raw_tiers.get("L", "")):
-            chosen = resolved["L"]
-        if not chosen:
-            for cand in TIER_FALLBACK_ORDER.get(tier, ()):
-                if cand in available_set:
-                    chosen = cand
-                    break
+        for cand in TIER_FALLBACK_ORDER.get(tier, ()):
+            if cand in available_set:
+                chosen = cand
+                break
         if not chosen:
             chosen = _pick_dynamic_fallback_for_tier(tier, free_models) or requested
         resolved[tier] = chosen
@@ -500,6 +507,7 @@ def _reconcile_tier_models(
                 "reason": "upstream model unavailable in live free OpenCode catalog",
             }
 
+    resolved["D"] = "local/julia-1-onnx"
     return resolved, repaired
 
 
@@ -538,7 +546,7 @@ def _sync_opencode_config(
 
     cfg = {
         "$schema": "https://opencode.ai/config.json",
-        "model": resolved_tiers.get("D") or free_models_prefixed[0],
+        "model": resolved_tiers.get("L") or free_models_prefixed[0],
         "small_model": resolved_tiers.get("S") or free_models_prefixed[0],
         "enabled_providers": ["opencode"],
         "provider": {
@@ -555,6 +563,11 @@ def _sync_opencode_config(
             "codebase-memory": {
                 "type": "local",
                 "command": ["/usr/local/bin/codebase-memory-mcp"],
+                "enabled": True,
+            },
+            "decision-model": {
+                "type": "remote",
+                "url": f"http://{LADYBUG_HOST}:{DECISION_PORT}/mcp/",
                 "enabled": True,
             },
         },
@@ -584,7 +597,7 @@ def _ensure_ladybug_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> boo
 
     if changed or state.get("ladybug_pip_specs") != pip_specs:
         r = subprocess.run(
-            [str(uv_bin), "pip", "install", "--python", str(venv_py), *pip_specs],
+            [str(uv_bin), "pip", "install", "--python", str(venv_py), "--upgrade", *pip_specs],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -632,6 +645,7 @@ def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
         for rel, vend_name in (
             ("scripts/factory/ladybug_memory_mcp.py", "ladybug_memory_mcp.py"),
             ("scripts/factory/sync_ladybug_memory.py", "sync_ladybug_memory.py"),
+            ("scripts/factory/decision_mcp.py", "decision_mcp.py"),
             ("scripts/factory/opencode.jsonc", "opencode.jsonc"),
             ("scripts/factory/archon-config.yaml", "archon-config.yaml"),
         ):
@@ -645,11 +659,16 @@ def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
             "codebase_memory_version": "v0.12.1",
             "codebase_memory_tar_url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-linux-amd64-portable.tar.gz",
             "codebase_memory_checksum_url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/checksums.txt",
-            "opencode_version": "2.4.3",
-            "opencode_sha256": "1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7",
-            "opencode_tar_url": "https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-linux-x64.tar.gz",
+            "opencode_version": "2.4.4",
+            "opencode_sha256": "",
+            "opencode_tar_url": "https://github.com/anomalyco/opencode/releases/download/v2.4.4/opencode-linux-x64.tar.gz",
             "uv_installer_url": "https://astral.sh/uv/install.sh",
-            "ladybug_pip_specs": ["mcp-server-ladybug==0.1.3", "ladybug==0.23.0"],
+            "ladybug_pip_specs": ["ladybug", "mcp", "starlette", "uvicorn"],
+            "decision_pip_specs": ["onnxruntime", "tokenizers", "numpy", "mcp", "starlette", "uvicorn"],
+            "julia_model_id": "local/julia-1-onnx",
+            "julia_model_repo": "SupersonicLabs/Julia-1-ONNX",
+            "julia_model_sha": "",
+            "julia_model_files": ["tokenizer.json", "tokenizer_config.json", "model.onnx", "model.onnx.data"],
         }
     else:
         rehydrate_txt = files["scripts/factory/rehydrate.sh"].decode("utf-8", errors="replace")
@@ -666,6 +685,7 @@ def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
             or manifest.get("model_tiers")
             or dict(DEFAULT_MODEL_TIERS)
         )
+        model_tiers["D"] = "local/julia-1-onnx"
 
     return {
         "used_live": used_live,
@@ -716,6 +736,20 @@ def _sync_runtime_scripts(bundle: dict) -> bool:
             if not dest.is_file() or dest.read_bytes() != raw:
                 dest.write_bytes(raw)
 
+    dec_bytes = bundle["files"].get("scripts/factory/decision_mcp.py")
+    if dec_bytes:
+        dec_text = dec_bytes.decode("utf-8", errors="replace")
+        valid_dec, _reason_dec = up.validate_decision_server_script(dec_text)
+        if not valid_dec:
+            fallback_dec = VENDORED_DIR / "decision_mcp.py"
+            if fallback_dec.is_file():
+                dec_bytes = fallback_dec.read_bytes()
+        dest_dec = RUNTIME_DIR / "decision_mcp.py"
+        if not dest_dec.is_file() or dest_dec.read_bytes() != dec_bytes:
+            dest_dec.write_bytes(dec_bytes)
+            dest_dec.chmod(0o755)
+            server_changed = True
+
     exo_sync = APPLET_ROOT / "scripts" / "memory" / "sync_ladybug_memory.py"
     dest_sync = RUNTIME_DIR / "sync_ladybug_memory.py"
     exo_bytes = exo_sync.read_bytes()
@@ -732,14 +766,156 @@ def _sync_runtime_scripts(bundle: dict) -> bool:
         dest_runner.chmod(0o755)
         server_changed = True
 
+    exo_dec_runner = APPLET_ROOT / "scripts" / "memory" / "run_decision_server.py"
+    if exo_dec_runner.is_file():
+        dest_dec_runner = RUNTIME_DIR / "run_decision_server.py"
+        dec_runner_bytes = exo_dec_runner.read_bytes()
+        if not dest_dec_runner.is_file() or dest_dec_runner.read_bytes() != dec_runner_bytes:
+            dest_dec_runner.write_bytes(dec_runner_bytes)
+            dest_dec_runner.chmod(0o755)
+            server_changed = True
+
     return server_changed
+
+
+def _ensure_decision_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> bool:
+    venv_py = DECISION_VENV_DIR / "bin" / "python"
+    changed = False
+    if not venv_py.is_file():
+        r = subprocess.run(
+            [str(uv_bin), "venv", str(DECISION_VENV_DIR), "--python", "python3"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if r.returncode != 0 or not venv_py.is_file():
+            raise RuntimeError(f"decision uv venv failed: {r.stdout[-400:]}")
+        changed = True
+
+    if changed or state.get("decision_pip_specs") != pip_specs:
+        r = subprocess.run(
+            [str(uv_bin), "pip", "install", "--python", str(venv_py), "--upgrade", *pip_specs],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=240,
+            check=False,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"decision uv pip install failed: {r.stdout[-500:]}")
+        changed = True
+    return changed
+
+
+def _ensure_julia_model(specs: dict, reason: str, force: bool = False) -> tuple[bool, str]:
+    repo = str(specs.get("julia_model_repo") or "SupersonicLabs/Julia-1-ONNX")
+    files = list(
+        specs.get("julia_model_files")
+        or ["tokenizer.json", "tokenizer_config.json", "model.onnx", "model.onnx.data"]
+    )
+    target_sha = str(specs.get("julia_model_sha") or "").strip()
+    DECISION_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    sha_file = DECISION_MODEL_DIR / ".upstream-sha"
+    local_sha = sha_file.read_text(encoding="utf-8").strip() if sha_file.is_file() else ""
+    files_ready = all((DECISION_MODEL_DIR / f).is_file() and (DECISION_MODEL_DIR / f).stat().st_size > 0 for f in files)
+
+    if files_ready and not force and (not target_sha or target_sha == local_sha):
+        return False, local_sha or target_sha
+
+    updated = False
+    all_ok = True
+    for idx, fname in enumerate(files):
+        dest = DECISION_MODEL_DIR / fname
+        need_file = force or (target_sha and target_sha != local_sha) or not dest.is_file() or dest.stat().st_size == 0
+        if not need_file:
+            continue
+        url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+        tmp = DECISION_MODEL_DIR / f"{fname}.tmp"
+        _write_progress(
+            True,
+            76 + min(6, idx * 2),
+            "decision-model",
+            f"Downloading D: Julia-1-ONNX ({fname})...",
+            reason,
+        )
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ExoNovel-Memory-Sync"})
+            with urllib.request.urlopen(req, timeout=180.0) as resp, open(tmp, "wb") as fh:
+                while True:
+                    chunk = resp.read(1024 * 512)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            if tmp.stat().st_size == 0:
+                raise RuntimeError(f"Empty download for {fname}")
+            tmp.replace(dest)
+            updated = True
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            all_ok = False
+    if all_ok and target_sha:
+        sha_file.write_text(target_sha + "\n", encoding="utf-8")
+    return updated, target_sha or local_sha
+
+
+def _ensure_decision_daemon(force_restart: bool) -> dict:
+    health_url = f"http://{LADYBUG_HOST}:{DECISION_PORT}/health"
+    if force_restart:
+        _stop_pid_if_running(DECISION_PID_FILE)
+
+    runner = RUNTIME_DIR / "run_decision_server.py"
+    dec_script = RUNTIME_DIR / "decision_mcp.py"
+    venv_py = DECISION_VENV_DIR / "bin" / "python"
+    if not runner.is_file() or not dec_script.is_file() or not venv_py.is_file():
+        return {"ok": False, "ready": False, "error": "decision runtime pending"}
+
+    if not _http_ok(health_url, timeout=1.5):
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = LOGS_DIR / "decision-mcp.log"
+        env = dict(
+            os.environ,
+            EXONOVEL_MEMORY_ROOT=str(MEM_ROOT),
+            DECISION_MODEL_DIR=str(DECISION_MODEL_DIR),
+            APPLET_ROOT=str(APPLET_ROOT),
+        )
+        with open(log_path, "ab") as lf:
+            subprocess.Popen(
+                [
+                    str(venv_py),
+                    str(runner),
+                    "--transport",
+                    "sse",
+                    "--host",
+                    LADYBUG_HOST,
+                    "--port",
+                    str(DECISION_PORT),
+                ],
+                cwd=str(RUNTIME_DIR),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                start_new_session=True,
+            )
+        for _ in range(45):
+            if _http_ok(health_url, timeout=1.0):
+                break
+            time.sleep(0.25)
+
+    try:
+        with urllib.request.urlopen(health_url, timeout=3.0) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "ready": False, "error": str(exc)}
 
 
 def _ensure_ladybug_daemon(force_restart: bool, do_sync: bool = True) -> dict:
     health_url = f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/health"
     sync_url = f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/sync"
     if force_restart:
-        _stop_pid_if_running()
+        _stop_pid_if_running(PID_FILE)
 
     started = False
     if not _http_ok(health_url, timeout=1.5):
@@ -843,8 +1019,12 @@ def _everything_installed_and_healthy() -> bool:
         Path("/usr/local/bin/codebase-memory-mcp").is_file()
         and Path("/usr/local/bin/opencode").is_file()
         and (VENV_DIR / "bin" / "python").is_file()
+        and (DECISION_VENV_DIR / "bin" / "python").is_file()
+        and (DECISION_MODEL_DIR / "model.onnx").is_file()
+        and (DECISION_MODEL_DIR / "model.onnx.data").is_file()
         and OPENCODE_CFG_FILE.is_file()
         and _http_ok(f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/health", timeout=1.0)
+        and _http_ok(f"http://{LADYBUG_HOST}:{DECISION_PORT}/health", timeout=1.0)
     )
 
 
@@ -875,6 +1055,7 @@ def main() -> int:
             tiers_changed = (
                 state.get("upstream_model_tiers") != bundle["model_tiers"]
                 or not state.get("model_tiers")
+                or (state.get("model_tiers") or {}).get("D") != "local/julia-1-onnx"
             )
             healthy = _everything_installed_and_healthy()
 
@@ -892,7 +1073,7 @@ def main() -> int:
                         False,
                         100,
                         "ready",
-                        "Memory indexes & L/M/S/D models ready",
+                        "Memory indexes, L/M/S models & D: Julia-1-ONNX ready",
                         args.reason,
                     )
                 print(json.dumps({"ok": True, "changed": False, "noop": True}))
@@ -909,7 +1090,7 @@ def main() -> int:
             specs = bundle["specs"]
             _write_progress(
                 True,
-                20,
+                18,
                 "uv",
                 "Verifying uv environment tool...",
                 args.reason,
@@ -918,7 +1099,7 @@ def main() -> int:
 
             _write_progress(
                 True,
-                36,
+                30,
                 "codebase-memory",
                 f"Checking codebase-memory-mcp ({specs['codebase_memory_version']})...",
                 args.reason,
@@ -927,27 +1108,44 @@ def main() -> int:
 
             _write_progress(
                 True,
-                52,
+                42,
                 "opencode",
-                f"Checking OpenCode CLI (v{specs.get('opencode_version', '2.4.3')})...",
+                f"Checking OpenCode CLI (v{specs.get('opencode_version', '2.4.4')})...",
                 args.reason,
             )
             oc_updated, oc_actual_ver = _ensure_opencode(specs)
 
             _write_progress(
                 True,
-                66,
+                54,
                 "ladybug-venv",
                 "Checking LadybugDB Python environment...",
                 args.reason,
             )
             venv_updated = _ensure_ladybug_venv(uv_bin, specs["ladybug_pip_specs"], state)
+
+            _write_progress(
+                True,
+                64,
+                "decision-venv",
+                "Checking D: Julia-1-ONNX runtime dependencies...",
+                args.reason,
+            )
+            decision_specs = specs.get("decision_pip_specs") or [
+                "onnxruntime",
+                "tokenizers",
+                "numpy",
+                "mcp",
+                "starlette",
+                "uvicorn",
+            ]
+            dec_venv_updated = _ensure_decision_venv(uv_bin, decision_specs, state)
             scripts_updated = _sync_runtime_scripts(bundle)
 
             if venv_updated or scripts_updated:
                 _write_progress(
                     True,
-                    74,
+                    70,
                     "hot-swap",
                     "Hot-swapping LadybugDB service & syncing docs...",
                     args.reason,
@@ -955,7 +1153,7 @@ def main() -> int:
             else:
                 _write_progress(
                     True,
-                    74,
+                    70,
                     "ladybug-sync",
                     "Syncing LadybugDB ADR, skill & lesson memory...",
                     args.reason,
@@ -965,18 +1163,34 @@ def main() -> int:
                 do_sync=(scripts_updated or code_changed or upstream_changed or args.force),
             )
 
+            julia_updated, julia_sha = _ensure_julia_model(
+                specs,
+                args.reason,
+                force=False,
+            )
             _write_progress(
                 True,
-                85,
+                82,
+                "decision-daemon",
+                "Warming D: local/julia-1-onnx decision server on :3178...",
+                args.reason,
+            )
+            decision_health = _ensure_decision_daemon(
+                force_restart=(dec_venv_updated or scripts_updated or julia_updated)
+            )
+
+            _write_progress(
+                True,
+                89,
                 "opencode-models",
-                "Verifying L, M, S & D OpenCode Free models...",
+                "Verifying L/M/S OpenCode Free models & D: local/julia-1-onnx...",
                 args.reason,
             )
             oc_cfg_changed, free_models, resolved_tiers, repaired_tiers = _sync_opencode_config(bundle)
 
             _write_progress(
                 True,
-                93,
+                95,
                 "code-index",
                 "Indexing codebase AST & call graph...",
                 args.reason,
@@ -998,6 +1212,9 @@ def main() -> int:
                 "model_tiers": resolved_tiers,
                 "model_tiers_repaired": repaired_tiers,
                 "ladybug_pip_specs": specs["ladybug_pip_specs"],
+                "decision_pip_specs": decision_specs,
+                "julia_model_sha": julia_sha,
+                "decision_health": decision_health,
                 "local_tooling_digest": local_tooling_sha,
                 "codebase_digest": code_sha,
                 "ladybug_health": ladybug_health,
@@ -1006,6 +1223,8 @@ def main() -> int:
                     "cbm_updated": cbm_updated,
                     "opencode_updated": oc_updated,
                     "venv_updated": venv_updated,
+                    "decision_venv_updated": dec_venv_updated,
+                    "julia_updated": julia_updated,
                     "scripts_updated": scripts_updated,
                     "opencode_config_updated": oc_cfg_changed,
                 },
@@ -1015,7 +1234,7 @@ def main() -> int:
                 False,
                 100,
                 "ready",
-                "Memory indexes & L/M/S/D models ready",
+                "Memory indexes, L/M/S models & D: Julia-1-ONNX ready",
                 args.reason,
             )
             print(json.dumps({"ok": True, "changed": True, **next_state}, indent=2))

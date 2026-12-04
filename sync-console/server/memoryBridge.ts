@@ -2,6 +2,11 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  syncMemoryLessonsWithDb,
+  upsertMemoryLessonInDb,
+  type MemoryLessonRecord,
+} from './neonDb.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -12,7 +17,10 @@ const RUNTIME_DIR = path.join(MEM_ROOT, 'runtime');
 const STATE_FILE = path.join(RUNTIME_DIR, 'state.json');
 const PROGRESS_FILE = path.join(RUNTIME_DIR, 'progress.json');
 const BOOTSTRAP_LOG = path.join(MEM_ROOT, 'logs', 'bootstrap.log');
+const CBM_CACHE_DIR = '/root/.cache/codebase-memory-mcp';
+const CBM_ACTIVITY_DB = path.join(CBM_CACHE_DIR, 'activity.db');
 const LADYBUG_PORT = Number(process.env.LADYBUG_PORT || 3177);
+const DECISION_PORT = Number(process.env.DECISION_PORT || 3178);
 const LADYBUG_HOST = process.env.LADYBUG_HOST || '127.0.0.1';
 
 const WATCHED_SUBDIRS = [
@@ -47,11 +55,26 @@ export interface MemoryModelRepair {
   reason: string;
 }
 
+export interface DecisionModelState {
+  ok: boolean;
+  ready: boolean;
+  filesPresent?: boolean;
+  model: string;
+  upstream?: string;
+  params?: string;
+  license?: string;
+  backend?: string;
+  warmMs?: number | null;
+  error?: string | null;
+}
+
 export interface MemoryBridgeStatus {
   bootstrapping: boolean;
   progress: MemoryProgressPayload;
   ladybugHealthy: boolean;
   ladybugHealth: Record<string, unknown> | null;
+  decisionHealthy: boolean;
+  decisionHealth: DecisionModelState | null;
   codebaseMemoryInstalled: boolean;
   codebaseMemoryVersion: string | null;
   opencodeInstalled: boolean;
@@ -63,9 +86,121 @@ export interface MemoryBridgeStatus {
   lastState: Record<string, unknown> | null;
 }
 
+export interface MemoryCrateNode {
+  name: string;
+  path: string;
+  layer: string;
+  browserFree: boolean;
+  responsibility: string;
+  status: 'planned' | 'written' | 'verified';
+  astFiles?: number;
+  astNodes?: number;
+  astEdges?: number;
+}
+
+export interface MemoryDocNode {
+  path: string;
+  kind: string;
+  title: string;
+  status: string;
+  excerpt: string;
+}
+
+export interface MemoryGraphPayload {
+  ok: boolean;
+  crates: MemoryCrateNode[];
+  dependsOn: Array<{ from: string; to: string }>;
+  mapsFrom: Array<{ crate: string; upstream: string; summary: string }>;
+  governs: Array<{ doc: string; title: string; kind: string; crate: string }>;
+  referencesDoc: Array<{ from: string; to: string }>;
+  lessons: MemoryLessonRecord[];
+  docs: MemoryDocNode[];
+  neonLessonSync?: {
+    neonAvailable: boolean;
+    totalCount: number;
+    pushedToDb: number;
+    pulledFromDb: number;
+  };
+  error?: string;
+}
+
+export interface McpActivityEvent {
+  id: string;
+  server: string;
+  ts: string;
+  op: string;
+  target: string;
+  status: string;
+  durationMs: number;
+  detail?: string;
+}
+
+export interface McpServerActivity {
+  name: string;
+  status: string;
+  stateLabel: string;
+  role: string;
+  transport: string;
+  scopeLabel: string;
+  scopeValue: string;
+  activeOp: { id: number | string; op: string; target: string; startedAt: string } | null;
+  lastEvent: McpActivityEvent | null;
+  indexedRepos?: string[];
+  recentEvents: McpActivityEvent[];
+}
+
+export interface CodebaseRepoStats {
+  name: string;
+  files: number;
+  nodes: number;
+  edges: number;
+  vectors: number;
+  nodeLabels: Array<{ label: string; count: number }>;
+  edgeTypes: Array<{ type: string; count: number }>;
+}
+
+export interface ModuleCoverageItem {
+  name: string;
+  status: 'planned' | 'written' | 'verified';
+  governsDocs: number;
+  upstreamRefs: number;
+  astFiles: number;
+  astNodes: number;
+  astEdges: number;
+}
+
+export interface RetrievalMetrics {
+  totalMemoryCalls: number;
+  successfulCalls: number;
+  failedCalls: number;
+  hitRatePct: number | null;
+  decisionCalls: number;
+  decisionAvgMs: number | null;
+  avgLookupMs: number | null;
+}
+
+export interface MemoryActivityPayload {
+  ok: boolean;
+  checkedAt: string;
+  servers: McpServerActivity[];
+  events: McpActivityEvent[];
+  codebaseStats: CodebaseRepoStats[];
+  moduleCoverage: ModuleCoverageItem[];
+  retrievalMetrics: RetrievalMetrics;
+  decisionHealth: DecisionModelState | null;
+}
+
 let activeBootstrap: Promise<void> | null = null;
 let queuedReason: string | null = null;
 let refreshInFlight = false;
+let lessonSyncInFlight: Promise<{
+  neonAvailable: boolean;
+  totalCount: number;
+  writtenToDisk: boolean;
+  pushedToDb: number;
+  pulledFromDb: number;
+  lessons: MemoryLessonRecord[];
+}> | null = null;
 let fsWatchersStarted = false;
 let localChangeDebounce: NodeJS.Timeout | null = null;
 const activeWatchers: fs.FSWatcher[] = [];
@@ -88,13 +223,13 @@ function readRawProgress(): MemoryProgressPayload {
         description:
           typeof parsed.description === 'string'
             ? parsed.description
-            : 'Memory indexes & L/M/S/D models ready',
+            : 'Memory indexes, L/M/S models & D: Julia-1-ONNX ready',
         reason: typeof parsed.reason === 'string' ? parsed.reason : 'startup',
         updatedAt: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
         error: typeof parsed.error === 'string' ? parsed.error : null,
       };
     } catch {
-      // Ignore partial read during atomic rename fallback
+      // Ignore partial read during atomic rename
     }
   }
 
@@ -110,7 +245,7 @@ function readRawProgress(): MemoryProgressPayload {
     description: activeBootstrap
       ? 'Checking upstream Excalidraw-rs & local changes...'
       : ready
-        ? 'Memory indexes & L/M/S/D models ready'
+        ? 'Memory indexes, L/M/S models & D: Julia-1-ONNX ready'
         : 'Waiting for memory check',
     reason: 'startup',
     updatedAt: null,
@@ -153,6 +288,118 @@ function emitProgressSnapshot(force = false): void {
   }
 }
 
+export async function reconcileMemoryLessons(triggerLadybugSync = false): Promise<{
+  neonAvailable: boolean;
+  totalCount: number;
+  writtenToDisk: boolean;
+  pushedToDb: number;
+  pulledFromDb: number;
+  lessons: MemoryLessonRecord[];
+}> {
+  if (lessonSyncInFlight) {
+    return lessonSyncInFlight;
+  }
+  lessonSyncInFlight = (async () => {
+    const result = await syncMemoryLessonsWithDb(ROOT_DIR);
+    if (result.writtenToDisk || triggerLadybugSync) {
+      try {
+        await fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/sync`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(6000),
+        });
+      } catch {
+        // LadybugDB might still be warming during initial startup
+      }
+    }
+    return result;
+  })().finally(() => {
+    lessonSyncInFlight = null;
+  });
+  return lessonSyncInFlight;
+}
+
+export async function addOrUpdateMemoryLesson(input: {
+  id: string;
+  category: string;
+  summary: string;
+  status?: string;
+}): Promise<{
+  ok: boolean;
+  lesson: MemoryLessonRecord;
+  neonAvailable: boolean;
+  totalCount: number;
+  ladybugSynced: boolean;
+}> {
+  const cleanId = input.id
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+  const cleanCategory = input.category.trim().toLowerCase().slice(0, 40) || 'general';
+  const cleanSummary = input.summary.trim().slice(0, 1000);
+  const cleanStatus = (input.status || 'verified').trim().toLowerCase().slice(0, 32) || 'verified';
+
+  if (!cleanId) {
+    throw new Error('Lesson ID is required (lowercase letters, numbers, hyphens).');
+  }
+  if (!cleanSummary) {
+    throw new Error('Lesson summary is required.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const lesson: MemoryLessonRecord = {
+    id: cleanId,
+    category: cleanCategory,
+    summary: cleanSummary,
+    status: cleanStatus,
+    created_at: nowIso.slice(0, 10),
+    updated_at: nowIso,
+  };
+
+  await upsertMemoryLessonInDb(lesson).catch((err) => {
+    console.warn('[memory-bridge] failed writing lesson to Neon:', err);
+  });
+
+  // Update local JSON directly so offline mode & Git stay current too
+  const syncState = await syncMemoryLessonsWithDb(ROOT_DIR);
+  const existsInMerged = syncState.lessons.some((l) => l.id === cleanId);
+  if (!existsInMerged) {
+    const lessonsPath = path.join(ROOT_DIR, 'docs', 'memory-lessons.json');
+    let arr: MemoryLessonRecord[] = [];
+    if (fs.existsSync(lessonsPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(lessonsPath, 'utf8'));
+        if (Array.isArray(parsed)) arr = parsed as MemoryLessonRecord[];
+      } catch {
+        arr = [];
+      }
+    }
+    arr.push(lesson);
+    fs.mkdirSync(path.dirname(lessonsPath), { recursive: true });
+    fs.writeFileSync(lessonsPath, `${JSON.stringify(arr, null, 2)}\n`, 'utf8');
+  }
+
+  let ladybugSynced = false;
+  try {
+    const res = await fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/sync`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(6000),
+    });
+    ladybugSynced = res.ok;
+  } catch {
+    ladybugSynced = false;
+  }
+
+  return {
+    ok: true,
+    lesson,
+    neonAvailable: syncState.neonAvailable,
+    totalCount: existsInMerged ? syncState.totalCount : syncState.totalCount + 1,
+    ladybugSynced,
+  };
+}
+
 function runBootstrap(modeArgs: string[], reason = 'startup'): Promise<void> {
   if (activeBootstrap) {
     queuedReason = reason;
@@ -193,7 +440,6 @@ function runBootstrap(modeArgs: string[], reason = 'startup'): Promise<void> {
       } catch {
         progressWatcher = null;
       }
-      // Lightweight active-only fallback while the child process runs (cleared immediately on exit).
       activeSweep = setInterval(() => {
         emitProgressSnapshot();
       }, 250);
@@ -260,8 +506,12 @@ function scheduleLocalWorkspaceCheck(changedRel: string): void {
   if (localChangeDebounce) {
     clearTimeout(localChangeDebounce);
   }
+  const normalized = changedRel.replace(/\\/g, '/');
   localChangeDebounce = setTimeout(() => {
     localChangeDebounce = null;
+    if (normalized.endsWith('memory-lessons.json')) {
+      void reconcileMemoryLessons(true).catch(() => {});
+    }
     void checkMemoryIfChanged('local-file-change');
   }, 600);
   localChangeDebounce.unref();
@@ -284,7 +534,7 @@ function startLocalFsWatchers(): void {
       });
       activeWatchers.push(watcher);
     } catch {
-      // Non-fatal if recursive watch unsupported on a folder
+      // Non-fatal
     }
   }
 
@@ -309,6 +559,7 @@ export function checkMemoryIfChanged(reason = 'event'): Promise<void> {
 
 export function startMemoryBridge(): Promise<void> {
   startLocalFsWatchers();
+  void reconcileMemoryLessons(false).catch(() => {});
   return checkMemoryIfChanged('startup');
 }
 
@@ -317,17 +568,24 @@ export async function triggerMemoryRefresh(reason = 'workspace-update'): Promise
   reason: string;
   ladybugSynced: boolean;
   codeIndexed: boolean;
+  lessonsSynced: number;
 }> {
   if (activeBootstrap) {
     await activeBootstrap;
   }
   if (refreshInFlight) {
-    return { ok: true, reason, ladybugSynced: false, codeIndexed: false };
+    return { ok: true, reason, ladybugSynced: false, codeIndexed: false, lessonsSynced: 0 };
   }
   refreshInFlight = true;
   let ladybugSynced = false;
   let codeIndexed = false;
+  let lessonsSynced = 0;
   try {
+    const lessonMerge = await reconcileMemoryLessons(false).catch(() => ({
+      totalCount: 0,
+    }));
+    lessonsSynced = lessonMerge.totalCount;
+
     await runBootstrap(['--if-changed', '--no-block-errors'], reason);
 
     try {
@@ -354,10 +612,32 @@ export async function triggerMemoryRefresh(reason = 'workspace-update'): Promise
     }
 
     emitProgressSnapshot(true);
-    return { ok: true, reason, ladybugSynced, codeIndexed };
+    return { ok: true, reason, ladybugSynced, codeIndexed, lessonsSynced };
   } finally {
     refreshInFlight = false;
   }
+}
+
+async function fetchDecisionHealth(): Promise<DecisionModelState | null> {
+  try {
+    const res = await fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/health`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (res.ok) {
+      return (await res.json()) as DecisionModelState;
+    }
+  } catch {
+    // Unavailable
+  }
+  return {
+    ok: false,
+    ready: false,
+    model: 'local/julia-1-onnx',
+    upstream: 'SupersonicLabs/Julia-1-ONNX',
+    params: '144.3M',
+    license: 'Apache-2.0',
+    backend: 'onnxruntime-cpu',
+  };
 }
 
 export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
@@ -374,6 +654,9 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
   } catch {
     ladybugHealthy = false;
   }
+
+  const decisionHealth = await fetchDecisionHealth();
+  const decisionHealthy = Boolean(decisionHealth?.ok && decisionHealth?.ready);
 
   let codebaseMemoryInstalled = false;
   let codebaseMemoryVersion: string | null = null;
@@ -446,6 +729,8 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
     progress: readRawProgress(),
     ladybugHealthy,
     ladybugHealth,
+    decisionHealthy,
+    decisionHealth,
     codebaseMemoryInstalled,
     codebaseMemoryVersion,
     opencodeInstalled,
@@ -457,3 +742,589 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
     lastState,
   };
 }
+
+function findPrimaryCodebaseDb(): string | null {
+  if (!fs.existsSync(CBM_CACHE_DIR)) return null;
+  try {
+    const candidates = fs
+      .readdirSync(CBM_CACHE_DIR)
+      .filter(
+        (name) =>
+          name.endsWith('.db') &&
+          name !== 'activity.db' &&
+          name !== '_config.db' &&
+          fs.statSync(path.join(CBM_CACHE_DIR, name)).isFile()
+      )
+      .sort((a, b) => {
+        if (a === 'app-applet.db') return -1;
+        if (b === 'app-applet.db') return 1;
+        return a.localeCompare(b);
+      });
+    return candidates[0] ? path.join(CBM_CACHE_DIR, candidates[0]) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readCodebaseMemoryActivity(): Promise<McpActivityEvent[]> {
+  if (!fs.existsSync(CBM_ACTIVITY_DB)) return [];
+  const pyScript = `
+import json, re, sqlite3, sys
+try:
+    con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=1.0)
+    rows = con.execute(
+        "SELECT id, ts, source, message, project FROM daemon_logs ORDER BY id DESC LIMIT 40"
+    ).fetchall()
+    out = []
+    for row_id, ts, source, msg, proj in rows:
+        if source not in ("mcp.request", "daemon.start", "watcher.start", "index.repo", "cli.command"):
+            continue
+        method_m = re.search(r"method=([^\\s]+)", msg or "")
+        status_m = re.search(r"status=([^\\s]+)", msg or "")
+        dur_m = re.search(r"duration_ms=([0-9]+)", msg or "")
+        op = method_m.group(1) if method_m else source
+        if op == "server/discover":
+            continue
+        status = status_m.group(1) if status_m else "ok"
+        dur = int(dur_m.group(1)) if dur_m else 0
+        target = proj or "app-applet"
+        out.append({
+            "id": f"cbm-{row_id}",
+            "server": "codebase-memory",
+            "ts": ts,
+            "op": op,
+            "target": target,
+            "status": status,
+            "durationMs": dur,
+            "detail": source,
+        })
+        if len(out) >= 18:
+            break
+    print(json.dumps(out))
+except Exception:
+    print("[]")
+`;
+  try {
+    const { stdout } = await execFileAsync('python3', ['-c', pyScript, CBM_ACTIVITY_DB], {
+      timeout: 2500,
+    });
+    return JSON.parse(stdout || '[]') as McpActivityEvent[];
+  } catch {
+    return [];
+  }
+}
+
+async function readCodebaseRepoAndModuleStats(): Promise<{
+  repos: CodebaseRepoStats[];
+  perCrate: Record<string, { files: number; nodes: number; edges: number }>;
+}> {
+  const dbPath = findPrimaryCodebaseDb();
+  if (!dbPath) {
+    return { repos: [], perCrate: {} };
+  }
+  const pyScript = `
+import json, sqlite3, sys
+db_path = sys.argv[1]
+repos = []
+per = {}
+try:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+    files = con.execute("SELECT COUNT(*) FROM file_hashes").fetchone()[0]
+    nodes = con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+    edges = con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+    vectors = con.execute("SELECT COUNT(*) FROM node_vectors").fetchone()[0]
+    node_labels = [
+        {"label": r[0] or "Other", "count": int(r[1])}
+        for r in con.execute("SELECT label, COUNT(*) c FROM nodes GROUP BY label ORDER BY c DESC LIMIT 6").fetchall()
+    ]
+    edge_types = [
+        {"type": r[0] or "OTHER", "count": int(r[1])}
+        for r in con.execute("SELECT type, COUNT(*) c FROM edges GROUP BY type ORDER BY c DESC LIMIT 6").fetchall()
+    ]
+    repos.append({
+        "name": "exonovel (/app/applet)",
+        "files": int(files),
+        "nodes": int(nodes),
+        "edges": int(edges),
+        "vectors": int(vectors),
+        "nodeLabels": node_labels,
+        "edgeTypes": edge_types,
+    })
+
+    def bucket(rel_path):
+        if rel_path.startswith("crates/"):
+            parts = rel_path.split("/")
+            if len(parts) >= 2:
+                return f"exonovel-{parts[1]}"
+        elif rel_path.startswith("sync-console/"):
+            return "exonovel-sync-console"
+        return None
+
+    for rel_path, in con.execute("SELECT rel_path FROM file_hashes"):
+        b = bucket(rel_path or "")
+        if b:
+            per.setdefault(b, {"files": 0, "nodes": 0, "edges": 0})
+            per[b]["files"] += 1
+    for fp, cnt in con.execute("SELECT file_path, COUNT(*) FROM nodes GROUP BY file_path"):
+        b = bucket(fp or "")
+        if b:
+            per.setdefault(b, {"files": 0, "nodes": 0, "edges": 0})
+            per[b]["nodes"] += int(cnt)
+    for fp, cnt in con.execute("SELECT n.file_path, COUNT(*) FROM edges e JOIN nodes n ON e.source_id = n.id GROUP BY n.file_path"):
+        b = bucket(fp or "")
+        if b:
+            per.setdefault(b, {"files": 0, "nodes": 0, "edges": 0})
+            per[b]["edges"] += int(cnt)
+except Exception:
+    pass
+print(json.dumps({"repos": repos, "perCrate": per}))
+`;
+  try {
+    const { stdout } = await execFileAsync('python3', ['-c', pyScript, dbPath], {
+      timeout: 3000,
+    });
+    const parsed = JSON.parse(stdout || '{}') as {
+      repos?: CodebaseRepoStats[];
+      perCrate?: Record<string, { files: number; nodes: number; edges: number }>;
+    };
+    return {
+      repos: parsed.repos || [],
+      perCrate: parsed.perCrate || {},
+    };
+  } catch {
+    return { repos: [], perCrate: {} };
+  }
+}
+
+function resolveExoCrateStatus(
+  crateName: string,
+  cratePath: string,
+  mainCiGreen?: boolean
+): 'planned' | 'written' | 'verified' {
+  const absDir = path.join(ROOT_DIR, cratePath);
+  const srcDir = path.join(absDir, 'src');
+  const hasCode =
+    fs.existsSync(srcDir) ||
+    (crateName === 'exonovel-sync-console' && fs.existsSync(path.join(absDir, 'server')));
+  if (!hasCode) return 'planned';
+  if (mainCiGreen || crateName === 'exonovel-sync-console') return 'verified';
+  return 'written';
+}
+
+export async function getMemoryGraphPayload(mainCiGreen?: boolean): Promise<MemoryGraphPayload> {
+  const neonSync = await reconcileMemoryLessons(false).catch(() => ({
+    neonAvailable: false,
+    totalCount: 0,
+    writtenToDisk: false,
+    pushedToDb: 0,
+    pulledFromDb: 0,
+    lessons: [] as MemoryLessonRecord[],
+  }));
+
+  try {
+    const [graphRes, astStats] = await Promise.all([
+      fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/graph`, {
+        signal: AbortSignal.timeout(3000),
+      }),
+      readCodebaseRepoAndModuleStats(),
+    ]);
+    if (!graphRes.ok) {
+      throw new Error(`LadybugDB /graph returned HTTP ${graphRes.status}`);
+    }
+    const raw = (await graphRes.json()) as {
+      crates?: Array<{
+        name: string;
+        path: string;
+        layer: string;
+        browserFree: boolean;
+        responsibility: string;
+      }>;
+      dependsOn?: Array<{ from: string; to: string }>;
+      mapsFrom?: Array<{ crate: string; upstream: string; summary: string }>;
+      governs?: Array<{ doc: string; title: string; kind: string; crate: string }>;
+      referencesDoc?: Array<{ from: string; to: string }>;
+      lessons?: MemoryLessonRecord[];
+      docs?: MemoryDocNode[];
+    };
+
+    const crates: MemoryCrateNode[] = (raw.crates || []).map((c) => {
+      const ast = astStats.perCrate[c.name] || { files: 0, nodes: 0, edges: 0 };
+      return {
+        ...c,
+        status: resolveExoCrateStatus(c.name, c.path, mainCiGreen),
+        astFiles: ast.files,
+        astNodes: ast.nodes,
+        astEdges: ast.edges,
+      };
+    });
+
+    return {
+      ok: true,
+      crates,
+      dependsOn: raw.dependsOn || [],
+      mapsFrom: raw.mapsFrom || [],
+      governs: raw.governs || [],
+      referencesDoc: raw.referencesDoc || [],
+      lessons: neonSync.lessons.length > 0 ? neonSync.lessons : raw.lessons || [],
+      docs: raw.docs || [],
+      neonLessonSync: {
+        neonAvailable: neonSync.neonAvailable,
+        totalCount: neonSync.totalCount || (raw.lessons?.length ?? 0),
+        pushedToDb: neonSync.pushedToDb,
+        pulledFromDb: neonSync.pulledFromDb,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      crates: [],
+      dependsOn: [],
+      mapsFrom: [],
+      governs: [],
+      referencesDoc: [],
+      lessons: neonSync.lessons,
+      docs: [],
+      error: err instanceof Error ? err.message : 'LadybugDB graph unavailable',
+    };
+  }
+}
+
+export async function getMemoryActivityPayload(
+  mainCiGreen?: boolean
+): Promise<MemoryActivityPayload> {
+  const [lbAct, cbmEvents, decAct, decisionState, astStats, graphPayload, bridgeStatus] =
+    await Promise.all([
+      fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/activity`, {
+        signal: AbortSignal.timeout(1800),
+      })
+        .then(async (r) =>
+          r.ok
+            ? ((await r.json()) as {
+                ok: boolean;
+                activeOp: McpServerActivity['activeOp'];
+                events: McpActivityEvent[];
+              })
+            : { ok: false, activeOp: null, events: [] }
+        )
+        .catch(() => ({ ok: false, activeOp: null, events: [] as McpActivityEvent[] })),
+      readCodebaseMemoryActivity(),
+      fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/activity`, {
+        signal: AbortSignal.timeout(1800),
+      })
+        .then(async (r) =>
+          r.ok
+            ? ((await r.json()) as {
+                ok: boolean;
+                activeOp: McpServerActivity['activeOp'];
+                events: McpActivityEvent[];
+              })
+            : { ok: false, activeOp: null, events: [] }
+        )
+        .catch(() => ({ ok: false, activeOp: null, events: [] as McpActivityEvent[] })),
+      fetchDecisionHealth(),
+      readCodebaseRepoAndModuleStats(),
+      getMemoryGraphPayload(mainCiGreen),
+      getMemoryBridgeStatus(),
+    ]);
+
+  const lbHealthy = Boolean(bridgeStatus.ladybugHealthy);
+  const cbmReady = bridgeStatus.codebaseMemoryInstalled && astStats.repos.length > 0;
+  const decReady = Boolean(decisionState?.ready);
+
+  const servers: McpServerActivity[] = [
+    {
+      name: 'ladybug-memory',
+      status: lbHealthy ? 'connected' : 'starting',
+      stateLabel: lbAct.activeOp
+        ? `Running ${lbAct.activeOp.op} (${lbAct.activeOp.target})`
+        : lbHealthy
+          ? `Listening on :${LADYBUG_PORT} (/mcp & /sse)`
+          : 'Starting daemon',
+      role: 'Embedded Cypher knowledge graph + BM25 full-text search tracking crates, ADRs, end-user guides, skills, and Neon-synchronized lessons.',
+      transport: `Streamable HTTP (/mcp/) & SSE (/sse) on 127.0.0.1:${LADYBUG_PORT}`,
+      scopeLabel: 'Persisted Knowledge Footprint',
+      scopeValue: `${graphPayload.crates.length} modules · ${graphPayload.docs.length} docs · ${graphPayload.lessons.length} cross-account lessons`,
+      activeOp: lbAct.activeOp,
+      lastEvent: lbAct.events[0] ?? null,
+      recentEvents: lbAct.events.slice(0, 10),
+    },
+    {
+      name: 'codebase-memory',
+      status: cbmReady ? 'connected' : bridgeStatus.codebaseMemoryInstalled ? 'warming' : 'starting',
+      stateLabel: cbmReady
+        ? `Indexed ${astStats.repos[0].nodes.toLocaleString()} AST nodes & ${astStats.repos[0].edges.toLocaleString()} call edges`
+        : 'Indexing repository AST',
+      role: 'Portable structural AST, call-graph, and symbol indexer giving fast navigation across Rust workspace crates and Sync Console TypeScript.',
+      transport: 'Local stdio MCP binary (codebase-memory-mcp)',
+      scopeLabel: 'Indexed Workspace',
+      scopeValue: astStats.repos.length
+        ? `${astStats.repos[0].name} (${astStats.repos[0].files} files)`
+        : 'Awaiting initial index',
+      activeOp: null,
+      lastEvent: cbmEvents[0] ?? null,
+      indexedRepos: astStats.repos.map((r) => r.name),
+      recentEvents: cbmEvents.slice(0, 10),
+    },
+    {
+      name: 'decision-model',
+      status: decReady ? 'connected' : decAct.ok ? 'warming' : 'starting',
+      stateLabel: decAct.activeOp
+        ? `Running ${decAct.activeOp.op} (${decAct.activeOp.target})`
+        : decReady
+          ? `D: local/julia-1-onnx ready on :${DECISION_PORT}`
+          : decisionState?.filesPresent
+            ? `Warming ONNX session on :${DECISION_PORT}`
+            : 'Preparing Julia-1-ONNX runtime',
+      role: 'Local System-1 non-generative decision classifier handling triage, rubric scoring, and boolean checks at sub-100ms CPU latency.',
+      transport: `Streamable HTTP (/mcp/), SSE (/sse) & REST (/decide) on 127.0.0.1:${DECISION_PORT}`,
+      scopeLabel: 'ONNX Runtime Profile',
+      scopeValue: `${decisionState?.upstream || 'SupersonicLabs/Julia-1-ONNX'} · ${decisionState?.params || '144.3M'} · ${decisionState?.backend || 'onnxruntime-cpu'}${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
+      activeOp: decAct.activeOp,
+      lastEvent: decAct.events[0] ?? null,
+      recentEvents: decAct.events.slice(0, 10),
+    },
+  ];
+
+  const mergedEvents = [...lbAct.events, ...cbmEvents, ...decAct.events]
+    .sort((a, b) => (b.ts || '').localeCompare(a.ts || ''))
+    .slice(0, 32);
+
+  const governsCountByCrate = new Map<string, number>();
+  for (const g of graphPayload.governs || []) {
+    governsCountByCrate.set(g.crate, (governsCountByCrate.get(g.crate) || 0) + 1);
+  }
+  const upstreamCountByCrate = new Map<string, number>();
+  for (const m of graphPayload.mapsFrom || []) {
+    upstreamCountByCrate.set(m.crate, (upstreamCountByCrate.get(m.crate) || 0) + 1);
+  }
+
+  const moduleCoverage: ModuleCoverageItem[] = (graphPayload.crates || []).map((c) => {
+    const ast = astStats.perCrate[c.name] || {
+      files: c.astFiles || 0,
+      nodes: c.astNodes || 0,
+      edges: c.astEdges || 0,
+    };
+    return {
+      name: c.name,
+      status: c.status,
+      governsDocs: governsCountByCrate.get(c.name) || 0,
+      upstreamRefs: upstreamCountByCrate.get(c.name) || 0,
+      astFiles: ast.files,
+      astNodes: ast.nodes,
+      astEdges: ast.edges,
+    };
+  });
+
+  const memoryCalls = mergedEvents.filter(
+    (e) => e.server === 'ladybug-memory' || e.server === 'codebase-memory'
+  );
+  const successfulCalls = memoryCalls.filter((e) => e.status === 'ok').length;
+  const failedCalls = memoryCalls.length - successfulCalls;
+  const decisionCallsList = mergedEvents.filter(
+    (e) => e.server === 'decision-model' || (e.op || '').toLowerCase().includes('decide')
+  );
+
+  const retrievalMetrics: RetrievalMetrics = {
+    totalMemoryCalls: memoryCalls.length,
+    successfulCalls,
+    failedCalls,
+    hitRatePct:
+      memoryCalls.length > 0 ? Math.round((successfulCalls / memoryCalls.length) * 100) : null,
+    decisionCalls: decisionCallsList.length,
+    decisionAvgMs:
+      decisionCallsList.length > 0
+        ? Math.round(
+            decisionCallsList.reduce((s, e) => s + (e.durationMs || 0), 0) /
+              decisionCallsList.length
+          )
+        : null,
+    avgLookupMs:
+      memoryCalls.length > 0
+        ? Math.round(
+            memoryCalls.reduce((s, e) => s + (e.durationMs || 0), 0) / memoryCalls.length
+          )
+        : null,
+  };
+
+  return {
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    servers,
+    events: mergedEvents,
+    codebaseStats: astStats.repos,
+    moduleCoverage,
+    retrievalMetrics,
+    decisionHealth: decisionState,
+  };
+}
+
+export async function evaluateDecisionModel(body: {
+  state?: string;
+  question?: string;
+  options?: string[];
+  type?: string;
+}): Promise<Record<string, unknown>> {
+  const question = typeof body.question === 'string' ? body.question.trim() : '';
+  const state = typeof body.state === 'string' ? body.state : '';
+  const options = Array.isArray(body.options)
+    ? body.options.map((o) => String(o).trim()).filter(Boolean)
+    : [];
+  const type =
+    body.type === 'noul' || body.type === 'score' || body.type === 'choice'
+      ? body.type
+      : 'choice';
+
+  if (!question) {
+    throw new Error('Decision question is required.');
+  }
+  if (options.length < 2 || options.length > 20) {
+    throw new Error('Decision evaluation requires 2 to 20 non-empty options.');
+  }
+
+  const res = await fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/decide`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state, question, options, type }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const payload = (await res.json()) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new Error(
+      typeof payload.error === 'string'
+        ? payload.error
+        : `Decision server returned HTTP ${res.status}`
+    );
+  }
+  return payload;
+}
+
+const ALLOWED_DOC_PREFIXES = ['docs/', '.agents/skills/'];
+const ALLOWED_EXACT_DOCS = new Set([
+  'AGENTS.md',
+  'workspace.md',
+  'README.md',
+  'sync-console/README.md',
+]);
+
+export function readIndexedDocContent(relPathRaw: string): {
+  path: string;
+  content: string;
+  sizeBytes: number;
+} {
+  const clean = relPathRaw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean || clean.includes('..') || clean.includes('\0')) {
+    throw new Error('Invalid document path.');
+  }
+  const allowed =
+    ALLOWED_EXACT_DOCS.has(clean) ||
+    (ALLOWED_DOC_PREFIXES.some((prefix) => clean.startsWith(prefix)) &&
+      (clean.endsWith('.md') || clean.endsWith('.json')));
+  if (!allowed) {
+    throw new Error('Document path is outside indexed documentation boundaries.');
+  }
+  const resolvedRoot = path.resolve(ROOT_DIR);
+  const resolvedTarget = path.resolve(resolvedRoot, clean);
+  if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+    throw new Error('Resolved path escapes workspace root.');
+  }
+  if (!fs.existsSync(resolvedTarget) || !fs.statSync(resolvedTarget).isFile()) {
+    throw new Error('Indexed document not found.');
+  }
+  const raw = fs.readFileSync(resolvedTarget, 'utf8');
+  return {
+    path: clean,
+    content: raw.slice(0, 120_000),
+    sizeBytes: Buffer.byteLength(raw, 'utf8'),
+  };
+}
+
+export async function runReadOnlyMemoryQuery(
+  engine: 'code' | 'docs',
+  query: string
+): Promise<unknown> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    throw new Error('Search query is required.');
+  }
+  if (engine === 'code') {
+    if (!fs.existsSync('/usr/local/bin/codebase-memory-mcp')) {
+      throw new Error('codebase-memory-mcp is not installed yet.');
+    }
+    const { stdout } = await execFileAsync(
+      '/usr/local/bin/codebase-memory-mcp',
+      [
+        'cli',
+        '--json',
+        'search_graph',
+        JSON.stringify({ project: 'app-applet', name_pattern: trimmed, limit: 25 }),
+      ],
+      { cwd: ROOT_DIR, timeout: 12_000 }
+    );
+    const trimmedOut = stdout.trim();
+    if (!trimmedOut) return {};
+    try {
+      const parsed = JSON.parse(trimmedOut) as {
+        content?: Array<{ text?: string }>;
+      };
+      const innerText = parsed?.content?.[0]?.text;
+      if (innerText) {
+        try {
+          return JSON.parse(innerText);
+        } catch {
+          return { text: innerText };
+        }
+      }
+      return parsed;
+    } catch {
+      return { text: trimmedOut };
+    }
+  }
+
+  const res = await fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/mcp/`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'search_docs',
+        arguments: { query: trimmed, limit: 12 },
+      },
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const rawText = await res.text();
+  for (const line of rawText.split(/\r?\n/)) {
+    if (line.startsWith('data: ')) {
+      const parsed = JSON.parse(line.slice(6)) as {
+        result?: { content?: Array<{ text?: string }> };
+      };
+      const txt = parsed.result?.content?.[0]?.text;
+      if (txt) {
+        try {
+          return JSON.parse(txt);
+        } catch {
+          return { text: txt };
+        }
+      }
+      return parsed;
+    }
+  }
+  const parsed = JSON.parse(rawText) as {
+    result?: { content?: Array<{ text?: string }> };
+  };
+  const txt = parsed.result?.content?.[0]?.text;
+  if (txt) {
+    try {
+      return JSON.parse(txt);
+    } catch {
+      return { text: txt };
+    }
+  }
+  return parsed;
+}
+

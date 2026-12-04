@@ -1306,18 +1306,13 @@ export function GitHubSyncPanel({
   return (
     <div>
       <div className="flex flex-wrap items-baseline justify-between gap-3">
-        <div>
-          <h1 className="font-display text-2xl font-semibold tracking-tight">
-            Sync Console
-          </h1>
-          <p className="mt-1 text-sm text-[#57534E] dark:text-[#9CA3AF]">
-            Inspect differences against{' '}
-            <code className="font-mono text-xs">exonomyapp/exonovel@main</code>,
-            manage <code className="font-mono text-xs">.gitignore</code> rules,
-            selectively pull updates down, or push selected changes.
-          </p>
-        </div>
-        <div className="text-xs font-mono text-[#57534E] dark:text-[#9CA3AF]">
+        <p className="text-sm text-[#57534E] dark:text-[#9CA3AF]">
+          Inspect differences against{' '}
+          <code className="font-mono text-xs">exonomyapp/exonovel@main</code>,
+          manage <code className="font-mono text-xs">.gitignore</code> rules,
+          selectively pull updates down, or push selected changes.
+        </p>
+        <div className="text-xs font-mono text-[#57534E] dark:text-[#9CA3AF] shrink-0">
           {liveConnected ? 'Live updates connected' : 'Live updates connecting...'}
         </div>
       </div>

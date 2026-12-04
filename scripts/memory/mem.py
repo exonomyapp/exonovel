@@ -22,7 +22,9 @@ OPENCODE_CFG_FILE = MEM_ROOT / "opencode-config" / "opencode.jsonc"
 STATE_FILE = MEM_ROOT / "runtime" / "state.json"
 LADYBUG_HOST = os.environ.get("LADYBUG_HOST", "127.0.0.1")
 LADYBUG_PORT = int(os.environ.get("LADYBUG_PORT", "3177"))
+DECISION_PORT = int(os.environ.get("DECISION_PORT", "3178"))
 LADYBUG_BASE = f"http://{LADYBUG_HOST}:{LADYBUG_PORT}"
+DECISION_BASE = f"http://{LADYBUG_HOST}:{DECISION_PORT}"
 
 
 def _sync_if_stale(reason: str = "cli") -> None:
@@ -77,6 +79,7 @@ def _call_ladybug_tool(name: str, arguments: dict) -> None:
 
 def _persist_lesson_to_repo(lesson_id: str, category: str, summary: str, status: str) -> None:
     today = datetime.date.today().isoformat()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
     items: list[dict] = []
     if LESSONS_JSON.is_file():
         try:
@@ -92,7 +95,8 @@ def _persist_lesson_to_repo(lesson_id: str, category: str, summary: str, status:
             entry["category"] = category
             entry["summary"] = summary
             entry["status"] = status
-            entry["created_at"] = today
+            entry.setdefault("created_at", today)
+            entry["updated_at"] = now_iso
             updated = True
             break
     if not updated:
@@ -103,6 +107,7 @@ def _persist_lesson_to_repo(lesson_id: str, category: str, summary: str, status:
                 "summary": summary,
                 "status": status,
                 "created_at": today,
+                "updated_at": now_iso,
             }
         )
     LESSONS_JSON.write_text(json.dumps(items, indent=2) + "\n", encoding="utf-8")
@@ -205,6 +210,12 @@ def _status() -> None:
     except Exception as exc:
         out["ladybug"] = {"healthy": False, "error": str(exc)}
 
+    try:
+        with urllib.request.urlopen(f"{DECISION_BASE}/health", timeout=2.0) as r:
+            out["decision_model"] = json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        out["decision_model"] = {"ok": False, "ready": False, "model": "local/julia-1-onnx", "error": str(exc)}
+
     if STATE_FILE.is_file():
         try:
             st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -274,9 +285,15 @@ def main() -> int:
 
     sub.add_parser("opencode-models", help="List live-verified Free OpenCode models and L/M/S/D tiers")
 
-    p_or = sub.add_parser("opencode-run", help="Delegate a task to a live-verified Free OpenCode model")
+    p_dec = sub.add_parser("decide", help="Evaluate a local System-1 decision using D: local/julia-1-onnx")
+    p_dec.add_argument("question", help="Decision question")
+    p_dec.add_argument("--state", default="", help="Context, log, diff, or state text")
+    p_dec.add_argument("--options", nargs="+", required=True, help="2 to 20 candidate options")
+    p_dec.add_argument("--type", default="choice", choices=["choice", "score", "noul"])
+
+    p_or = sub.add_parser("opencode-run", help="Delegate a generative task to a live-verified Free OpenCode model")
     p_or.add_argument("--model", default="", help="Free OpenCode model ID (e.g. opencode/big-pickle)")
-    p_or.add_argument("--tier", default="D", help="Model tier L, M, S, or D (default: D)")
+    p_or.add_argument("--tier", default="L", help="Generative model tier L, M, or S (default: L; D is Julia-1-ONNX)")
     p_or.add_argument("prompt", help="Task prompt for OpenCode")
 
     args = parser.parse_args()
@@ -337,6 +354,22 @@ def main() -> int:
                 indent=2,
             )
         )
+    elif args.cmd == "decide":
+        req = urllib.request.Request(
+            f"{DECISION_BASE}/decide",
+            method="POST",
+            data=json.dumps(
+                {
+                    "state": args.state,
+                    "question": args.question,
+                    "options": args.options,
+                    "type": args.type,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15.0) as r:
+            print(r.read().decode("utf-8"))
     elif args.cmd == "opencode-run":
         if not OPENCODE_BIN.is_file():
             print("OpenCode is not installed; run `python3 scripts/memory/mem.py ensure`", file=sys.stderr)
@@ -347,6 +380,8 @@ def main() -> int:
             return 1
         resolved_tiers, _, _ = _load_tier_info()
         tier_key = _resolve_tier_flag(args.tier)
+        if tier_key == "D" and not args.model.strip():
+            tier_key = "L"
         chosen = args.model.strip() or resolved_tiers.get(tier_key) or (
             "opencode/nemotron-3.5-lightning-free"
             if "opencode/nemotron-3.5-lightning-free" in allowed

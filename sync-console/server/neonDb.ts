@@ -19,15 +19,27 @@ const DEFAULT_NEON_ROLE_NAME = 'exonovel_owner';
 const DEFAULT_SETTINGS_SCOPE = 'exonomyapp/exonovel';
 
 export type SyncConsoleTheme = 'light' | 'dark';
+export type SyncConsoleTopTab = 'sync' | 'memory';
 
 export interface SyncConsoleUiPrefs {
   statusPanelExpanded: boolean;
   theme: SyncConsoleTheme;
+  activeTab: SyncConsoleTopTab;
+}
+
+export interface MemoryLessonRecord {
+  id: string;
+  category: string;
+  summary: string;
+  status: string;
+  created_at: string;
+  updated_at?: string;
 }
 
 const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   statusPanelExpanded: false,
   theme: 'light',
+  activeTab: 'sync',
 };
 
 let resolvedPoolPromise: Promise<Pool | null> | null = null;
@@ -35,17 +47,20 @@ let cachedPool: Pool | null = null;
 let testPoolOverride: Pool | null = null;
 let settingsSchemaReady = false;
 let baselinesSchemaReady = false;
+let memoryLessonsSchemaReady = false;
 
 export function __setSyncNeonPoolForTests(pool: Pool | null): void {
   testPoolOverride = pool;
   baselinesSchemaReady = false;
   settingsSchemaReady = false;
+  memoryLessonsSchemaReady = false;
 }
 
 export function __resetSyncBaselineTestState(): void {
   testPoolOverride = null;
   baselinesSchemaReady = false;
   settingsSchemaReady = false;
+  memoryLessonsSchemaReady = false;
 }
 
 async function resolveConnectionStringFromNeonApi(): Promise<string | null> {
@@ -197,6 +212,9 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   if (input.theme === 'dark' || input.theme === 'light') {
     out.theme = input.theme;
   }
+  if (input.activeTab === 'sync' || input.activeTab === 'memory') {
+    out.activeTab = input.activeTab;
+  }
   return out;
 }
 
@@ -210,8 +228,9 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
     const res = await pool.query<{
       status_panel_expanded: boolean;
       theme: string;
+      settings_json?: Record<string, unknown> | null;
     }>(
-      `SELECT status_panel_expanded, theme
+      `SELECT status_panel_expanded, theme, settings_json
        FROM sync_console.settings
        WHERE scope_key = $1
        LIMIT 1`,
@@ -221,9 +240,11 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
     if (!row) {
       return { ...DEFAULT_UI_PREFS };
     }
+    const rawTab = row.settings_json?.activeTab;
     return {
       statusPanelExpanded: Boolean(row.status_panel_expanded),
       theme: row.theme === 'dark' ? 'dark' : 'light',
+      activeTab: rawTab === 'memory' ? 'memory' : 'sync',
     };
   } catch (err) {
     console.error('Failed to read Sync Console UI prefs from Neon:', err);
@@ -242,6 +263,7 @@ export async function updateSyncConsoleUiPrefsInDb(
         ? patch.statusPanelExpanded
         : current.statusPanelExpanded,
     theme: patch.theme ?? current.theme,
+    activeTab: patch.activeTab ?? current.activeTab,
   };
 
   const pool = await getSyncNeonPool();
@@ -250,13 +272,14 @@ export async function updateSyncConsoleUiPrefsInDb(
   }
   await ensureSyncSettingsTable(pool);
   await pool.query(
-    `INSERT INTO sync_console.settings (scope_key, status_panel_expanded, theme, updated_at)
-     VALUES ($1, $2, $3, NOW())
+    `INSERT INTO sync_console.settings (scope_key, status_panel_expanded, theme, settings_json, updated_at)
+     VALUES ($1, $2, $3, jsonb_build_object('activeTab', $4::text), NOW())
      ON CONFLICT (scope_key) DO UPDATE
      SET status_panel_expanded = EXCLUDED.status_panel_expanded,
          theme = EXCLUDED.theme,
+         settings_json = COALESCE(sync_console.settings.settings_json, '{}'::jsonb) || jsonb_build_object('activeTab', $4::text),
          updated_at = NOW()`,
-    [DEFAULT_SETTINGS_SCOPE, next.statusPanelExpanded, next.theme]
+    [DEFAULT_SETTINGS_SCOPE, next.statusPanelExpanded, next.theme, next.activeTab]
   );
 
   return next;
@@ -370,4 +393,265 @@ export async function hydrateSyncBaselinesFromDb(rootDir?: string): Promise<numb
     restored += 1;
   }
   return restored;
+}
+
+function getLessonsJsonPath(rootDir?: string): string {
+  return path.join(rootDir || getSyncRootDir(), 'docs', 'memory-lessons.json');
+}
+
+function normalizeLessonTimestamp(updatedAt?: string, createdAt?: string): number {
+  const candidate = (updatedAt || '').trim();
+  if (candidate) {
+    const parsed = Date.parse(candidate);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  const day = (createdAt || '').trim();
+  if (day) {
+    const parsedDay = Date.parse(day.length === 10 ? `${day}T00:00:00.000Z` : day);
+    if (!Number.isNaN(parsedDay)) return parsedDay;
+  }
+  return 0;
+}
+
+export function readLocalMemoryLessons(rootDir?: string): MemoryLessonRecord[] {
+  const filePath = getLessonsJsonPath(rootDir);
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    const today = new Date().toISOString().slice(0, 10);
+    const out: MemoryLessonRecord[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
+      if (!id || !summary || seen.has(id)) continue;
+      seen.add(id);
+      const createdAt =
+        typeof rec.created_at === 'string' && rec.created_at.trim()
+          ? rec.created_at.trim()
+          : today;
+      const updatedAt =
+        typeof rec.updated_at === 'string' && rec.updated_at.trim()
+          ? rec.updated_at.trim()
+          : undefined;
+      out.push({
+        id,
+        category:
+          typeof rec.category === 'string' && rec.category.trim()
+            ? rec.category.trim()
+            : 'general',
+        summary,
+        status:
+          typeof rec.status === 'string' && rec.status.trim()
+            ? rec.status.trim()
+            : 'verified',
+        created_at: createdAt,
+        ...(updatedAt ? { updated_at: updatedAt } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function writeLocalMemoryLessons(
+  lessons: MemoryLessonRecord[],
+  rootDir?: string
+): boolean {
+  const filePath = getLessonsJsonPath(rootDir);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const serialized = `${JSON.stringify(lessons, null, 2)}\n`;
+  if (fs.existsSync(filePath)) {
+    try {
+      if (fs.readFileSync(filePath, 'utf8') === serialized) {
+        return false;
+      }
+    } catch {
+      // Rewrite below
+    }
+  }
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+  return true;
+}
+
+async function ensureMemoryLessonsTable(pool: Pool): Promise<void> {
+  if (memoryLessonsSchemaReady) return;
+  await pool.query(`
+    CREATE SCHEMA IF NOT EXISTS sync_console;
+    CREATE TABLE IF NOT EXISTS sync_console.memory_lessons (
+      lesson_id TEXT PRIMARY KEY,
+      category TEXT NOT NULL DEFAULT 'general',
+      summary TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'verified',
+      created_at TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  memoryLessonsSchemaReady = true;
+}
+
+export async function getMemoryLessonsFromDb(): Promise<MemoryLessonRecord[]> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return [];
+  await ensureMemoryLessonsTable(pool);
+  const res = await pool.query<{
+    lesson_id: string;
+    category: string;
+    summary: string;
+    status: string;
+    created_at: string;
+    updated_at: string | Date;
+  }>(
+    `SELECT lesson_id, category, summary, status, created_at, updated_at
+     FROM sync_console.memory_lessons
+     ORDER BY created_at ASC, lesson_id ASC`
+  );
+  return res.rows.map((row) => ({
+    id: row.lesson_id,
+    category: row.category || 'general',
+    summary: row.summary || '',
+    status: row.status || 'verified',
+    created_at: row.created_at || new Date().toISOString().slice(0, 10),
+    updated_at:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : String(row.updated_at || new Date().toISOString()),
+  }));
+}
+
+export async function upsertMemoryLessonInDb(lesson: MemoryLessonRecord): Promise<void> {
+  const id = lesson.id.trim();
+  const summary = lesson.summary.trim();
+  if (!id || !summary) return;
+  const pool = await getSyncNeonPool();
+  if (!pool) return;
+  await ensureMemoryLessonsTable(pool);
+  const updatedIso = lesson.updated_at?.trim() || new Date().toISOString();
+  await pool.query(
+    `INSERT INTO sync_console.memory_lessons (lesson_id, category, summary, status, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+     ON CONFLICT (lesson_id) DO UPDATE
+     SET category = EXCLUDED.category,
+         summary = EXCLUDED.summary,
+         status = EXCLUDED.status,
+         created_at = EXCLUDED.created_at,
+         updated_at = EXCLUDED.updated_at`,
+    [
+      id,
+      lesson.category?.trim() || 'general',
+      summary,
+      lesson.status?.trim() || 'verified',
+      lesson.created_at?.trim() || new Date().toISOString().slice(0, 10),
+      updatedIso,
+    ]
+  );
+}
+
+export async function syncMemoryLessonsWithDb(rootDir?: string): Promise<{
+  neonAvailable: boolean;
+  totalCount: number;
+  writtenToDisk: boolean;
+  pushedToDb: number;
+  pulledFromDb: number;
+  lessons: MemoryLessonRecord[];
+}> {
+  const localLessons = readLocalMemoryLessons(rootDir);
+  const pool = await getSyncNeonPool();
+  if (!pool) {
+    return {
+      neonAvailable: false,
+      totalCount: localLessons.length,
+      writtenToDisk: false,
+      pushedToDb: 0,
+      pulledFromDb: 0,
+      lessons: localLessons,
+    };
+  }
+
+  await ensureMemoryLessonsTable(pool);
+  const dbLessons = await getMemoryLessonsFromDb();
+
+  const mergedById = new Map<string, MemoryLessonRecord>();
+  const dbById = new Map<string, MemoryLessonRecord>();
+  for (const row of dbLessons) {
+    dbById.set(row.id, row);
+    mergedById.set(row.id, row);
+  }
+
+  let pulledFromDb = 0;
+  let pushedToDb = 0;
+  const toUpsertInDb: MemoryLessonRecord[] = [];
+  const localById = new Map(localLessons.map((l) => [l.id, l]));
+
+  for (const dbRow of dbLessons) {
+    if (!localById.has(dbRow.id)) {
+      pulledFromDb += 1;
+    }
+  }
+
+  for (const localRow of localLessons) {
+    const dbRow = dbById.get(localRow.id);
+    if (!dbRow) {
+      mergedById.set(localRow.id, localRow);
+      toUpsertInDb.push(localRow);
+      continue;
+    }
+
+    const sameBody =
+      dbRow.category === localRow.category &&
+      dbRow.summary === localRow.summary &&
+      dbRow.status === localRow.status;
+    if (sameBody) {
+      mergedById.set(localRow.id, {
+        ...dbRow,
+        created_at: localRow.created_at || dbRow.created_at,
+      });
+      continue;
+    }
+
+    const localTs = normalizeLessonTimestamp(localRow.updated_at, localRow.created_at);
+    const dbTs = normalizeLessonTimestamp(dbRow.updated_at, dbRow.created_at);
+    if (localTs > dbTs) {
+      mergedById.set(localRow.id, localRow);
+      toUpsertInDb.push(localRow);
+    } else {
+      mergedById.set(localRow.id, dbRow);
+      pulledFromDb += 1;
+    }
+  }
+
+  for (const item of toUpsertInDb) {
+    await upsertMemoryLessonInDb(item);
+    pushedToDb += 1;
+  }
+
+  const ordered: MemoryLessonRecord[] = [];
+  const emitted = new Set<string>();
+  for (const localRow of localLessons) {
+    const chosen = mergedById.get(localRow.id);
+    if (chosen && !emitted.has(chosen.id)) {
+      ordered.push(chosen);
+      emitted.add(chosen.id);
+    }
+  }
+  const extraFromDb = Array.from(mergedById.values())
+    .filter((item) => !emitted.has(item.id))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  ordered.push(...extraFromDb);
+
+  const writtenToDisk = writeLocalMemoryLessons(ordered, rootDir);
+  return {
+    neonAvailable: true,
+    totalCount: ordered.length,
+    writtenToDisk,
+    pushedToDb,
+    pulledFromDb,
+    lessons: ordered,
+  };
 }

@@ -4,62 +4,87 @@
     "category": "runtime",
     "summary": "Never run rustc or cargo inside the 4 GB container; validate Rust statically via .agents/skills/exonovel-rust-audit/scripts/audit.py and build in GitHub Actions.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.452Z"
   },
   {
     "id": "alive-guard-copy-u64",
     "category": "leptos",
     "summary": "Keep AliveGuard and LiveSyncState Copy (u64 token + live registry cleaned on Owner::on_cleanup) and mutate signals after await strictly with .try_set()/.try_update().",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.486Z"
   },
   {
     "id": "wasm-hydrate-std-rc",
     "category": "wasm",
     "summary": "Import Rc from std::rc::Rc rather than std::sync::Rc under #[cfg(not(feature = \"ssr\"))] for wasm32-unknown-unknown --features hydrate builds.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.491Z"
   },
   {
     "id": "axum-error-no-double-wrap",
     "category": "server",
     "summary": "Propagate Result<_, (StatusCode, Json<Value>)> helpers with .await? directly instead of wrapping StatusCode/Json into another JSON error tuple.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.505Z"
   },
   {
     "id": "codebase-memory-portable-glibc",
     "category": "memory",
     "summary": "Install codebase-memory-mcp-linux-amd64-portable.tar.gz in this Debian host (glibc 2.36) outside /app/applet under /root/.exonovel-memory/.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.509Z"
   },
   {
     "id": "opencode-v2-free-only",
     "category": "opencode",
     "summary": "Install anomalyco/opencode v2.x portable binary (never opencode.ai/install v1.x) and whitelist only live-verified zero-cost opencode/* free models.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.513Z"
   },
   {
     "id": "ladybug-fts-before-write",
     "category": "memory",
     "summary": "Run INSTALL fts; LOAD fts; on every LadybugDB connection before writing to any table carrying an FTS index.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.517Z"
   },
   {
     "id": "no-pkill-f-in-container",
     "category": "runtime",
     "summary": "Never invoke pkill -f inside the workspace container; manage memory daemons strictly via /tmp/exonovel-ladybug-mcp.pid and port 3177.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.521Z"
   },
   {
     "id": "sync-console-root-boundary",
     "category": "workspace",
     "summary": "Keep all binary caches, python venvs, OpenCode configs, and .lbug databases under /root/.exonovel-memory/ so /app/applet stays clean for GitHub Sync Console.",
     "status": "verified",
-    "created_at": "2026-12-02"
+    "created_at": "2026-12-02",
+    "updated_at": "2026-12-04T01:05:11.524Z"
+  },
+  {
+    "id": "preferences-view-tag-and-verified-user-default",
+    "category": "rust-ci",
+    "summary": "Run view! PascalCase/HTML closing-tag audits and verify #[derive(Default)] on models unwrapped with unwrap_or_default before pushing crates/app changes.",
+    "status": "verified",
+    "created_at": "2026-12-04",
+    "updated_at": "2026-12-04T01:05:11.528Z"
+  },
+  {
+    "id": "julia-d-slot-and-neon-lessons",
+    "category": "memory-tooling",
+    "summary": "Slot D maps strictly to local/julia-1-onnx (SupersonicLabs/Julia-1-ONNX on 127.0.0.1:3178 via synced decision_mcp.py), never opencode generative defaults; persist all LadybugDB lessons bi-directionally between Neon sync_console.memory_lessons and docs/memory-lessons.json so sibling accounts receive lessons without manual Git pushes; wrap codebase-memory-mcp --json and LadybugDB MCP text responses safely.",
+    "status": "verified",
+    "created_at": "2026-12-04",
+    "updated_at": "2026-12-04T01:06:46.929Z"
   }
 ]

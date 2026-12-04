@@ -16,6 +16,7 @@ WATCHED_FILES = (
     "scripts/factory/rehydrate.sh",
     "scripts/factory/ladybug_memory_mcp.py",
     "scripts/factory/sync_ladybug_memory.py",
+    "scripts/factory/decision_mcp.py",
     "scripts/factory/opencode.jsonc",
     "scripts/factory/archon-config.yaml",
 )
@@ -102,6 +103,40 @@ def fetch_upstream_raw(rel_path: str, timeout: float = 15.0) -> bytes:
         return resp.read()
 
 
+def resolve_latest_github_release(repo: str, timeout: float = 8.0) -> str:
+    """Resolve latest GitHub release tag dynamically (e.g. DeusData/codebase-memory-mcp)."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers=_github_headers())
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return str(data.get("tag_name") or "").strip()
+
+
+def resolve_release_sha256(sums_url: str, asset_suffix: str, timeout: float = 10.0) -> str:
+    """Download checksums.txt / SHA256SUMS and return expected lowercase SHA-256 hex for asset_suffix."""
+    txt = fetch_url(sums_url, timeout=timeout).decode("utf-8", errors="replace")
+    for line in txt.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*").endswith(asset_suffix):
+            cand = parts[0].strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", cand):
+                return cand
+    return ""
+
+
+def resolve_julia_hf_meta(repo: str = "SupersonicLabs/Julia-1-ONNX", timeout: float = 8.0) -> dict[str, str]:
+    """Fetch current HuggingFace repo sha & lastModified for Julia-1-ONNX."""
+    url = f"https://huggingface.co/api/models/{repo}"
+    req = urllib.request.Request(url, headers={"User-Agent": "ExoNovel-Memory-Sync"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return {
+            "repo": repo,
+            "sha": str(data.get("sha") or ""),
+            "lastModified": str(data.get("lastModified") or ""),
+        }
+
+
 def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
     """Extract only memory + OpenCode binary specs from Excalidraw-rs rehydrate.sh (never Archon/Factory)."""
     shell_vars: dict[str, str] = {}
@@ -109,6 +144,9 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
         m = re.match(r'^\s*([A-Z0-9_]+)\s*=\s*"([^"\n$]+)"\s*$', line)
         if m:
             shell_vars[m.group(1)] = m.group(2)
+
+    def _has_unexpanded_var(s: str) -> bool:
+        return bool(re.search(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", s))
 
     def expand_vars(s: str) -> str:
         def repl(match: re.Match[str]) -> str:
@@ -127,6 +165,11 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
     )
     if tar_matches:
         raw_tag = expand_vars(tar_matches[0])
+        if _has_unexpanded_var(raw_tag):
+            try:
+                raw_tag = resolve_latest_github_release("DeusData/codebase-memory-mcp") or "v0.12.1"
+            except Exception:
+                raw_tag = "v0.12.1"
         cbm_ver = raw_tag
         cbm_tar_url = (
             f"https://github.com/DeusData/codebase-memory-mcp/releases/download/"
@@ -138,10 +181,12 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
         rehydrate_text,
     )
     if chk_matches:
-        raw_tag = expand_vars(chk_matches[0])
+        raw_chk_tag = expand_vars(chk_matches[0])
+        if _has_unexpanded_var(raw_chk_tag):
+            raw_chk_tag = cbm_ver or "v0.12.1"
         cbm_checksum_url = (
             f"https://github.com/DeusData/codebase-memory-mcp/releases/download/"
-            f"{raw_tag}/checksums.txt"
+            f"{raw_chk_tag}/checksums.txt"
         )
     elif cbm_ver:
         cbm_checksum_url = (
@@ -157,17 +202,37 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
     )
     if oc_matches:
         expanded_tag = expand_vars(oc_matches[0])
+        if _has_unexpanded_var(expanded_tag):
+            try:
+                expanded_tag = resolve_latest_github_release("anomalyco/opencode") or "v2.4.3"
+            except Exception:
+                expanded_tag = "v2.4.3"
         opencode_tar_url = (
             f"https://github.com/anomalyco/opencode/releases/download/"
             f"{expanded_tag}/opencode-linux-x64.tar.gz"
         )
-        if not opencode_ver:
+        opencode_checksum_url = (
+            f"https://github.com/anomalyco/opencode/releases/download/"
+            f"{expanded_tag}/SHA256SUMS"
+        )
+        if not opencode_ver or _has_unexpanded_var(opencode_ver):
             opencode_ver = expanded_tag.lstrip("v")
+        if not opencode_sha256:
+            try:
+                opencode_sha256 = resolve_release_sha256(
+                    opencode_checksum_url, "opencode-linux-x64.tar.gz"
+                )
+            except Exception:
+                opencode_sha256 = ""
     else:
         opencode_ver = opencode_ver or "2.4.3"
         opencode_tar_url = (
             f"https://github.com/anomalyco/opencode/releases/download/"
             f"v{opencode_ver}/opencode-linux-x64.tar.gz"
+        )
+        opencode_checksum_url = (
+            f"https://github.com/anomalyco/opencode/releases/download/"
+            f"v{opencode_ver}/SHA256SUMS"
         )
 
     uv_url = "https://astral.sh/uv/install.sh"
@@ -197,7 +262,36 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
                     pip_specs.append(tok)
 
     if not pip_specs:
-        pip_specs = ["mcp-server-ladybug==0.1.3", "ladybug==0.23.0"]
+        pip_specs = ["ladybug", "mcp", "starlette", "uvicorn"]
+
+    decision_pip_specs: list[str] = []
+    for line in rehydrate_text.splitlines():
+        if "pip install" in line and ("onnxruntime" in line or "tokenizers" in line):
+            cleaned_line = re.sub(r">/dev/null.*|\|\|\s*true.*$", "", line)
+            tokens = cleaned_line.split()
+            skip_next = False
+            for tok in tokens:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok in ("--python", "-r", "-c", "--index-url"):
+                    skip_next = True
+                    continue
+                if tok.startswith("-") or tok in ("pip", "uv", "install"):
+                    continue
+                tok = expand_vars(tok.strip("\"'"))
+                if re.match(r"^[A-Za-z0-9_.-]+([=<>!~]=?.+)?$", tok):
+                    decision_pip_specs.append(tok)
+
+    if not decision_pip_specs:
+        decision_pip_specs = ["onnxruntime", "tokenizers", "numpy", "mcp", "starlette", "uvicorn"]
+
+    julia_repo = "SupersonicLabs/Julia-1-ONNX"
+    julia_sha = ""
+    try:
+        julia_sha = resolve_julia_hf_meta(julia_repo).get("sha", "")
+    except Exception:
+        julia_sha = ""
 
     return {
         "codebase_memory_version": cbm_ver or "v0.12.1",
@@ -206,11 +300,16 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
         "codebase_memory_checksum_url": cbm_checksum_url
         or "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/checksums.txt",
         "opencode_version": opencode_ver,
-        "opencode_sha256": opencode_sha256
-        or "1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7",
+        "opencode_sha256": opencode_sha256,
+        "opencode_checksum_url": opencode_checksum_url,
         "opencode_tar_url": opencode_tar_url,
         "uv_installer_url": uv_url,
         "ladybug_pip_specs": pip_specs,
+        "decision_pip_specs": decision_pip_specs,
+        "julia_model_id": "local/julia-1-onnx",
+        "julia_model_repo": julia_repo,
+        "julia_model_sha": julia_sha,
+        "julia_model_files": ["tokenizer.json", "tokenizer_config.json", "model.onnx", "model.onnx.data"],
     }
 
 
@@ -254,8 +353,18 @@ def validate_sync_script_interface(text: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def validate_decision_server_script(text: str) -> tuple[bool, str]:
+    try:
+        compile(text, "decision_mcp.py", "exec")
+    except SyntaxError as exc:
+        return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
+    if "uvicorn.run" not in text or "build_starlette_app" not in text or "run_decisions" not in text:
+        return False, "Missing expected Starlette/ONNX Decision entrypoint"
+    return True, "ok"
+
+
 def parse_model_tiers_from_archon_yaml(yaml_text: str) -> dict[str, str]:
-    """Extract only Excalidraw-rs OpenCode L, M, S, and D model assignments (never Archon runtime)."""
+    """Extract Excalidraw-rs L, M, S OpenCode free model tiers and keep D strictly on local/julia-1-onnx."""
 
     def extract_tier(section: str, fallback: str) -> str:
         m = re.search(
@@ -267,20 +376,14 @@ def parse_model_tiers_from_archon_yaml(yaml_text: str) -> dict[str, str]:
         mm = re.search(r"^\s*model:\s*([^\s#]+)", block, flags=re.MULTILINE)
         return mm.group(1).strip() if mm else fallback
 
-    dm = re.search(
-        r"^\s*opencode:\s*\n(?:\s{4,}.*\n?)*?\s+model:\s*([^\s#]+)",
-        yaml_text,
-        flags=re.MULTILINE,
-    )
     large = extract_tier("large", "opencode/hy4-flash-free")
     medium = extract_tier("medium", "opencode/deepseek-v4.1-flash-free")
     small = extract_tier("small", "opencode/nemotron-3.5-lightning-free")
-    default_model = dm.group(1).strip() if dm else large
     return {
         "L": large,
         "M": medium,
         "S": small,
-        "D": default_model,
+        "D": "local/julia-1-onnx",
     }
 
 

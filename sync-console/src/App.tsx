@@ -3,13 +3,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Lock, Moon, RefreshCw, Save, ShieldAlert, Sun } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  Database,
+  GitBranch,
+  Lock,
+  Moon,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  Sun,
+} from 'lucide-react';
 import {
   GitHubSyncPanel,
   type SyncConsoleReportControls,
   type SyncConsoleReportData,
 } from './components/GitHubSyncPanel';
+import { MemoryToolingPanel } from './components/MemoryToolingPanel';
+
+type SyncConsoleTopTab = 'sync' | 'memory';
 
 interface WorkspaceAuthStatus {
   claimed: boolean;
@@ -29,6 +41,9 @@ export default function App() {
   const memoryTokenRef = useRef<string | null>(null);
   const reportControlsRef = useRef<SyncConsoleReportControls | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<SyncConsoleTopTab>('sync');
+  const syncTabRef = useRef<HTMLButtonElement | null>(null);
+  const memoryTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -46,15 +61,53 @@ export default function App() {
       cache: 'no-store',
     })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { theme?: string } | null) => {
+      .then((data: { theme?: string; activeTab?: string } | null) => {
         if (!active || !data) return;
         setDarkMode(data.theme === 'dark');
+        if (data.activeTab === 'memory' || data.activeTab === 'sync') {
+          setActiveTab(data.activeTab);
+        }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
   }, []);
+
+  const selectTopTab = useCallback((nextTab: SyncConsoleTopTab) => {
+    setActiveTab(nextTab);
+    void fetch('/api/workspace/ui-prefs', {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'exonovel-sync',
+      },
+      body: JSON.stringify({ activeTab: nextTab }),
+    }).catch(() => {});
+  }, []);
+
+  const handleTopTabKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLButtonElement>, current: SyncConsoleTopTab) => {
+      let target: SyncConsoleTopTab | null = null;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        target = current === 'sync' ? 'memory' : 'sync';
+      } else if (e.key === 'Home') {
+        target = 'sync';
+      } else if (e.key === 'End') {
+        target = 'memory';
+      }
+      if (!target) return;
+      e.preventDefault();
+      selectTopTab(target);
+      if (target === 'sync') {
+        syncTabRef.current?.focus();
+      } else {
+        memoryTabRef.current?.focus();
+      }
+    },
+    [selectTopTab]
+  );
 
   const toggleTheme = useCallback(() => {
     setDarkMode((prev) => {
@@ -520,13 +573,92 @@ export default function App() {
             </p>
           </div>
         ) : authStatus.unlocked ? (
-          <GitHubSyncPanel
-            getToken={getToken}
-            refreshTrigger={refreshTrigger}
-            onLoadingChange={setDiffRefreshing}
-            onUnauthorized={handleUnauthorized}
-            onRegisterReport={handleRegisterReport}
-          />
+          <div>
+            <h1 className="font-display text-2xl font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
+              Sync Console
+            </h1>
+
+            <nav
+              aria-label="Sync Console views"
+              className="mt-2.5 mb-4 border-b border-[#E5E0D5] dark:border-[#262B36]"
+            >
+              <div
+                role="tablist"
+                aria-label="Workspace tools"
+                className="flex items-center gap-1 overflow-x-auto"
+              >
+                <button
+                  ref={syncTabRef}
+                  id="tab-sync"
+                  role="tab"
+                  type="button"
+                  aria-selected={activeTab === 'sync'}
+                  aria-controls="panel-sync"
+                  tabIndex={activeTab === 'sync' ? 0 : -1}
+                  onClick={() => selectTopTab('sync')}
+                  onKeyDown={(e) => handleTopTabKeyDown(e, 'sync')}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'sync'
+                      ? 'border-[#1D4ED8] dark:border-[#60A5FA] text-[#1C1917] dark:text-[#ECEEF2]'
+                      : 'border-transparent text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                  }`}
+                >
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                  <span>Inspect differences against...</span>
+                </button>
+
+                <button
+                  ref={memoryTabRef}
+                  id="tab-memory"
+                  role="tab"
+                  type="button"
+                  aria-selected={activeTab === 'memory'}
+                  aria-controls="panel-memory"
+                  tabIndex={activeTab === 'memory' ? 0 : -1}
+                  onClick={() => selectTopTab('memory')}
+                  onKeyDown={(e) => handleTopTabKeyDown(e, 'memory')}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'memory'
+                      ? 'border-[#1D4ED8] dark:border-[#60A5FA] text-[#1C1917] dark:text-[#ECEEF2]'
+                      : 'border-transparent text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                  }`}
+                >
+                  <Database className="w-3.5 h-3.5 shrink-0" />
+                  <span>Memory Tooling</span>
+                </button>
+              </div>
+            </nav>
+
+            <div
+              id="panel-sync"
+              role="tabpanel"
+              aria-labelledby="tab-sync"
+              hidden={activeTab !== 'sync'}
+            >
+              <GitHubSyncPanel
+                getToken={getToken}
+                refreshTrigger={refreshTrigger}
+                onLoadingChange={setDiffRefreshing}
+                onUnauthorized={handleUnauthorized}
+                onRegisterReport={handleRegisterReport}
+              />
+            </div>
+
+            <div
+              id="panel-memory"
+              role="tabpanel"
+              aria-labelledby="tab-memory"
+              hidden={activeTab !== 'memory'}
+            >
+              <MemoryToolingPanel
+                visible={activeTab === 'memory'}
+                darkMode={darkMode}
+                refreshTrigger={refreshTrigger}
+                getToken={getToken}
+                onUnauthorized={handleUnauthorized}
+              />
+            </div>
+          </div>
         ) : (
           <div className="max-w-md mx-auto mt-10 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3 sm:p-4">
             <h1 className="font-display text-2xl font-semibold tracking-tight">

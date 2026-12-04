@@ -522,20 +522,150 @@ def check_static_user_props(path: str, masked: str) -> list[str]:
     return errors
 
 
+RUST_GENERIC_NAMES = {
+    "Option",
+    "Result",
+    "Vec",
+    "Memo",
+    "Signal",
+    "ReadSignal",
+    "WriteSignal",
+    "RwSignal",
+    "Callback",
+    "StoredValue",
+    "Arc",
+    "Rc",
+    "Box",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "Future",
+    "Pin",
+}
+
+
+def check_view_component_tags(path: str, masked: str) -> list[str]:
+    """Verify every <PascalCaseComponent> opened in view! matches its closing </PascalCaseComponent> tag."""
+    if not path.startswith("crates/app/src/"):
+        return []
+    errors: list[str] = []
+    for vm in re.finditer(r"\bview!\s*\{", masked):
+        open_idx = vm.end() - 1
+        close_idx = find_matching_brace(masked, open_idx, "{", "}")
+        if close_idx == -1:
+            continue
+        vtxt = masked[open_idx : close_idx + 1]
+        base_line = masked[:open_idx].count("\n") + 1
+        stack: list[tuple[str, int]] = []
+        for tm in re.finditer(r"<(/?)([A-Z][A-Za-z0-9_]*)(?=\s|>|/>)", vtxt):
+            is_close = tm.group(1) == "/"
+            name = tm.group(2)
+            if name in RUST_GENERIC_NAMES:
+                continue
+            ln = base_line + vtxt[: tm.start()].count("\n")
+            if is_close:
+                if not stack or stack[-1][0] != name:
+                    exp = f"</{stack[-1][0]}> (opened line {stack[-1][1]})" if stack else "no open tag"
+                    errors.append(f"{path}:{ln}: mismatched closing tag </{name}>, expected {exp}")
+                    break
+                stack.pop()
+            else:
+                i = tm.end()
+                bdepth = 0
+                self_close = False
+                while i < len(vtxt):
+                    c = vtxt[i]
+                    if c == "{":
+                        bdepth += 1
+                    elif c == "}":
+                        bdepth -= 1
+                    elif bdepth == 0 and vtxt[i : i + 2] == "/>":
+                        self_close = True
+                        break
+                    elif bdepth == 0 and c == ">" and (i == 0 or vtxt[i - 1] != "="):
+                        break
+                    i += 1
+                if not self_close:
+                    stack.append((name, ln))
+        if stack:
+            errors.append(
+                f"{path}:{stack[-1][1]}: unclosed component tag <{stack[-1][0]}> in view!"
+            )
+    return errors
+
+
+def check_verified_user_default(path: str, src: str) -> list[str]:
+    """Ensure VerifiedUser in models.rs implements Default cleanly."""
+    if path != "crates/app/src/models.rs":
+        return []
+    m = re.search(
+        r"(#\s*\[\s*derive\(([^\)]*)\)\s*\]\s*(?:#\[[^\]]*\]\s*)*pub\s+struct\s+VerifiedUser\b)",
+        src,
+        flags=re.DOTALL,
+    )
+    if not m:
+        return [f"{path}: could not locate `pub struct VerifiedUser`"]
+    derives = {d.strip() for d in m.group(2).split(",")}
+    if "Default" not in derives:
+        ln = src[: m.start()].count("\n") + 1
+        return [f"{path}:{ln}: `VerifiedUser` must derive `Default` (or implement `Default`)"]
+    return []
+
+
+def check_npm_lockfile_sync() -> list[str]:
+    """Ensure package-lock.json stays synchronized with package.json, bun.lock is gitignored, and CI uses npm ci."""
+    errors: list[str] = []
+    if not os.path.isfile("package-lock.json"):
+        errors.append("package-lock.json is missing; run `npm install --package-lock-only` to keep npm CI reproducible")
+    else:
+        try:
+            import json
+            pkg = json.load(open("package.json", encoding="utf-8"))
+            lock = json.load(open("package-lock.json", encoding="utf-8"))
+            if not isinstance(lock.get("lockfileVersion"), int):
+                errors.append("package-lock.json is missing integer lockfileVersion")
+            root_pkg = (lock.get("packages") or {}).get("") or {}
+            for section in ("dependencies", "devDependencies"):
+                for name, spec in (pkg.get(section) or {}).items():
+                    if (root_pkg.get(section) or {}).get(name) != spec:
+                        errors.append(
+                            f"package-lock.json root `{section}.{name}` does not match package.json (`{spec}`)"
+                        )
+        except Exception as exc:
+            errors.append(f"Failed to validate package-lock.json against package.json: {exc}")
+
+    if os.path.isfile(".gitignore"):
+        gi = {ln.strip() for ln in open(".gitignore", encoding="utf-8").read().splitlines()}
+        if "bun.lock" not in gi:
+            errors.append(".gitignore must ignore `bun.lock` so AI Studio local lockfiles do not sync to GitHub")
+
+    if os.path.isfile(".github/workflows/deploy.yml"):
+        wf = open(".github/workflows/deploy.yml", encoding="utf-8").read()
+        if "npm ci" not in wf:
+            errors.append(".github/workflows/deploy.yml must install Node verification dependencies using `npm ci`")
+        if "bun.lock" in wf or "setup-bun" in wf:
+            errors.append(".github/workflows/deploy.yml must not depend on Bun or `bun.lock`")
+
+    return errors
+
+
 def main() -> int:
     issues: list[str] = []
     issues.extend(check_no_target_dir())
+    issues.extend(check_npm_lockfile_sync())
     for p in sorted(glob.glob("crates/**/*.rs", recursive=True)):
         raw = open(p, encoding="utf-8").read()
         masked = strip_comments_and_strings(raw)
         issues.extend(check_brace_balance(p, masked))
         issues.extend(check_iterator_move_captures(p, raw, masked))
         issues.extend(check_component_imports(p, masked))
+        issues.extend(check_view_component_tags(p, masked))
         issues.extend(check_view_attribute_clone_move(p, masked))
         issues.extend(check_show_move_capture(p, masked))
         issues.extend(check_wasm_spawn_local_cleanup(p, masked))
         issues.extend(check_std_sync_rc(p, masked))
         issues.extend(check_alive_guard_copy(p, raw))
+        issues.extend(check_verified_user_default(p, raw))
         issues.extend(check_live_sync_state_copy(p, raw))
         issues.extend(check_tenant_tx_result_error(p, masked))
         issues.extend(check_axum_error_double_wrap(p, masked))
@@ -547,7 +677,7 @@ def main() -> int:
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: braces, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, LiveSyncState Copy, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: npm lockfile, braces, view-tags, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, VerifiedUser Default, LiveSyncState Copy, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
     return 0
 
 

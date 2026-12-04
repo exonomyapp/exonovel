@@ -12,7 +12,7 @@ Query **codebase-memory-mcp** (code AST/call graph) and **LadybugDB** (crates, A
 
 Every `mem.py` command automatically checks (`bootstrap_memory.py --if-changed`) whether upstream `adamosophy/Excalidraw-rs` `scripts/factory` (via `If-None-Match` ETag) or local ExoNovel source/docs/memory scripts have changed:
 - If unchanged -> exits immediately with zero redundant work.
-- If changed -> stops any stale `:3177` process, upgrades binaries/configs/scripts cleanly, restarts `:3177`, and reloads indexes before running your query.
+- If changed -> stops stale `:3177` (`ladybug-memory`) and `:3178` (`decision-model`) daemons, upgrades binaries/configs/scripts cleanly, restarts `:3177` and `:3178`, and reloads indexes before running your query.
 
 Manual status / force sync:
 ```bash
@@ -55,18 +55,25 @@ python3 scripts/memory/mem.py ensure
   python3 scripts/memory/mem.py mcp-call <tool_name> '{"arg": "value"}'
   ```
 
-### 3. OpenCode Free-Model Sub-Delegation (`opencode v2.4.3+`)
-- List live-verified zero-cost OpenCode models and synced `L`, `M`, `S`, and `D` tiers (auto-repaired if any upstream slot becomes unavailable):
+### 3. System-1 Decision Classifier (`D: local/julia-1-onnx` on `:3178`) & OpenCode Free Models (`v2.4.4+`)
+- Slot **`D`** maps strictly to **`local/julia-1-onnx`** (`SupersonicLabs/Julia-1-ONNX`, 144.3M CPU ONNX classifier on `127.0.0.1:3178`) for sub-100ms triage, routing, and boolean checks:
+  ```bash
+  python3 scripts/memory/mem.py decide "Should CI run?" --state "Changed sync-console/ only" --options Yes No
+  ```
+- List live-verified zero-cost OpenCode models (`L`, `M`, `S` generative tiers + `D: local/julia-1-onnx`, auto-repaired if any upstream slot becomes unavailable):
   ```bash
   python3 scripts/memory/mem.py opencode-models
   ```
-- Run a focused delegation prompt strictly against an enabled Free model (using `--tier L|M|S|D` or an explicit `--model`):
+- Run a focused generative prompt strictly against a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`):
   ```bash
   python3 scripts/memory/mem.py opencode-run --tier S "Inspect crate dependencies and summarize"
   ```
 
+### 4. Cross-Account Lesson Persistence
+- Lessons recorded via `mem.py record-lesson` or Sync Console Tab 2 (**Memory Tooling**) sync bi-directionally across **Neon PostgreSQL (`sync_console.memory_lessons`)**, **`docs/memory-lessons.json`**, and **LadybugDB (`:3177`)** so all AI Studio accounts sharing the database inherit verified guardrails without waiting for manual Git pushes.
+
 ## Boundaries
 
-- All binaries, Python virtualenvs, `.lbug` databases, and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.
-- Never install Archon or Excalidraw `factory/` runners inside ExoNovel; only `codebase-memory-mcp`, `LadybugDB`, and `OpenCode` (Free tier) track `adamosophy/Excalidraw-rs`.
+- All binaries, Python virtualenvs, `.lbug` databases, `julia-1-onnx` ONNX weights, and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.
+- Never install Archon or Excalidraw `factory/` runners inside ExoNovel; only `codebase-memory-mcp`, `LadybugDB` (`:3177`), `decision-model` (`:3178`), and `OpenCode` (Free tier) track `adamosophy/Excalidraw-rs`.
 

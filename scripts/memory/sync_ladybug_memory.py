@@ -56,8 +56,13 @@ UPSTREAM_TOOLING_MAPPINGS: list[tuple[str, str, str]] = [
     ),
     (
         "exonovel-sync-console",
+        "adamosophy/Excalidraw-rs:scripts/factory/decision_mcp.py",
+        "Local System-1 Julia-1-ONNX classifier daemon (:3178) auto-synced from Excalidraw-rs",
+    ),
+    (
+        "exonovel-sync-console",
         "adamosophy/Excalidraw-rs:scripts/factory/rehydrate.sh",
-        "Automated version pinning for codebase-memory-mcp, opencode, uv, ladybug, and mcp-server-ladybug",
+        "Automated version pinning for codebase-memory-mcp, opencode, uv, ladybug, and Julia-1-ONNX",
     ),
     (
         "exonovel-sync-console",

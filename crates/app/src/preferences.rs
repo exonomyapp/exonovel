@@ -2002,7 +2002,7 @@ pub fn PreferencesView(
                             </div>
                         }.into_any(),
                     }}
-            </ExoSplitNav>
+            </ExoReactiveSplitNav>
         </ExoSplitPage>
     }
 }

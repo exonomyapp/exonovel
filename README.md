@@ -18,12 +18,13 @@ style/
 assets/         Public raster/vector brand marks & favicons served directly by the Rust binary
 docs/
   adr/          Architecture Decision Records (`NNN-short.md` and granular sub-ADRs)
-  guides/       "Dear World" beginner storytelling chapters (`en`, with synchronized `de`/`pl` translations)
+  guides/       "Dear World" beginner storytelling chapters (`en`, plus synchronized `de`, `fa`, `pl`, `ru`, `uk` editions under `docs/i18n/`)
   session.md    Per-author session handoff log across collaborator workspaces
 .github/
-  workflows/    CI build (`cargo check`, `cargo test`, `cargo leptos build --release`) and production deployment
-.agents/skills/ Project engineering audit & UI craft skills (`exonovel-rust-audit`, `exonovel-ui-craft`)
-sync-console/   Segregated AI Studio development workspace synchronization utility (not deployed to production)
+  workflows/    CI build (`audit.py`, `npm run test:sync`, Playwright Chromium tests, `cargo check`, `cargo test`, `cargo leptos build --release`) and production deployment
+.agents/skills/ Project engineering audit, memory workflow & UI craft skills (`exonovel-rust-audit`, `exonovel-memory`, `exonovel-ui-craft`)
+scripts/memory/ Event-triggered dual memory (`LadybugDB`, `codebase-memory-mcp`), CPU ONNX decision model (`local/julia-1-onnx`), and OpenCode CLI orchestration
+sync-console/   Segregated AI Studio development workspace synchronization & Dual-Memory (`Memory Tooling`) console (not deployed to production)
 ```
 
 ---

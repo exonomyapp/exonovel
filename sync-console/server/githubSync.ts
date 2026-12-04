@@ -146,15 +146,16 @@ const LOCKED_GITIGNORE_PATTERNS = new Set([
   '!.env.example',
   '.neon',
   '.local/',
+  'bun.lock',
 ]);
 
 const CONSOLE_ROOT_FILES = new Set([
   '.env.example',
   '.gitignore',
   'AGENTS.md',
-  'bun.lock',
   'index.html',
   'metadata.json',
+  'package-lock.json',
   'package.json',
   'server.ts',
   'tsconfig.json',
@@ -1492,6 +1493,12 @@ export async function pullFilesFromGitHub(
       continue;
     }
 
+    if (LOCKED_GITIGNORE_PATTERNS.has(delTarget.relPath)) {
+      await removeBaselineSnapshotAndDb(delTarget.relPath);
+      keptLocalPaths.push(delTarget.relPath);
+      continue;
+    }
+
     const localBuf = fs.readFileSync(delTarget.absPath);
     const localSha = computeGitBlobSha(localBuf);
     if (overwriteSet.has(delTarget.relPath) || localSha === delTarget.baseSha) {
@@ -1955,6 +1962,16 @@ export async function syncWorkspaceToGitHub(
     }
     seenDelete.add(resolved.relPath);
     resolvedDeletePaths.push(resolved.relPath);
+  }
+
+  if (
+    (seenUpload.has('.gitignore') || seenUpload.has('package-lock.json')) &&
+    remoteBlobs.has('bun.lock') &&
+    !seenUpload.has('bun.lock') &&
+    !seenDelete.has('bun.lock')
+  ) {
+    seenDelete.add('bun.lock');
+    resolvedDeletePaths.push('bun.lock');
   }
 
   const defaultBranch = `aistudio/sync-${new Date()

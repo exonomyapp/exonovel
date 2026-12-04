@@ -39,6 +39,7 @@ def main() -> int:
     rehydrate_txt = fetched["scripts/factory/rehydrate.sh"].decode("utf-8", errors="replace")
     mcp_txt = fetched["scripts/factory/ladybug_memory_mcp.py"].decode("utf-8", errors="replace")
     sync_txt = fetched["scripts/factory/sync_ladybug_memory.py"].decode("utf-8", errors="replace")
+    dec_txt = fetched["scripts/factory/decision_mcp.py"].decode("utf-8", errors="replace")
     oc_txt = fetched["scripts/factory/opencode.jsonc"].decode("utf-8", errors="replace")
     archon_yaml_txt = fetched["scripts/factory/archon-config.yaml"].decode("utf-8", errors="replace")
 
@@ -49,6 +50,10 @@ def main() -> int:
     ok_sync, msg_sync = up.validate_sync_script_interface(sync_txt)
     if not ok_sync:
         raise RuntimeError(f"Upstream sync_ladybug_memory.py validation failed: {msg_sync}")
+
+    ok_dec, msg_dec = up.validate_decision_server_script(dec_txt)
+    if not ok_dec:
+        raise RuntimeError(f"Upstream decision_mcp.py validation failed: {msg_dec}")
 
     ok_oc, msg_oc = up.validate_opencode_config(oc_txt)
     if not ok_oc:
@@ -100,7 +105,11 @@ def main() -> int:
         print(json.dumps({"changed": changed, "manifest": new_manifest}, indent=2))
         return 0
 
-    if not changed and (VENDORED_DIR / "archon-config.yaml").is_file():
+    if (
+        not changed
+        and (VENDORED_DIR / "archon-config.yaml").is_file()
+        and (VENDORED_DIR / "decision_mcp.py").is_file()
+    ):
         print(json.dumps({"changed": False, "commit_sha": commit_meta["commit_sha"]}))
         return 0
 
@@ -110,6 +119,9 @@ def main() -> int:
     )
     (VENDORED_DIR / "sync_ladybug_memory.py").write_bytes(
         fetched["scripts/factory/sync_ladybug_memory.py"]
+    )
+    (VENDORED_DIR / "decision_mcp.py").write_bytes(
+        fetched["scripts/factory/decision_mcp.py"]
     )
     (VENDORED_DIR / "opencode.jsonc").write_bytes(
         fetched["scripts/factory/opencode.jsonc"]
