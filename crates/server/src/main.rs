@@ -33,8 +33,8 @@ use crate::{
     auth::{
         build_cookie_header, build_verified_user_from_did, encode_active_slot, encode_device_slots,
         is_https_request, parse_active_slot, parse_device_slots, verify_any_device_slot,
-        verify_same_origin, AuthUser, OptionalPrimaryAuthUser, PrimaryAuthUser,
-        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, JwksCache,
+        verify_same_origin, AuthUser, OptionalPrimaryAuthUser, ACTIVE_ACCOUNT_COOKIE,
+        DEVICE_ACCOUNTS_COOKIE, JwksCache,
     },
     cms::{
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
@@ -525,7 +525,7 @@ struct RememberDeviceBody {
 
 async fn api_remember_device(
     State(state): State<AppState>,
-    PrimaryAuthUser(user): PrimaryAuthUser,
+    OptionalPrimaryAuthUser(user_opt): OptionalPrimaryAuthUser,
     headers: axum::http::HeaderMap,
     body: Option<Json<RememberDeviceBody>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
@@ -535,6 +535,12 @@ async fn api_remember_device(
             Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
         ));
     }
+    let Some(user) = user_opt else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentication required." })),
+        ));
+    };
     let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((

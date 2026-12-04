@@ -640,24 +640,15 @@ def _ensure_ladybug_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> boo
     return changed
 
 
-def _fetch_or_fallback(
-    offline: bool, state: dict, force: bool, skip_live_etag: bool = False
-) -> dict:
+def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
     manifest = up.load_manifest(MANIFEST_PATH)
     live_meta: dict[str, str] | None = None
     files: dict[str, bytes] = {}
     used_live = False
     new_etag: str | None = state.get("upstream_etag")
     etag_changed = False
-    checked_live = False
 
-    if not offline and (
-        not skip_live_etag
-        or force
-        or not (RUNTIME_DIR / "ladybug_memory_mcp.py").is_file()
-        or not (RUNTIME_DIR / "archon-config.yaml").is_file()
-    ):
-        checked_live = True
+    if not offline:
         try:
             probe_etag = None if force else state.get("upstream_etag")
             etag_changed, new_etag, live_meta = up.check_upstream_etag(last_etag=probe_etag, timeout=6.0)
@@ -728,7 +719,6 @@ def _fetch_or_fallback(
 
     return {
         "used_live": used_live,
-        "checked_live": checked_live,
         "etag_changed": etag_changed,
         "upstream_etag": new_etag,
         "commit": live_meta or state.get("upstream_commit") or manifest.get("upstream", {}),
@@ -1090,19 +1080,7 @@ def main() -> int:
             docs_sha = _docs_digest()
             code_sha = hashlib.sha256(f"{source_sha}:{docs_sha}".encode("utf-8")).hexdigest()
 
-            last_up_ts = float(state.get("last_upstream_check_ts") or 0.0)
-            skip_live_etag = (
-                args.if_changed
-                and not args.force
-                and args.reason == "local-file-change"
-                and (time.time() - last_up_ts) < 1800.0
-            )
-            bundle = _fetch_or_fallback(
-                offline=args.offline,
-                state=state,
-                force=args.force,
-                skip_live_etag=skip_live_etag,
-            )
+            bundle = _fetch_or_fallback(offline=args.offline, state=state, force=args.force)
             upstream_changed = bool(bundle["etag_changed"] or bundle["used_live"])
             local_tooling_changed = state.get("local_tooling_digest") != local_tooling_sha
             prev_source_sha = state.get("source_code_digest")
@@ -1144,15 +1122,10 @@ def main() -> int:
                         "codebase_digest": code_sha,
                         "ladybug_health": ladybug_health,
                     }
-                    if bundle.get("checked_live"):
-                        updated_state["last_upstream_check_ts"] = time.time()
                     _save_state(updated_state)
                     print(json.dumps({"ok": True, "changed": True, "docs_synced_only": True}))
                     return 0
 
-                if bundle.get("checked_live"):
-                    state["last_upstream_check_ts"] = time.time()
-                    _save_state(state)
                 if not PROGRESS_FILE.is_file():
                     _write_progress(
                         False,
@@ -1284,7 +1257,6 @@ def main() -> int:
 
             next_state = {
                 "updated_at": _now_iso(),
-                "last_upstream_check_ts": time.time() if bundle.get("checked_live") else float(state.get("last_upstream_check_ts") or time.time()),
                 "upstream_repo": up.UPSTREAM_REPO,
                 "upstream_etag": bundle["upstream_etag"],
                 "upstream_live_fetched": bundle["used_live"],

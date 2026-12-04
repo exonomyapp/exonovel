@@ -633,6 +633,7 @@ async fn try_bearer_primary_user(
     Some(verify_neon_auth_token(state, token, ip_address, user_agent, accept_language).await)
 }
 
+#[allow(dead_code)]
 pub struct PrimaryAuthUser(pub VerifiedSessionUser);
 
 impl FromRequestParts<AppState> for PrimaryAuthUser {
