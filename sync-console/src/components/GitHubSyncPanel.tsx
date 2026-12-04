@@ -392,6 +392,7 @@ export function GitHubSyncPanel({
   const [memoryProgress, setMemoryProgress] = useState<MemoryProgressPayload | null>(null);
   const [memoryStatus, setMemoryStatus] = useState<MemoryStatusSnapshot | null>(null);
   const [memorySyncing, setMemorySyncing] = useState(false);
+  const memoryWasActiveRef = useRef(false);
 
   const [mergeQueue, setMergeQueue] = useState<MergeConflictEntry[]>([]);
   const [mergeDrafts, setMergeDrafts] = useState<Record<string, string>>({});
@@ -646,8 +647,13 @@ export function GitHubSyncPanel({
               } else if (currentEvent === 'memory' && dataLines.length > 0) {
                 try {
                   const parsed = JSON.parse(dataLines.join('\n')) as MemoryProgressPayload;
-                  setMemoryProgress(parsed);
-                  if (!parsed.active) {
+                  const isRunning =
+                    Boolean(parsed.active) &&
+                    parsed.phase !== 'ready' &&
+                    parsed.phase !== 'idle' &&
+                    (parsed.percent ?? 0) < 100;
+                  setMemoryProgress({ ...parsed, active: isRunning });
+                  if (!isRunning && memoryWasActiveRef.current) {
                     void authFetch('/api/admin/memory/status')
                       .then((r) => (r.ok ? r.json() : null))
                       .then((memData: MemoryStatusSnapshot | null) => {
@@ -655,6 +661,7 @@ export function GitHubSyncPanel({
                       })
                       .catch(() => {});
                   }
+                  memoryWasActiveRef.current = isRunning;
                 } catch {
                   // Ignore malformed SSE memory payload
                 }
@@ -1552,7 +1559,12 @@ export function GitHubSyncPanel({
             </div>
 
             {(() => {
-              const active = Boolean(memoryProgress?.active || memoryStatus?.bootstrapping);
+              const active = Boolean(
+                memoryProgress?.active &&
+                  memoryProgress.phase !== 'ready' &&
+                  memoryProgress.phase !== 'idle' &&
+                  (memoryProgress.percent ?? 0) < 100
+              );
               const rawPercent = memoryProgress?.percent ?? (active ? 8 : 100);
               const pct = Math.max(0, Math.min(100, rawPercent));
               const hasError = Boolean(memoryProgress?.error);
@@ -1564,15 +1576,6 @@ export function GitHubSyncPanel({
               const triggerManualMemorySync = async () => {
                 if (memorySyncing) return;
                 setMemorySyncing(true);
-                setMemoryProgress({
-                  active: true,
-                  percent: 12,
-                  phase: 'checking',
-                  description: 'Checking Excalidraw-rs upstream, L/M/S/D models & local memory indexes...',
-                  reason: 'manual-admin',
-                  updatedAt: new Date().toISOString(),
-                  error: null,
-                });
                 try {
                   await authFetch('/api/admin/memory/sync', { method: 'POST' });
                   const memRes = await authFetch('/api/admin/memory/status');

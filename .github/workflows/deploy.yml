@@ -37,7 +37,7 @@ jobs:
           cache: 'npm'
 
       - name: Install workspace verification dependencies
-        run: npm ci 2>&1 | tee -a /tmp/ci-build.log
+        run: npm install --no-audit --no-fund 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Run static Rust/WASM/tenancy audit
         run: python3 .agents/skills/exonovel-rust-audit/scripts/audit.py 2>&1 | tee -a /tmp/ci-build.log

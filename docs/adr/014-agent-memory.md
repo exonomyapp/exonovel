@@ -35,14 +35,14 @@ Fixed daily scheduled workflows and idle polling timers are both eliminated. Ins
 
 1. **Logical Event Triggers (`sync-console/server/memoryBridge.ts` & `scripts/memory/mem.py`)**:
    - Sync Console startup (`startMemoryBridge`),
-   - Local filesystem edits (`fs.watch` across `scripts/memory/`, `crates/`, `docs/`, `.agents/skills/`, `sync-console/`, `style/`, `.github/workflows/`, and root manifests),
-   - Sync Console GitHub & workspace actions (`status`, `diff`, `pull`, `resolve-merge`, `sync`, PR `merge`, `.gitignore` changes),
-   - Upstream GitHub `main` branch changes detected by `githubMonitor.ts`, and
+   - Local filesystem edits (debounced 2.5s `fs.watch` across `scripts/memory/`, `crates/`, `docs/`, `.agents/skills/`, `sync-console/`, `style/`, `.github/workflows/`, and root manifests, ignoring build/test artifacts),
+   - Sync Console workspace-mutating actions (`pull`, `resolve-merge`, `.gitignore` changes, and explicit manual `Check` / `Re-Index & Sync` — read-only `status` and `diff` polls and non-mutating pushes/merges never spawn memory probes), and
    - Automatically before every `scripts/memory/mem.py` CLI command (`--if-changed`).
 2. **ETag & Workspace Change Detection (`scripts/memory/bootstrap_memory.py --if-changed`)**:
-   - Sends lightweight GitHub API conditional requests (`If-None-Match` ETag + commit SHA check) for `adamosophy/Excalidraw-rs` `scripts/factory`, and computes local SHA/stat digests over `scripts/memory/`, `Cargo.toml`, `crates/`, `docs/`, `.agents/skills/`, and `sync-console/`.
-   - **Unchanged -> immediate no-op**: Exits immediately without restarting servers or rebuilding indexes when all digests, upstream commit SHA, `L/M/S/D` models, binary versions, and `:3177`/`:3178` health match.
-   - **Changed -> immediate stop, upgrade, and reload**: Stops any stale `:3177` / `:3178` PIDs, installs updated binaries/packages/configs into `/root/.exonovel-memory/`, verifies/self-heals `L/M/S` Free OpenCode models and `D: local/julia-1-onnx`, restarts `:3177` and `:3178`, reloads both `codebase-memory-mcp` and `LadybugDB` indexes, and streams live `%` + step progress over Sync Console SSE (`event: memory`) to animated progress bars in both Sync Console tabs.
+   - Sends lightweight GitHub API conditional requests (`If-None-Match` ETag + commit SHA check) for `adamosophy/Excalidraw-rs` `scripts/factory` (with a 30-minute cooldown on local edit checks), and tracks separated source-code AST (`_source_code_digest`) vs. documentation (`_docs_digest`) stat digests.
+   - **Unchanged -> immediate no-op**: Exits immediately without touching `progress.json`, restarting servers, or broadcasting SSE progress bars when all digests, model tiers, binaries, and `:3177`/`:3178` health match.
+   - **Docs-only edits -> quiet LadybugDB `/sync`**: Updates `/sync` on `:3177` in place without re-running `codebase-memory-mcp` AST indexing, probing OpenCode Free models, or surfacing progress bars.
+   - **Source/tooling/upstream changed -> immediate stop, upgrade, and reload**: Stops any stale `:3177` / `:3178` PIDs, installs updated binaries/packages/configs into `/root/.exonovel-memory/`, verifies/self-heals `L/M/S` Free OpenCode models and `D: local/julia-1-onnx`, restarts `:3177` and `:3178`, reloads both `codebase-memory-mcp` and `LadybugDB` indexes, and streams live `%` + step progress over Sync Console SSE (`event: memory`) strictly while work is active (`percent < 100`, `phase` not `ready`/`idle`).
 3. **Baseline Snapshot Utility (`scripts/memory/upstream_sync.py`)**:
    - Available on demand whenever upstream changes are committed into `docs/memory-upstream.json` and `scripts/memory/upstream/`.
 

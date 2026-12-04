@@ -144,23 +144,53 @@ def _local_tooling_digest() -> str:
     return h.hexdigest()
 
 
-def _codebase_digest() -> str:
-    """Fast stat digest of code & docs files to detect when local repo content changed."""
+def _source_code_digest() -> str:
+    """Stat digest of source code & build manifests requiring codebase-memory AST re-indexing."""
     h = hashlib.sha256()
-    for rel in ("Cargo.toml", "AGENTS.md", "workspace.md", "docs/session.md", "docs/memory-lessons.json"):
+    p = APPLET_ROOT / "Cargo.toml"
+    if p.is_file():
+        st = p.stat()
+        h.update(f"Cargo.toml:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+    for sub in ("crates", "sync-console"):
+        root = APPLET_ROOT / sub
+        if not root.is_dir():
+            continue
+        for item in sorted(root.rglob("*")):
+            rel_str = str(item.relative_to(APPLET_ROOT))
+            if (
+                "node_modules/" in rel_str
+                or "/dist/" in rel_str
+                or "test-results/" in rel_str
+            ):
+                continue
+            if item.is_file() and item.suffix in (".rs", ".ts", ".tsx", ".toml", ".json"):
+                st = item.stat()
+                h.update(f"{rel_str}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _docs_digest() -> str:
+    """Stat digest of ADRs, guides, session notes, and skills synced rapidly via LadybugDB /sync."""
+    h = hashlib.sha256()
+    for rel in ("AGENTS.md", "workspace.md", "README.md", "docs/session.md", "docs/memory-lessons.json"):
         p = APPLET_ROOT / rel
         if p.is_file():
             st = p.stat()
             h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
-    for sub in ("crates", "sync-console", "docs", ".agents/skills"):
+    for sub in ("docs", ".agents/skills"):
         root = APPLET_ROOT / sub
         if not root.is_dir():
             continue
-        for p in sorted(root.rglob("*")):
-            if p.is_file() and p.suffix in (".rs", ".ts", ".tsx", ".toml", ".md", ".json"):
-                st = p.stat()
-                h.update(f"{p.relative_to(APPLET_ROOT)}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+        for item in sorted(root.rglob("*")):
+            if item.is_file() and item.suffix in (".md", ".json"):
+                st = item.stat()
+                h.update(f"{item.relative_to(APPLET_ROOT)}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
     return h.hexdigest()
+
+
+def _codebase_digest() -> str:
+    """Combined digest of source AST files and Markdown docs for legacy state fields."""
+    return hashlib.sha256(f"{_source_code_digest()}:{_docs_digest()}".encode("utf-8")).hexdigest()
 
 
 def _http_ok(url: str, timeout: float = 1.5) -> bool:
@@ -610,15 +640,24 @@ def _ensure_ladybug_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> boo
     return changed
 
 
-def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
+def _fetch_or_fallback(
+    offline: bool, state: dict, force: bool, skip_live_etag: bool = False
+) -> dict:
     manifest = up.load_manifest(MANIFEST_PATH)
     live_meta: dict[str, str] | None = None
     files: dict[str, bytes] = {}
     used_live = False
     new_etag: str | None = state.get("upstream_etag")
     etag_changed = False
+    checked_live = False
 
-    if not offline:
+    if not offline and (
+        not skip_live_etag
+        or force
+        or not (RUNTIME_DIR / "ladybug_memory_mcp.py").is_file()
+        or not (RUNTIME_DIR / "archon-config.yaml").is_file()
+    ):
+        checked_live = True
         try:
             probe_etag = None if force else state.get("upstream_etag")
             etag_changed, new_etag, live_meta = up.check_upstream_etag(last_etag=probe_etag, timeout=6.0)
@@ -689,6 +728,7 @@ def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
 
     return {
         "used_live": used_live,
+        "checked_live": checked_live,
         "etag_changed": etag_changed,
         "upstream_etag": new_etag,
         "commit": live_meta or state.get("upstream_commit") or manifest.get("upstream", {}),
@@ -1046,12 +1086,38 @@ def main() -> int:
         try:
             state = _load_state()
             local_tooling_sha = _local_tooling_digest()
-            code_sha = _codebase_digest()
+            source_sha = _source_code_digest()
+            docs_sha = _docs_digest()
+            code_sha = hashlib.sha256(f"{source_sha}:{docs_sha}".encode("utf-8")).hexdigest()
 
-            bundle = _fetch_or_fallback(offline=args.offline, state=state, force=args.force)
+            last_up_ts = float(state.get("last_upstream_check_ts") or 0.0)
+            skip_live_etag = (
+                args.if_changed
+                and not args.force
+                and args.reason == "local-file-change"
+                and (time.time() - last_up_ts) < 1800.0
+            )
+            bundle = _fetch_or_fallback(
+                offline=args.offline,
+                state=state,
+                force=args.force,
+                skip_live_etag=skip_live_etag,
+            )
             upstream_changed = bool(bundle["etag_changed"] or bundle["used_live"])
             local_tooling_changed = state.get("local_tooling_digest") != local_tooling_sha
-            code_changed = state.get("codebase_digest") != code_sha
+            prev_source_sha = state.get("source_code_digest")
+            prev_docs_sha = state.get("docs_digest")
+            source_code_changed = (
+                prev_source_sha != source_sha
+                if prev_source_sha is not None
+                else state.get("codebase_digest") != code_sha
+            )
+            docs_changed = (
+                prev_docs_sha != docs_sha
+                if prev_docs_sha is not None
+                else False
+            )
+            code_changed = source_code_changed or docs_changed
             tiers_changed = (
                 state.get("upstream_model_tiers") != bundle["model_tiers"]
                 or not state.get("model_tiers")
@@ -1065,9 +1131,28 @@ def main() -> int:
                 and healthy
                 and not upstream_changed
                 and not local_tooling_changed
-                and not code_changed
+                and not source_code_changed
                 and not tiers_changed
             ):
+                if docs_changed:
+                    ladybug_health = _ensure_ladybug_daemon(force_restart=False, do_sync=True)
+                    updated_state = {
+                        **state,
+                        "updated_at": _now_iso(),
+                        "source_code_digest": source_sha,
+                        "docs_digest": docs_sha,
+                        "codebase_digest": code_sha,
+                        "ladybug_health": ladybug_health,
+                    }
+                    if bundle.get("checked_live"):
+                        updated_state["last_upstream_check_ts"] = time.time()
+                    _save_state(updated_state)
+                    print(json.dumps({"ok": True, "changed": True, "docs_synced_only": True}))
+                    return 0
+
+                if bundle.get("checked_live"):
+                    state["last_upstream_check_ts"] = time.time()
+                    _save_state(state)
                 if not PROGRESS_FILE.is_file():
                     _write_progress(
                         False,
@@ -1195,10 +1280,11 @@ def main() -> int:
                 "Indexing codebase AST & call graph...",
                 args.reason,
             )
-            code_index = _index_codebase(force=(cbm_updated or code_changed or args.force))
+            code_index = _index_codebase(force=(cbm_updated or source_code_changed or args.force))
 
             next_state = {
                 "updated_at": _now_iso(),
+                "last_upstream_check_ts": time.time() if bundle.get("checked_live") else float(state.get("last_upstream_check_ts") or time.time()),
                 "upstream_repo": up.UPSTREAM_REPO,
                 "upstream_etag": bundle["upstream_etag"],
                 "upstream_live_fetched": bundle["used_live"],
@@ -1216,6 +1302,8 @@ def main() -> int:
                 "julia_model_sha": julia_sha,
                 "decision_health": decision_health,
                 "local_tooling_digest": local_tooling_sha,
+                "source_code_digest": source_sha,
+                "docs_digest": docs_sha,
                 "codebase_digest": code_sha,
                 "ladybug_health": ladybug_health,
                 "code_index": code_index,

@@ -430,6 +430,7 @@ export function MemoryToolingPanel({
   const [savingLesson, setSavingLesson] = useState(false);
 
   const mountedRef = useRef(true);
+  const memoryWasActiveRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -536,10 +537,17 @@ export function MemoryToolingPanel({
               if (currentEvent === 'memory' && dataLines.length > 0) {
                 try {
                   const prog = JSON.parse(dataLines.join('\n')) as MemoryProgressPayload;
-                  setStatus((prev) => (prev ? { ...prev, progress: prog } : prev));
-                  if (!prog.active) {
+                  const isRunning =
+                    Boolean(prog.active) &&
+                    prog.phase !== 'ready' &&
+                    prog.phase !== 'idle' &&
+                    (prog.percent ?? 0) < 100;
+                  const normalizedProg = { ...prog, active: isRunning };
+                  setStatus((prev) => (prev ? { ...prev, progress: normalizedProg } : prev));
+                  if (!isRunning && memoryWasActiveRef.current) {
                     void loadAll(true);
                   }
+                  memoryWasActiveRef.current = isRunning;
                 } catch {
                   // Ignore malformed SSE chunk
                 }
@@ -838,7 +846,12 @@ export function MemoryToolingPanel({
   };
 
   const progress = status?.progress;
-  const bootstrapActive = Boolean(progress?.active || status?.bootstrapping);
+  const bootstrapActive = Boolean(
+    progress?.active &&
+      progress.phase !== 'ready' &&
+      progress.phase !== 'idle' &&
+      (progress.percent ?? 0) < 100
+  );
   const tiers = status?.modelTiers || {};
   const maxLatencyMs = Math.max(
     1,

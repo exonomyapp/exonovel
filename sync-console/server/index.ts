@@ -7,7 +7,6 @@ import {
   broadcastMemoryEvent,
   notifyWorkspaceChange,
   setInitialMemoryProgressProvider,
-  setOnRemoteBranchChanged,
   subscribeGitHubEvents,
 } from './githubMonitor.ts';
 import {
@@ -191,7 +190,6 @@ async function startServer() {
 
   app.get('/api/admin/github/status', requireWorkspaceSession, async (_req, res) => {
     try {
-      void checkMemoryIfChanged('sync-console-status');
       const status = await getGitHubSyncStatus();
       res.setHeader('Cache-Control', 'no-store');
       res.json(status);
@@ -393,7 +391,6 @@ async function startServer() {
 
   app.get('/api/admin/github/diff', requireWorkspaceSession, async (_req, res) => {
     try {
-      void checkMemoryIfChanged('sync-console-diff');
       const diff = await computeWorkspaceDiff();
       res.setHeader('Cache-Control', 'no-store');
       res.json(diff);
@@ -593,7 +590,6 @@ async function startServer() {
         knownRemoteShas,
       });
       notifyWorkspaceChange('sync');
-      void checkMemoryIfChanged('github-push');
       res.json(result);
     } catch (err) {
       if (err instanceof GitHubSyncConflictError) {
@@ -619,7 +615,6 @@ async function startServer() {
         mergeMethod: 'merge',
       });
       notifyWorkspaceChange('merge');
-      void checkMemoryIfChanged('github-pr-merge');
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -643,9 +638,6 @@ async function startServer() {
   }
 
   setInitialMemoryProgressProvider(() => ({ ...getMemoryProgress() }));
-  setOnRemoteBranchChanged(() => {
-    void checkMemoryIfChanged('remote-main-update');
-  });
   onMemoryProgress((progress) => {
     broadcastMemoryEvent({ ...progress });
   });

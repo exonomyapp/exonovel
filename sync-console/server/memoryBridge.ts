@@ -211,15 +211,17 @@ function readRawProgress(): MemoryProgressPayload {
   if (fs.existsSync(PROGRESS_FILE)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8')) as Record<string, unknown>;
+      const phase = typeof parsed.phase === 'string' ? parsed.phase : 'ready';
+      const percent =
+        typeof parsed.percent === 'number'
+          ? Math.max(0, Math.min(100, Math.round(parsed.percent)))
+          : 100;
+      const parsedActive =
+        Boolean(parsed.active) && phase !== 'ready' && phase !== 'idle' && percent < 100;
       return {
-        active: Boolean(parsed.active) || Boolean(activeBootstrap),
-        percent:
-          typeof parsed.percent === 'number'
-            ? Math.max(0, Math.min(100, Math.round(parsed.percent)))
-            : activeBootstrap
-              ? 8
-              : 100,
-        phase: typeof parsed.phase === 'string' ? parsed.phase : 'ready',
+        active: parsedActive,
+        percent,
+        phase,
         description:
           typeof parsed.description === 'string'
             ? parsed.description
@@ -239,14 +241,12 @@ function readRawProgress(): MemoryProgressPayload {
     fs.existsSync(STATE_FILE);
 
   return {
-    active: Boolean(activeBootstrap),
-    percent: activeBootstrap ? 5 : ready ? 100 : 0,
-    phase: activeBootstrap ? 'checking' : ready ? 'ready' : 'idle',
-    description: activeBootstrap
-      ? 'Checking upstream Excalidraw-rs & local changes...'
-      : ready
-        ? 'Memory indexes, L/M/S models & D: Julia-1-ONNX ready'
-        : 'Waiting for memory check',
+    active: false,
+    percent: ready ? 100 : 0,
+    phase: ready ? 'ready' : 'idle',
+    description: ready
+      ? 'Memory indexes, L/M/S models & D: Julia-1-ONNX ready'
+      : 'Waiting for memory check',
     reason: 'startup',
     updatedAt: null,
     error: null,
@@ -402,7 +402,9 @@ export async function addOrUpdateMemoryLesson(input: {
 
 function runBootstrap(modeArgs: string[], reason = 'startup'): Promise<void> {
   if (activeBootstrap) {
-    queuedReason = reason;
+    if (queuedReason !== reason) {
+      queuedReason = reason;
+    }
     return activeBootstrap;
   }
   if (!fs.existsSync(BOOTSTRAP_SCRIPT)) {
@@ -442,7 +444,7 @@ function runBootstrap(modeArgs: string[], reason = 'startup'): Promise<void> {
       }
       activeSweep = setInterval(() => {
         emitProgressSnapshot();
-      }, 250);
+      }, 400);
       activeSweep.unref();
 
       const logFd = fs.openSync(BOOTSTRAP_LOG, 'a');
@@ -473,7 +475,7 @@ function runBootstrap(modeArgs: string[], reason = 'startup'): Promise<void> {
     }
   }).finally(() => {
     activeBootstrap = null;
-    emitProgressSnapshot(true);
+    emitProgressSnapshot(false);
     if (queuedReason) {
       const nextReason = queuedReason;
       queuedReason = null;
@@ -492,12 +494,17 @@ function shouldIgnoreLocalPath(relPath: string): boolean {
     normalized.startsWith('dist/') ||
     normalized.includes('/target/') ||
     normalized.startsWith('target/') ||
+    normalized.includes('test-results/') ||
+    normalized.includes('playwright-report/') ||
+    normalized.includes('.vite/') ||
     normalized.includes('.aistudio/') ||
     normalized.includes('.local/') ||
     normalized.includes('.git/') ||
     normalized.includes('__pycache__/') ||
     normalized.endsWith('.pyc') ||
-    normalized.endsWith('.tmp')
+    normalized.endsWith('.tmp') ||
+    normalized.endsWith('.swp') ||
+    normalized.endsWith('~')
   );
 }
 
@@ -513,7 +520,7 @@ function scheduleLocalWorkspaceCheck(changedRel: string): void {
       void reconcileMemoryLessons(true).catch(() => {});
     }
     void checkMemoryIfChanged('local-file-change');
-  }, 600);
+  }, 2500);
   localChangeDebounce.unref();
 }
 
