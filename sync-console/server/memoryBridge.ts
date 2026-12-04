@@ -864,7 +864,7 @@ try:
             if len(parts) >= 2:
                 return f"exonovel-{parts[1]}"
         elif rel_path.startswith("sync-console/"):
-            return "exonovel-sync-console"
+            return "sync-console"
         return None
 
     for rel_path, in con.execute("SELECT rel_path FROM file_hashes"):
@@ -912,9 +912,9 @@ function resolveExoCrateStatus(
   const srcDir = path.join(absDir, 'src');
   const hasCode =
     fs.existsSync(srcDir) ||
-    (crateName === 'exonovel-sync-console' && fs.existsSync(path.join(absDir, 'server')));
+    (crateName === 'sync-console' && fs.existsSync(path.join(absDir, 'server')));
   if (!hasCode) return 'planned';
-  if (mainCiGreen || crateName === 'exonovel-sync-console') return 'verified';
+  if (mainCiGreen || crateName === 'sync-console') return 'verified';
   return 'written';
 }
 
@@ -1213,10 +1213,9 @@ const ALLOWED_EXACT_DOCS = new Set([
   'sync-console/README.md',
 ]);
 
-export function readIndexedDocContent(relPathRaw: string): {
-  path: string;
-  content: string;
-  sizeBytes: number;
+function resolveIndexedDocTarget(relPathRaw: string): {
+  clean: string;
+  resolvedTarget: string;
 } {
   const clean = relPathRaw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
   if (!clean || clean.includes('..') || clean.includes('\0')) {
@@ -1231,9 +1230,21 @@ export function readIndexedDocContent(relPathRaw: string): {
   }
   const resolvedRoot = path.resolve(ROOT_DIR);
   const resolvedTarget = path.resolve(resolvedRoot, clean);
-  if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+  if (
+    resolvedTarget !== resolvedRoot &&
+    !resolvedTarget.startsWith(resolvedRoot + path.sep)
+  ) {
     throw new Error('Resolved path escapes workspace root.');
   }
+  return { clean, resolvedTarget };
+}
+
+export function readIndexedDocContent(relPathRaw: string): {
+  path: string;
+  content: string;
+  sizeBytes: number;
+} {
+  const { clean, resolvedTarget } = resolveIndexedDocTarget(relPathRaw);
   if (!fs.existsSync(resolvedTarget) || !fs.statSync(resolvedTarget).isFile()) {
     throw new Error('Indexed document not found.');
   }
@@ -1242,6 +1253,113 @@ export function readIndexedDocContent(relPathRaw: string): {
     path: clean,
     content: raw.slice(0, 120_000),
     sizeBytes: Buffer.byteLength(raw, 'utf8'),
+  };
+}
+
+export async function writeIndexedDocContent(
+  relPathRaw: string,
+  content: string
+): Promise<{
+  ok: true;
+  path: string;
+  sizeBytes: number;
+  ladybugSynced: boolean;
+  docsIndexed: number | null;
+  codeIndexed: boolean;
+  updatedAt: string;
+}> {
+  const { clean, resolvedTarget } = resolveIndexedDocTarget(relPathRaw);
+  if (clean.endsWith('.json')) {
+    JSON.parse(content);
+  }
+  fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+  fs.writeFileSync(resolvedTarget, content, 'utf8');
+
+  if (clean === 'docs/memory-lessons.json') {
+    await reconcileMemoryLessons(true).catch(() => {});
+  }
+
+  let ladybugSynced = false;
+  let docsIndexed: number | null = null;
+  let codeIndexed = false;
+
+  const [lbSyncRes, cbmRes] = await Promise.all([
+    fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/sync`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(8000),
+    })
+      .then(async (r) => {
+        if (!r.ok) return null;
+        return (await r.json()) as { ok?: boolean; docs?: number };
+      })
+      .catch(() => null),
+    fs.existsSync('/usr/local/bin/codebase-memory-mcp')
+      ? execFileAsync(
+          '/usr/local/bin/codebase-memory-mcp',
+          ['cli', 'index_repository', JSON.stringify({ repo_path: ROOT_DIR, mode: 'fast' })],
+          { cwd: ROOT_DIR, timeout: 45_000 }
+        )
+          .then(() => true)
+          .catch(() => false)
+      : Promise.resolve(false),
+  ]);
+
+  if (lbSyncRes?.ok) {
+    ladybugSynced = true;
+    docsIndexed = typeof lbSyncRes.docs === 'number' ? lbSyncRes.docs : null;
+  }
+  codeIndexed = Boolean(cbmRes);
+
+  void checkMemoryIfChanged('doc-edit');
+
+  return {
+    ok: true,
+    path: clean,
+    sizeBytes: Buffer.byteLength(content, 'utf8'),
+    ladybugSynced,
+    docsIndexed,
+    codeIndexed,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+const DOC_ASSET_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.gif': 'image/gif',
+};
+
+export function readIndexedDocAsset(relPathRaw: string): {
+  data: Buffer;
+  contentType: string;
+} {
+  const clean = relPathRaw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean || clean.includes('..') || clean.includes('\0')) {
+    throw new Error('Invalid asset path.');
+  }
+  if (!clean.startsWith('docs/') && !clean.startsWith('assets/')) {
+    throw new Error('Asset path outside docs/ or assets/.');
+  }
+  const ext = path.extname(clean).toLowerCase();
+  const contentType = DOC_ASSET_MIME[ext];
+  if (!contentType) {
+    throw new Error('Unsupported document image type.');
+  }
+  const resolvedRoot = path.resolve(ROOT_DIR);
+  const resolvedTarget = path.resolve(resolvedRoot, clean);
+  if (
+    !resolvedTarget.startsWith(resolvedRoot + path.sep) ||
+    !fs.existsSync(resolvedTarget) ||
+    !fs.statSync(resolvedTarget).isFile()
+  ) {
+    throw new Error('Document asset not found.');
+  }
+  return {
+    data: fs.readFileSync(resolvedTarget),
+    contentType,
   };
 }
 

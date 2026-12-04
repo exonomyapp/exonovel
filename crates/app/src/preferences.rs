@@ -1764,7 +1764,7 @@ pub fn PreferencesView(
                                             class="exo-input"
                                             style="flex: 2; min-width: 240px;"
                                             required=true
-                                            placeholder=move || i18n.tr("admin_grant_ph", "did:peer:0z... or email")
+                                            placeholder=move || i18n.tr("admin_grant_ph", "did:peer:4z... or email")
                                             prop:value=move || grant_did.get()
                                             on:input=move |ev| set_grant_did.set(event_target_value(&ev))
                                         />

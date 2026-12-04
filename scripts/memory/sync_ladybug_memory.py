@@ -41,7 +41,7 @@ CRATE_DESCRIPTIONS: dict[str, tuple[str, bool, str]] = {
         True,
         "Axum native SSR server, Neon PostgreSQL/PgListener, RLS multi-tenancy, Better Auth, Brevo, and WebSocket presence",
     ),
-    "exonovel-sync-console": (
+    "sync-console": (
         "workspace-tool",
         True,
         "AI-Studio-only GitHub Sync Console (sync-console/) isolated from the production Rust build",
@@ -50,27 +50,27 @@ CRATE_DESCRIPTIONS: dict[str, tuple[str, bool, str]] = {
 
 UPSTREAM_TOOLING_MAPPINGS: list[tuple[str, str, str]] = [
     (
-        "exonovel-sync-console",
+        "sync-console",
         "adamosophy/Excalidraw-rs:scripts/factory/ladybug_memory_mcp.py",
         "Live LadybugDB MCP + HTTP + file-watcher server auto-synced from Excalidraw-rs",
     ),
     (
-        "exonovel-sync-console",
+        "sync-console",
         "adamosophy/Excalidraw-rs:scripts/factory/decision_mcp.py",
         "Local System-1 Julia-1-ONNX classifier daemon (:3178) auto-synced from Excalidraw-rs",
     ),
     (
-        "exonovel-sync-console",
+        "sync-console",
         "adamosophy/Excalidraw-rs:scripts/factory/rehydrate.sh",
         "Automated version pinning for codebase-memory-mcp, opencode, uv, ladybug, and Julia-1-ONNX",
     ),
     (
-        "exonovel-sync-console",
+        "sync-console",
         "adamosophy/Excalidraw-rs:scripts/factory/sync_ladybug_memory.py",
         "Reference LadybugDB graph schema (Crate, Doc, UpstreamPkg, Lesson, doc_fts)",
     ),
     (
-        "exonovel-sync-console",
+        "sync-console",
         "adamosophy/Excalidraw-rs:scripts/factory/opencode.jsonc",
         "OpenCode v2 free-model whitelist and MCP server integration",
     ),
@@ -146,8 +146,8 @@ def discover_crates() -> tuple[list[tuple[str, str, str, bool, str]], list[tuple
                     deps.append((pkg_name, dep_name))
 
     if (REPO_DIR / "sync-console").is_dir():
-        layer, browser_free, desc = CRATE_DESCRIPTIONS["exonovel-sync-console"]
-        crates.append(("exonovel-sync-console", "sync-console", layer, browser_free, desc))
+        layer, browser_free, desc = CRATE_DESCRIPTIONS["sync-console"]
+        crates.append(("sync-console", "sync-console", layer, browser_free, desc))
 
     return crates, deps
 
@@ -259,6 +259,7 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
             ("docs/adr", "adr"),
             ("docs/architecture", "architecture"),
             ("docs/guides", "guide"),
+            ("docs/testing", "testing"),
             (".agents/skills", "skill"),
         ):
             sub_dir = root / sub_rel
@@ -287,6 +288,10 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
 def sync_connection(conn: lb.Connection) -> dict[str, int]:
     ensure_schema(conn)
     crates, crate_deps = discover_crates()
+    try:
+        conn.execute("MATCH (c:Crate {name: 'exonovel-sync-console'}) DETACH DELETE c")
+    except Exception:
+        pass
 
     for name, rel_path, layer, browser_free, responsibility in crates:
         conn.execute(

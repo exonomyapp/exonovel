@@ -345,7 +345,7 @@ fn HomeView(
                 }
                 let ts = js_sys::Date::now() as u64;
                 let url = format!("/api/auth/device-accounts?ts={ts}");
-                if let Ok(resp) = unpinned_authed_get(&url, Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get(&url, Some(&jwt)).send().await {
                     if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
                         return;
                     }

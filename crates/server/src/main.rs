@@ -31,10 +31,9 @@ use sqlx::PgPool;
 
 use crate::{
     auth::{
-        build_cookie_header, build_verified_user_from_did, encode_active_slot, encode_device_slots,
-        is_https_request, parse_active_slot, parse_device_slots, verify_any_device_slot,
-        verify_same_origin, AuthUser, OptionalPrimaryAuthUser, ACTIVE_ACCOUNT_COOKIE,
-        DEVICE_ACCOUNTS_COOKIE, JwksCache,
+        append_session_cookies, build_verified_user_from_did, encode_active_slot,
+        encode_device_slots, is_https_request, parse_active_slot, parse_device_slots,
+        verify_any_device_slot, verify_same_origin, AuthUser, OptionalPrimaryAuthUser, JwksCache,
     },
     cms::{
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
@@ -568,8 +567,6 @@ async fn api_remember_device(
         )
     })?;
     let https = is_https_request(&headers);
-    let slots_cookie_val =
-        build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
 
     let mut chosen_slot = slot_id.clone();
     let mut chosen_did = did_peer.to_string();
@@ -593,15 +590,13 @@ async fn api_remember_device(
 
     chosen_user.is_primary_session = chosen_did == did_peer;
     let signed_active = encode_active_slot(&chosen_slot);
-    let active_cookie_val =
-        build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed_active, 2_592_000, https);
     let mut resp_headers = axum::http::HeaderMap::new();
-    if let Ok(hv) = HeaderValue::from_str(&slots_cookie_val) {
-        resp_headers.append(header::SET_COOKIE, hv);
-    }
-    if let Ok(hv) = HeaderValue::from_str(&active_cookie_val) {
-        resp_headers.append(header::SET_COOKIE, hv);
-    }
+    append_session_cookies(
+        &mut resp_headers,
+        https,
+        Some(&encoded_slots),
+        Some(&signed_active),
+    );
     let accounts = list_device_sessions_for_slots(pool, &slots, Some(chosen_did.as_str()))
         .await
         .unwrap_or_default();
@@ -665,10 +660,13 @@ async fn api_switch_account(
         };
         touch_device_slot(pool, sid).await;
         let signed = encode_active_slot(sid);
-        let cookie_val = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https);
-        if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-            resp_headers.insert(header::SET_COOKIE, hv);
-        }
+        let refreshed_slots = encode_device_slots(&slots).ok();
+        append_session_cookies(
+            &mut resp_headers,
+            https,
+            refreshed_slots.as_deref(),
+            Some(&signed),
+        );
         if let Some(mut p) =
             primary_opt.filter(|u| u.did_peer.as_deref() == Some(target_did.as_str()))
         {
@@ -687,19 +685,22 @@ async fn api_switch_account(
             u
         }
     } else if let Some(mut p) = primary_opt {
-        let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
-        if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
-            resp_headers.insert(header::SET_COOKIE, hv);
-        }
+        let refreshed_slots = (!slots.is_empty())
+            .then(|| encode_device_slots(&slots).ok())
+            .flatten();
+        append_session_cookies(&mut resp_headers, https, refreshed_slots.as_deref(), Some(""));
         p.is_primary_session = true;
         p
     } else if let Some((fallback_sid, fallback_did)) = verify_any_device_slot(pool, &headers).await {
         touch_device_slot(pool, &fallback_sid).await;
         let signed = encode_active_slot(&fallback_sid);
-        let cookie_val = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https);
-        if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-            resp_headers.insert(header::SET_COOKIE, hv);
-        }
+        let refreshed_slots = encode_device_slots(&slots).ok();
+        append_session_cookies(
+            &mut resp_headers,
+            https,
+            refreshed_slots.as_deref(),
+            Some(&signed),
+        );
         let mut u = build_verified_user_from_did(pool, &fallback_did)
             .await?
             .ok_or_else(|| {
@@ -743,11 +744,8 @@ async fn api_auth_sign_out(
         ));
     }
     let https = is_https_request(&headers);
-    let clear_cookie = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https);
     let mut resp_headers = axum::http::HeaderMap::new();
-    if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
-        resp_headers.insert(header::SET_COOKIE, hv);
-    }
+    append_session_cookies(&mut resp_headers, https, None, Some(""));
     Ok((resp_headers, Json(serde_json::json!({ "ok": true }))))
 }
 
@@ -790,11 +788,7 @@ async fn api_forget_device_account(
     })?;
     let https = is_https_request(&headers);
     let mut resp_headers = axum::http::HeaderMap::new();
-    let slots_cookie = build_cookie_header(DEVICE_ACCOUNTS_COOKIE, &encoded_slots, 2_592_000, https);
-    if let Ok(hv) = HeaderValue::from_str(&slots_cookie) {
-        resp_headers.append(header::SET_COOKIE, hv);
-    }
-    if parse_active_slot(&headers).as_deref() == Some(sid) {
+    let active_update = if parse_active_slot(&headers).as_deref() == Some(sid) {
         let mut next_active: Option<String> = None;
         if primary_opt.is_none() {
             for (cand_sid, raw_tok) in &slots {
@@ -804,17 +798,19 @@ async fn api_forget_device_account(
                 }
             }
         }
-        let active_hdr = match next_active {
-            Some(ref next_sid) => {
-                let signed = encode_active_slot(next_sid);
-                build_cookie_header(ACTIVE_ACCOUNT_COOKIE, &signed, 2_592_000, https)
-            }
-            None => build_cookie_header(ACTIVE_ACCOUNT_COOKIE, "", 0, https),
-        };
-        if let Ok(hv) = HeaderValue::from_str(&active_hdr) {
-            resp_headers.append(header::SET_COOKIE, hv);
-        }
-    }
+        Some(match next_active {
+            Some(ref next_sid) => encode_active_slot(next_sid),
+            None => String::new(),
+        })
+    } else {
+        None
+    };
+    append_session_cookies(
+        &mut resp_headers,
+        https,
+        Some(&encoded_slots),
+        active_update.as_deref(),
+    );
     Ok((resp_headers, Json(serde_json::json!({ "ok": true }))))
 }
 
@@ -1647,5 +1643,41 @@ mod tests {
                 "POST {uri} must reject cross-origin requests with 403"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sign_out_clears_v2_partitioned_and_legacy_active_cookies() {
+        let app = build_api_test_router(test_state());
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/auth/sign-out")
+            .header(header::HOST, "exonovel.exosystems.net")
+            .header(header::ORIGIN, "https://exonovel.exosystems.net")
+            .header("x-forwarded-proto", "https")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.oneshot(req).await.expect("sign-out oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("exo_active_account_v2=") && c.contains("Max-Age=0")),
+            "sign-out must expire v2 active cookie: {cookies:?}"
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("exo_active_account=")
+                    && c.contains("Max-Age=0")
+                    && !c.contains("Partitioned")),
+            "sign-out must expire legacy unpartitioned active cookie: {cookies:?}"
+        );
     }
 }

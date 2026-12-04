@@ -7,9 +7,11 @@ use std::{
 use axum::{
     extract::FromRequestParts,
     http::{
-        header::{ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, HOST, ORIGIN, USER_AGENT},
+        header::{
+            self, ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, HOST, ORIGIN, REFERER, USER_AGENT,
+        },
         request::Parts,
-        HeaderMap, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
     },
     Json,
 };
@@ -27,8 +29,10 @@ use crate::{
     AppState,
 };
 
-pub const DEVICE_ACCOUNTS_COOKIE: &str = "exo_device_accounts";
-pub const ACTIVE_ACCOUNT_COOKIE: &str = "exo_active_account";
+pub const DEVICE_ACCOUNTS_COOKIE: &str = "exo_device_accounts_v2";
+pub const ACTIVE_ACCOUNT_COOKIE: &str = "exo_active_account_v2";
+pub const LEGACY_DEVICE_ACCOUNTS_COOKIE: &str = "exo_device_accounts";
+pub const LEGACY_ACTIVE_ACCOUNT_COOKIE: &str = "exo_active_account";
 
 fn cookie_hmac_key() -> [u8; 32] {
     let secret = std::env::var("DID_KEY_ENCRYPTION_SECRET")
@@ -89,17 +93,30 @@ fn verify_signed_token(token: &str) -> Option<String> {
     String::from_utf8(raw).ok()
 }
 
-pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
-    for part in cookie_hdr.split(';') {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == name {
-                return Some(v.trim().to_string());
+pub fn extract_cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for hdr_val in headers.get_all(COOKIE) {
+        let Ok(cookie_hdr) = hdr_val.to_str() else {
+            continue;
+        };
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        values.push(val.to_string());
+                    }
+                }
             }
         }
     }
-    None
+    values
+}
+
+#[allow(dead_code)]
+pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    extract_cookie_values(headers, name).into_iter().last()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,21 +125,36 @@ struct CookieSlotEntry {
     slot_token: String,
 }
 
+fn decode_device_slots_token(raw: &str) -> Option<Vec<(String, String)>> {
+    let json_str = verify_signed_token(raw)?;
+    let entries = serde_json::from_str::<Vec<CookieSlotEntry>>(&json_str).ok()?;
+    Some(
+        entries
+            .into_iter()
+            .filter(|e| !e.slot_id.is_empty() && !e.slot_token.is_empty())
+            .map(|e| (e.slot_id, e.slot_token))
+            .collect(),
+    )
+}
+
 pub fn parse_device_slots(headers: &HeaderMap) -> Vec<(String, String)> {
-    let Some(raw) = extract_cookie_value(headers, DEVICE_ACCOUNTS_COOKIE) else {
-        return Vec::new();
-    };
-    let Some(json_str) = verify_signed_token(&raw) else {
-        return Vec::new();
-    };
-    let Ok(entries) = serde_json::from_str::<Vec<CookieSlotEntry>>(&json_str) else {
-        return Vec::new();
-    };
-    entries
+    for raw in extract_cookie_values(headers, DEVICE_ACCOUNTS_COOKIE)
         .into_iter()
-        .filter(|e| !e.slot_id.is_empty() && !e.slot_token.is_empty())
-        .map(|e| (e.slot_id, e.slot_token))
-        .collect()
+        .rev()
+    {
+        if let Some(slots) = decode_device_slots_token(&raw) {
+            return slots;
+        }
+    }
+    for raw in extract_cookie_values(headers, LEGACY_DEVICE_ACCOUNTS_COOKIE)
+        .into_iter()
+        .rev()
+    {
+        if let Some(slots) = decode_device_slots_token(&raw) {
+            return slots;
+        }
+    }
+    Vec::new()
 }
 
 pub fn encode_device_slots(slots: &[(String, String)]) -> Result<String, String> {
@@ -138,15 +170,30 @@ pub fn encode_device_slots(slots: &[(String, String)]) -> Result<String, String>
     Ok(sign_token_payload(&json_str))
 }
 
-pub fn parse_active_slot(headers: &HeaderMap) -> Option<String> {
-    let raw = extract_cookie_value(headers, ACTIVE_ACCOUNT_COOKIE)?;
-    let slot_id = verify_signed_token(&raw)?;
+fn decode_active_slot_token(raw: &str) -> Option<String> {
+    let slot_id = verify_signed_token(raw)?;
     let trimmed = slot_id.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub fn parse_active_slot(headers: &HeaderMap) -> Option<String> {
+    for raw in extract_cookie_values(headers, ACTIVE_ACCOUNT_COOKIE)
+        .into_iter()
+        .rev()
+    {
+        if let Some(slot_id) = decode_active_slot_token(&raw) {
+            return Some(slot_id);
+        }
     }
+    for raw in extract_cookie_values(headers, LEGACY_ACTIVE_ACCOUNT_COOKIE)
+        .into_iter()
+        .rev()
+    {
+        if let Some(slot_id) = decode_active_slot_token(&raw) {
+            return Some(slot_id);
+        }
+    }
+    None
 }
 
 pub fn encode_active_slot(slot_id: &str) -> String {
@@ -157,7 +204,22 @@ pub fn is_https_request(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        .is_some_and(|p| {
+            p.split(',')
+                .any(|seg| seg.trim().eq_ignore_ascii_case("https"))
+        })
+        || headers
+            .get("forwarded")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|f| f.to_ascii_lowercase().contains("proto=https"))
+        || headers
+            .get(ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|o| o.trim().to_ascii_lowercase().starts_with("https://"))
+        || headers
+            .get(REFERER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|r| r.trim().to_ascii_lowercase().starts_with("https://"))
         || std::env::var("FORCE_SECURE_COOKIES")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -180,6 +242,49 @@ pub fn build_cookie_header(name: &str, value: &str, max_age_secs: i64, is_https:
         parts.push("Partitioned".to_string());
     }
     parts.join("; ")
+}
+
+fn push_expire_legacy_cookie(resp_headers: &mut HeaderMap, name: &str, is_https: bool) {
+    // Expire unpartitioned SameSite=Lax, unpartitioned SameSite=None; Secure, and Partitioned variants
+    // so browsers discard any older same-named jar entries created before cookie partitioning.
+    let lax_clear = build_cookie_header(name, "", 0, false);
+    if let Ok(hv) = HeaderValue::from_str(&lax_clear) {
+        resp_headers.append(header::SET_COOKIE, hv);
+    }
+    if is_https {
+        let secure_unpartitioned_clear =
+            format!("{name}=; Path=/; HttpOnly; SameSite=None; Max-Age=0; Secure");
+        if let Ok(hv) = HeaderValue::from_str(&secure_unpartitioned_clear) {
+            resp_headers.append(header::SET_COOKIE, hv);
+        }
+        let partitioned_clear = build_cookie_header(name, "", 0, true);
+        if let Ok(hv) = HeaderValue::from_str(&partitioned_clear) {
+            resp_headers.append(header::SET_COOKIE, hv);
+        }
+    }
+}
+
+pub fn append_session_cookies(
+    resp_headers: &mut HeaderMap,
+    is_https: bool,
+    device_slots_val: Option<&str>,
+    active_slot_val: Option<&str>,
+) {
+    if let Some(val) = device_slots_val {
+        let hdr = build_cookie_header(DEVICE_ACCOUNTS_COOKIE, val, 2_592_000, is_https);
+        if let Ok(hv) = HeaderValue::from_str(&hdr) {
+            resp_headers.append(header::SET_COOKIE, hv);
+        }
+        push_expire_legacy_cookie(resp_headers, LEGACY_DEVICE_ACCOUNTS_COOKIE, is_https);
+    }
+    if let Some(val) = active_slot_val {
+        let max_age = if val.trim().is_empty() { 0 } else { 2_592_000 };
+        let hdr = build_cookie_header(ACTIVE_ACCOUNT_COOKIE, val, max_age, is_https);
+        if let Ok(hv) = HeaderValue::from_str(&hdr) {
+            resp_headers.append(header::SET_COOKIE, hv);
+        }
+        push_expire_legacy_cookie(resp_headers, LEGACY_ACTIVE_ACCOUNT_COOKIE, is_https);
+    }
 }
 
 pub fn verify_expected_did_header(
@@ -728,16 +833,17 @@ mod tests {
     use axum::{
         extract::FromRequestParts,
         http::{
-            header::{AUTHORIZATION, COOKIE, HOST, ORIGIN},
+            header::{self, AUTHORIZATION, COOKIE, HOST, ORIGIN},
             HeaderMap, HeaderValue, Request, StatusCode,
         },
     };
     use leptos::prelude::LeptosOptions;
 
     use super::{
-        build_cookie_header, encode_active_slot, encode_device_slots, parse_active_slot,
-        parse_device_slots, verify_expected_did_header, verify_same_origin, AuthUser, JwksCache,
-        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
+        append_session_cookies, build_cookie_header, encode_active_slot, encode_device_slots,
+        is_https_request, parse_active_slot, parse_device_slots, verify_expected_did_header,
+        verify_same_origin, AuthUser, JwksCache, ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
+        LEGACY_ACTIVE_ACCOUNT_COOKIE, LEGACY_DEVICE_ACCOUNTS_COOKIE,
     };
     use crate::{live::LiveBus, scratchpad::ScratchpadPresenceHub, AppState};
 
@@ -780,6 +886,111 @@ mod tests {
             HeaderValue::from_str(&format!("{ACTIVE_ACCOUNT_COOKIE}={tampered_active}")).unwrap(),
         );
         assert_eq!(parse_active_slot(&bad_headers), None);
+    }
+
+    #[test]
+    fn duplicate_and_legacy_cookies_prefer_v2_and_latest_valid_value() {
+        let slots_v1 = vec![("dvs_slot_a".to_string(), "tok_alpha_1".to_string())];
+        let slots_v2 = vec![
+            ("dvs_slot_b".to_string(), "tok_beta_2".to_string()),
+            ("dvs_slot_a".to_string(), "tok_alpha_1".to_string()),
+        ];
+        let legacy_slots = encode_device_slots(&slots_v1).unwrap();
+        let new_slots = encode_device_slots(&slots_v2).unwrap();
+        let old_active = encode_active_slot("dvs_slot_a");
+        let new_active = encode_active_slot("dvs_slot_b");
+
+        // Case 1: Same-name duplicate cookies (stale unpartitioned first, fresh Partitioned second)
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{ACTIVE_ACCOUNT_COOKIE}={old_active}; {ACTIVE_ACCOUNT_COOKIE}={new_active}; {ACTIVE_ACCOUNT_COOKIE}=tampered.sig"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            parse_active_slot(&dup_headers).as_deref(),
+            Some("dvs_slot_b"),
+            "newest HMAC-verified cookie must beat both older duplicates and trailing tampered entries"
+        );
+
+        // Case 2: Stale legacy v1 cookies coexisting with v2 Partitioned cookies
+        let mut mixed_headers = HeaderMap::new();
+        mixed_headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{LEGACY_ACTIVE_ACCOUNT_COOKIE}={old_active}; {LEGACY_DEVICE_ACCOUNTS_COOKIE}={legacy_slots}; {ACTIVE_ACCOUNT_COOKIE}={new_active}; {DEVICE_ACCOUNTS_COOKIE}={new_slots}"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(parse_active_slot(&mixed_headers).as_deref(), Some("dvs_slot_b"));
+        assert_eq!(parse_device_slots(&mixed_headers), slots_v2);
+
+        // Case 3: Pure legacy browser cookies still read cleanly until migrated
+        let mut legacy_only = HeaderMap::new();
+        legacy_only.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{LEGACY_ACTIVE_ACCOUNT_COOKIE}={old_active}; {LEGACY_DEVICE_ACCOUNTS_COOKIE}={legacy_slots}"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(parse_active_slot(&legacy_only).as_deref(), Some("dvs_slot_a"));
+        assert_eq!(parse_device_slots(&legacy_only), slots_v1);
+    }
+
+    #[test]
+    fn append_session_cookies_sets_v2_partitioned_and_expires_legacy_cookies() {
+        let mut resp = HeaderMap::new();
+        let slots = encode_device_slots(&[("dvs_a".into(), "tok_a".into())]).unwrap();
+        let active = encode_active_slot("dvs_b");
+        append_session_cookies(&mut resp, true, Some(&slots), Some(&active));
+
+        let set_cookies: Vec<String> = resp
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+
+        assert!(
+            set_cookies.iter().any(|c| c.starts_with(&format!("{DEVICE_ACCOUNTS_COOKIE}="))
+                && c.contains("Partitioned")
+                && c.contains("Max-Age=2592000")),
+            "expected active v2 device cookie: {set_cookies:?}"
+        );
+        assert!(
+            set_cookies.iter().any(|c| c.starts_with(&format!("{ACTIVE_ACCOUNT_COOKIE}={active}"))
+                && c.contains("Partitioned")
+                && c.contains("Max-Age=2592000")),
+            "expected active v2 active-slot cookie: {set_cookies:?}"
+        );
+        assert!(
+            set_cookies.iter().any(|c| c.starts_with(&format!("{LEGACY_ACTIVE_ACCOUNT_COOKIE}="))
+                && c.contains("Max-Age=0")
+                && !c.contains("Partitioned")),
+            "expected unpartitioned Max-Age=0 cleanup for legacy active cookie: {set_cookies:?}"
+        );
+        assert!(
+            set_cookies.iter().any(|c| c.starts_with(&format!("{LEGACY_DEVICE_ACCOUNTS_COOKIE}="))
+                && c.contains("Max-Age=0")
+                && !c.contains("Partitioned")),
+            "expected unpartitioned Max-Age=0 cleanup for legacy device cookie: {set_cookies:?}"
+        );
+    }
+
+    #[test]
+    fn is_https_request_detects_forwarded_and_origin_headers() {
+        let mut h_origin = HeaderMap::new();
+        h_origin.insert(ORIGIN, HeaderValue::from_static("https://exonovel.exosystems.net"));
+        assert!(is_https_request(&h_origin));
+
+        let mut h_proto = HeaderMap::new();
+        h_proto.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert!(is_https_request(&h_proto));
+
+        let h_empty = HeaderMap::new();
+        assert!(!is_https_request(&h_empty));
     }
 
     #[test]

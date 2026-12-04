@@ -11,20 +11,30 @@ import {
 import {
   Activity,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Database,
+  Edit3,
+  Eye,
+  FileCode,
   FileText,
   GitBranch,
   Layers,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Save,
   Search,
   ShieldCheck,
   Terminal,
   X,
 } from 'lucide-react';
+import { MarkdownViewer } from './MarkdownViewer';
 
 export interface MemoryProgressPayload {
   active: boolean;
@@ -295,7 +305,11 @@ function CollapsibleSectionCard({
 }: CollapsibleSectionCardProps) {
   const showDivider = helpOpen || !collapsed;
   return (
-    <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-hidden">
+    <section
+      className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-hidden ${
+        collapsed ? 'lg:self-start' : 'lg:h-full lg:flex lg:flex-col'
+      }`}
+    >
       <div
         className={`relative px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60 transition-colors ${
           showDivider ? 'border-b border-[#E5E0D5] dark:border-[#262B36]' : ''
@@ -350,7 +364,7 @@ function CollapsibleSectionCard({
       )}
 
       {!collapsed && (
-        <div id={`${id}-body`} className="min-w-0">
+        <div id={`${id}-body`} className="min-w-0 lg:flex-1 lg:flex lg:flex-col">
           {children}
         </div>
       )}
@@ -384,12 +398,21 @@ export function MemoryToolingPanel({
   // Docs & Search state
   const [docSearch, setDocSearch] = useState('');
   const [docKindFilter, setDocKindFilter] = useState<string>('all');
+  const [docListCollapsed, setDocListCollapsed] = useState(false);
   const [openDoc, setOpenDoc] = useState<{
     path: string;
     content: string;
     sizeBytes: number;
   } | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
+  const [docMode, setDocMode] = useState<'rendered' | 'raw' | 'edit'>('rendered');
+  const [docDraft, setDocDraft] = useState('');
+  const [savingDoc, setSavingDoc] = useState(false);
+  const [docSaveNotice, setDocSaveNotice] = useState<string | null>(null);
+  const [docSaveError, setDocSaveError] = useState<string | null>(null);
+  const [pendingDocAction, setPendingDocAction] = useState<
+    { type: 'switch'; path: string } | { type: 'close' } | null
+  >(null);
 
   // Collapsible card bodies & per-label explanation toggles
   const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>({});
@@ -653,9 +676,17 @@ export function MemoryToolingPanel({
     }
   };
 
-  const handleOpenDoc = async (docPath: string) => {
+  const isDocDirty = Boolean(openDoc && docMode === 'edit' && docDraft !== openDoc.content);
+
+  const loadDocImmediate = async (docPath: string, preserveCollapsed = false) => {
     setLoadingDoc(true);
     setError(null);
+    setDocSaveNotice(null);
+    setDocSaveError(null);
+    setPendingDocAction(null);
+    if (!preserveCollapsed) {
+      setDocListCollapsed(false);
+    }
     try {
       const res = await authFetch(
         `/api/admin/memory/doc?path=${encodeURIComponent(docPath)}`
@@ -664,11 +695,98 @@ export function MemoryToolingPanel({
       if (!res.ok) {
         throw new Error(data.error || 'Unable to load indexed document.');
       }
-      setOpenDoc(data as { path: string; content: string; sizeBytes: number });
+      const loaded = data as { path: string; content: string; sizeBytes: number };
+      setOpenDoc(loaded);
+      setDocDraft(loaded.content);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to open document.');
     } finally {
       setLoadingDoc(false);
+    }
+  };
+
+  const handleRequestCloseDoc = () => {
+    if (isDocDirty) {
+      setPendingDocAction({ type: 'close' });
+      return;
+    }
+    setPendingDocAction(null);
+    setDocSaveNotice(null);
+    setDocSaveError(null);
+    setDocListCollapsed(false);
+    setOpenDoc(null);
+  };
+
+  const handleOpenDoc = async (
+    docPath: string,
+    opts?: { fromArchMap?: boolean; fromViewer?: boolean }
+  ) => {
+    if (opts?.fromArchMap) {
+      setSubTab('docs');
+      setDocListCollapsed(false);
+      if (openDoc && docPath === openDoc.path) return;
+    } else if (openDoc && docPath === openDoc.path) {
+      if (!opts?.fromViewer) {
+        handleRequestCloseDoc();
+      }
+      return;
+    }
+    if (isDocDirty) {
+      setPendingDocAction({ type: 'switch', path: docPath });
+      return;
+    }
+    await loadDocImmediate(docPath, Boolean(opts?.fromViewer && docListCollapsed));
+  };
+
+  const handleSaveDoc = async (
+    afterAction?: { type: 'switch'; path: string } | { type: 'close' } | null
+  ) => {
+    if (!openDoc || savingDoc) return;
+    setSavingDoc(true);
+    setDocSaveError(null);
+    setDocSaveNotice(null);
+    try {
+      const res = await authFetch('/api/admin/memory/doc', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: openDoc.path, content: docDraft }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        sizeBytes?: number;
+        ladybugSynced?: boolean;
+        docsIndexed?: number | null;
+        codeIndexed?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to save document.');
+      }
+      setOpenDoc({
+        path: openDoc.path,
+        content: docDraft,
+        sizeBytes: data.sizeBytes ?? openDoc.sizeBytes,
+      });
+      setDocSaveNotice(
+        data.ladybugSynced
+          ? `Saved & synced to LadybugDB (${data.docsIndexed ?? graph?.docs.length ?? 0} docs${
+              data.codeIndexed ? ' + AST' : ''
+            })`
+          : 'Saved to workspace; memory watcher syncing shortly'
+      );
+      void loadAll(true);
+      if (afterAction?.type === 'close') {
+        setPendingDocAction(null);
+        setDocListCollapsed(false);
+        setOpenDoc(null);
+      } else if (afterAction?.type === 'switch') {
+        setPendingDocAction(null);
+        await loadDocImmediate(afterAction.path);
+      }
+    } catch (err) {
+      setDocSaveError(err instanceof Error ? err.message : 'Unable to save document.');
+    } finally {
+      setSavingDoc(false);
     }
   };
 
@@ -853,9 +971,13 @@ export function MemoryToolingPanel({
       (progress.percent ?? 0) < 100
   );
   const tiers = status?.modelTiers || {};
+  const latencyEvents = useMemo(
+    () => (activity?.events || []).slice(0, 16).reverse(),
+    [activity?.events]
+  );
   const maxLatencyMs = Math.max(
     1,
-    ...(activity?.events || []).slice(0, 16).map((ev) => ev.durationMs || 1)
+    ...latencyEvents.map((ev) => ev.durationMs || 1)
   );
   const maxCoverageFiles = Math.max(
     1,
@@ -899,7 +1021,7 @@ export function MemoryToolingPanel({
     'exonovel-frontend': { x: 48, y: 42, w: 230, h: 68 },
     'exonovel-server': { x: 342, y: 42, w: 230, h: 68 },
     'exonovel-app': { x: 195, y: 158, w: 230, h: 68 },
-    'exonovel-sync-console': { x: 195, y: 274, w: 230, h: 68 },
+    'sync-console': { x: 195, y: 274, w: 230, h: 68 },
   };
 
   return (
@@ -1230,7 +1352,7 @@ export function MemoryToolingPanel({
         </CollapsibleSectionCard>
 
         {/* 2x2 Visual Analytics Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start lg:items-stretch">
           {/* Panel 2: Dual-Memory Index Footprint */}
           <CollapsibleSectionCard
             id="panel-footprint"
@@ -1246,7 +1368,7 @@ export function MemoryToolingPanel({
             onToggleCollapse={() => togglePanelCollapsed('footprint')}
             onToggleHelp={() => togglePanelHelp('footprint')}
           >
-            <div className="p-3.5 space-y-2.5 text-xs">
+            <div className="p-3.5 space-y-3 text-xs lg:flex-1 lg:flex lg:flex-col lg:justify-between">
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-[#57534E] dark:text-[#9CA3AF]">
@@ -1265,18 +1387,18 @@ export function MemoryToolingPanel({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
-                <div className="flex items-center justify-between mb-1.5">
+              <div className="pt-2.5 border-t border-[#E5E0D5] dark:border-[#262B36] lg:flex-1 lg:flex lg:flex-col">
+                <div className="flex items-center justify-between mb-2">
                   <span className="text-[#57534E] dark:text-[#9CA3AF]">
                     Document Breakdown ({graph?.docs.length ?? 0} indexed files)
                   </span>
                 </div>
-                <div className="space-y-1">
-                  {docKindStats.slice(0, 5).map((item) => {
+                <div className="space-y-2 lg:space-y-0 lg:flex-1 lg:flex lg:flex-col lg:justify-between">
+                  {docKindStats.slice(0, 6).map((item) => {
                     const total = Math.max(1, graph?.docs.length ?? 1);
                     const pct = Math.round((item.count / total) * 100);
                     return (
-                      <div key={item.kind} className="space-y-0.5">
+                      <div key={item.kind} className="space-y-1">
                         <div className="flex justify-between text-[11px] font-mono tabular-nums">
                           <span className="text-[#1C1917] dark:text-[#ECEEF2]">
                             {item.kind}
@@ -1285,7 +1407,7 @@ export function MemoryToolingPanel({
                             {item.count} ({pct}%)
                           </span>
                         </div>
-                        <div className="h-1.5 w-full rounded-[2px] bg-[#E5E0D5]/70 dark:bg-[#262B36]">
+                        <div className="h-2 w-full rounded-[2px] bg-[#E5E0D5]/70 dark:bg-[#262B36]">
                           <div
                             style={{ width: `${Math.max(4, pct)}%` }}
                             className="h-full rounded-[2px] bg-emerald-600 dark:bg-emerald-500"
@@ -1297,7 +1419,7 @@ export function MemoryToolingPanel({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
+              <div className="pt-2.5 border-t border-[#E5E0D5] dark:border-[#262B36]">
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-[#57534E] dark:text-[#9CA3AF]">
                     Codebase AST Symbols ({codebaseSummary.totalFiles} files ·{' '}
@@ -1332,86 +1454,153 @@ export function MemoryToolingPanel({
                 Last {Math.min(16, activity?.events.length ?? 0)} ops
               </span>
             }
-            explanation="Visualizes response time and task types for the most recent requests. Each vertical bar shows how many milliseconds one operation took—shorter bars mean faster replies, colored by service (green for ladybug-memory, blue for codebase-memory, purple for decision-model, or red on error). The horizontal bar below groups those calls into Reads (searching), Writes (updating indexes), Decisions (quick checks), and Discovery (listing tools)."
+            explanation="Visualizes response time (Y-axis in milliseconds) across chronological operations (X-axis from oldest to latest). Each vertical bar is colored by service diode (ladybug-memory, codebase-memory, decision-model, or red on error). The horizontal bar below groups calls into Reads, Writes, Decisions, and Discovery."
             collapsed={Boolean(collapsedPanels['latency'])}
             helpOpen={Boolean(openHelpPanels['latency'])}
             onToggleCollapse={() => togglePanelCollapsed('latency')}
             onToggleHelp={() => togglePanelHelp('latency')}
           >
-            <div className="p-3.5 space-y-3">
-              {(activity?.events.length ?? 0) === 0 ? (
-                <div className="py-10 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
+            <div className="p-3.5 space-y-3 lg:flex-1 lg:flex lg:flex-col">
+              {latencyEvents.length === 0 ? (
+                <div className="py-10 lg:flex-1 flex items-center justify-center text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
                   No live operations recorded yet in this container session.
                 </div>
               ) : (
-                <div className="space-y-3">
-                  <div className="bg-[#FAF8F4] dark:bg-[#111317] border border-[#E5E0D5] dark:border-[#262B36] rounded-md p-2.5">
-                    <svg
-                      viewBox="0 0 320 96"
-                      className="w-full h-24"
-                      role="img"
-                      aria-label="Recent MCP operation latency chart"
-                    >
-                      {(activity?.events || [])
-                        .slice(0, 16)
-                        .reverse()
-                        .map((ev, idx, arr) => {
-                          const slotW = 304 / Math.max(1, arr.length);
-                          const barW = Math.max(6, slotW - 4);
-                          const normH = Math.max(
-                            6,
-                            Math.round(((ev.durationMs || 1) / maxLatencyMs) * 70)
-                          );
-                          const x = 8 + idx * slotW;
-                          const y = 82 - normH;
-                          const fill =
-                            ev.status !== 'ok'
-                              ? '#DC2626'
-                              : ev.server === 'ladybug-memory'
-                                ? '#059669'
-                                : ev.server === 'decision-model'
-                                  ? '#7C3AED'
-                                  : '#2563EB';
-                          return (
-                            <g key={ev.id}>
-                              <rect
-                                x={x}
-                                y={y}
-                                width={barW}
-                                height={normH}
-                                rx={2}
-                                fill={fill}
-                                opacity={0.88}
-                              >
-                                <title>{`${ev.server}: ${ev.op} (${ev.durationMs}ms · ${ev.status})`}</title>
-                              </rect>
-                            </g>
-                          );
-                        })}
-                      <line
-                        x1="6"
-                        y1="84"
-                        x2="314"
-                        y2="84"
-                        stroke={darkMode ? '#262B36' : '#E5E0D5'}
-                        strokeWidth="1"
-                      />
-                    </svg>
-                    <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
-                      <span>Peak {maxLatencyMs}ms</span>
-                      <span>
-                        ladybug-memory (green) · codebase-memory (blue) · decision-model (purple)
-                      </span>
+                <div className="space-y-3 lg:flex-1 lg:flex lg:flex-col">
+                  <div className="bg-[#FAF8F4] dark:bg-[#111317] border border-[#E5E0D5] dark:border-[#262B36] rounded-md p-2.5 lg:flex-1 lg:flex lg:flex-col">
+                    <div className="flex items-stretch gap-1.5 lg:flex-1">
+                      {/* Y-axis scale */}
+                      <div
+                        aria-hidden="true"
+                        className="w-11 shrink-0 pb-6 flex flex-col justify-between text-right font-mono tabular-nums text-[10px] leading-none text-[#57534E] dark:text-[#9CA3AF] select-none"
+                      >
+                        <span>{maxLatencyMs}ms</span>
+                        <span>{Math.round(maxLatencyMs / 2)}ms</span>
+                        <span>0ms</span>
+                      </div>
+
+                      {/* Plot + X-axis timeline */}
+                      <div className="flex-1 min-w-0 flex flex-col">
+                        <svg
+                          viewBox="0 0 320 144"
+                          preserveAspectRatio="none"
+                          className="w-full h-28 lg:h-full lg:min-h-[160px] lg:flex-1"
+                          role="img"
+                          aria-label="Recent MCP operation latency chart"
+                        >
+                          <line
+                            x1="0"
+                            y1="8"
+                            x2="320"
+                            y2="8"
+                            stroke={darkMode ? '#262B36' : '#E5E0D5'}
+                            strokeDasharray="3 3"
+                            strokeWidth="1"
+                          />
+                          <line
+                            x1="0"
+                            y1="74"
+                            x2="320"
+                            y2="74"
+                            stroke={darkMode ? '#262B36' : '#E5E0D5'}
+                            strokeDasharray="3 3"
+                            strokeWidth="1"
+                          />
+                          {latencyEvents.map((ev, idx, arr) => {
+                            const slotW = 312 / Math.max(1, arr.length);
+                            const barW = Math.max(6, slotW - 4);
+                            const normH = Math.max(
+                              4,
+                              Math.round(((ev.durationMs || 1) / maxLatencyMs) * 132)
+                            );
+                            const x = 4 + idx * slotW;
+                            const y = 140 - normH;
+                            const fill =
+                              ev.status !== 'ok'
+                                ? '#DC2626'
+                                : ev.server === 'ladybug-memory'
+                                  ? '#059669'
+                                  : ev.server === 'decision-model'
+                                    ? '#7C3AED'
+                                    : '#2563EB';
+                            return (
+                              <g key={ev.id}>
+                                <rect
+                                  x={x}
+                                  y={y}
+                                  width={barW}
+                                  height={normH}
+                                  rx={1.5}
+                                  fill={fill}
+                                  opacity={0.88}
+                                >
+                                  <title>{`${ev.server}: ${ev.op} (${ev.durationMs}ms · ${ev.status} · ${formatClock(ev.ts)})`}</title>
+                                </rect>
+                              </g>
+                            );
+                          })}
+                          <line
+                            x1="0"
+                            y1="140"
+                            x2="320"
+                            y2="140"
+                            stroke={darkMode ? '#374151' : '#D6D3D1'}
+                            strokeWidth="1"
+                          />
+                        </svg>
+
+                        {/* X-axis chronological ticks */}
+                        <div className="h-6 pt-1.5 flex items-center justify-between gap-2 font-mono tabular-nums text-[10px] text-[#57534E] dark:text-[#9CA3AF]">
+                          <span className="truncate">{formatClock(latencyEvents[0]?.ts)}</span>
+                          {latencyEvents.length >= 3 && (
+                            <span className="truncate opacity-80">
+                              {formatClock(
+                                latencyEvents[Math.floor((latencyEvents.length - 1) / 2)]?.ts
+                              )}
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {formatClock(latencyEvents[latencyEvents.length - 1]?.ts)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-1.5 pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
+                      <span className="shrink-0">Peak {maxLatencyMs}ms</span>
+                      <div className="flex items-center gap-3 min-w-0 overflow-x-auto whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <span
+                            className="inline-block w-2 h-2 rounded-full bg-[#059669]"
+                            aria-hidden="true"
+                          />
+                          <span>ladybug-memory</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <span
+                            className="inline-block w-2 h-2 rounded-full bg-[#2563EB]"
+                            aria-hidden="true"
+                          />
+                          <span>codebase-memory</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <span
+                            className="inline-block w-2 h-2 rounded-full bg-[#7C3AED]"
+                            aria-hidden="true"
+                          />
+                          <span>decision-model</span>
+                        </span>
+                      </div>
                     </div>
                   </div>
 
                   {/* Operation Intent Stacked Bar */}
                   <div className="space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                        Operation Intent Breakdown
+                    <div className="flex items-center justify-between gap-2 whitespace-nowrap text-[11px]">
+                      <span className="text-[#57534E] dark:text-[#9CA3AF] shrink-0">
+                        Operation Intent
                       </span>
-                      <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                      <span className="font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
                         Reads {opBreakdown.reads} · Writes {opBreakdown.writes} · Decisions{' '}
                         {opBreakdown.decisions} · Discovery {opBreakdown.discovery}
                       </span>
@@ -1475,7 +1664,7 @@ export function MemoryToolingPanel({
             onToggleCollapse={() => togglePanelCollapsed('coverage')}
             onToggleHelp={() => togglePanelHelp('coverage')}
           >
-            <div className="p-3.5 space-y-2.5">
+            <div className="p-3.5 space-y-2.5 lg:space-y-0 lg:flex-1 lg:flex lg:flex-col">
               {(activity?.moduleCoverage || []).map((mod) => {
                 const docTotal = mod.governsDocs + mod.upstreamRefs;
                 const docPct = Math.round((docTotal / maxCoverageDocs) * 100);
@@ -1483,7 +1672,7 @@ export function MemoryToolingPanel({
                 return (
                   <div
                     key={mod.name}
-                    className="space-y-1 pt-2 first:pt-0 border-t first:border-t-0 border-[#E5E0D5]/70 dark:border-[#262B36]/70"
+                    className="space-y-1 pt-2 first:pt-0 lg:flex-1 lg:flex lg:flex-col lg:justify-center lg:py-2.5 lg:first:pt-0 lg:last:pb-0 border-t first:border-t-0 border-[#E5E0D5]/70 dark:border-[#262B36]/70"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <button
@@ -1544,7 +1733,7 @@ export function MemoryToolingPanel({
             onToggleCollapse={() => togglePanelCollapsed('queryBench')}
             onToggleHelp={() => togglePanelHelp('queryBench')}
           >
-            <div className="p-3.5 space-y-3 text-xs">
+            <div className="p-3.5 space-y-3 text-xs lg:flex-1">
               <div className="grid grid-cols-3 gap-2 pb-2.5 border-b border-[#E5E0D5] dark:border-[#262B36]">
                 <div>
                   <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
@@ -2110,7 +2299,7 @@ export function MemoryToolingPanel({
                       <button
                         key={g.doc}
                         type="button"
-                        onClick={() => void handleOpenDoc(g.doc)}
+                        onClick={() => void handleOpenDoc(g.doc, { fromArchMap: true })}
                         className="w-full text-left px-2 py-1.5 rounded hover:bg-[#FAF8F4] dark:hover:bg-[#111317] flex items-center justify-between gap-2"
                       >
                         <span className="truncate text-[#1C1917] dark:text-[#ECEEF2]">
@@ -2129,7 +2318,7 @@ export function MemoryToolingPanel({
         </section>
       </div>
 
-      {/* Sub-Tab 3: Indexed Docs */}
+      {/* Sub-Tab 3: Indexed Docs (100% List <-> 50/50 Inline Split <-> 100% Editor) */}
       <div
         id="mem-subpanel-docs"
         role="tabpanel"
@@ -2137,83 +2326,342 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'docs'}
         className="space-y-3"
       >
-        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="relative flex-1 min-w-[220px]">
-              <Search className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={docSearch}
-                onChange={(e) => setDocSearch(e.target.value)}
-                placeholder="Filter indexed ADRs, guides, and skills by title, path, or excerpt..."
-                aria-label="Filter indexed documentation"
-                className="w-full pl-8 pr-3 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]"
-              />
-            </div>
+        <div
+          className={`grid gap-4 items-stretch ${
+            openDoc && !docListCollapsed
+              ? 'grid-cols-1 lg:grid-cols-2'
+              : 'grid-cols-1'
+          }`}
+        >
+          {(!openDoc || !docListCollapsed) && (
+            <section
+              aria-label="Indexed documentation list"
+              className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden ${
+                openDoc ? 'lg:h-[72vh] min-h-[26rem]' : ''
+              }`}
+            >
+              <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2">
+                  <FileText className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />
+                  <h2 className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap">
+                    Indexed Docs
+                  </h2>
+                  <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
+                    {filteredDocs.length} / {graph?.docs.length ?? 0}
+                  </span>
+                </div>
+                {openDoc && (
+                  <button
+                    type="button"
+                    onClick={() => setDocListCollapsed(true)}
+                    aria-label="Collapse indexed docs list"
+                    title="Collapse docs list for full-width reading & editing"
+                    className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                  >
+                    <PanelLeftClose className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
 
-            <div className="flex flex-wrap items-center gap-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setDocKindFilter('all')}
-                className={`px-2 py-1 rounded text-[11px] font-medium ${
-                  docKindFilter === 'all'
-                    ? 'bg-[#1D4ED8] text-white'
-                    : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
+              <div className="p-3.5 pb-2.5 space-y-2.5 border-b border-[#E5E0D5] dark:border-[#262B36]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={docSearch}
+                      onChange={(e) => setDocSearch(e.target.value)}
+                      placeholder="Filter indexed ADRs, guides, and skills..."
+                      aria-label="Filter indexed documentation"
+                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setDocKindFilter('all')}
+                      className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                        docKindFilter === 'all'
+                          ? 'bg-[#1D4ED8] text-white'
+                          : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
+                      }`}
+                    >
+                      All ({graph?.docs.length ?? 0})
+                    </button>
+                    {docKindStats.map((k) => (
+                      <button
+                        key={k.kind}
+                        type="button"
+                        onClick={() => setDocKindFilter(k.kind)}
+                        className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                          docKindFilter === k.kind
+                            ? 'bg-[#1D4ED8] text-white'
+                            : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
+                        }`}
+                      >
+                        {k.kind} ({k.count})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className={`divide-y divide-[#E5E0D5] dark:divide-[#262B36] px-2 ${
+                  openDoc ? 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden' : ''
                 }`}
               >
-                All ({graph?.docs.length ?? 0})
-              </button>
-              {docKindStats.map((k) => (
-                <button
-                  key={k.kind}
-                  type="button"
-                  onClick={() => setDocKindFilter(k.kind)}
-                  className={`px-2 py-1 rounded text-[11px] font-medium ${
-                    docKindFilter === k.kind
-                      ? 'bg-[#1D4ED8] text-white'
-                      : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
-                  }`}
-                >
-                  {k.kind} ({k.count})
-                </button>
-              ))}
-            </div>
-          </div>
+                {filteredDocs.map((doc) => {
+                  const isOpen = openDoc?.path === doc.path;
+                  return (
+                    <button
+                      key={doc.path}
+                      type="button"
+                      aria-current={isOpen ? 'true' : undefined}
+                      onClick={() => void handleOpenDoc(doc.path)}
+                      className={`w-full py-2.5 px-2 rounded text-left transition-colors flex flex-wrap items-start justify-between gap-2 ${
+                        isOpen
+                          ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
+                          : 'hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
+                          <FileText
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              isOpen
+                                ? 'text-[#1D4ED8] dark:text-[#93C5FD]'
+                                : 'text-[#57534E] dark:text-[#9CA3AF]'
+                            }`}
+                          />
+                          <span className="truncate">{doc.title}</span>
+                        </div>
+                        <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate">
+                          {doc.path} · {doc.kind} · {doc.status}
+                        </div>
+                        {doc.excerpt && (
+                          <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] line-clamp-1">
+                            {doc.excerpt}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+                {filteredDocs.length === 0 && (
+                  <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                    No indexed documents match that filter.
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
 
-          <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] border-t border-[#E5E0D5] dark:border-[#262B36]">
-            {filteredDocs.map((doc) => (
-              <button
-                key={doc.path}
-                type="button"
-                onClick={() => void handleOpenDoc(doc.path)}
-                className="w-full py-2.5 px-1 text-left hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] transition-colors flex flex-wrap items-start justify-between gap-2"
-              >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />
-                    <span className="truncate">{doc.title}</span>
-                  </div>
-                  <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate">
-                    {doc.path} · {doc.kind} · {doc.status}
-                  </div>
-                  {doc.excerpt && (
-                    <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] line-clamp-1">
-                      {doc.excerpt}
-                    </div>
+          {openDoc && (
+            <section
+              aria-label={`Document viewer: ${openDoc.path}`}
+              className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden lg:h-[72vh] min-h-[28rem]"
+            >
+              <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2 flex-1">
+                  {docListCollapsed && (
+                    <button
+                      type="button"
+                      onClick={() => setDocListCollapsed(false)}
+                      aria-label="Expand indexed docs list"
+                      title="Show indexed docs list (50/50 split)"
+                      className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                    >
+                      <PanelLeftOpen className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <BookOpen className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />
+                  <span className="font-mono text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate">
+                    {openDoc.path}
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0">
+                    {(openDoc.sizeBytes / 1024).toFixed(1)} KB
+                  </span>
+                  {isDocDirty && (
+                    <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
+                      · Unsaved
+                    </span>
                   )}
                 </div>
-                <span className="font-mono text-[11px] text-[#1D4ED8] dark:text-[#60A5FA] shrink-0">
-                  {loadingDoc ? 'Opening...' : 'Read'}
-                </span>
-              </button>
-            ))}
-            {filteredDocs.length === 0 && (
-              <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                No indexed documents match that filter.
+
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <div
+                    role="group"
+                    aria-label="Document view mode"
+                    className="inline-flex items-center p-0.5 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]"
+                  >
+                    {(
+                      [
+                        { id: 'rendered', label: 'Rendered', icon: Eye },
+                        { id: 'raw', label: 'Raw', icon: FileCode },
+                        { id: 'edit', label: 'Edit', icon: Edit3 },
+                      ] as const
+                    ).map((item) => {
+                      const Icon = item.icon;
+                      const active = docMode === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setDocMode(item.id)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] shadow-xs'
+                              : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                          }`}
+                        >
+                          <Icon className="w-3 h-3" />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {docMode === 'edit' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!isDocDirty || savingDoc}
+                        onClick={() => {
+                          setDocDraft(openDoc.content);
+                          setDocSaveNotice(null);
+                          setDocSaveError(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Discard</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isDocDirty || savingDoc}
+                        onClick={() => void handleSaveDoc()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] hover:bg-[#1E40AF] text-white disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Save className="w-3 h-3" />
+                        <span>{savingDoc ? 'Saving...' : 'Save & Sync'}</span>
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleRequestCloseDoc}
+                    aria-label="Collapse document editor"
+                    title="Collapse editor and restore full-width docs list"
+                    className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                  >
+                    <PanelRightClose className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-            )}
-          </div>
-        </section>
+
+              {pendingDocAction && (
+                <div className="px-3.5 py-2 border-b border-amber-300 dark:border-amber-700/50 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                  <span>Unsaved edits in {openDoc.path}.</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveDoc(pendingDocAction)}
+                      className="px-2.5 py-1 rounded bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium whitespace-nowrap"
+                    >
+                      {pendingDocAction.type === 'close' ? 'Save & Close' : 'Save & Switch'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const act = pendingDocAction;
+                        setPendingDocAction(null);
+                        if (act.type === 'close') {
+                          setDocListCollapsed(false);
+                          setOpenDoc(null);
+                        } else {
+                          void loadDocImmediate(act.path);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded border border-amber-400/60 hover:bg-amber-100 dark:hover:bg-amber-900/40 whitespace-nowrap"
+                    >
+                      {pendingDocAction.type === 'close' ? 'Discard & Close' : 'Discard & Switch'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingDocAction(null)}
+                      className="px-2 py-1 text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] whitespace-nowrap"
+                    >
+                      Stay
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {docSaveNotice && (
+                <div className="px-3.5 py-2 border-b border-emerald-300 dark:border-emerald-800/50 bg-emerald-50 dark:bg-emerald-950/30 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  <span>{docSaveNotice}</span>
+                </div>
+              )}
+
+              {docSaveError && (
+                <div className="px-3.5 py-2 border-b border-red-300 dark:border-red-800/50 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300">
+                  {docSaveError}
+                </div>
+              )}
+
+              <div className="p-4 flex-1 overflow-y-auto min-h-0 flex flex-col">
+                {loadingDoc ? (
+                  <p className="text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                    Loading document...
+                  </p>
+                ) : docMode === 'edit' ? (
+                  <div className="space-y-2 flex-1 flex flex-col min-h-0">
+                    <textarea
+                      value={docDraft}
+                      onChange={(e) => {
+                        setDocDraft(e.target.value);
+                        setDocSaveNotice(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                          e.preventDefault();
+                          if (isDocDirty && !savingDoc) void handleSaveDoc();
+                        }
+                      }}
+                      spellCheck={false}
+                      aria-label={`Edit ${openDoc.path}`}
+                      className="w-full flex-1 min-h-[20rem] p-3.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs font-mono text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed focus:outline-none focus:border-[#1D4ED8] resize-none"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#9CA3AF] tabular-nums shrink-0">
+                      <span>
+                        Saving updates workspace file, LadybugDB graph, Codebase AST, and Sync Console changes.
+                      </span>
+                      <span>{docDraft.split('\n').length} lines · Ctrl/Cmd+S to save</span>
+                    </div>
+                  </div>
+                ) : docMode === 'raw' ? (
+                  <pre className="font-mono text-xs leading-relaxed text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap">
+                    {openDoc.content}
+                  </pre>
+                ) : (
+                  <MarkdownViewer
+                    content={openDoc.content}
+                    docPath={openDoc.path}
+                    onNavigateDoc={(nextPath) =>
+                      void handleOpenDoc(nextPath, { fromViewer: true })
+                    }
+                    authFetch={authFetch}
+                  />
+                )}
+              </div>
+            </section>
+          )}
+        </div>
       </div>
 
       {/* Sub-Tab 4: Lessons & Cross-Account Sync */}
@@ -2350,40 +2798,6 @@ export function MemoryToolingPanel({
         </section>
       </div>
 
-      {/* Document Reader Modal */}
-      {openDoc && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Document viewer: ${openDoc.path}`}
-          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3 sm:p-6"
-        >
-          <div className="w-full max-w-4xl max-h-[85vh] flex flex-col rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] shadow-xl">
-            <div className="px-4 py-3 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between gap-3">
-              <div className="min-w-0 flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />
-                <span className="font-mono text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate">
-                  {openDoc.path}
-                </span>
-                <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0">
-                  {(openDoc.sizeBytes / 1024).toFixed(1)} KB
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setOpenDoc(null)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Close</span>
-              </button>
-            </div>
-            <pre className="flex-1 overflow-auto p-4 font-mono text-xs leading-relaxed text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap">
-              {openDoc.content}
-            </pre>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

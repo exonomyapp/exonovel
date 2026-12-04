@@ -852,6 +852,43 @@ pub fn open_secret(sealed_str: &str) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|_| "Decrypted secret is not valid UTF-8.".to_string())
 }
 
+pub fn build_did_peer_4_pair(public_key_multibase: &str) -> Result<(String, String), String> {
+    let input_doc = serde_json::json!({
+        "@context": [
+            "https://www.w3.org/ns/did/v1",
+            "https://w3id.org/security/suites/multikey-v1"
+        ],
+        "verificationMethod": [
+            {
+                "id": "#key-1",
+                "type": "Multikey",
+                "publicKeyMultibase": public_key_multibase,
+            }
+        ],
+        "authentication": ["#key-1"],
+        "assertionMethod": ["#key-1"],
+    });
+    let doc_json = serde_json::to_vec(&input_doc)
+        .map_err(|e| format!("Failed to serialize did:peer:4 input document: {e}"))?;
+
+    // Unsigned varint 0x0200 (multicodec JSON = 512 -> LEB128 [0x80, 0x04])
+    let mut prefixed_doc = Vec::with_capacity(2 + doc_json.len());
+    prefixed_doc.extend_from_slice(&[0x80, 0x04]);
+    prefixed_doc.extend_from_slice(&doc_json);
+    let encoded_doc = format!("z{}", bs58::encode(&prefixed_doc).into_string());
+
+    // SHA2-256 multihash (varint 0x12 + digest len 0x20) of encoded_doc ASCII/UTF-8 bytes
+    let digest = Sha256::digest(encoded_doc.as_bytes());
+    let mut multihash = Vec::with_capacity(34);
+    multihash.extend_from_slice(&[0x12, 0x20]);
+    multihash.extend_from_slice(&digest);
+    let hash_multibase = format!("z{}", bs58::encode(&multihash).into_string());
+
+    let short_did = format!("did:peer:4{hash_multibase}");
+    let long_did = format!("{short_did}:{encoded_doc}");
+    Ok((short_did, long_did))
+}
+
 pub fn mint_did_peer_keypair() -> Result<(String, String, String), String> {
     let signing_key = SigningKey::generate(&mut OsRng);
     let raw_pub = signing_key.verifying_key().to_bytes();
@@ -861,7 +898,7 @@ pub fn mint_did_peer_keypair() -> Result<(String, String, String), String> {
     multicodec.extend_from_slice(&raw_pub);
 
     let multibase = format!("z{}", bs58::encode(&multicodec).into_string());
-    let did_peer = format!("did:peer:0{multibase}");
+    let (did_peer, _long_did) = build_did_peer_4_pair(&multibase)?;
 
     let pem = signing_key
         .to_pkcs8_pem(LineEnding::LF)
@@ -4086,14 +4123,38 @@ pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_rls_statements, is_credential_only_provider, mint_did_peer_keypair};
+    use super::{
+        build_did_peer_4_pair, build_rls_statements, is_credential_only_provider,
+        mint_did_peer_keypair,
+    };
 
     #[test]
-    fn mints_valid_did_peer_zero() {
+    fn mints_valid_did_peer_four_matching_dif_spec() {
         let (did, pub_b58, sealed) = mint_did_peer_keypair().expect("mint should succeed");
-        assert!(did.starts_with("did:peer:0z"));
-        assert!(pub_b58.starts_with('z'));
+        assert!(did.starts_with("did:peer:4zQm"), "unexpected did: {did}");
+        assert!(pub_b58.starts_with("z6Mk"), "unexpected pubkey: {pub_b58}");
         assert_eq!(sealed.split('.').count(), 3);
+
+        let (short_again, long_did) =
+            build_did_peer_4_pair(&pub_b58).expect("long form derivation should succeed");
+        assert_eq!(short_again, did);
+        let (_, encoded_doc) = long_did
+            .strip_prefix("did:peer:4")
+            .and_then(|rest| rest.split_once(':'))
+            .expect("long-form did:peer:4 must separate hash and encoded document with ':'");
+        assert!(encoded_doc.starts_with('z'));
+
+        let decoded = bs58::decode(&encoded_doc[1..])
+            .into_vec()
+            .expect("encoded doc must be valid base58btc");
+        assert!(decoded.starts_with(&[0x80, 0x04]));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&decoded[2..]).expect("payload after 0x0200 must be JSON");
+        assert!(parsed.get("id").is_none());
+        assert_eq!(
+            parsed["verificationMethod"][0]["publicKeyMultibase"].as_str(),
+            Some(pub_b58.as_str())
+        );
     }
 
     #[test]

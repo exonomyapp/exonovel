@@ -45,11 +45,13 @@ import {
   getMemoryGraphPayload,
   getMemoryProgress,
   onMemoryProgress,
+  readIndexedDocAsset,
   readIndexedDocContent,
   reconcileMemoryLessons,
   runReadOnlyMemoryQuery,
   startMemoryBridge,
   triggerMemoryRefresh,
+  writeIndexedDocContent,
 } from './memoryBridge.ts';
 
 const ROOT_DIR = process.cwd();
@@ -352,6 +354,40 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Unable to open document.',
+      });
+    }
+  });
+
+  app.put('/api/admin/memory/doc', requireWorkspaceSession, async (req, res) => {
+    const rawPath = typeof req.body?.path === 'string' ? req.body.path : '';
+    const content = typeof req.body?.content === 'string' ? req.body.content : null;
+    if (!rawPath || content === null) {
+      res.status(400).json({ ok: false, error: 'Document path and content are required.' });
+      return;
+    }
+    try {
+      const result = await writeIndexedDocContent(rawPath, content);
+      notifyWorkspaceChange('doc-edit');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save document.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/doc-asset', requireWorkspaceSession, (req, res) => {
+    const rawPath = typeof req.query?.path === 'string' ? req.query.path : '';
+    try {
+      const asset = readIndexedDocAsset(rawPath);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', asset.contentType);
+      res.send(asset.data);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to load document asset.',
       });
     }
   });
