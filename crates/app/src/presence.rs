@@ -208,7 +208,7 @@ impl PresenceClientHandle {
         self.close_and_clear("");
         let next_gen = self.room_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let next_room_scope = OwnerScope::child_of(self.parent_scope);
-        let _ = self.runtime.try_with_value(|rt| {
+        let _ = self.runtime.try_update_value(|rt| {
             let old_keys: Vec<String> = {
                 let store = rt.store.borrow();
                 store.get_all_states().into_keys().collect()

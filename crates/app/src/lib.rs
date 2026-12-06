@@ -30,16 +30,17 @@ use crate::{
     live::{spawn_live_sse_connector, LiveSseHandle, LiveSyncState},
     models::{
         active_persona_for_user, apply_persona_to_user, authed_get, authed_post,
-        copy_text_to_clipboard, detect_browser_timezone, display_name_for_user,
-        invalidate_jwt_cache, is_safe_avatar_url, load_authenticated_user, read_session_storage,
-        remove_session_storage, resolve_fresh_jwt, save_profile_patch, set_client_expected_did,
-        short_did_preview, unpinned_authed_get, unpinned_authed_post, use_alive_guard,
-        use_owner_scope, write_session_storage, ActiveTab, AppearanceMode, AuthConfigResponse,
-        BellIcon, CopyIcon, DebounceTimer, DeviceAccountsResponse, GitHubLogoIcon, GoogleLogoIcon,
-        GuideChapterDetail, GuideChapterSummary, GuidesListResponse, InvitePreview, LocaleFlag,
-        MonitorIcon, MoonIcon, NotificationItem, NotificationsListResponse, OwnerScope,
-        PreferencesSection, ProfilePatchResponse, ProfileTab, RememberedAccountView, SessionPhase,
-        SunIcon, SwitchAccountResponse, VerifiedUser,
+        bind_fullscreen_listener, copy_text_to_clipboard, detect_browser_timezone,
+        display_name_for_user, invalidate_jwt_cache, is_safe_avatar_url, load_authenticated_user,
+        read_session_storage, remove_session_storage, resolve_fresh_jwt, save_profile_patch,
+        set_client_expected_did, short_did_preview, toggle_document_fullscreen,
+        unpinned_authed_post, use_alive_guard, use_owner_scope, write_session_storage, ActiveTab,
+        AppearanceMode, AuthConfigResponse, BellIcon, CopyIcon, DebounceTimer,
+        DeviceAccountsResponse, GitHubLogoIcon, GoogleLogoIcon, GuideChapterDetail,
+        GuideChapterSummary, GuidesListResponse, InvitePreview, LocaleFlag, MaximizeIcon,
+        MinimizeIcon, MonitorIcon, MoonIcon, NotificationItem, NotificationsListResponse,
+        OwnerScope, PreferencesSection, ProfilePatchResponse, ProfileTab, RememberedAccountView,
+        SessionPhase, SunIcon, SwitchAccountResponse, VerifiedUser,
     },
     preferences::PreferencesView,
     profile::ProfileView,
@@ -243,10 +244,22 @@ fn HomeView(
         });
     };
 
+    let (is_fullscreen, set_is_fullscreen) = signal(false);
+    bind_fullscreen_listener(home_scope, set_is_fullscreen);
+
     let show_did_copied_toast = move |did: String| {
         copy_text_to_clipboard(&did);
         show_toast(i18n.tr_untracked("toast_did_copied", "did:peer ID copied"));
     };
+
+    let toggle_fullscreen_cb = Callback::new(move |_: ()| {
+        if !toggle_document_fullscreen() {
+            show_toast(i18n.tr_untracked(
+                "fullscreen_unavailable",
+                "Fullscreen is unavailable in this browser or frame.",
+            ));
+        }
+    });
 
     let reload_notifications = {
         let alive = alive.clone();
@@ -1539,6 +1552,32 @@ fn HomeView(
                                                     AppearanceMode::System => view! { <MonitorIcon /> }.into_any(),
                                                 }}
                                             </button>
+                                            <button
+                                                type="button"
+                                                class=move || if is_fullscreen.get() { "ctl ctl-active" } else { "ctl" }
+                                                aria-pressed=move || if is_fullscreen.get() { "true" } else { "false" }
+                                                title=move || {
+                                                    if is_fullscreen.get() {
+                                                        i18n.tr("fullscreen_exit_label", "Exit fullscreen")
+                                                    } else {
+                                                        i18n.tr("fullscreen_enter_label", "Enter fullscreen")
+                                                    }
+                                                }
+                                                aria-label=move || {
+                                                    if is_fullscreen.get() {
+                                                        i18n.tr("fullscreen_exit_label", "Exit fullscreen")
+                                                    } else {
+                                                        i18n.tr("fullscreen_enter_label", "Enter fullscreen")
+                                                    }
+                                                }
+                                                on:click=move |_| toggle_fullscreen_cb.run(())
+                                            >
+                                                {move || if is_fullscreen.get() {
+                                                    view! { <MinimizeIcon /> }.into_any()
+                                                } else {
+                                                    view! { <MaximizeIcon /> }.into_any()
+                                                }}
+                                            </button>
                                         </span>
                                     </>
                                 }
@@ -1695,6 +1734,32 @@ fn HomeView(
                                             AppearanceMode::Light => view! { <SunIcon /> }.into_any(),
                                             AppearanceMode::Dark => view! { <MoonIcon /> }.into_any(),
                                             AppearanceMode::System => view! { <MonitorIcon /> }.into_any(),
+                                        }}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if is_fullscreen.get() { "ctl ctl-active" } else { "ctl" }
+                                        aria-pressed=move || if is_fullscreen.get() { "true" } else { "false" }
+                                        title=move || {
+                                            if is_fullscreen.get() {
+                                                i18n.tr("fullscreen_exit_label", "Exit fullscreen")
+                                            } else {
+                                                i18n.tr("fullscreen_enter_label", "Enter fullscreen")
+                                            }
+                                        }
+                                        aria-label=move || {
+                                            if is_fullscreen.get() {
+                                                i18n.tr("fullscreen_exit_label", "Exit fullscreen")
+                                            } else {
+                                                i18n.tr("fullscreen_enter_label", "Enter fullscreen")
+                                            }
+                                        }
+                                        on:click=move |_| toggle_fullscreen_cb.run(())
+                                    >
+                                        {move || if is_fullscreen.get() {
+                                            view! { <MinimizeIcon /> }.into_any()
+                                        } else {
+                                            view! { <MaximizeIcon /> }.into_any()
                                         }}
                                     </button>
                                 </span>

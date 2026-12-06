@@ -1669,6 +1669,30 @@ pub fn MonitorIcon() -> impl IntoView {
 }
 
 #[component]
+pub fn MaximizeIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3"/>
+            <path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
+            <path d="M3 16v3a2 2 0 0 0 2 2h3"/>
+            <path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+        </svg>
+    }
+}
+
+#[component]
+pub fn MinimizeIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 3v3a2 2 0 0 1-2 2H3"/>
+            <path d="M21 8h-3a2 2 0 0 1-2-2V3"/>
+            <path d="M3 16h3a2 2 0 0 1 2 2v3"/>
+            <path d="M16 21v-3a2 2 0 0 1 2-2h3"/>
+        </svg>
+    }
+}
+
+#[component]
 pub fn GlobeIcon() -> impl IntoView {
     view! {
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2008,6 +2032,7 @@ fn scope_registry() -> &'static Mutex<ScopeRegistry> {
 struct WasmScopeResources {
     abort_ctrl: Option<web_sys::AbortController>,
     timers: HashMap<u64, (i32, wasm_bindgen::closure::Closure<dyn FnMut()>)>,
+    doc_listeners: Vec<(String, wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>)>,
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
@@ -2043,6 +2068,14 @@ fn wasm_dispose_scope_resources(scope_id: u64) {
         if let Some(win) = web_sys::window() {
             for (_entry_id, (tid, _closure)) in res.timers.drain() {
                 win.clear_timeout_with_handle(tid);
+            }
+            if let Some(doc) = win.document() {
+                for (ev_name, closure) in res.doc_listeners.drain(..) {
+                    let _ = doc.remove_event_listener_with_callback(
+                        &ev_name,
+                        closure.as_ref().unchecked_ref(),
+                    );
+                }
             }
         }
     }
@@ -2382,6 +2415,124 @@ impl Default for OwnerScope {
 pub fn use_owner_scope() -> OwnerScope {
     OwnerScope::new()
 }
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+pub fn is_document_fullscreen() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|doc| {
+            if doc.fullscreen_element().is_some() {
+                return true;
+            }
+            js_sys::Reflect::get(&doc, &wasm_bindgen::JsValue::from_str("webkitFullscreenElement"))
+                .ok()
+                .is_some_and(|v| !v.is_null() && !v.is_undefined())
+        })
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+pub fn is_document_fullscreen() -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+pub fn is_fullscreen_supported() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|doc| {
+            doc.fullscreen_enabled()
+                || js_sys::Reflect::get(
+                    &doc,
+                    &wasm_bindgen::JsValue::from_str("webkitFullscreenEnabled"),
+                )
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+pub fn is_fullscreen_supported() -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+pub fn toggle_document_fullscreen() -> bool {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    if is_document_fullscreen() {
+        if doc.fullscreen_element().is_some() {
+            doc.exit_fullscreen();
+            return true;
+        }
+        if let Ok(func) =
+            js_sys::Reflect::get(&doc, &wasm_bindgen::JsValue::from_str("webkitExitFullscreen"))
+        {
+            if let Some(f) = func.dyn_ref::<js_sys::Function>() {
+                return f.call0(&doc).is_ok();
+            }
+        }
+        return false;
+    }
+    if !is_fullscreen_supported() {
+        return false;
+    }
+    let Some(root) = doc.document_element() else {
+        return false;
+    };
+    if root.request_fullscreen().is_ok() {
+        return true;
+    }
+    if let Ok(func) = js_sys::Reflect::get(
+        &root,
+        &wasm_bindgen::JsValue::from_str("webkitRequestFullscreen"),
+    ) {
+        if let Some(f) = func.dyn_ref::<js_sys::Function>() {
+            return f.call0(&root).is_ok();
+        }
+    }
+    false
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+pub fn toggle_document_fullscreen() -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+pub fn bind_fullscreen_listener(scope: OwnerScope, set_active: WriteSignal<bool>) {
+    if !scope.is_alive() {
+        return;
+    }
+    let _ = set_active.try_set(is_document_fullscreen());
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let events = ["fullscreenchange", "webkitfullscreenchange", "fullscreenerror"];
+    for ev_name in events {
+        let cb = wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+            if scope.is_alive() {
+                let _ = set_active.try_set(is_document_fullscreen());
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        if doc
+            .add_event_listener_with_callback(ev_name, cb.as_ref().unchecked_ref())
+            .is_ok()
+        {
+            WASM_SCOPE_RESOURCES.with(|cell| {
+                let mut map = cell.borrow_mut();
+                map.entry(scope.0)
+                    .or_default()
+                    .doc_listeners
+                    .push((ev_name.to_string(), cb));
+            });
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+pub fn bind_fullscreen_listener(_scope: OwnerScope, _set_active: WriteSignal<bool>) {}
 
 /// Owner-bound superseding debounce timer that immediately cancels prior pending browser
 /// timeouts via `clear_timeout_with_handle` whenever re-armed or disposed (ADR 006-stack).

@@ -176,6 +176,35 @@ def check_iterator_move_captures(path: str, src: str, masked: str) -> list[str]:
     return errors
 
 
+def check_try_with_value_mutation(path: str, masked: str) -> list[str]:
+    """Flag direct field assignments (`param.field = ...`) inside immutable `.try_with_value` / `.with_value` closures."""
+    if not path.startswith("crates/app/"):
+        return []
+    scan_txt = strip_cfg_tests(masked)
+    errors: list[str] = []
+    for m in re.finditer(r"\.(?:try_with_value|with_value)\s*\(\s*(?:move\s*)?\|([^|]+)\|\s*\{", scan_txt):
+        raw_param = m.group(1).split(",")[0].strip().lstrip("&").strip()
+        if raw_param.startswith("mut "):
+            raw_param = raw_param[4:].strip()
+        param = raw_param.split(":")[0].strip()
+        if not param or param == "_":
+            continue
+        open_brace = m.end() - 1
+        close_brace = find_matching_brace(scan_txt, open_brace, "{", "}")
+        if close_brace == -1:
+            continue
+        body = scan_txt[open_brace + 1 : close_brace]
+        for assign_m in re.finditer(
+            rf"(?<![.\w])\b{re.escape(param)}\s*\.\s*[a-z_][a-zA-Z0-9_]*\s*(?:=|\+=|-=|\*=|/=)(?![=>])",
+            body,
+        ):
+            ln = scan_txt[: open_brace + 1 + assign_m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: field assignment on immutable `{param}` inside `.try_with_value` / `.with_value`; use `.try_update_value` / `.update_value`"
+            )
+    return errors
+
+
 def check_no_target_dir() -> list[str]:
     if os.path.exists("target"):
         return ["target/ directory exists locally; remove it to comply with 4 GB container limits."]
@@ -717,6 +746,7 @@ def main() -> int:
         issues.extend(check_live_sync_state_copy(p, raw))
         issues.extend(check_tenant_tx_result_error(p, masked))
         issues.extend(check_axum_error_double_wrap(p, masked))
+        issues.extend(check_try_with_value_mutation(p, masked))
         issues.extend(check_unpinned_client_requests(p, raw))
         issues.extend(check_static_user_props(p, masked))
     issues.extend(check_ftl_keys())
@@ -725,7 +755,7 @@ def main() -> int:
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: npm lockfile, braces, view-tags, iterator-closure captures, component imports, view-move checks, wasm async safety, no-Effect reactive allocs, std::sync::Rc, AliveGuard Copy, VerifiedUser Default, LiveSyncState Copy, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: npm lockfile, braces, view-tags, iterator-closure captures, component imports, view-move checks, wasm async safety, no-Effect reactive allocs, std::sync::Rc, AliveGuard Copy, VerifiedUser Default, LiveSyncState Copy, try_with_value immutability, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
     return 0
 
 

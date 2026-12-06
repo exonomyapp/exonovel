@@ -120,6 +120,17 @@ html, body {
   -webkit-font-smoothing: antialiased;
 }
 
+html:fullscreen,
+html:fullscreen body,
+html:-webkit-full-screen,
+html:-webkit-full-screen body {
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  overflow: auto;
+}
+
 html[lang="fa"],
 html[lang="fa"] body,
 [lang="fa"] {
@@ -566,6 +577,12 @@ html[data-appearance="dark"] .navbar-logo-dark {
   color: var(--nav-text-hover);
   border-color: var(--nav-control-border);
   background: var(--nav-hover-bg);
+}
+
+.ctl-active {
+  color: var(--accent);
+  border-color: var(--nav-active-border);
+  background: var(--nav-active-bg);
 }
 
 .ctl svg {

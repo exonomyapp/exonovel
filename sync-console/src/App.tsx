@@ -8,6 +8,8 @@ import {
   Database,
   GitBranch,
   Lock,
+  Maximize2,
+  Minimize2,
   Moon,
   RefreshCw,
   Save,
@@ -41,6 +43,7 @@ export default function App() {
   const memoryTokenRef = useRef<string | null>(null);
   const reportControlsRef = useRef<SyncConsoleReportControls | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<SyncConsoleTopTab>('sync');
   const syncTabRef = useRef<HTMLButtonElement | null>(null);
   const memoryTabRef = useRef<HTMLButtonElement | null>(null);
@@ -123,6 +126,65 @@ export default function App() {
       }).catch(() => {});
       return next;
     });
+  }, []);
+
+  useEffect(() => {
+    const readFs = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      return Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+    };
+    const syncFs = () => setIsFullscreen(readFs());
+    syncFs();
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitFullscreenEnabled?: boolean;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const active = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+    if (active) {
+      if (typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+      }
+      return;
+    }
+    const enabled = Boolean(document.fullscreenEnabled ?? doc.webkitFullscreenEnabled ?? true);
+    if (!enabled) {
+      setError('Fullscreen is blocked inside this embedded frame; open the direct preview URL to use fullscreen.');
+      return;
+    }
+    const root = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    if (typeof root.requestFullscreen === 'function') {
+      void root.requestFullscreen().then(
+        () => setError(null),
+        () =>
+          setError(
+            'Fullscreen is blocked by this browser or embedded frame; open the direct preview URL to use fullscreen.'
+          )
+      );
+    } else if (typeof root.webkitRequestFullscreen === 'function') {
+      void Promise.resolve(root.webkitRequestFullscreen()).then(
+        () => setError(null),
+        () =>
+          setError(
+            'Fullscreen is blocked by this browser or embedded frame; open the direct preview URL to use fullscreen.'
+          )
+      );
+    } else {
+      setError('Fullscreen mode is not supported by this browser.');
+    }
   }, []);
 
   const loadAuthStatus = useCallback(async () => {
@@ -538,6 +600,30 @@ export default function App() {
               <Moon className="w-3.5 h-3.5" />
             )}
             <span>{darkMode ? 'Light' : 'Dark'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            aria-pressed={isFullscreen}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            title={
+              isFullscreen
+                ? 'Exit fullscreen (Esc)'
+                : 'Fill the entire screen without showing browser bars'
+            }
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+              isFullscreen
+                ? 'border-[#1D4ED8] dark:border-[#60A5FA] bg-[#DBEAFE]/70 dark:bg-[#1E3A8A]/40 text-[#1E3A8A] dark:text-[#93C5FD]'
+                : 'border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#171A21] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D]'
+            }`}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
           </button>
 
           {authStatus?.unlocked && (
