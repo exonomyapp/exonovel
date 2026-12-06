@@ -4254,6 +4254,18 @@ mod tests {
         super::ensure_schema(&pool)
             .await
             .expect("ensure_schema succeeds on PostgreSQL 18");
+        crate::notify::ensure_notify_and_billing_schema(&pool)
+            .await
+            .expect("ensure_notify_and_billing_schema succeeds on PostgreSQL 18");
+        crate::cms::ensure_cms_schema(&pool)
+            .await
+            .expect("ensure_cms_schema succeeds on PostgreSQL 18");
+        crate::connected_apps::ensure_connected_apps_schema(&pool)
+            .await
+            .expect("ensure_connected_apps_schema succeeds on PostgreSQL 18");
+        crate::guides::ensure_guides_schema(&pool)
+            .await
+            .expect("ensure_guides_schema succeeds on PostgreSQL 18");
         crate::scratchpad::ensure_scratchpad_schema(&pool)
             .await
             .expect("ensure_scratchpad_schema succeeds on PostgreSQL 18");
@@ -4283,7 +4295,14 @@ mod tests {
                 .expect("query rolbypassrls");
         assert!(!bypass, "runtime role must never have BYPASSRLS");
 
-        for tbl in ["user_profiles", "user_personas", "scratchpads", "notifications"] {
+        for tbl in [
+            "user_profiles",
+            "user_personas",
+            "connected_apps",
+            "scratchpads",
+            "notifications",
+            "billing_ledger",
+        ] {
             let rls_enabled: bool = sqlx::query_scalar(
                 "SELECT rowsecurity FROM pg_tables WHERE schemaname = 'public' AND tablename = $1",
             )
