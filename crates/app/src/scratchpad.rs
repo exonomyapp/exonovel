@@ -9,9 +9,10 @@ use crate::{
     live::use_live_sync,
     models::{
         authed_get, authed_post, format_document_header_title, is_safe_avatar_url,
-        locale_flag_emoji, pick_distinct_collaborator_color, resolve_fresh_jwt, sleep_ms,
-        use_alive_guard, AuthConfigResponse, LocaleDescriptor, ScratchpadCursorPayload,
-        ScratchpadStateView, ScratchpadSummary, ScratchpadWorkspaceResponse, OWNER_CURSOR_COLOR,
+        locale_flag_emoji, pick_distinct_collaborator_color, resolve_fresh_jwt, use_alive_guard,
+        use_owner_scope, AuthConfigResponse, DebounceTimer, LocaleDescriptor, OwnerScope,
+        ScratchpadCursorPayload, ScratchpadStateView, ScratchpadSummary,
+        ScratchpadWorkspaceResponse, OWNER_CURSOR_COLOR,
     },
     presence::{
         measure_body_cursor_boxes, measure_title_cursor_boxes, spawn_scratchpad_presence_ws,
@@ -214,6 +215,11 @@ pub fn ScratchpadEditor(
     let i18n = use_i18n();
     let live = use_live_sync();
     let alive = use_alive_guard();
+    let scope = use_owner_scope();
+    let pad_fetch_scope = OwnerScope::child_of(scope);
+    let cursor_decay_timer = DebounceTimer::new(scope);
+    let local_typing_timer = DebounceTimer::new(scope);
+    let loro_flush_timer = DebounceTimer::new(scope);
     let session_ctrl = use_context::<SessionController>();
 
     let author_name_resolved = move || {
@@ -243,9 +249,6 @@ pub fn ScratchpadEditor(
         session_ctrl.is_none_or(|sc| sc.is_epoch_current(captured_epoch))
     };
 
-    let prev_did_sv = StoredValue::new(self_did.get_untracked());
-    let prev_identity_key_sv = StoredValue::new(self_identity_key());
-
     let (loading, set_loading) = signal(true);
     let (scratchpads, set_scratchpads) = signal::<Vec<ScratchpadSummary>>(Vec::new());
     let (state_view, set_state_view) = signal(ScratchpadStateView::default());
@@ -255,12 +258,9 @@ pub fn ScratchpadEditor(
     let (sync_base_snapshot, set_sync_base_snapshot) = signal::<Option<Vec<u8>>>(None);
     let (syncing, set_syncing) = signal(false);
     let (local_typing_active, set_local_typing_active) = signal(false);
-    let (local_typing_seq, set_local_typing_seq) = signal(0_u64);
-    let (flush_seq, set_flush_seq) = signal(0_u64);
     let (remote_typing_active, set_remote_typing_active) = signal(false);
     let remote_typing_dids = RwSignal::new(BTreeMap::<String, u64>::new());
     let (remote_typing_seq, set_remote_typing_seq) = signal(0_u64);
-    let (cursor_decay_seq, set_cursor_decay_seq) = signal(0_u64);
     let last_field_sv = StoredValue::new("body");
 
     // Collapsible Collaborators panel + inside-menu invite composer
@@ -333,24 +333,28 @@ pub fn ScratchpadEditor(
         }
     };
 
-    // Live collaborator EphemeralStore presence & measured visual overlay boxes
-    let cur_presence = RwSignal::new(PresenceClientHandle::new(next_presence_client_id()));
-    let (active_ws_pad_id, set_active_ws_pad_id) = signal(String::new());
+    // Live collaborator EphemeralStore presence & measured visual overlay boxes.
+    // Constructed once under ScratchpadEditor's component Owner (zero allocations in effects).
+    let presence = PresenceClientHandle::new(next_presence_client_id(), scope);
+    let presence_sv = StoredValue::new(presence.clone());
+    let active_ws_pad_id = StoredValue::new(String::new());
     let (title_cursor_boxes, set_title_cursor_boxes) = signal::<Vec<MeasuredCursorBox>>(Vec::new());
     let (cursor_boxes, set_cursor_boxes) = signal::<Vec<MeasuredCursorBox>>(Vec::new());
     let remote_cursors_sig = RwSignal::new(Vec::<RemoteCursorVisual>::new());
-    let join_leave_sig = RwSignal::new(String::new());
+    let join_leave_notice_read = presence.join_leave_notice.read_only();
 
-    on_cleanup(move || {
-        if let Some(h) = cur_presence.try_get_untracked() {
-            h.close_and_clear(&prev_identity_key_sv.get_value());
-        }
-    });
+    {
+        let presence_cleanup = presence.clone();
+        on_cleanup(move || {
+            presence_cleanup.close_and_clear("");
+        });
+    }
 
-    // Keep reactive read-signals mirrored cleanly with owner-green / distinct collaborator colors
+    // Mirror remote cursors cleanly with owner-green / distinct collaborator colors
     Effect::new(move |_| {
-        let handle = cur_presence.get();
-        let mut next_cursors = handle.remote_cursors.get();
+        let mut next_cursors = presence_sv
+            .try_with_value(|h| h.remote_cursors.try_get().unwrap_or_default())
+            .unwrap_or_default();
         let owner_did = state_view
             .try_get_untracked()
             .map(|s| s.owner_did)
@@ -360,45 +364,48 @@ pub fn ScratchpadEditor(
         }
         let _ = remote_cursors_sig.try_set(next_cursors);
     });
-    Effect::new(move |_| {
-        let handle = cur_presence.get();
-        let notice = handle.join_leave_notice.get();
-        let _ = join_leave_sig.try_set(notice);
-    });
 
-    // Manage WebSocket presence room connection cleanly when active scratchpad_id changes
-    Effect::new(move |_| {
-        let pad_id = state_view.get().scratchpad_id;
-        if pad_id.is_empty() {
-            return;
-        }
-        if active_ws_pad_id.get_untracked() == pad_id {
-            return;
-        }
-        set_active_ws_pad_id.set(pad_id.clone());
-        let id_key = self_identity_key();
-        prev_identity_key_sv.set_value(id_key.clone());
-        if let Some(prev) = cur_presence.try_get_untracked() {
-            prev.close_and_clear(&id_key);
-        }
-        let next_handle = PresenceClientHandle::new(next_presence_client_id());
-        let _ = cur_presence.try_set(next_handle.clone());
-        let _ = remote_cursors_sig.try_set(Vec::new());
-
-        let joined_lbl = i18n.tr_untracked("scratchpad_joined_notice", "joined the document");
-        let left_lbl = i18n.tr_untracked("scratchpad_left_notice", "left the document");
-        spawn_scratchpad_presence_ws(
-            alive.clone(),
-            pad_id,
-            id_key,
-            joined_lbl,
-            left_lbl,
-            auth_config,
-            initial_jwt,
-            snapshot_bytes,
-            next_handle,
-        );
+    // Manage WebSocket presence room connection strictly when active scratchpad_id changes
+    let active_pad_id_memo = Memo::new(move |_| {
+        state_view
+            .try_get()
+            .map(|s| s.scratchpad_id)
+            .unwrap_or_default()
     });
+    {
+        let presence_ws = presence.clone();
+        Effect::new(move |_| {
+            let Some(pad_id) = active_pad_id_memo.try_get() else {
+                return;
+            };
+            if pad_id.is_empty() {
+                return;
+            }
+            if active_ws_pad_id.try_get_value().as_deref() == Some(pad_id.as_str()) {
+                return;
+            }
+            let _ = active_ws_pad_id.try_set_value(pad_id.clone());
+            let (room_gen, room_scope) = presence_ws.enter_room();
+            let _ = remote_cursors_sig.try_set(Vec::new());
+
+            let id_key = self_identity_key();
+            let joined_lbl = i18n.tr_untracked("scratchpad_joined_notice", "joined the document");
+            let left_lbl = i18n.tr_untracked("scratchpad_left_notice", "left the document");
+            spawn_scratchpad_presence_ws(
+                alive,
+                room_gen,
+                room_scope,
+                pad_id,
+                id_key,
+                joined_lbl,
+                left_lbl,
+                auth_config,
+                initial_jwt,
+                snapshot_bytes,
+                presence_ws.clone(),
+            );
+        });
+    }
 
     // Re-measure remote cursor pixel coordinates for both Title and Body whenever text or cursors change
     let refresh_overlay_boxes = move || {
@@ -412,51 +419,38 @@ pub fn ScratchpadEditor(
     };
 
     Effect::new(move |_| {
-        let _ = title_ref.get();
-        let _ = title_mirror_ref.get();
-        let title_txt = title_val.get();
-        let cursors = remote_cursors_sig.get();
+        let _ = title_ref.try_get();
+        let _ = title_mirror_ref.try_get();
+        let title_txt = title_val.try_get().unwrap_or_default();
+        let cursors = remote_cursors_sig.try_get().unwrap_or_default();
         let boxes = measure_title_cursor_boxes(title_ref, title_mirror_ref, &title_txt, &cursors);
         let _ = set_title_cursor_boxes.try_set(boxes);
     });
 
     Effect::new(move |_| {
-        let _ = body_ref.get();
-        let _ = mirror_ref.get();
-        let body_txt = body_val.get();
-        let cursors = remote_cursors_sig.get();
+        let _ = body_ref.try_get();
+        let _ = mirror_ref.try_get();
+        let body_txt = body_val.try_get().unwrap_or_default();
+        let cursors = remote_cursors_sig.try_get().unwrap_or_default();
         let boxes = measure_body_cursor_boxes(body_ref, mirror_ref, &body_txt, &cursors);
         let _ = set_cursor_boxes.try_set(boxes);
     });
 
-    let schedule_remote_cursor_decay = {
-        let alive = alive.clone();
-        move || {
-            let next_cseq = cursor_decay_seq.try_get_untracked().unwrap_or(0) + 1;
-            let _ = set_cursor_decay_seq.try_set(next_cseq);
-            let alive_c = alive.clone();
-            leptos::task::spawn_local(async move {
-                sleep_ms(2450).await;
-                if !alive_c.is_alive() {
-                    return;
-                }
-                if cursor_decay_seq.try_get_untracked() != Some(next_cseq) {
-                    return;
-                }
-                let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
-                let doc = doc_from_snapshot_bytes(&snap);
-                if let Some(h) = cur_presence.try_get_untracked() {
-                    h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
-                }
+    let schedule_remote_cursor_decay = move || {
+        leptos::task::spawn_local(async move {
+            if !cursor_decay_timer.wait_ms(2450).await || !alive.is_alive() {
+                return;
+            }
+            let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
+            let doc = doc_from_snapshot_bytes(&snap);
+            let _ = presence_sv.try_with_value(|h| {
+                h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
             });
-        }
+        });
     };
 
     let publish_local_cursor = move |field: &'static str, is_typing: bool| {
-        last_field_sv.set_value(field);
-        let Some(handle) = cur_presence.try_get_untracked() else {
-            return;
-        };
+        let _ = last_field_sv.try_set_value(field);
         let sp = state_view.try_get_untracked().unwrap_or_default();
         if sp.scratchpad_id.is_empty() {
             return;
@@ -473,22 +467,24 @@ pub fn ScratchpadEditor(
         } else {
             read_textarea_selection(body_ref)
         };
-        handle.publish_local_cursor(
-            alive.clone(),
-            &sp.scratchpad_id,
-            auth_config,
-            initial_jwt,
-            &doc,
-            &cur_did,
-            &cur_persona,
-            &cur_name,
-            &cur_avatar,
-            &color,
-            field,
-            anchor,
-            head,
-            is_typing && sp.can_edit,
-        );
+        let _ = presence_sv.try_with_value(|h| {
+            h.publish_local_cursor(
+                alive,
+                &sp.scratchpad_id,
+                auth_config,
+                initial_jwt,
+                &doc,
+                &cur_did,
+                &cur_persona,
+                &cur_name,
+                &cur_avatar,
+                &color,
+                field,
+                anchor,
+                head,
+                is_typing && sp.can_edit,
+            );
+        });
     };
 
     let apply_loaded_workspace = move |ws: ScratchpadWorkspaceResponse| {
@@ -510,8 +506,8 @@ pub fn ScratchpadEditor(
             let _ = i18n.input_locale.try_set(ws.active.input_locale.clone());
         }
         let next_pad_id = ws.active.scratchpad_id.clone();
-        if last_color_pad_id.get_value() != next_pad_id {
-            last_color_pad_id.set_value(next_pad_id);
+        if last_color_pad_id.try_get_value().as_deref() != Some(next_pad_id.as_str()) {
+            let _ = last_color_pad_id.try_set_value(next_pad_id);
             let _ = collab_colors.try_update(|m| m.clear());
         }
         let owner_did = ws.active.owner_did.clone();
@@ -533,287 +529,253 @@ pub fn ScratchpadEditor(
         let _ = set_sync_base_snapshot.try_set(None);
         let _ = set_state_view.try_set(ws.active);
         let _ = set_loading.try_set(false);
-        if let Some(h) = cur_presence.try_get_untracked() {
+        let _ = presence_sv.try_with_value(|h| {
             h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
-        }
+        });
     };
 
-    let fetch_scratchpad = {
-        let alive = alive.clone();
-        move |pad_id: Option<String>| {
-            let captured_epoch = current_epoch();
-            let alive = alive.clone();
-            leptos::task::spawn_local(async move {
-                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
-                    return;
-                }
-                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                    if alive.is_alive() && is_epoch_current(captured_epoch) {
-                        let _ = set_loading.try_set(false);
-                    }
-                    return;
-                };
-                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
-                    return;
-                }
-                let url = match pad_id {
-                    Some(id) if !id.trim().is_empty() => format!("/api/scratchpad?id={id}"),
-                    _ => "/api/scratchpad".to_string(),
-                };
-                if let Ok(resp) = authed_get(&url, Some(&jwt)).send().await {
-                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
-                        return;
-                    }
-                    if resp.ok() {
-                        if let Ok(ws) = resp.json::<ScratchpadWorkspaceResponse>().await {
-                            if alive.is_alive() && is_epoch_current(captured_epoch) {
-                                apply_loaded_workspace(ws);
-                            }
-                            return;
-                        }
-                    }
-                }
+    let fetch_scratchpad = move |pad_id: Option<String>| {
+        let captured_epoch = current_epoch();
+        pad_fetch_scope.abort_and_reset();
+        let fetch_signal = pad_fetch_scope.abort_signal();
+        leptos::task::spawn_local(async move {
+            if !alive.is_alive() || !pad_fetch_scope.is_alive() || !is_epoch_current(captured_epoch)
+            {
+                return;
+            }
+            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 if alive.is_alive() && is_epoch_current(captured_epoch) {
                     let _ = set_loading.try_set(false);
                 }
-            });
-        }
+                return;
+            };
+            if !alive.is_alive() || !pad_fetch_scope.is_alive() || !is_epoch_current(captured_epoch)
+            {
+                return;
+            }
+            let url = match pad_id {
+                Some(id) if !id.trim().is_empty() => format!("/api/scratchpad?id={id}"),
+                _ => "/api/scratchpad".to_string(),
+            };
+            if let Ok(resp) = authed_get(&url, Some(&jwt))
+                .abort_signal(fetch_signal.as_ref())
+                .send()
+                .await
+            {
+                if !alive.is_alive()
+                    || !pad_fetch_scope.is_alive()
+                    || !is_epoch_current(captured_epoch)
+                {
+                    return;
+                }
+                if resp.ok() {
+                    if let Ok(ws) = resp.json::<ScratchpadWorkspaceResponse>().await {
+                        if alive.is_alive() && is_epoch_current(captured_epoch) {
+                            apply_loaded_workspace(ws);
+                        }
+                        return;
+                    }
+                }
+            }
+            if alive.is_alive() && is_epoch_current(captured_epoch) {
+                let _ = set_loading.try_set(false);
+            }
+        });
     };
 
     // Initial load & react when external notification acceptance selects a specific document
-    {
-        let fetch_init = fetch_scratchpad.clone();
-        Effect::new(move |_| {
-            let req_id = active_scratchpad_id.get();
-            fetch_init(req_id);
-        });
-    }
-
-    // Tenant switch invariant: reset Loro document/presence/candidate state & refetch on did_peer change
-    {
-        let fetch_tenant = fetch_scratchpad.clone();
-        Effect::new(move |_| {
-            let next_did = self_did.get();
-            if next_did == prev_did_sv.get_value() {
-                return;
-            }
-            prev_did_sv.set_value(next_did);
-            let old_key = prev_identity_key_sv.get_value();
-            if let Some(h) = cur_presence.try_get_untracked() {
-                h.close_and_clear(&old_key);
-            }
-            prev_identity_key_sv.set_value(self_identity_key());
-            let _ = set_active_ws_pad_id.try_set(String::new());
-            let _ = set_loading.try_set(true);
-            let _ = set_title_val.try_set(String::new());
-            let _ = set_body_val.try_set(String::new());
-            let _ = set_snapshot_bytes.try_set(Vec::new());
-            let _ = set_sync_base_snapshot.try_set(None);
-            let _ = set_state_view.try_set(ScratchpadStateView::default());
-            let _ = set_scratchpads.try_set(Vec::new());
-            let _ = collab_colors.try_set(BTreeMap::new());
-            let _ = remote_typing_dids.try_set(BTreeMap::new());
-            let _ = set_remote_typing_active.try_set(false);
-            let _ = set_local_typing_active.try_set(false);
-            let _ = set_selected_candidate_did.try_set(None);
-            let _ = set_collab_menu_open.try_set(false);
-            let _ = set_create_menu_open.try_set(false);
-            let _ = remote_cursors_sig.try_set(Vec::new());
-            let _ = set_title_cursor_boxes.try_set(Vec::new());
-            let _ = set_cursor_boxes.try_set(Vec::new());
-            fetch_tenant(active_scratchpad_id.get_untracked());
-        });
-    }
+    Effect::new(move |_| {
+        let Some(req_id) = active_scratchpad_id.try_get() else {
+            return;
+        };
+        fetch_scratchpad(req_id);
+    });
 
     // Persona switch invariant: keep open Loro document intact & re-publish active Persona presence
+    let active_persona_memo = Memo::new(move |_| active_persona_did.try_get().unwrap_or_default());
+    let prev_persona_sv =
+        StoredValue::new(active_persona_did.try_get_untracked().unwrap_or_default());
     Effect::new(move |_| {
-        let _next_persona = active_persona_did.get();
-        let next_key = self_identity_key();
-        if next_key == prev_identity_key_sv.get_value() {
+        let Some(next_persona) = active_persona_memo.try_get() else {
+            return;
+        };
+        if prev_persona_sv.try_get_value().as_deref() == Some(next_persona.as_str()) {
             return;
         }
-        prev_identity_key_sv.set_value(next_key.clone());
+        let _ = prev_persona_sv.try_set_value(next_persona);
+        let next_key = self_identity_key();
         let sp = state_view.try_get_untracked().unwrap_or_default();
         if !sp.scratchpad_id.is_empty() {
             let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
             let doc = doc_from_snapshot_bytes(&snap);
-            if let Some(h) = cur_presence.try_get_untracked() {
+            let _ = presence_sv.try_with_value(|h| {
                 h.reproject_cursors(&doc, &next_key, now_ms_safe());
-            }
-            publish_local_cursor(last_field_sv.get_value(), false);
+            });
+            publish_local_cursor(last_field_sv.try_get_value().unwrap_or("body"), false);
         }
     });
 
     // Wake-up / reconnect / tab-focus catch-up reconciliation (zero manual reload)
-    {
-        let fetch_resync = fetch_scratchpad.clone();
-        Effect::new(move |_| {
-            let seq = live.resync_seq.get();
-            if seq > 0 {
-                fetch_resync(active_scratchpad_id.get_untracked());
-            }
-        });
-    }
+    Effect::new(move |_| {
+        let seq = live.resync_seq.try_get().unwrap_or(0);
+        if seq > 0 {
+            fetch_scratchpad(active_scratchpad_id.try_get_untracked().flatten());
+        }
+    });
 
     // Live SSE handler: import remote Loro deltas, presence cursors & participant updates seamlessly
-    {
-        let alive = alive.clone();
-        let fetch_sse = fetch_scratchpad.clone();
-        Effect::new(move |_| {
-            let _seq = live.pulse_seq.get();
-            let Some(ev) = live.last_event.get() else {
-                return;
-            };
-            if ev.entity_kind != "scratchpad" {
-                return;
-            }
-            let cur_state = state_view.get_untracked();
-            let current_id = cur_state.scratchpad_id;
-            let owner_did = cur_state.owner_did;
-            if current_id.is_empty() || ev.entity_id != current_id {
-                return;
-            }
+    Effect::new(move |_| {
+        let Some(_seq) = live.pulse_seq.try_get() else {
+            return;
+        };
+        let Some(ev) = live.last_event.try_get().flatten() else {
+            return;
+        };
+        if ev.entity_kind != "scratchpad" {
+            return;
+        }
+        let cur_state = state_view.try_get_untracked().unwrap_or_default();
+        let current_id = cur_state.scratchpad_id;
+        let owner_did = cur_state.owner_did;
+        if current_id.is_empty() || ev.entity_id != current_id {
+            return;
+        }
 
-            let my_client_id = cur_presence
-                .try_get_untracked()
-                .map(|h| h.local_client_id)
-                .unwrap_or_default();
+        let my_client_id = presence_sv
+            .try_with_value(|h| h.local_client_id.clone())
+            .unwrap_or_default();
 
-            if ev.op == "loro_delta" {
-                let sender_client_id = ev
-                    .payload
-                    .get("senderClientId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let editor_did = ev
-                    .payload
-                    .get("editorDid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+        if ev.op == "loro_delta" {
+            let sender_client_id = ev
+                .payload
+                .get("senderClientId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let editor_did = ev
+                .payload
+                .get("editorDid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
-                if !sender_client_id.is_empty() {
-                    if sender_client_id == my_client_id {
-                        return;
-                    }
-                } else if !editor_did.is_empty()
-                    && self_did.try_get_untracked().as_deref() == Some(editor_did.as_str())
-                {
+            if !sender_client_id.is_empty() {
+                if sender_client_id == my_client_id {
                     return;
                 }
+            } else if !editor_did.is_empty()
+                && self_did.try_get_untracked().as_deref() == Some(editor_did.as_str())
+            {
+                return;
+            }
 
-                let next_rseq = remote_typing_seq.get_untracked() + 1;
-                set_remote_typing_seq.set(next_rseq);
-                if !editor_did.is_empty() {
-                    let ed_ins = editor_did.clone();
+            let next_rseq = remote_typing_seq.try_get_untracked().unwrap_or(0) + 1;
+            let _ = set_remote_typing_seq.try_set(next_rseq);
+            if !editor_did.is_empty() {
+                let ed_ins = editor_did.clone();
+                let _ = remote_typing_dids.try_update(|m| {
+                    m.insert(ed_ins, next_rseq);
+                });
+            }
+            let _ = set_remote_typing_active.try_set(true);
+
+            let ed_clear = editor_did.clone();
+            leptos::task::spawn_local(async move {
+                if !scope.sleep_ms(1800).await || !alive.is_alive() {
+                    return;
+                }
+                if !ed_clear.is_empty() {
                     let _ = remote_typing_dids.try_update(|m| {
-                        m.insert(ed_ins, next_rseq);
+                        if m.get(&ed_clear).copied() == Some(next_rseq) {
+                            m.remove(&ed_clear);
+                        }
                     });
                 }
-                set_remote_typing_active.set(true);
+                if remote_typing_seq.try_get_untracked() == Some(next_rseq) {
+                    let still_typing = remote_typing_dids
+                        .try_with_untracked(|m| !m.is_empty())
+                        .unwrap_or(false);
+                    let _ = set_remote_typing_active.try_set(still_typing);
+                }
+            });
 
-                let alive_timer = alive.clone();
-                let ed_clear = editor_did.clone();
-                leptos::task::spawn_local(async move {
-                    sleep_ms(1800).await;
-                    if !alive_timer.is_alive() {
+            if let Some(in_loc) = ev.payload.get("inputLocale").and_then(|v| v.as_str()) {
+                if !in_loc.is_empty() {
+                    let _ = i18n.input_locale.try_set(in_loc.to_string());
+                }
+            }
+
+            let update_b64 = ev
+                .payload
+                .get("updateB64")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if update_b64.is_empty() {
+                fetch_scratchpad(Some(current_id));
+                return;
+            }
+            if let Ok(delta_bytes) = B64.decode(update_b64) {
+                let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
+                let doc = doc_from_snapshot_bytes(&snap);
+                if doc.import(&delta_bytes).is_ok() {
+                    let next_title = doc.get_text("title").to_string();
+                    let next_body = doc.get_text("body").to_string();
+                    let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
+                    let _ = set_snapshot_bytes.try_set(next_snap);
+                    let _ = set_title_val.try_set(next_title);
+                    let old_body = body_val.try_get_untracked().unwrap_or_default();
+                    if old_body != next_body {
+                        preserve_selection_after_remote_edit(
+                            body_ref,
+                            &old_body,
+                            &next_body,
+                            |s| {
+                                let _ = set_body_val.try_set(s);
+                            },
+                        );
+                    }
+                    let cursor_opt = ev.payload.get("cursor").and_then(|cursor_val| {
+                        serde_json::from_value::<ScratchpadCursorPayload>(cursor_val.clone()).ok()
+                    });
+                    if let Some(mut cp) = cursor_opt {
+                        cp.color =
+                            ensure_member_color(&cp.did_peer, &owner_did, Some(&cp.color));
+                        let was_typing = cp.is_typing;
+                        let _ = presence_sv.try_with_value(|h| {
+                            h.apply_remote_cursor_payload(
+                                &cp,
+                                &doc,
+                                &self_identity_key(),
+                                now_ms_safe(),
+                            );
+                        });
+                        if was_typing {
+                            schedule_remote_cursor_decay();
+                        }
                         return;
                     }
-                    if !ed_clear.is_empty() {
-                        let _ = remote_typing_dids.try_update(|m| {
-                            if m.get(&ed_clear).copied() == Some(next_rseq) {
-                                m.remove(&ed_clear);
-                            }
-                        });
-                    }
-                    if remote_typing_seq.try_get_untracked() == Some(next_rseq) {
-                        let still_typing = remote_typing_dids
-                            .try_with_untracked(|m| !m.is_empty())
-                            .unwrap_or(false);
-                        let _ = set_remote_typing_active.try_set(still_typing);
-                    }
-                });
-
-                if let Some(in_loc) = ev.payload.get("inputLocale").and_then(|v| v.as_str()) {
-                    if !in_loc.is_empty() {
-                        i18n.input_locale.set(in_loc.to_string());
-                    }
+                    let _ = presence_sv.try_with_value(|h| {
+                        h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
+                    });
+                } else {
+                    fetch_scratchpad(Some(current_id));
                 }
-
-                let update_b64 = ev
-                    .payload
-                    .get("updateB64")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if update_b64.is_empty() {
-                    fetch_sse(Some(current_id));
-                    return;
-                }
-                if let Ok(delta_bytes) = B64.decode(update_b64) {
-                    let doc = doc_from_snapshot_bytes(&snapshot_bytes.get_untracked());
-                    if doc.import(&delta_bytes).is_ok() {
-                        let next_title = doc.get_text("title").to_string();
-                        let next_body = doc.get_text("body").to_string();
-                        let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
-                        set_snapshot_bytes.set(next_snap);
-                        set_title_val.set(next_title);
-                        let old_body = body_val.get_untracked();
-                        if old_body != next_body {
-                            preserve_selection_after_remote_edit(
-                                body_ref,
-                                &old_body,
-                                &next_body,
-                                |s| set_body_val.set(s),
-                            );
-                        }
-                        if let Some(h) = cur_presence.try_get_untracked() {
-                            if let Some(cursor_val) = ev.payload.get("cursor") {
-                                if let Ok(mut cp) =
-                                    serde_json::from_value::<ScratchpadCursorPayload>(
-                                        cursor_val.clone(),
-                                    )
-                                {
-                                    cp.color = ensure_member_color(
-                                        &cp.did_peer,
-                                        &owner_did,
-                                        Some(&cp.color),
-                                    );
-                                    let was_typing = cp.is_typing;
-                                    h.apply_remote_cursor_payload(
-                                        &cp,
-                                        &doc,
-                                        &self_identity_key(),
-                                        now_ms_safe(),
-                                    );
-                                    if was_typing {
-                                        schedule_remote_cursor_decay();
-                                    }
-                                    return;
-                                }
-                            }
-                            h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
-                        }
-                    } else {
-                        fetch_sse(Some(current_id));
-                    }
-                }
-            } else if ev.op == "presence_cursor" {
-                let leave_cid = ev
-                    .payload
-                    .get("leaveClientId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let did_peer = ev
-                    .payload
-                    .get("didPeer")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let doc = doc_from_snapshot_bytes(&snapshot_bytes.get_untracked());
-                let Some(h) = cur_presence.try_get_untracked() else {
-                    return;
-                };
-                if !leave_cid.is_empty() {
-                    if leave_cid != my_client_id {
+            }
+        } else if ev.op == "presence_cursor" {
+            let leave_cid = ev
+                .payload
+                .get("leaveClientId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let did_peer = ev
+                .payload
+                .get("didPeer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
+            let doc = doc_from_snapshot_bytes(&snap);
+            if !leave_cid.is_empty() {
+                if leave_cid != my_client_id {
+                    let _ = presence_sv.try_with_value(|h| {
                         h.remove_remote_cursor_by_client(
                             did_peer,
                             leave_cid,
@@ -821,145 +783,131 @@ pub fn ScratchpadEditor(
                             &self_identity_key(),
                             now_ms_safe(),
                         );
-                    }
-                    return;
+                    });
                 }
-                if let Some(cursor_val) = ev.payload.get("cursor") {
-                    if let Ok(mut cp) =
-                        serde_json::from_value::<ScratchpadCursorPayload>(cursor_val.clone())
-                    {
-                        if cp.client_id != my_client_id {
-                            cp.color = ensure_member_color(
-                                &cp.did_peer,
-                                &owner_did,
-                                Some(&cp.color),
-                            );
-                            let was_typing = cp.is_typing;
+                return;
+            }
+            if let Some(cursor_val) = ev.payload.get("cursor") {
+                if let Ok(mut cp) =
+                    serde_json::from_value::<ScratchpadCursorPayload>(cursor_val.clone())
+                {
+                    if cp.client_id != my_client_id {
+                        cp.color =
+                            ensure_member_color(&cp.did_peer, &owner_did, Some(&cp.color));
+                        let was_typing = cp.is_typing;
+                        let _ = presence_sv.try_with_value(|h| {
                             h.apply_remote_cursor_payload(
                                 &cp,
                                 &doc,
                                 &self_identity_key(),
                                 now_ms_safe(),
                             );
-                            if was_typing {
-                                schedule_remote_cursor_decay();
-                            }
+                        });
+                        if was_typing {
+                            schedule_remote_cursor_decay();
                         }
                     }
                 }
-            } else {
-                // collaborator_invited / collaborator_accepted / work_created
-                fetch_sse(Some(current_id));
             }
+        } else {
+            // collaborator_invited / collaborator_accepted / work_created
+            fetch_scratchpad(Some(current_id));
+        }
+    });
+
+    let schedule_loro_edit = move |new_title: Option<String>, new_body: Option<String>| {
+        let cur_state = state_view.try_get_untracked().unwrap_or_default();
+        if cur_state.scratchpad_id.is_empty() || cur_state.is_read_only() {
+            return;
+        }
+        let prev_snap = snapshot_bytes.try_get_untracked().unwrap_or_default();
+        if sync_base_snapshot.try_get_untracked().flatten().is_none() {
+            let _ = set_sync_base_snapshot.try_set(Some(prev_snap.clone()));
+        }
+        let doc = doc_from_snapshot_bytes(&prev_snap);
+        let mut changed = false;
+        let field_name = if new_title.is_some() { "title" } else { "body" };
+        let _ = last_field_sv.try_set_value(field_name);
+        if let Some(t) = new_title {
+            let _ = set_title_val.try_set(t.clone());
+            changed |= apply_char_diff(&doc.get_text("title"), &t);
+        }
+        if let Some(b) = new_body {
+            let _ = set_body_val.try_set(b.clone());
+            changed |= apply_char_diff(&doc.get_text("body"), &b);
+        }
+        if !changed {
+            let typing_now = local_typing_active.try_get_untracked().unwrap_or(false);
+            publish_local_cursor(field_name, typing_now);
+            return;
+        }
+        doc.commit();
+        let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
+        let _ = set_snapshot_bytes.try_set(next_snap);
+
+        let _ = set_local_typing_active.try_set(true);
+        leptos::task::spawn_local(async move {
+            if !local_typing_timer.wait_ms(1600).await || !alive.is_alive() {
+                return;
+            }
+            let _ = set_local_typing_active.try_set(false);
+            publish_local_cursor(last_field_sv.try_get_value().unwrap_or("body"), false);
         });
-    }
 
-    let schedule_loro_edit = {
-        let alive = alive.clone();
-        move |new_title: Option<String>, new_body: Option<String>| {
-            let cur_state = state_view.get_untracked();
-            if cur_state.scratchpad_id.is_empty() || cur_state.is_read_only() {
+        publish_local_cursor(field_name, true);
+        let _ = presence_sv.try_with_value(|h| {
+            h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
+        });
+
+        let captured_epoch = current_epoch();
+        let target_pad_id = cur_state.scratchpad_id;
+        let owner_did = cur_state.owner_did;
+        let expected_did = self_did.try_get_untracked().unwrap_or_default();
+        let cur_persona = active_persona_did.try_get_untracked().unwrap_or_default();
+        let cur_name = author_name_resolved();
+        let cur_avatar = author_avatar_url.try_get_untracked().unwrap_or_default();
+        let flush_color = ensure_member_color(&expected_did, &owner_did, None);
+        let flush_field = field_name;
+        let conflict_msg = i18n.tr_untracked(
+            "scratchpad_tenant_conflict",
+            "Account changed while syncing; reload or switch back to retry.",
+        );
+        leptos::task::spawn_local(async move {
+            if !loro_flush_timer.wait_ms(160).await
+                || !alive.is_alive()
+                || !is_epoch_current(captured_epoch)
+            {
                 return;
             }
-            let prev_snap = snapshot_bytes.get_untracked();
-            if sync_base_snapshot.get_untracked().is_none() {
-                set_sync_base_snapshot.set(Some(prev_snap.clone()));
-            }
-            let doc = doc_from_snapshot_bytes(&prev_snap);
-            let mut changed = false;
-            let field_name = if new_title.is_some() { "title" } else { "body" };
-            last_field_sv.set_value(field_name);
-            if let Some(t) = new_title {
-                set_title_val.set(t.clone());
-                changed |= apply_char_diff(&doc.get_text("title"), &t);
-            }
-            if let Some(b) = new_body {
-                set_body_val.set(b.clone());
-                changed |= apply_char_diff(&doc.get_text("body"), &b);
-            }
-            if !changed {
-                let typing_now = local_typing_active.try_get_untracked().unwrap_or(false);
-                publish_local_cursor(field_name, typing_now);
+            let base_opt = sync_base_snapshot.try_get_untracked().flatten();
+            let _ = set_sync_base_snapshot.try_set(None);
+            let snap_now = snapshot_bytes.try_get_untracked().unwrap_or_default();
+            let current_doc = doc_from_snapshot_bytes(&snap_now);
+            let delta = match base_opt {
+                Some(base_snap) => {
+                    let base_vv = doc_from_snapshot_bytes(&base_snap).oplog_vv();
+                    current_doc
+                        .export(ExportMode::updates(&base_vv))
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            if delta.is_empty() {
                 return;
             }
-            doc.commit();
-            let next_snap = doc.export(ExportMode::Snapshot).unwrap_or_default();
-            set_snapshot_bytes.set(next_snap);
+            let update_b64 = B64.encode(&delta);
 
-            set_local_typing_active.set(true);
-            let next_lseq = local_typing_seq.get_untracked() + 1;
-            set_local_typing_seq.set(next_lseq);
-            let alive_l = alive.clone();
-            leptos::task::spawn_local(async move {
-                sleep_ms(1600).await;
-                if !alive_l.is_alive() {
-                    return;
-                }
-                if local_typing_seq.try_get_untracked() == Some(next_lseq) {
-                    let _ = set_local_typing_active.try_set(false);
-                    publish_local_cursor(last_field_sv.get_value(), false);
-                }
-            });
-
-            publish_local_cursor(field_name, true);
-            if let Some(h) = cur_presence.try_get_untracked() {
-                h.reproject_cursors(&doc, &self_identity_key(), now_ms_safe());
-            }
-
-            let next_seq = flush_seq.get_untracked() + 1;
-            set_flush_seq.set(next_seq);
-            let captured_epoch = current_epoch();
-            let target_pad_id = cur_state.scratchpad_id;
-            let owner_did = cur_state.owner_did;
-            let expected_did = self_did.try_get_untracked().unwrap_or_default();
-            let cur_persona = active_persona_did.try_get_untracked().unwrap_or_default();
-            let cur_name = author_name_resolved();
-            let cur_avatar = author_avatar_url.try_get_untracked().unwrap_or_default();
-            let flush_color = ensure_member_color(&expected_did, &owner_did, None);
-            let flush_field = field_name;
-            let conflict_msg = i18n.tr_untracked(
-                "scratchpad_tenant_conflict",
-                "Account changed while syncing; reload or switch back to retry.",
-            );
-            let alive = alive.clone();
-            leptos::task::spawn_local(async move {
-                sleep_ms(160).await;
-                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
-                    return;
-                }
-                if flush_seq.try_get_untracked() != Some(next_seq) {
-                    return;
-                }
-                let base_opt = sync_base_snapshot.try_get_untracked().flatten();
-                let _ = set_sync_base_snapshot.try_set(None);
-                let snap_now = snapshot_bytes.try_get_untracked().unwrap_or_default();
-                let current_doc = doc_from_snapshot_bytes(&snap_now);
-                let delta = match base_opt {
-                    Some(base_snap) => {
-                        let base_vv = doc_from_snapshot_bytes(&base_snap).oplog_vv();
-                        current_doc
-                            .export(ExportMode::updates(&base_vv))
-                            .unwrap_or_default()
-                    }
-                    None => Vec::new(),
-                };
-                if delta.is_empty() {
-                    return;
-                }
-                let update_b64 = B64.encode(&delta);
-
-                let cur_h = cur_presence.try_get_untracked();
-                let sender_cid = cur_h
-                    .as_ref()
-                    .map(|h| h.local_client_id.clone())
-                    .unwrap_or_default();
-                let (anchor_u16, head_u16) = if flush_field == "title" {
-                    read_input_selection(title_ref)
-                } else {
-                    read_textarea_selection(body_ref)
-                };
-                let typing_now = local_typing_active.try_get_untracked().unwrap_or(true);
-                let cursor_payload = cur_h.as_ref().and_then(|h| {
+            let sender_cid = presence_sv
+                .try_with_value(|h| h.local_client_id.clone())
+                .unwrap_or_default();
+            let (anchor_u16, head_u16) = if flush_field == "title" {
+                read_input_selection(title_ref)
+            } else {
+                read_textarea_selection(body_ref)
+            };
+            let typing_now = local_typing_active.try_get_untracked().unwrap_or(true);
+            let cursor_payload = presence_sv
+                .try_with_value(|h| {
                     h.build_local_cursor_payload(
                         &current_doc,
                         &expected_did,
@@ -972,66 +920,77 @@ pub fn ScratchpadEditor(
                         head_u16,
                         typing_now,
                     )
-                });
+                })
+                .flatten();
 
-                let _ = set_syncing.try_set(true);
-                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                    if alive.is_alive() && is_epoch_current(captured_epoch) {
-                        let _ = set_syncing.try_set(false);
-                    }
-                    return;
-                };
-                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
-                    return;
-                }
-                let loc = i18n
-                    .input_locale
-                    .try_get_untracked()
-                    .unwrap_or_else(|| "en".to_string());
-                if let Ok(req) = authed_post("/api/scratchpad/loro-sync", Some(&jwt)).json(
-                    &serde_json::json!({
-                        "scratchpadId": target_pad_id,
-                        "updateB64": update_b64,
-                        "inputLocale": loc,
-                        "expectedDid": expected_did,
-                        "senderClientId": sender_cid,
-                        "cursor": cursor_payload,
-                    }),
-                ) {
-                    if let Ok(resp) = req.send().await {
-                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
-                            return;
-                        }
-                        if resp.status() == 409 {
-                            let _ = set_syncing.try_set(false);
-                            on_toast(conflict_msg);
-                            return;
-                        }
-                    }
-                }
+            let _ = set_syncing.try_set(true);
+            let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 if alive.is_alive() && is_epoch_current(captured_epoch) {
                     let _ = set_syncing.try_set(false);
                 }
-            });
-        }
+                return;
+            };
+            if !alive.is_alive() || !scope.is_alive() || !is_epoch_current(captured_epoch) {
+                return;
+            }
+            let loc = i18n
+                .input_locale
+                .try_get_untracked()
+                .unwrap_or_else(|| "en".to_string());
+            if let Ok(req) = authed_post("/api/scratchpad/loro-sync", Some(&jwt))
+                .abort_signal(scope.abort_signal().as_ref())
+                .json(&serde_json::json!({
+                    "scratchpadId": target_pad_id,
+                    "updateB64": update_b64,
+                    "inputLocale": loc,
+                    "expectedDid": expected_did,
+                    "senderClientId": sender_cid,
+                    "cursor": cursor_payload,
+                }))
+            {
+                if let Ok(resp) = req.send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    if resp.status() == 409 {
+                        let _ = set_syncing.try_set(false);
+                        on_toast(conflict_msg);
+                        return;
+                    }
+                }
+            }
+            if alive.is_alive() && is_epoch_current(captured_epoch) {
+                let _ = set_syncing.try_set(false);
+            }
+        });
     };
 
     let send_collab_invite = {
         let alive = alive.clone();
         move |target_did: String| {
-            let pad_id = state_view.get_untracked().scratchpad_id;
-            let as_collab = invite_collab.get_untracked();
-            let as_reader = invite_readers.get_untracked() || as_collab;
-            if pad_id.is_empty() || sending_invite.get_untracked() || (!as_collab && !as_reader) {
+            let pad_id = state_view
+                .try_get_untracked()
+                .map(|s| s.scratchpad_id)
+                .unwrap_or_default();
+            let as_collab = invite_collab.try_get_untracked().unwrap_or(false);
+            let as_reader = invite_readers.try_get_untracked().unwrap_or(false) || as_collab;
+            if pad_id.is_empty()
+                || sending_invite.try_get_untracked().unwrap_or(false)
+                || (!as_collab && !as_reader)
+            {
                 return;
             }
-            let note_val = invite_note.get_untracked().trim().to_string();
+            let note_val = invite_note
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             let toast_ok = i18n.tr_untracked(
                 "scratchpad_invite_sent_toast",
                 "Document invitation sent",
             );
             let captured_epoch = current_epoch();
-            set_sending_invite.set(true);
+            let _ = set_sending_invite.try_set(true);
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
@@ -1083,16 +1042,19 @@ pub fn ScratchpadEditor(
     let create_work_from_scratchpad = {
         let alive = alive.clone();
         move |fmt_override: Option<&'static str>| {
-            let sp = state_view.get_untracked();
-            if !sp.is_owner || sp.scratchpad_id.is_empty() || creating_work.get_untracked() {
+            let sp = state_view.try_get_untracked().unwrap_or_default();
+            if !sp.is_owner
+                || sp.scratchpad_id.is_empty()
+                || creating_work.try_get_untracked().unwrap_or(false)
+            {
                 return;
             }
             let pad_id = sp.scratchpad_id;
             let fmt = fmt_override
                 .map(str::to_string)
-                .unwrap_or_else(|| selected_format.get_untracked());
+                .unwrap_or_else(|| selected_format.try_get_untracked().unwrap_or_else(|| "novel".to_string()));
             let captured_epoch = current_epoch();
-            set_creating_work.set(true);
+            let _ = set_creating_work.try_set(true);
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
@@ -1181,16 +1143,17 @@ pub fn ScratchpadEditor(
                     {move || i18n.tr("desk_scratchpad_eyebrow", "Scratchpad")}
                 </span>
 
-                <Show when=move || { !scratchpads.get().is_empty() }>
+                <Show when=move || { !scratchpads.try_get().unwrap_or_default().is_empty() }>
                     <ExoSelect
-                        value=Signal::derive(move || state_view.get().scratchpad_id)
+                        value=Signal::derive(move || state_view.try_get().unwrap_or_default().scratchpad_id)
                         options=Signal::derive(move || {
                             let reading_prefix = i18n.tr("scratchpad_reading_prefix", "Reading");
                             let writing_with_prefix =
                                 i18n.tr("scratchpad_writing_with_prefix", "Writing w/");
                             let fallback_title = i18n.tr("desk_scratchpad_eyebrow", "Scratchpad");
                             scratchpads
-                                .get()
+                                .try_get()
+                                .unwrap_or_default()
                                 .into_iter()
                                 .map(|s| {
                                     let base_title = if s.title.trim().is_empty() {
@@ -1217,43 +1180,43 @@ pub fn ScratchpadEditor(
                         aria_label=Signal::derive(move || i18n.tr("scratchpad_switcher_label", "Active scratchpad"))
                         class_extra="exo-select-compact".to_string()
                         on_change=Callback::new(move |next_id: String| {
-                            active_scratchpad_id.set(Some(next_id));
+                            let _ = active_scratchpad_id.try_set(Some(next_id));
                         })
                     />
                 </Show>
             </div>
 
             <section class="exo-desk-section exo-scratch-sheet">
-                <Show when=move || collab_menu_open.get() || create_menu_open.get()>
+                <Show when=move || collab_menu_open.try_get().unwrap_or(false) || create_menu_open.try_get().unwrap_or(false)>
                     <div
                         class="exo-nav-backdrop"
                         on:click=move |_| {
-                            set_collab_menu_open.set(false);
-                            set_create_menu_open.set(false);
-                            set_selected_candidate_did.set(None);
+                            let _ = set_collab_menu_open.try_set(false);
+                            let _ = set_create_menu_open.try_set(false);
+                            let _ = set_selected_candidate_did.try_set(None);
                         }
                     />
                 </Show>
 
                 <Show
-                    when=move || !loading.get()
+                    when=move || !loading.try_get().unwrap_or(false)
                     fallback=|| view! { <p class="exo-sub" style="margin: 18px 0;">"..."</p> }
                 >
                     <div class=move || {
-                        let sp_id = state_view.get().scratchpad_id;
+                        let sp_id = state_view.try_get().unwrap_or_default().scratchpad_id;
                         format!("exo-scratch-canvas {}", live.anim_class("scratchpad", &sp_id))
                     }>
                         <DocumentOccupancyBar
                             cursors=remote_cursors_sig.read_only()
-                            join_leave_notice=join_leave_sig.read_only()
+                            join_leave_notice=join_leave_notice_read
                         />
 
-                        <Show when=move || !state_view.get().is_owner>
+                        <Show when=move || !state_view.try_get().unwrap_or_default().is_owner>
                             <div class="exo-scratch-doc-role-head">
                                 <span class="exo-scratch-doc-role-title">
                                     {move || {
-                                        let sp = state_view.get();
-                                        let list = scratchpads.get();
+                                        let sp = state_view.try_get().unwrap_or_default();
+                                        let list = scratchpads.try_get().unwrap_or_default();
                                         let owner_name = list
                                             .iter()
                                             .find(|s| s.scratchpad_id == sp.scratchpad_id)
@@ -1269,7 +1232,7 @@ pub fn ScratchpadEditor(
                                                     .map(|c| c.display_name.clone())
                                             })
                                             .unwrap_or_default();
-                                        let cur_t = title_val.get();
+                                        let cur_t = title_val.try_get().unwrap_or_default();
                                         let base_title = if cur_t.trim().is_empty() {
                                             i18n.tr("desk_scratchpad_eyebrow", "Scratchpad")
                                         } else {
@@ -1288,7 +1251,7 @@ pub fn ScratchpadEditor(
                                         )
                                     }}
                                 </span>
-                                <Show when=move || state_view.get().is_read_only()>
+                                <Show when=move || state_view.try_get().unwrap_or_default().is_read_only()>
                                     <span class="exo-scratch-readonly-badge">
                                         {move || i18n.tr("scratchpad_readonly_badge", "Read-only")}
                                     </span>
@@ -1308,11 +1271,11 @@ pub fn ScratchpadEditor(
                                 node_ref=title_ref
                                 type="text"
                                 class="exo-scratch-title-input"
-                                class:exo-scratch-readonly=move || state_view.get().is_read_only()
-                                prop:read_only=move || state_view.get().is_read_only()
+                                class:exo-scratch-readonly=move || state_view.try_get().unwrap_or_default().is_read_only()
+                                prop:read_only=move || state_view.try_get().unwrap_or_default().is_read_only()
                                 dir=move || i18n.input_dir()
                                 placeholder=move || i18n.tr("scratchpad_title_ph", "Working title or prompt...")
-                                prop:value=move || title_val.get()
+                                prop:value=move || title_val.try_get().unwrap_or_default()
                                 on:input=move |ev| schedule_loro_edit(Some(event_target_value(&ev)), None)
                                 on:keyup=move |_| publish_local_cursor("title", local_typing_active.try_get_untracked().unwrap_or(false))
                                 on:mouseup=move |_| publish_local_cursor("title", local_typing_active.try_get_untracked().unwrap_or(false))
@@ -1333,11 +1296,11 @@ pub fn ScratchpadEditor(
                             <textarea
                                 node_ref=body_ref
                                 class="exo-scratch-body-input"
-                                class:exo-scratch-readonly=move || state_view.get().is_read_only()
-                                prop:read_only=move || state_view.get().is_read_only()
+                                class:exo-scratch-readonly=move || state_view.try_get().unwrap_or_default().is_read_only()
+                                prop:read_only=move || state_view.try_get().unwrap_or_default().is_read_only()
                                 dir=move || i18n.input_dir()
                                 placeholder=move || i18n.tr("scratchpad_body_ph", "Write freely here — your edits sync live via Loro...")
-                                prop:value=move || body_val.get()
+                                prop:value=move || body_val.try_get().unwrap_or_default()
                                 on:input=move |ev| {
                                     schedule_loro_edit(None, Some(event_target_value(&ev)));
                                 }
@@ -1354,14 +1317,14 @@ pub fn ScratchpadEditor(
                                 <div class="exo-scratch-lang-led">
                                     <div class="exo-scratch-lang-inline">
                                         <ExoSelect
-                                            value=Signal::derive(move || i18n.input_locale.get())
+                                            value=Signal::derive(move || i18n.input_locale.try_get().unwrap_or_else(|| "en".to_string()))
                                             options=locale_options
                                             aria_label=Signal::derive(move || i18n.tr("input_lang_aria", "Writing Input Language"))
                                             class_extra="exo-select-compact".to_string()
                                             menu_direction="up".to_string()
                                             render_flag_from_value=true
                                             on_change=Callback::new(move |next_loc: String| {
-                                                i18n.input_locale.set(next_loc);
+                                                let _ = i18n.input_locale.try_set(next_loc);
                                             })
                                         />
                                         <span class="exo-scratch-dir-tag">
@@ -1371,29 +1334,42 @@ pub fn ScratchpadEditor(
 
                                     <span
                                         class=move || {
-                                            if syncing.get() || local_typing_active.get() || remote_typing_active.get() {
+                                            if syncing.try_get().unwrap_or(false)
+                                                || local_typing_active.try_get().unwrap_or(false)
+                                                || remote_typing_active.try_get().unwrap_or(false)
+                                            {
                                                 "exo-sync-led exo-sync-led-active"
                                             } else {
                                                 "exo-sync-led"
                                             }
                                         }
                                         style=move || {
-                                            let sp_owner = state_view.get().owner_did;
-                                            let cur_did = self_did.get();
-                                            let active_did = if local_typing_active.get() || syncing.get() {
+                                            let sp_owner = state_view.try_get().unwrap_or_default().owner_did;
+                                            let cur_did = self_did.try_get().unwrap_or_default();
+                                            let active_did = if local_typing_active.try_get().unwrap_or(false)
+                                                || syncing.try_get().unwrap_or(false)
+                                            {
                                                 Some(cur_did)
-                                            } else if let Some(rd) = remote_typing_dids.get().keys().next().cloned() {
+                                            } else if let Some(rd) = remote_typing_dids
+                                                .try_get()
+                                                .unwrap_or_default()
+                                                .keys()
+                                                .next()
+                                                .cloned()
+                                            {
                                                 Some(rd)
                                             } else {
                                                 remote_cursors_sig
-                                                    .get()
+                                                    .try_get()
+                                                    .unwrap_or_default()
                                                     .into_iter()
                                                     .find(|rc| rc.is_typing)
                                                     .map(|rc| rc.did_peer)
                                             };
                                             match active_did {
                                                 Some(did) if did != sp_owner => collab_colors
-                                                    .get()
+                                                    .try_get()
+                                                    .unwrap_or_default()
                                                     .get(&did)
                                                     .map(|col| format!(
                                                         "--exo-led-color: {col}; --exo-led-ring-border: {col}; --exo-led-ring: {col}33;"
@@ -1404,14 +1380,20 @@ pub fn ScratchpadEditor(
                                         }
                                         role="status"
                                         aria-label=move || {
-                                            if syncing.get() || local_typing_active.get() || remote_typing_active.get() {
+                                            if syncing.try_get().unwrap_or(false)
+                                                || local_typing_active.try_get().unwrap_or(false)
+                                                || remote_typing_active.try_get().unwrap_or(false)
+                                            {
                                                 i18n.tr("scratchpad_sync_active_aria", "Synchronizing changes")
                                             } else {
                                                 i18n.tr("scratchpad_sync_idle_aria", "Synchronized")
                                             }
                                         }
                                         title=move || {
-                                            if syncing.get() || local_typing_active.get() || remote_typing_active.get() {
+                                            if syncing.try_get().unwrap_or(false)
+                                                || local_typing_active.try_get().unwrap_or(false)
+                                                || remote_typing_active.try_get().unwrap_or(false)
+                                            {
                                                 i18n.tr("scratchpad_sync_active_aria", "Synchronizing changes")
                                             } else {
                                                 i18n.tr("scratchpad_sync_idle_aria", "Synchronized")
@@ -1422,7 +1404,7 @@ pub fn ScratchpadEditor(
 
                                 <div class="exo-scratch-util-right">
                                     {move || {
-                                        let sp = state_view.get();
+                                        let sp = state_view.try_get().unwrap_or_default();
                                         if let Some(w_title) = sp.promoted_work_title {
                                             view! {
                                                 <span class="exo-scratch-work-badge">
@@ -1446,16 +1428,16 @@ pub fn ScratchpadEditor(
                                                     aria-label=move || i18n.tr("scratchpad_create_btn", "Create")
                                                     on:keydown=move |ev: web_sys::KeyboardEvent| {
                                                         if ev.key() == "Escape" {
-                                                            set_create_menu_open.set(false);
+                                                            let _ = set_create_menu_open.try_set(false);
                                                         }
                                                     }
                                                 >
                                                     <button
                                                         type="button"
                                                         class="exo-btn exo-btn-primary exo-split-main"
-                                                        disabled=move || creating_work.get()
+                                                        disabled=move || creating_work.try_get().unwrap_or(false)
                                                         on:click=move |_| {
-                                                            set_create_menu_open.set(false);
+                                                            let _ = set_create_menu_open.try_set(false);
                                                             create_work_from_scratchpad(None);
                                                         }
                                                     >
@@ -1466,18 +1448,18 @@ pub fn ScratchpadEditor(
                                                         class="exo-btn exo-btn-primary exo-split-caret"
                                                         aria-haspopup="menu"
                                                         aria-controls="exo-scratch-create-menu"
-                                                        aria-expanded=move || if create_menu_open.get() { "true" } else { "false" }
+                                                        aria-expanded=move || if create_menu_open.try_get().unwrap_or(false) { "true" } else { "false" }
                                                         aria-label=move || i18n.tr("scratchpad_create_menu_aria", "Choose work format to create")
-                                                        disabled=move || creating_work.get()
+                                                        disabled=move || creating_work.try_get().unwrap_or(false)
                                                         on:click=move |_| {
-                                                            set_collab_menu_open.set(false);
-                                                            set_create_menu_open.update(|v| *v = !*v);
+                                                            let _ = set_collab_menu_open.try_set(false);
+                                                            let _ = set_create_menu_open.try_update(|v| *v = !*v);
                                                         }
                                                     >
                                                         <span aria-hidden="true">"▾"</span>
                                                     </button>
 
-                                                    <Show when=move || create_menu_open.get()>
+                                                    <Show when=move || create_menu_open.try_get().unwrap_or(false)>
                                                         <div id="exo-scratch-create-menu" class="exo-split-menu" role="menu">
                                                             {create_formats.into_iter().map(|(fmt_id, fmt_key, fmt_fb)| {
                                                                 view! {
@@ -1485,9 +1467,9 @@ pub fn ScratchpadEditor(
                                                                         type="button"
                                                                         role="menuitem"
                                                                         class="exo-split-menu-item"
-                                                                        disabled=move || creating_work.get()
+                                                                        disabled=move || creating_work.try_get().unwrap_or(false)
                                                                         on:click=move |_| {
-                                                                            set_create_menu_open.set(false);
+                                                                            let _ = set_create_menu_open.try_set(false);
                                                                             create_work_from_scratchpad(Some(fmt_id));
                                                                         }
                                                                     >
@@ -1507,16 +1489,16 @@ pub fn ScratchpadEditor(
                                     <button
                                         type="button"
                                         class="exo-collab-panel-toggle"
-                                        aria-expanded=move || if !collab_panel_collapsed.get() { "true" } else { "false" }
+                                        aria-expanded=move || if !collab_panel_collapsed.try_get().unwrap_or(false) { "true" } else { "false" }
                                         aria-controls="exo-scratch-collabs-panel"
                                         aria-label=move || i18n.tr("scratchpad_collabs_toggle_aria", "Toggle members panel")
                                         on:click=move |_| {
-                                            let next = !collab_panel_collapsed.get_untracked();
-                                            set_collab_panel_collapsed.set(next);
-                                            set_create_menu_open.set(false);
+                                            let next = !collab_panel_collapsed.try_get_untracked().unwrap_or(false);
+                                            let _ = set_collab_panel_collapsed.try_set(next);
+                                            let _ = set_create_menu_open.try_set(false);
                                             if next {
-                                                set_collab_menu_open.set(false);
-                                                set_selected_candidate_did.set(None);
+                                                let _ = set_collab_menu_open.try_set(false);
+                                                let _ = set_selected_candidate_did.try_set(None);
                                             }
                                             if let Some(cb) = on_toggle_collabs_collapsed {
                                                 cb.run(next);
@@ -1527,21 +1509,21 @@ pub fn ScratchpadEditor(
                                         <span>{move || i18n.tr("scratchpad_collab_chip", "Members")}</span>
                                         <span class="exo-collab-chip-count tabular-nums">
                                             {move || {
-                                                let sp = state_view.get();
+                                                let sp = state_view.try_get().unwrap_or_default();
                                                 sp.collaborators.len() + sp.readers.len()
                                             }}
                                         </span>
-                                        <ChevronToggleIcon expanded=Signal::derive(move || !collab_panel_collapsed.get()) />
+                                        <ChevronToggleIcon expanded=Signal::derive(move || !collab_panel_collapsed.try_get().unwrap_or(false)) />
                                     </button>
                                 </div>
                             </div>
 
-                            <Show when=move || !collab_panel_collapsed.get()>
+                            <Show when=move || !collab_panel_collapsed.try_get().unwrap_or(false)>
                                 <div id="exo-scratch-collabs-panel" class="exo-collab-panel">
                                     <div class="exo-collab-panel-lists">
                                         <p class="exo-scratch-footer-collabs">
                                             {move || {
-                                                let sp_now = state_view.get();
+                                                let sp_now = state_view.try_get().unwrap_or_default();
                                                 let sp_owner_did = sp_now.owner_did;
                                                 sp_now
                                                     .collaborators
@@ -1628,7 +1610,7 @@ pub fn ScratchpadEditor(
                                             }}
                                         </p>
 
-                                        <Show when=move || !state_view.get().readers.is_empty()>
+                                        <Show when=move || !state_view.try_get().unwrap_or_default().readers.is_empty()>
                                             <p
                                                 class="exo-scratch-footer-readers"
                                                 aria-label=move || i18n.tr("scratchpad_readers_label", "Readers")
@@ -1638,7 +1620,8 @@ pub fn ScratchpadEditor(
                                                 </span>
                                                 {move || {
                                                     state_view
-                                                        .get()
+                                                        .try_get()
+                                                        .unwrap_or_default()
                                                         .readers
                                                         .into_iter()
                                                         .map(|r| {
@@ -1690,17 +1673,17 @@ pub fn ScratchpadEditor(
                                         </Show>
                                     </div>
 
-                                    <Show when=move || state_view.get().can_edit>
+                                    <Show when=move || state_view.try_get().unwrap_or_default().can_edit>
                                     <div class="exo-collab-chip-wrap">
                                         <button
                                             type="button"
                                             class="exo-collab-chip-btn"
-                                            aria-expanded=move || if collab_menu_open.get() { "true" } else { "false" }
+                                            aria-expanded=move || if collab_menu_open.try_get().unwrap_or(false) { "true" } else { "false" }
                                             on:click=move |_| {
-                                                set_create_menu_open.set(false);
-                                                set_collab_menu_open.update(|v| *v = !*v);
-                                                if !collab_menu_open.get_untracked() {
-                                                    set_selected_candidate_did.set(None);
+                                                let _ = set_create_menu_open.try_set(false);
+                                                let _ = set_collab_menu_open.try_update(|v| *v = !*v);
+                                                if !collab_menu_open.try_get_untracked().unwrap_or(false) {
+                                                    let _ = set_selected_candidate_did.try_set(None);
                                                 }
                                             }
                                         >
@@ -1712,15 +1695,15 @@ pub fn ScratchpadEditor(
                                             />
                                             <span>{move || i18n.tr("scratchpad_invite_trigger", "Invite...")}</span>
                                             <span class="exo-collab-chip-count tabular-nums">
-                                                {move || state_view.get().candidates.len()}
+                                                {move || state_view.try_get().unwrap_or_default().candidates.len()}
                                             </span>
                                             <span class="exo-user-chip-caret" aria-hidden="true">"▾"</span>
                                         </button>
 
-                                        <Show when=move || collab_menu_open.get()>
+                                        <Show when=move || collab_menu_open.try_get().unwrap_or(false)>
                                             <div class="exo-collab-menu" role="menu">
                                                 {move || {
-                                                    let cands = state_view.get().candidates;
+                                                    let cands = state_view.try_get().unwrap_or_default().candidates;
                                                     if cands.is_empty() {
                                                         view! {
                                                             <p class="exo-sub" style="margin: 6px 8px; font-size: 13px;">
@@ -1728,7 +1711,7 @@ pub fn ScratchpadEditor(
                                                             </p>
                                                         }.into_any()
                                                     } else {
-                                                        let sel_did = selected_candidate_did.get();
+                                                        let sel_did = selected_candidate_did.try_get().flatten();
                                                         cands.into_iter().map(|cand| {
                                                             let did = cand.did_peer.clone();
                                                             let did_click = did.clone();
@@ -1747,13 +1730,13 @@ pub fn ScratchpadEditor(
                                                                         type="button"
                                                                         class="exo-collab-item-btn"
                                                                         on:click=move |_| {
-                                                                            if selected_candidate_did.get_untracked().as_deref() == Some(did_click.as_str()) {
-                                                                                set_selected_candidate_did.set(None);
+                                                                            if selected_candidate_did.try_get_untracked().flatten().as_deref() == Some(did_click.as_str()) {
+                                                                                let _ = set_selected_candidate_did.try_set(None);
                                                                             } else {
-                                                                                set_selected_candidate_did.set(Some(did_click.clone()));
-                                                                                set_invite_note.set(String::new());
-                                                                                set_invite_readers.set(true);
-                                                                                set_invite_collab.set(true);
+                                                                                let _ = set_selected_candidate_did.try_set(Some(did_click.clone()));
+                                                                                let _ = set_invite_note.try_set(String::new());
+                                                                                let _ = set_invite_readers.try_set(true);
+                                                                                let _ = set_invite_collab.try_set(true);
                                                                             }
                                                                         }
                                                                     >
@@ -1796,21 +1779,25 @@ pub fn ScratchpadEditor(
                                                                                 rows="2"
                                                                                 dir=move || i18n.input_dir()
                                                                                 placeholder=move || i18n.tr("scratchpad_invite_note_ph", "Add a short note for this invite...")
-                                                                                prop:value=move || invite_note.get()
-                                                                                on:input=move |ev| set_invite_note.set(event_target_value(&ev))
+                                                                                prop:value=move || invite_note.try_get().unwrap_or_default()
+                                                                                on:input=move |ev| {
+                                                                                    let _ = set_invite_note.try_set(event_target_value(&ev));
+                                                                                }
                                                                             />
                                                                             <div class="exo-collab-inline-actions">
                                                                                 <button
                                                                                     type="button"
                                                                                     class="exo-btn exo-collab-cancel-btn"
-                                                                                    on:click=move |_| set_selected_candidate_did.set(None)
+                                                                                    on:click=move |_| {
+                                                                                        let _ = set_selected_candidate_did.try_set(None);
+                                                                                    }
                                                                                 >
                                                                                     {move || i18n.tr("scratchpad_cancel_btn", "Cancel")}
                                                                                 </button>
 
                                                                                 <div class="exo-collab-role-checks">
                                                                                     <label class=move || {
-                                                                                        if invite_collab.get() {
+                                                                                        if invite_collab.try_get().unwrap_or(false) {
                                                                                             "exo-collab-role-chk exo-collab-role-chk-locked"
                                                                                         } else {
                                                                                             "exo-collab-role-chk"
@@ -1818,11 +1805,11 @@ pub fn ScratchpadEditor(
                                                                                     }>
                                                                                         <input
                                                                                             type="checkbox"
-                                                                                            prop:checked=move || invite_readers.get() || invite_collab.get()
-                                                                                            disabled=move || invite_collab.get()
+                                                                                            prop:checked=move || invite_readers.try_get().unwrap_or(false) || invite_collab.try_get().unwrap_or(false)
+                                                                                            disabled=move || invite_collab.try_get().unwrap_or(false)
                                                                                             on:change=move |ev| {
-                                                                                                if !invite_collab.get_untracked() {
-                                                                                                    set_invite_readers.set(event_target_checked(&ev));
+                                                                                                if !invite_collab.try_get_untracked().unwrap_or(false) {
+                                                                                                    let _ = set_invite_readers.try_set(event_target_checked(&ev));
                                                                                                 }
                                                                                             }
                                                                                         />
@@ -1831,12 +1818,12 @@ pub fn ScratchpadEditor(
                                                                                     <label class="exo-collab-role-chk">
                                                                                         <input
                                                                                             type="checkbox"
-                                                                                            prop:checked=move || invite_collab.get()
+                                                                                            prop:checked=move || invite_collab.try_get().unwrap_or(false)
                                                                                             on:change=move |ev| {
                                                                                                 let checked = event_target_checked(&ev);
-                                                                                                set_invite_collab.set(checked);
+                                                                                                let _ = set_invite_collab.try_set(checked);
                                                                                                 if checked {
-                                                                                                    set_invite_readers.set(true);
+                                                                                                    let _ = set_invite_readers.try_set(true);
                                                                                                 }
                                                                                             }
                                                                                         />
@@ -1847,7 +1834,7 @@ pub fn ScratchpadEditor(
                                                                                 <button
                                                                                     type="button"
                                                                                     class="exo-btn exo-btn-primary exo-collab-invite-btn"
-                                                                                    disabled=move || sending_invite.get() || (!invite_readers.get() && !invite_collab.get())
+                                                                                    disabled=move || sending_invite.try_get().unwrap_or(false) || (!invite_readers.try_get().unwrap_or(false) && !invite_collab.try_get().unwrap_or(false))
                                                                                     on:click=move |_| send_collab_invite(did_send.clone())
                                                                                 >
                                                                                     {move || i18n.tr("scratchpad_invite_btn", "Invite")}

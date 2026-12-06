@@ -44,10 +44,10 @@ pub fn ExoSelect(
 
     view! {
         <div class=wrap_cls style=style_extra>
-            <Show when=move || open.get()>
+            <Show when=move || open.try_get().unwrap_or(false)>
                 <div
                     class="exo-nav-backdrop"
-                    on:click=move |_| set_open.set(false)
+                    on:click=move |_| { let _ = set_open.try_set(false); }
                 />
             </Show>
             <button
@@ -55,12 +55,12 @@ pub fn ExoSelect(
                 class="exo-input exo-select-trigger"
                 role="combobox"
                 aria-haspopup="listbox"
-                aria-expanded=move || if open.get() { "true" } else { "false" }
-                aria-label=move || aria_label.map(|a| a.get()).unwrap_or_default()
-                disabled=move || disabled.map(|d| d.get()).unwrap_or(false)
+                aria-expanded=move || if open.try_get().unwrap_or(false) { "true" } else { "false" }
+                aria-label=move || aria_label.and_then(|a| a.try_get()).unwrap_or_default()
+                disabled=move || disabled.and_then(|d| d.try_get()).unwrap_or(false)
                 on:click=move |_| {
-                    if !disabled.map(|d| d.get()).unwrap_or(false) {
-                        set_open.update(|v| *v = !*v);
+                    if !disabled.and_then(|d| d.try_get_untracked()).unwrap_or(false) {
+                        let _ = set_open.try_update(|v| *v = !*v);
                     }
                 }
             >
@@ -70,8 +70,8 @@ pub fn ExoSelect(
                     "exo-select-value"
                 }>
                     {move || {
-                        let cur = value.get();
-                        let opts = options.get();
+                        let cur = value.try_get().unwrap_or_default();
+                        let opts = options.try_get().unwrap_or_default();
                         let raw_label = opts
                             .into_iter()
                             .find(|o| o.value == cur)
@@ -97,12 +97,13 @@ pub fn ExoSelect(
                 <span class="exo-select-caret" aria-hidden="true">"▾"</span>
             </button>
 
-            <Show when=move || open.get()>
+            <Show when=move || open.try_get().unwrap_or(false)>
                 <div class=menu_cls role="listbox">
                     {move || {
-                        let cur = value.get();
+                        let cur = value.try_get().unwrap_or_default();
                         options
-                            .get()
+                            .try_get()
+                            .unwrap_or_default()
                             .into_iter()
                             .map(|opt| {
                                 let opt_code = opt.value.clone();
@@ -127,7 +128,7 @@ pub fn ExoSelect(
                                             "exo-select-option"
                                         }
                                         on:click=move |_| {
-                                            set_open.set(false);
+                                            let _ = set_open.try_set(false);
                                             on_change.run(val_click.clone());
                                         }
                                     >
@@ -520,13 +521,13 @@ pub fn ExoSplitAsideShell(
     view! {
         <>
             <aside
-                class=move || if resize.collapsed.get() {
+                class=move || if resize.collapsed.try_get().unwrap_or(false) {
                     "exo-gh-nav-col exo-gh-nav-col-collapsed"
                 } else {
                     "exo-gh-nav-col"
                 }
-                aria-hidden=move || if resize.collapsed.get() { Some("true") } else { None }
-                style=move || format!("--exo-gh-nav-w: {}px;", resize.width.get())
+                aria-hidden=move || if resize.collapsed.try_get().unwrap_or(false) { Some("true") } else { None }
+                style=move || format!("--exo-gh-nav-w: {}px;", resize.width.try_get().unwrap_or(260))
             >
                 <div class="exo-gh-sidebar-head">
                     <button
@@ -535,35 +536,35 @@ pub fn ExoSplitAsideShell(
                         title=collapse_title
                         aria-label=collapse_title
                         on:click=move |_| {
-                            resize.collapsed.set(true);
+                            let _ = resize.collapsed.try_set(true);
                             resize.on_toggle_collapsed.run(true);
                         }
                     >
                         <SidebarCollapseIcon />
                     </button>
                 </div>
-                <nav class="exo-gh-nav" aria-label=move || nav_aria_label.get()>
+                <nav class="exo-gh-nav" aria-label=move || nav_aria_label.try_get().unwrap_or_default()>
                     {children()}
                 </nav>
             </aside>
 
             <div
                 class=move || {
-                    if resize.collapsed.get() {
+                    if resize.collapsed.try_get().unwrap_or(false) {
                         "exo-gh-resizer exo-gh-resizer-collapsed"
-                    } else if resize.dragging.get() {
+                    } else if resize.dragging.try_get().unwrap_or(false) {
                         "exo-gh-resizer exo-gh-resizer-dragging"
                     } else {
                         "exo-gh-resizer"
                     }
                 }
-                aria-hidden=move || if resize.collapsed.get() { Some("true") } else { None }
+                aria-hidden=move || if resize.collapsed.try_get().unwrap_or(false) { Some("true") } else { None }
                 role="separator"
-                tabindex=move || if resize.collapsed.get() { "-1" } else { "0" }
+                tabindex=move || if resize.collapsed.try_get().unwrap_or(false) { "-1" } else { "0" }
                 aria-orientation="vertical"
                 aria-valuemin="200"
-                aria-valuemax=move || resize.max_width.get().to_string()
-                aria-valuenow=move || resize.width.get().to_string()
+                aria-valuemax=move || resize.max_width.try_get().unwrap_or(520).to_string()
+                aria-valuenow=move || resize.width.try_get().unwrap_or(260).to_string()
                 aria-label=resize_aria
                 on:pointerdown=move |ev: web_sys::PointerEvent| {
                     if ev.button() != 0 {
@@ -571,17 +572,17 @@ pub fn ExoSplitAsideShell(
                     }
                     ev.prevent_default();
                     sync_split_max_width(resize);
-                    let max_w = resize.max_width.get_untracked().max(200);
-                    let cur = resize.width.get_untracked().clamp(200, max_w);
-                    resize.width.set(cur);
-                    resize.start_x.set(ev.client_x());
-                    resize.start_width.set(cur);
-                    resize.dragging.set(true);
+                    let max_w = resize.max_width.try_get_untracked().unwrap_or(520).max(200);
+                    let cur = resize.width.try_get_untracked().unwrap_or(260).clamp(200, max_w);
+                    let _ = resize.width.try_set(cur);
+                    let _ = resize.start_x.try_set(ev.client_x());
+                    let _ = resize.start_width.try_set(cur);
+                    let _ = resize.dragging.try_set(true);
                 }
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
                     sync_split_max_width(resize);
-                    let max_w = resize.max_width.get_untracked().max(200);
-                    let cur = resize.width.get_untracked().clamp(200, max_w);
+                    let max_w = resize.max_width.try_get_untracked().unwrap_or(520).max(200);
+                    let cur = resize.width.try_get_untracked().unwrap_or(260).clamp(200, max_w);
                     let is_rtl = !ltr_only && i18n.ui_dir() == "rtl";
                     let next_opt = match ev.key().as_str() {
                         "ArrowLeft" => Some(if is_rtl { cur + 16 } else { cur - 16 }),
@@ -594,7 +595,7 @@ pub fn ExoSplitAsideShell(
                         ev.prevent_default();
                         let clamped = raw_next.clamp(200, max_w);
                         if clamped != cur {
-                            resize.width.set(clamped);
+                            let _ = resize.width.try_set(clamped);
                             resize.on_commit.run(clamped);
                         }
                     }
@@ -621,7 +622,7 @@ pub fn ExoSplitContentShell(
 
     view! {
         <div class="exo-gh-content">
-            <Show when=move || resize.collapsed.get()>
+            <Show when=move || resize.collapsed.try_get().unwrap_or(false)>
                 <div class="exo-gh-expand-bar">
                     <button
                         type="button"
@@ -629,7 +630,7 @@ pub fn ExoSplitContentShell(
                         title=expand_title
                         aria-label=expand_title
                         on:click=move |_| {
-                            resize.collapsed.set(false);
+                            let _ = resize.collapsed.try_set(false);
                             resize.on_toggle_collapsed.run(false);
                         }
                     >
@@ -682,19 +683,19 @@ pub fn ExoSplitNav(
                                         view! {
                                             <button
                                                 type="button"
-                                                class=move || if active_sig.get() {
+                                                class=move || if active_sig.try_get().unwrap_or(false) {
                                                     "exo-gh-nav-item exo-gh-nav-item-active"
                                                 } else {
                                                     "exo-gh-nav-item"
                                                 }
-                                                aria-current=move || if active_sig.get() { Some("page") } else { None }
+                                                aria-current=move || if active_sig.try_get().unwrap_or(false) { Some("page") } else { None }
                                                 on:click=move |_| on_clk.run(())
                                             >
                                                 <SplitNavSvg icon=item.icon />
                                                 <span class="exo-gh-nav-label">
                                                     {move || {
                                                         if let Some(cnt_sig) = label_count {
-                                                            i18n.tr_count(key, fallback, cnt_sig.get())
+                                                            i18n.tr_count(key, fallback, cnt_sig.try_get().unwrap_or(0))
                                                         } else {
                                                             i18n.tr(key, fallback)
                                                         }
@@ -745,7 +746,8 @@ pub fn ExoReactiveSplitNav(
             <ExoSplitAsideShell resize=resize nav_aria_label=nav_aria_label>
                 {move || {
                     groups
-                        .get()
+                        .try_get()
+                        .unwrap_or_default()
                         .into_iter()
                         .map(|group| {
                             let heading = group.heading;
@@ -833,7 +835,7 @@ pub fn ChevronToggleIcon(#[prop(into)] expanded: Signal<bool>) -> impl IntoView 
             stroke-linecap="round"
             stroke-linejoin="round"
             aria-hidden="true"
-            class=move || if expanded.get() { "exo-chevron-icon exo-chevron-icon-open" } else { "exo-chevron-icon" }
+            class=move || if expanded.try_get().unwrap_or(false) { "exo-chevron-icon exo-chevron-icon-open" } else { "exo-chevron-icon" }
         >
             <path d="m4 6 4 4 4-4" />
         </svg>

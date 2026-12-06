@@ -6,11 +6,16 @@ use loro::{
     LoroDoc, LoroText,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
 };
+use std::task::{Context, Poll, Waker};
 use wasm_bindgen::JsCast;
 use web_sys::{RequestCache, RequestCredentials};
 
@@ -1964,6 +1969,472 @@ pub fn use_alive_guard() -> AliveGuard {
     AliveGuard::new()
 }
 
+struct ScopeTimerEntry {
+    completed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+#[derive(Default)]
+struct ScopeRecord {
+    alive: bool,
+    children: Vec<u64>,
+    debounce_slots: HashMap<u64, u64>,
+    active_timers: HashMap<u64, ScopeTimerEntry>,
+}
+
+struct ScopeRegistry {
+    next_id: u64,
+    scopes: HashMap<u64, ScopeRecord>,
+}
+
+impl Default for ScopeRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            scopes: HashMap::new(),
+        }
+    }
+}
+
+static SCOPE_REGISTRY: OnceLock<Mutex<ScopeRegistry>> = OnceLock::new();
+
+fn scope_registry() -> &'static Mutex<ScopeRegistry> {
+    SCOPE_REGISTRY.get_or_init(|| Mutex::new(ScopeRegistry::default()))
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+#[derive(Default)]
+struct WasmScopeResources {
+    abort_ctrl: Option<web_sys::AbortController>,
+    timers: HashMap<u64, (i32, wasm_bindgen::closure::Closure<dyn FnMut()>)>,
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+thread_local! {
+    static WASM_SCOPE_RESOURCES: RefCell<HashMap<u64, WasmScopeResources>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+fn wasm_clear_timer_entry(scope_id: u64, entry_id: u64) {
+    let removed = WASM_SCOPE_RESOURCES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.get_mut(&scope_id)
+            .and_then(|res| res.timers.remove(&entry_id))
+    });
+    if let Some((tid, _closure)) = removed {
+        if let Some(win) = web_sys::window() {
+            win.clear_timeout_with_handle(tid);
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+fn wasm_clear_timer_entry(_scope_id: u64, _entry_id: u64) {}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+fn wasm_dispose_scope_resources(scope_id: u64) {
+    let removed = WASM_SCOPE_RESOURCES.with(|cell| cell.borrow_mut().remove(&scope_id));
+    if let Some(mut res) = removed {
+        if let Some(ctrl) = res.abort_ctrl.take() {
+            ctrl.abort();
+        }
+        if let Some(win) = web_sys::window() {
+            for (_entry_id, (tid, _closure)) in res.timers.drain() {
+                win.clear_timeout_with_handle(tid);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+fn wasm_dispose_scope_resources(_scope_id: u64) {}
+
+fn dispose_scope_tree(root_id: u64) {
+    let mut disposed_ids = Vec::new();
+    let mut wakers_to_wake = Vec::new();
+    {
+        let mut reg = scope_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            if let Some(mut rec) = reg.scopes.remove(&id) {
+                rec.alive = false;
+                stack.extend(rec.children.into_iter());
+                for (_entry_id, entry) in rec.active_timers.into_iter() {
+                    entry.cancelled.store(true, Ordering::SeqCst);
+                    if let Ok(mut wg) = entry.waker.lock() {
+                        if let Some(w) = wg.take() {
+                            wakers_to_wake.push(w);
+                        }
+                    }
+                }
+                disposed_ids.push(id);
+            }
+        }
+    }
+    for w in wakers_to_wake {
+        w.wake();
+    }
+    for id in disposed_ids {
+        wasm_dispose_scope_resources(id);
+    }
+}
+
+fn schedule_scope_timer(scope_id: u64, debounce_slot: Option<u64>, ms: i32) -> ScopeTimerFuture {
+    let completed = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+
+    let mut superseded: Option<(u64, Option<Waker>)> = None;
+    let entry_id_opt: Option<u64>;
+
+    {
+        let mut reg = scope_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let is_alive = reg.scopes.get(&scope_id).is_some_and(|r| r.alive);
+        if !is_alive {
+            cancelled.store(true, Ordering::SeqCst);
+            return ScopeTimerFuture {
+                scope_id,
+                entry_id: 0,
+                completed,
+                cancelled,
+                waker,
+            };
+        }
+        let eid = reg.next_id;
+        reg.next_id = reg.next_id.saturating_add(1);
+        if let Some(rec) = reg.scopes.get_mut(&scope_id) {
+            if let Some(slot_id) = debounce_slot {
+                if let Some(prev_eid) = rec.debounce_slots.insert(slot_id, eid) {
+                    if let Some(prev_entry) = rec.active_timers.remove(&prev_eid) {
+                        prev_entry.cancelled.store(true, Ordering::SeqCst);
+                        let prev_waker = prev_entry.waker.lock().ok().and_then(|mut wg| wg.take());
+                        superseded = Some((prev_eid, prev_waker));
+                    } else {
+                        superseded = Some((prev_eid, None));
+                    }
+                }
+            }
+            rec.active_timers.insert(
+                eid,
+                ScopeTimerEntry {
+                    completed: Arc::clone(&completed),
+                    cancelled: Arc::clone(&cancelled),
+                    waker: Arc::clone(&waker),
+                },
+            );
+        }
+        entry_id_opt = Some(eid);
+    }
+
+    if let Some((prev_eid, prev_waker)) = superseded {
+        wasm_clear_timer_entry(scope_id, prev_eid);
+        if let Some(w) = prev_waker {
+            w.wake();
+        }
+    }
+
+    let entry_id = entry_id_opt.unwrap_or(0);
+    #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+    {
+        let comp_cb = Arc::clone(&completed);
+        let cancel_cb = Arc::clone(&cancelled);
+        let waker_cb = Arc::clone(&waker);
+        let cb = wasm_bindgen::closure::Closure::wrap(Box::new(move || {
+            let still_live = !cancel_cb.load(Ordering::SeqCst)
+                && scope_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scopes
+                    .get_mut(&scope_id)
+                    .is_some_and(|rec| {
+                        rec.active_timers.remove(&entry_id);
+                        rec.alive
+                    });
+            if still_live {
+                comp_cb.store(true, Ordering::SeqCst);
+            } else {
+                cancel_cb.store(true, Ordering::SeqCst);
+            }
+            if let Ok(mut wg) = waker_cb.lock() {
+                if let Some(w) = wg.take() {
+                    w.wake();
+                }
+            }
+            WASM_SCOPE_RESOURCES.with(|cell| {
+                let mut map = cell.borrow_mut();
+                if let Some(res) = map.get_mut(&scope_id) {
+                    res.timers.remove(&entry_id);
+                }
+            });
+        }) as Box<dyn FnMut()>);
+
+        let scheduled = web_sys::window().and_then(|win| {
+            win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                ms.max(0),
+            )
+            .ok()
+        });
+        if let Some(tid) = scheduled {
+            WASM_SCOPE_RESOURCES.with(|cell| {
+                let mut map = cell.borrow_mut();
+                map.entry(scope_id)
+                    .or_default()
+                    .timers
+                    .insert(entry_id, (tid, cb));
+            });
+        } else {
+            cancelled.store(true, Ordering::SeqCst);
+            if let Ok(mut reg) = scope_registry().lock() {
+                if let Some(rec) = reg.scopes.get_mut(&scope_id) {
+                    rec.active_timers.remove(&entry_id);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+    let _ = ms;
+
+    ScopeTimerFuture {
+        scope_id,
+        entry_id,
+        completed,
+        cancelled,
+        waker,
+    }
+}
+
+pub struct ScopeTimerFuture {
+    scope_id: u64,
+    entry_id: u64,
+    completed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Future for ScopeTimerFuture {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Poll::Ready(false);
+        }
+        if self.completed.load(Ordering::SeqCst) {
+            let alive = scope_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scopes
+                .get(&self.scope_id)
+                .is_some_and(|r| r.alive);
+            return Poll::Ready(alive);
+        }
+        if let Ok(mut wg) = self.waker.lock() {
+            *wg = Some(cx.waker().clone());
+        }
+        // Re-check after storing waker to prevent missed wakeups.
+        if self.cancelled.load(Ordering::SeqCst) {
+            Poll::Ready(false)
+        } else if self.completed.load(Ordering::SeqCst) {
+            Poll::Ready(
+                scope_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scopes
+                    .get(&self.scope_id)
+                    .is_some_and(|r| r.alive),
+            )
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for ScopeTimerFuture {
+    fn drop(&mut self) {
+        if self.entry_id != 0 && !self.completed.load(Ordering::SeqCst) {
+            self.cancelled.store(true, Ordering::SeqCst);
+            if let Ok(mut reg) = scope_registry().lock() {
+                if let Some(rec) = reg.scopes.get_mut(&self.scope_id) {
+                    rec.active_timers.remove(&self.entry_id);
+                }
+            }
+            wasm_clear_timer_entry(self.scope_id, self.entry_id);
+        }
+    }
+}
+
+/// Owner-bound RAII scope managing child cleanup, cancellable timers, and browser `AbortController`
+/// HTTP fetch cancellation aligned with Leptos 0.8 `Owner` lifetimes (ADR 006-stack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerScope(u64);
+
+impl OwnerScope {
+    pub fn new() -> Self {
+        let id = {
+            let mut reg = scope_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let id = reg.next_id;
+            reg.next_id = reg.next_id.saturating_add(1);
+            reg.scopes.insert(
+                id,
+                ScopeRecord {
+                    alive: true,
+                    ..Default::default()
+                },
+            );
+            id
+        };
+        if Owner::current().is_some() {
+            on_cleanup(move || {
+                dispose_scope_tree(id);
+            });
+        }
+        Self(id)
+    }
+
+    pub fn child_of(parent: OwnerScope) -> Self {
+        let mut reg = scope_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = reg.next_id;
+        reg.next_id = reg.next_id.saturating_add(1);
+        let parent_alive = reg.scopes.get(&parent.0).is_some_and(|r| r.alive);
+        if parent_alive {
+            reg.scopes.insert(
+                id,
+                ScopeRecord {
+                    alive: true,
+                    ..Default::default()
+                },
+            );
+            if let Some(p_rec) = reg.scopes.get_mut(&parent.0) {
+                p_rec.children.push(id);
+            }
+        }
+        Self(id)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        scope_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scopes
+            .get(&self.0)
+            .is_some_and(|r| r.alive)
+    }
+
+    pub fn dispose(&self) {
+        dispose_scope_tree(self.0);
+    }
+
+    pub fn sleep_ms(&self, ms: i32) -> ScopeTimerFuture {
+        schedule_scope_timer(self.0, None, ms)
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+    pub fn abort_signal(&self) -> Option<web_sys::AbortSignal> {
+        if !self.is_alive() {
+            return None;
+        }
+        WASM_SCOPE_RESOURCES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let res = map.entry(self.0).or_default();
+            if res.abort_ctrl.is_none() {
+                res.abort_ctrl = web_sys::AbortController::new().ok();
+            }
+            res.abort_ctrl.as_ref().map(|c| c.signal())
+        })
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+    pub fn abort_signal(&self) -> Option<web_sys::AbortSignal> {
+        None
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+    pub fn abort_and_reset(&self) {
+        let old = WASM_SCOPE_RESOURCES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            map.get_mut(&self.0).and_then(|res| res.abort_ctrl.take())
+        });
+        if let Some(ctrl) = old {
+            ctrl.abort();
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+    pub fn abort_and_reset(&self) {}
+}
+
+impl Default for OwnerScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn use_owner_scope() -> OwnerScope {
+    OwnerScope::new()
+}
+
+/// Owner-bound superseding debounce timer that immediately cancels prior pending browser
+/// timeouts via `clear_timeout_with_handle` whenever re-armed or disposed (ADR 006-stack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebounceTimer {
+    scope: OwnerScope,
+    slot_id: u64,
+}
+
+impl DebounceTimer {
+    pub fn new(scope: OwnerScope) -> Self {
+        let slot_id = {
+            let mut reg = scope_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let sid = reg.next_id;
+            reg.next_id = reg.next_id.saturating_add(1);
+            sid
+        };
+        Self { scope, slot_id }
+    }
+
+    pub fn cancel(&self) {
+        let mut removed_eid: Option<(u64, Option<Waker>)> = None;
+        {
+            let mut reg = scope_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = reg.scopes.get_mut(&self.scope.0) {
+                if let Some(prev_eid) = rec.debounce_slots.remove(&self.slot_id) {
+                    if let Some(prev_entry) = rec.active_timers.remove(&prev_eid) {
+                        prev_entry.cancelled.store(true, Ordering::SeqCst);
+                        let w = prev_entry.waker.lock().ok().and_then(|mut wg| wg.take());
+                        removed_eid = Some((prev_eid, w));
+                    } else {
+                        removed_eid = Some((prev_eid, None));
+                    }
+                }
+            }
+        }
+        if let Some((prev_eid, w_opt)) = removed_eid {
+            wasm_clear_timer_entry(self.scope.0, prev_eid);
+            if let Some(w) = w_opt {
+                w.wake();
+            }
+        }
+    }
+
+    pub fn wait_ms(&self, ms: i32) -> ScopeTimerFuture {
+        schedule_scope_timer(self.scope.0, Some(self.slot_id), ms)
+    }
+}
+
 /// Explicit session finite-state machine (ADR 001-005 & 001-006).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2739,6 +3210,45 @@ mod tests {
             ..Default::default()
         };
         assert!(!collab_state.is_read_only());
+    }
+
+    #[test]
+    fn tier1_owner_scope_hierarchy_and_debounce_supersession() {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        unsafe fn noop_clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTABLE)
+        }
+        unsafe fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+        let raw = RawWaker::new(std::ptr::null(), &VTABLE);
+        let waker = unsafe { Waker::from_raw(raw) };
+        let mut cx = Context::from_waker(&waker);
+
+        let parent = OwnerScope::new();
+        let child = OwnerScope::child_of(parent);
+        let debounce = DebounceTimer::new(child);
+
+        assert!(parent.is_alive());
+        assert!(child.is_alive());
+
+        // Arm debounce #1, then immediately supersede with debounce #2
+        let mut fut1 = debounce.wait_ms(160);
+        let mut fut2 = debounce.wait_ms(160);
+        assert_eq!(Pin::new(&mut fut1).poll(&mut cx), Poll::Ready(false));
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Pending);
+
+        // Disposing parent recursively disposes child and cancels all pending waits
+        parent.dispose();
+        assert!(!parent.is_alive());
+        assert!(!child.is_alive());
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(false));
+
+        // New child attached to already-disposed parent starts disposed
+        let dead_child = OwnerScope::child_of(parent);
+        assert!(!dead_child.is_alive());
+        let mut dead_sleep = dead_child.sleep_ms(50);
+        assert_eq!(Pin::new(&mut dead_sleep).poll(&mut cx), Poll::Ready(false));
     }
 }
 

@@ -357,10 +357,22 @@ async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
         false
     };
     let auth_ok = state.neon_auth_base_url.is_some() && state.neon_auth_jwks_url.is_some();
+    let git_sha = std::env::var("EXONOVEL_GIT_SHA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("EXONOVEL_GIT_SHA").map(str::to_string));
+    let build_time = std::env::var("EXONOVEL_BUILD_TIME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("EXONOVEL_BUILD_TIME").map(str::to_string));
 
     Json(serde_json::json!({
         "ok": true,
         "runtime": "rust-leptos",
+        "gitSha": git_sha,
+        "buildTime": build_time,
         "services": {
             "postgres": db_ok,
             "auth": auth_ok,
@@ -1679,5 +1691,26 @@ mod tests {
                     && !c.contains("Partitioned")),
             "sign-out must expire legacy unpartitioned active cookie: {cookies:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_exposes_runtime_and_build_identity_fields() {
+        let app = build_api_test_router(test_state());
+        let req = axum::extract::Request::builder()
+            .method("GET")
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.expect("health oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read health body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("health response should be valid JSON");
+        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert_eq!(parsed["runtime"].as_str(), Some("rust-leptos"));
+        assert!(parsed.get("gitSha").is_some());
+        assert!(parsed.get("buildTime").is_some());
     }
 }

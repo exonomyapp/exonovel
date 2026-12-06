@@ -25,7 +25,7 @@ import {
   unignoreFileInGitignore,
   updateSyncConsoleUiPrefs,
 } from './githubSync.ts';
-import { hydrateSyncBaselinesFromDb } from './neonDb.ts';
+import { getNeonPostgresVersion, hydrateSyncBaselinesFromDb } from './neonDb.ts';
 import {
   claimWorkspacePasscode,
   clearWorkspaceSessionCookie,
@@ -81,13 +81,16 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    const pgInfo = await getNeonPostgresVersion().catch(() => null);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       mode: 'sync-console',
       githubConfigured: Boolean(process.env.GITHUB_PAT?.trim()),
       passcodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+      pgVersion: pgInfo?.serverVersion || null,
+      pgMajorVersion: pgInfo?.majorVersion || null,
     });
   });
 

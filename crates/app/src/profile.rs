@@ -7,12 +7,12 @@ use crate::{
         active_persona_for_user, apply_persona_to_user, authed_get, authed_post, authed_put,
         copy_text_to_clipboard, display_name_for_user, extract_api_error_message,
         invite_url_for_code, is_safe_avatar_url, load_authenticated_user, resolve_fresh_jwt,
-        save_profile_patch, short_did_preview, upload_avatar_file, use_alive_guard, ActiveTab,
-        AuthConfigResponse, BillingLedgerItem, BillingResponse, CopyIcon, CreateInviteResponse,
-        GroupView, GroupsResponse, InviteView, InvitesResponse, LocaleFlag,
-        NotificationPreferences, NotificationPrefsResponse, PersonasResponse, ProfileTab,
-        ReceivedScratchpadInviteView, ReferralView, ReferrerInfo, VerifiedUser, WorkSummaryView,
-        WorksResponse,
+        save_profile_patch, short_did_preview, upload_avatar_file, use_alive_guard,
+        use_owner_scope, ActiveTab, AuthConfigResponse, BillingLedgerItem, BillingResponse,
+        CopyIcon, CreateInviteResponse, GroupView, GroupsResponse, InviteView, InvitesResponse,
+        LocaleFlag, NotificationPreferences, NotificationPrefsResponse, OwnerScope,
+        PersonasResponse, ProfileTab, ReceivedScratchpadInviteView, ReferralView, ReferrerInfo,
+        VerifiedUser, WorkSummaryView, WorksResponse,
     },
     session::SessionController,
     ui::{
@@ -38,6 +38,8 @@ pub fn ProfileView(
     let live = use_live_sync();
     let i18n = use_i18n();
     let alive = use_alive_guard();
+    let scope = use_owner_scope();
+    let fetch_scope = OwnerScope::child_of(scope);
     let session_ctrl = use_context::<SessionController>();
     let current_epoch = move || -> u64 {
         session_ctrl
@@ -48,7 +50,7 @@ pub fn ProfileView(
     let is_epoch_current = move |captured_epoch: u64| -> bool {
         session_ctrl.is_none_or(|sc| sc.is_epoch_current(captured_epoch))
     };
-    let last_tenant_did = StoredValue::new(None::<String>);
+    let last_tenant_did = StoredValue::new(Option::<Option<String>>::None);
 
     let (active_profile_tab, set_active_profile_tab) = signal(
         initial_tab
@@ -57,9 +59,9 @@ pub fn ProfileView(
     );
     if let Some(ext_sig) = initial_tab {
         Effect::new(move |_| {
-            if let Some(tab) = ext_sig.get() {
-                set_active_profile_tab.set(tab);
-                ext_sig.set(None);
+            if let Some(tab) = ext_sig.try_get().flatten() {
+                let _ = set_active_profile_tab.try_set(tab);
+                let _ = ext_sig.try_set(None);
             }
         });
     }
@@ -106,10 +108,10 @@ pub fn ProfileView(
     let (pinned_input, set_pinned_input) = signal::<Vec<String>>(Vec::new());
 
     Effect::new(move |_| {
-        if let Some(u) = current_user.get() {
+        if let Some(u) = current_user.try_get().flatten() {
             if let Some(p) = u.profile {
-                set_pinned_ui.set(p.preferred_ui_locales);
-                set_pinned_input.set(p.preferred_input_locales);
+                let _ = set_pinned_ui.try_set(p.preferred_ui_locales);
+                let _ = set_pinned_input.try_set(p.preferred_input_locales);
             }
         }
     });
@@ -118,6 +120,8 @@ pub fn ProfileView(
         let alive = alive.clone();
         move || {
             let captured_epoch = current_epoch();
+            fetch_scope.abort_and_reset();
+            let fetch_sig = fetch_scope.abort_signal();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
@@ -129,7 +133,11 @@ pub fn ProfileView(
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = authed_get("/api/groups", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/groups", Some(&jwt))
+                    .abort_signal(fetch_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -141,7 +149,11 @@ pub fn ProfileView(
                         }
                     }
                 }
-                if let Ok(resp) = authed_get("/api/invites", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/invites", Some(&jwt))
+                    .abort_signal(fetch_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -156,7 +168,11 @@ pub fn ProfileView(
                         }
                     }
                 }
-                if let Ok(resp) = authed_get("/api/billing", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/billing", Some(&jwt))
+                    .abort_signal(fetch_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -169,7 +185,11 @@ pub fn ProfileView(
                         }
                     }
                 }
-                if let Ok(resp) = authed_get("/api/works", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/works", Some(&jwt))
+                    .abort_signal(fetch_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -182,6 +202,7 @@ pub fn ProfileView(
                     }
                 }
                 if let Ok(resp) = authed_get("/api/notifications/preferences", Some(&jwt))
+                    .abort_signal(fetch_sig.as_ref())
                     .send()
                     .await
                 {
@@ -201,9 +222,15 @@ pub fn ProfileView(
     };
 
     Effect::new(move |_| {
-        let next_did = current_user.get().and_then(|u| u.did_peer);
-        if next_did != last_tenant_did.get_value() {
-            last_tenant_did.set_value(next_did);
+        let Some(prev_opt) = last_tenant_did.try_get_value() else {
+            return;
+        };
+        let target_opt = current_user
+            .try_get()
+            .flatten()
+            .map(|u| u.did_peer.clone());
+        if prev_opt != target_opt {
+            let _ = last_tenant_did.try_set_value(target_opt.clone());
             let _ = set_groups.try_set(Vec::new());
             let _ = set_works.try_set(Vec::new());
             let _ = set_invites.try_set(Vec::new());
@@ -216,8 +243,12 @@ pub fn ProfileView(
             let _ = set_profile_notice.try_set(None);
             let _ = set_editing_persona_did.try_set(None);
             let _ = set_editing_email.try_set(false);
+            if target_opt.is_some() {
+                reload_profile_hub();
+            } else {
+                fetch_scope.abort_and_reset();
+            }
         }
-        reload_profile_hub();
     });
 
     let accept_received_scratchpad_invite = {
@@ -1561,9 +1592,14 @@ pub fn ProfileView(
                                                                 class="exo-btn exo-btn-primary"
                                                                 disabled=move || {
                                                                     accepting_pad_id
-                                                                        .get()
+                                                                        .try_get()
+                                                                        .flatten()
                                                                         .as_deref()
-                                                                        .is_some_and(|x| pad_id_sv.with_value(|p| x == p))
+                                                                        .is_some_and(|x| {
+                                                                            pad_id_sv
+                                                                                .try_with_value(|p| x == p)
+                                                                                .unwrap_or(false)
+                                                                        })
                                                                 }
                                                                 on:click=move |_| accept_fn(pad_id.clone(), ntf_id.clone())
                                                             >
@@ -1704,7 +1740,7 @@ pub fn ProfileView(
                                                     {move || i18n.tr("groups_also_include_label", "Also include in this invitation:")}
                                                 </div>
                                                 <div class="exo-readers-check-list">
-                                                    {selectable_extras_sv.get_value().into_iter().map(|(eg_id, eg_name, is_coll)| {
+                                                    {selectable_extras_sv.try_get_value().unwrap_or_default().into_iter().map(|(eg_id, eg_name, is_coll)| {
                                                         let eg_id_chk = eg_id.clone();
                                                         let eg_id_chg = eg_id.clone();
                                                         view! {
@@ -1740,10 +1776,12 @@ pub fn ProfileView(
                                                         class="exo-btn exo-btn-primary"
                                                         style="min-height: 36px; font-size: 14px;"
                                                         on:click=move |_| {
-                                                            create_and_copy_invite(
-                                                                Some(gid_submit_sv.get_value()),
-                                                                readers_extra_group_ids.get_untracked(),
-                                                            );
+                                                            if let Some(gid_val) = gid_submit_sv.try_get_value() {
+                                                                create_and_copy_invite(
+                                                                    Some(gid_val),
+                                                                    readers_extra_group_ids.try_get_untracked().unwrap_or_default(),
+                                                                );
+                                                            }
                                                         }
                                                     >
                                                         {move || i18n.tr("invites_create_btn", "Create Invite Link")}
@@ -2256,38 +2294,58 @@ pub fn ProfileView(
                                                 {move || i18n.tr("persona_edit_btn", "Edit Persona & Avatar")}
                                             </button>
 
-                                            <Show when=move || editing_persona_did.get().as_deref() == Some(p_did_val.get_value().as_str())>
+                                            <Show when=move || {
+                                                let cur = editing_persona_did.try_get().flatten();
+                                                let target = p_did_val.try_get_value();
+                                                cur.is_some() && cur == target
+                                            }>
                                                 <div style="display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--border);">
                                                     <input
                                                         type="text"
                                                         class="exo-input"
                                                         placeholder=move || i18n.tr("persona_display_ph", "Display name")
-                                                        prop:value=move || edit_p_name.get()
-                                                        on:input=move |ev| set_edit_p_name.set(event_target_value(&ev))
+                                                        prop:value=move || edit_p_name.try_get().unwrap_or_default()
+                                                        on:input=move |ev| {
+                                                            let _ = set_edit_p_name.try_set(event_target_value(&ev));
+                                                        }
                                                     />
                                                     <input
                                                         type="text"
                                                         class="exo-input"
                                                         placeholder=move || i18n.tr("persona_handle_ph", "Handle")
-                                                        prop:value=move || edit_p_handle.get()
-                                                        on:input=move |ev| set_edit_p_handle.set(event_target_value(&ev))
+                                                        prop:value=move || edit_p_handle.try_get().unwrap_or_default()
+                                                        on:input=move |ev| {
+                                                            let _ = set_edit_p_handle.try_set(event_target_value(&ev));
+                                                        }
                                                     />
                                                     <input
                                                         type="text"
                                                         class="exo-input"
                                                         placeholder=move || i18n.tr("persona_bio_ph", "Bio")
-                                                        prop:value=move || edit_p_bio.get()
-                                                        on:input=move |ev| set_edit_p_bio.set(event_target_value(&ev))
+                                                        prop:value=move || edit_p_bio.try_get().unwrap_or_default()
+                                                        on:input=move |ev| {
+                                                            let _ = set_edit_p_bio.try_set(event_target_value(&ev));
+                                                        }
                                                     />
                                                     <ExoFileButton
                                                         label=Signal::derive(move || i18n.tr("persona_choose_avatar_btn", "Choose Persona Photo"))
-                                                        on_data_url=Callback::new(move |url| upload_persona_avatar_data_url(p_did_val.get_value(), url))
-                                                        on_error=Callback::new(move |err| set_profile_notice.set(Some(err)))
+                                                        on_data_url=Callback::new(move |url| {
+                                                            if let Some(d) = p_did_val.try_get_value() {
+                                                                upload_persona_avatar_data_url(d, url);
+                                                            }
+                                                        })
+                                                        on_error=Callback::new(move |err| {
+                                                            let _ = set_profile_notice.try_set(Some(err));
+                                                        })
                                                     />
                                                     <button
                                                         type="button"
                                                         class="exo-btn exo-btn-primary"
-                                                        on:click=move |_| save_persona_edits(p_did_val.get_value())
+                                                        on:click=move |_| {
+                                                            if let Some(d) = p_did_val.try_get_value() {
+                                                                save_persona_edits(d);
+                                                            }
+                                                        }
                                                     >
                                                         {move || i18n.tr("persona_save_btn", "Save Persona")}
                                                     </button>

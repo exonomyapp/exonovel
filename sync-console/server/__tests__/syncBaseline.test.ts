@@ -489,6 +489,38 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.equal(recovered.writtenToDisk, true);
     assert.equal(recovered.totalCount, 2);
   });
+
+  it('captures deployed gitSha and buildTime from ExoNovel /api/health during production probe', async () => {
+    const deployedSha = 'f'.repeat(40);
+    const builtAt = '2026-12-05T15:00:00Z';
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/health')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            runtime: 'rust-leptos',
+            gitSha: deployedSha,
+            buildTime: builtAt,
+            services: { postgres: true, auth: true },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('<html><title>ExoNovel</title></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }) as typeof fetch;
+
+    const probe = await githubSync.probeProductionSite();
+    assert.equal(probe.allHealthy, true);
+    assert.equal(probe.gitSha, deployedSha);
+    assert.equal(probe.buildTime, builtAt);
+    const healthItem = probe.results.find((r) => r.path === '/api/health');
+    assert.ok(healthItem?.note.includes('rust-leptos'));
+    assert.ok(healthItem?.note.includes('fffffff'));
+  });
 });
 
 process.on('exit', () => {

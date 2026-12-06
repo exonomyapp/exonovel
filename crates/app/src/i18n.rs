@@ -157,25 +157,26 @@ pub fn InputLocaleBar(
     let pinned_sv = StoredValue::new(pinned_codes);
 
     let options = Signal::derive(move || {
-        let catalog = i18n.catalog.get();
-        let filtered: Vec<LocaleDescriptor> = pinned_sv.with_value(|pinned| {
-            if pinned.is_empty() {
-                catalog.clone()
-            } else {
-                let subset: Vec<LocaleDescriptor> = catalog
-                    .iter()
-                    .filter(|l| {
-                        pinned.contains(&l.code) || l.code == i18n.input_locale.get()
-                    })
-                    .cloned()
-                    .collect();
-                if subset.is_empty() {
+        let catalog = i18n.catalog.try_get().unwrap_or_default();
+        let active_input = i18n.input_locale.try_get().unwrap_or_else(|| "en".to_string());
+        let filtered: Vec<LocaleDescriptor> = pinned_sv
+            .try_with_value(|pinned| {
+                if pinned.is_empty() {
                     catalog.clone()
                 } else {
-                    subset
+                    let subset: Vec<LocaleDescriptor> = catalog
+                        .iter()
+                        .filter(|l| pinned.contains(&l.code) || l.code == active_input)
+                        .cloned()
+                        .collect();
+                    if subset.is_empty() {
+                        catalog.clone()
+                    } else {
+                        subset
+                    }
                 }
-            }
-        });
+            })
+            .unwrap_or_else(|| catalog.clone());
         filtered
             .into_iter()
             .map(|loc| {

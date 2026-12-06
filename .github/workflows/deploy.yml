@@ -25,6 +25,20 @@ jobs:
         shell: bash -eo pipefail {0}
     env:
       CARGO_TERM_COLOR: always
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: exonovel_test_owner
+          POSTGRES_PASSWORD: exonovel_test_password
+          POSTGRES_DB: exonovel_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U exonovel_test_owner -d exonovel_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout repository
@@ -84,13 +98,21 @@ jobs:
         with:
           tool: cargo-leptos
 
+      - name: Set build identity metadata for /api/health probe
+        run: |
+          echo "EXONOVEL_GIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}" >> "$GITHUB_ENV"
+          echo "EXONOVEL_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
       - name: Type-check server crate (SSR)
         run: cargo check -p exonovel-server --all-targets --features ssr 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Type-check browser WebAssembly crate (hydrate)
         run: cargo check -p exonovel-frontend --target wasm32-unknown-unknown --features hydrate 2>&1 | tee -a /tmp/ci-build.log
 
-      - name: Run server unit tests (SSR)
+      - name: Run server unit & PostgreSQL 18 RLS integration tests (SSR)
+        env:
+          DATABASE_URL: postgres://exonovel_test_owner:exonovel_test_password@127.0.0.1:5432/exonovel_test
+          DATABASE_RUNTIME_ROLE: exonovel_app_test
         run: cargo test -p exonovel-server --features ssr 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Build finished ExoNovel release binary and WASM site assets
@@ -216,11 +238,12 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          EXONOVEL_GIT_SHA: ${{ github.sha }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: DATABASE_URL,DATABASE_URL_UNPOOLED
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,EXONOVEL_GIT_SHA
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -260,6 +283,8 @@ jobs:
             upsert_env_value "DATABASE_URL" "${DATABASE_URL:-}"
             upsert_env_value "DATABASE_URL_UNPOOLED" "${DATABASE_URL_UNPOOLED:-}"
             upsert_env_value "DATABASE_RUNTIME_ROLE" "exonovel_app"
+            upsert_env_value "EXONOVEL_GIT_SHA" "${EXONOVEL_GIT_SHA:-}"
+            upsert_env_value "EXONOVEL_BUILD_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             ensure_env_default "BREVO_SENDER_NOTES_EMAIL" "notes@exosystems.net"
             ensure_env_default "BREVO_SENDER_NOTES_NAME" "Notes from ExoNovel"
             ensure_env_default "BREVO_SENDER_NOREPLY_EMAIL" "noreply@exosystems.net"
@@ -306,9 +331,11 @@ jobs:
             sudo systemctl restart exonovel
 
             for i in $(seq 1 15); do
-              if curl -fsS "http://127.0.0.1:3001/api/health" | grep -q '"runtime":"rust-leptos"' \
+              HEALTH_JSON=$(curl -fsS "http://127.0.0.1:3001/api/health" || true)
+              if echo "$HEALTH_JSON" | grep -q '"runtime":"rust-leptos"' \
+                && { [ -z "${EXONOVEL_GIT_SHA:-}" ] || echo "$HEALTH_JSON" | grep -q "\"gitSha\":\"${EXONOVEL_GIT_SHA}\""; } \
                 && curl -fsS "http://127.0.0.1:3001/" | grep -q 'ExoNovel'; then
-                echo "ExoNovel service and SSR shell healthy on 127.0.0.1:3001."
+                echo "ExoNovel service and SSR shell healthy on 127.0.0.1:3001 (SHA ${EXONOVEL_GIT_SHA:-unknown})."
                 exit 0
               fi
               sleep 2

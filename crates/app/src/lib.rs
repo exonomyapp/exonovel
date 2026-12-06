@@ -12,6 +12,8 @@ mod scratchpad;
 mod session;
 mod ui;
 
+use std::sync::{Arc, Mutex};
+
 use gloo_net::http::Request;
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, Title};
@@ -25,19 +27,19 @@ use web_sys::{RequestCache, RequestCredentials};
 use crate::{
     cms::DocsCmsView,
     i18n::{fetch_locale_catalog, fetch_locale_pack, use_i18n, I18nState},
-    live::{spawn_live_sse_connector, LiveSyncState},
+    live::{spawn_live_sse_connector, LiveSseHandle, LiveSyncState},
     models::{
         active_persona_for_user, apply_persona_to_user, authed_get, authed_post,
         copy_text_to_clipboard, detect_browser_timezone, display_name_for_user,
         invalidate_jwt_cache, is_safe_avatar_url, load_authenticated_user, read_session_storage,
         remove_session_storage, resolve_fresh_jwt, save_profile_patch, set_client_expected_did,
-        short_did_preview, sleep_ms, unpinned_authed_get, unpinned_authed_post, use_alive_guard,
-        write_session_storage, ActiveTab, AppearanceMode, AuthConfigResponse, BellIcon, CopyIcon,
-        DeviceAccountsResponse, GitHubLogoIcon, GoogleLogoIcon, GuideChapterDetail,
-        GuideChapterSummary, GuidesListResponse, InvitePreview, LocaleFlag, MonitorIcon, MoonIcon,
-        NotificationItem, NotificationsListResponse, PreferencesSection, ProfilePatchResponse,
-        ProfileTab, RememberedAccountView, SessionPhase, SunIcon, SwitchAccountResponse,
-        VerifiedUser,
+        short_did_preview, unpinned_authed_get, unpinned_authed_post, use_alive_guard,
+        use_owner_scope, write_session_storage, ActiveTab, AppearanceMode, AuthConfigResponse,
+        BellIcon, CopyIcon, DebounceTimer, DeviceAccountsResponse, GitHubLogoIcon, GoogleLogoIcon,
+        GuideChapterDetail, GuideChapterSummary, GuidesListResponse, InvitePreview, LocaleFlag,
+        MonitorIcon, MoonIcon, NotificationItem, NotificationsListResponse, OwnerScope,
+        PreferencesSection, ProfilePatchResponse, ProfileTab, RememberedAccountView, SessionPhase,
+        SunIcon, SwitchAccountResponse, VerifiedUser,
     },
     preferences::PreferencesView,
     profile::ProfileView,
@@ -170,6 +172,10 @@ fn HomeView(
     let i18n = use_i18n();
     let session_ctrl = use_context::<SessionController>().unwrap_or_else(SessionController::new);
     let alive = use_alive_guard();
+    let home_scope = use_owner_scope();
+    let toast_timer = DebounceTimer::new(home_scope);
+    let notif_fetch_scope = OwnerScope::child_of(home_scope);
+    let acct_fetch_scope = OwnerScope::child_of(home_scope);
 
     let (auth_config, set_auth_config) = signal::<Option<AuthConfigResponse>>(None);
     let (loading_session, set_loading_session) = signal(true);
@@ -195,12 +201,26 @@ fn HomeView(
     let (notifications, set_notifications) = signal::<Vec<NotificationItem>>(Vec::new());
     let (unread_count, set_unread_count) = signal(0_usize);
     let (toast_msg, set_toast_msg) = signal::<Option<String>>(None);
-    let (toast_seq, set_toast_seq) = signal(0_u64);
     let (pending_invite, set_pending_invite) = signal::<Option<String>>(None);
     let (pending_scratchpad, set_pending_scratchpad) = signal::<Option<String>>(None);
     let (adding_account, set_adding_account) = signal(false);
-    let sse_run_id = RwSignal::new(0_u64);
-    let (last_sse_key, set_last_sse_key) = signal::<Option<(Option<String>, String)>>(None);
+    let sse_identity_key = Memo::new(move |_| {
+        current_user
+            .try_get()
+            .flatten()
+            .map(|u| (u.did_peer, u.auth_user_id))
+    });
+    let sse_handle: Arc<Mutex<Option<LiveSseHandle>>> = Arc::new(Mutex::new(None));
+    {
+        let sse_handle_cleanup = Arc::clone(&sse_handle);
+        on_cleanup(move || {
+            if let Ok(mut g) = sse_handle_cleanup.lock() {
+                if let Some(h) = g.take() {
+                    h.stop();
+                }
+            }
+        });
+    }
     let preferences_initial_section = RwSignal::new(None::<PreferencesSection>);
     let profile_initial_tab = RwSignal::new(None::<ProfileTab>);
     let active_scratchpad_id = RwSignal::new(None::<String>);
@@ -208,25 +228,19 @@ fn HomeView(
     let (device_accounts, set_device_accounts) = signal::<Vec<RememberedAccountView>>(Vec::new());
     let (switching_account, set_switching_account) = signal(false);
 
-    let is_authenticated = Memo::new(move |_| current_user.get().is_some());
+    let is_authenticated = Memo::new(move |_| current_user.try_get().flatten().is_some());
+    let tenant_authorized =
+        Memo::new(move |_| current_user.try_get().flatten().is_some_and(|u| u.authorized));
 
-    let show_toast = {
-        let alive = alive.clone();
-        move |msg: String| {
-            let _ = set_toast_msg.try_set(Some(msg));
-            let next_seq = toast_seq.try_get_untracked().unwrap_or(0) + 1;
-            let _ = set_toast_seq.try_set(next_seq);
-            let alive = alive.clone();
-            leptos::task::spawn_local(async move {
-                sleep_ms(3000).await;
-                if !alive.is_alive() {
-                    return;
-                }
-                if toast_seq.try_get_untracked() == Some(next_seq) {
-                    let _ = set_toast_msg.try_set(None);
-                }
-            });
-        }
+    let show_toast = move |msg: String| {
+        let _ = set_toast_msg.try_set(Some(msg));
+        let timer = toast_timer;
+        leptos::task::spawn_local(async move {
+            if !timer.wait_ms(3000).await || !home_scope.is_alive() {
+                return;
+            }
+            let _ = set_toast_msg.try_set(None);
+        });
     };
 
     let show_did_copied_toast = move |did: String| {
@@ -245,6 +259,8 @@ fn HomeView(
                 .try_get_untracked()
                 .map(|m| m.identity_epoch)
                 .unwrap_or(0);
+            notif_fetch_scope.abort_and_reset();
+            let notif_sig = notif_fetch_scope.abort_signal();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() {
@@ -258,7 +274,11 @@ fn HomeView(
                 }
                 let ts = js_sys::Date::now() as u64;
                 let url = format!("/api/notifications?ts={ts}");
-                if let Ok(resp) = authed_get(&url, Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get(&url, Some(&jwt))
+                    .abort_signal(notif_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -332,6 +352,8 @@ fn HomeView(
                 .try_get_untracked()
                 .map(|m| m.identity_epoch)
                 .unwrap_or(0);
+            acct_fetch_scope.abort_and_reset();
+            let acct_sig = acct_fetch_scope.abort_signal();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() {
@@ -345,7 +367,11 @@ fn HomeView(
                 }
                 let ts = js_sys::Date::now() as u64;
                 let url = format!("/api/auth/device-accounts?ts={ts}");
-                if let Ok(resp) = authed_get(&url, Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get(&url, Some(&jwt))
+                    .abort_signal(acct_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -417,8 +443,18 @@ fn HomeView(
             let _ = set_chip_open.try_set(false);
             let _ = set_bell_open.try_set(false);
             let _ = persona_menu_open.try_set(false);
+            notif_fetch_scope.abort_and_reset();
+            acct_fetch_scope.abort_and_reset();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
+                struct SwitchingResetGuard(WriteSignal<bool>);
+                impl Drop for SwitchingResetGuard {
+                    fn drop(&mut self) {
+                        let _ = self.0.try_set(false);
+                    }
+                }
+                let _switching_guard = SwitchingResetGuard(set_switching_account);
+
                 if !alive.is_alive() {
                     return;
                 }
@@ -427,7 +463,6 @@ fn HomeView(
                     .clone()
                     .unwrap_or_else(|| "cookie-session".to_string());
                 if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
-                    let _ = set_switching_account.try_set(false);
                     return;
                 }
                 if let Ok(req) = unpinned_authed_post("/api/auth/switch-account", Some(&jwt_header))
@@ -435,7 +470,6 @@ fn HomeView(
                 {
                     if let Ok(resp) = req.send().await {
                         if !alive.is_alive() || !session_ctrl.is_epoch_current(captured_epoch) {
-                            let _ = set_switching_account.try_set(false);
                             return;
                         }
                         if resp.ok() {
@@ -443,7 +477,6 @@ fn HomeView(
                                 if !alive.is_alive()
                                     || !session_ctrl.is_epoch_current(captured_epoch)
                                 {
-                                    let _ = set_switching_account.try_set(false);
                                     return;
                                 }
                                 let owner_did = res.user.did_peer.clone().unwrap_or_default();
@@ -476,10 +509,11 @@ fn HomeView(
                                 let _ = set_session_jwt.try_set(Some(next_jwt));
                                 apply_user_profile_state(&res.user);
                                 let _ = set_current_user.try_set(Some(res.user));
+                                reload_notifications();
+                                reload_device_accounts();
                                 show_toast(
                                     i18n.tr_untracked("device_acct_switched", "Switched account"),
                                 );
-                                let _ = set_switching_account.try_set(false);
                                 return;
                             }
                         }
@@ -493,7 +527,6 @@ fn HomeView(
                     "device_acct_switch_failed",
                     "Could not switch account.",
                 ));
-                let _ = set_switching_account.try_set(false);
             });
         }
     };
@@ -561,6 +594,7 @@ fn HomeView(
                                     let _ = set_session_jwt.try_set(Some(fresh_jwt));
                                     apply_user_profile_state(&next_user);
                                     let _ = set_current_user.try_set(Some(next_user));
+                                    reload_notifications();
                                 } else {
                                     session_ctrl.sign_out();
                                     set_client_expected_did(None);
@@ -778,50 +812,50 @@ fn HomeView(
     });
 
     // Manage global real-time stream keyed strictly on did_peer (+ auth_user_id secondary)
-    Effect::new(move |_| {
-        let next_key = current_user
-            .get()
-            .map(|u| (u.did_peer, u.auth_user_id));
-        if next_key == last_sse_key.get_untracked() {
-            return;
-        }
-        set_last_sse_key.set(next_key.clone());
-        let next_id = sse_run_id.get_untracked().wrapping_add(1);
-        sse_run_id.set(next_id);
-        live.connected.set(false);
-        live.content_arriving.set(false);
-        if next_key.is_some() {
-            spawn_live_sse_connector(
-                live.clone(),
-                auth_config,
-                session_jwt,
-                Signal::derive(move || sse_run_id.get() == next_id && is_authenticated.get()),
-            );
-            reload_notifications();
-            reload_device_accounts();
-        }
-    });
+    {
+        let sse_handle_eff = Arc::clone(&sse_handle);
+        Effect::new(move |_| {
+            let next_key = sse_identity_key.try_get().flatten();
+            if let Ok(mut g) = sse_handle_eff.lock() {
+                if let Some(prev) = g.take() {
+                    prev.stop();
+                }
+            }
+            let _ = live.connected.try_set(false);
+            let _ = live.content_arriving.try_set(false);
+            if next_key.is_some() {
+                let handle = spawn_live_sse_connector(live, auth_config, session_jwt);
+                if let Ok(mut g) = sse_handle_eff.lock() {
+                    *g = Some(handle);
+                }
+                reload_notifications();
+                reload_device_accounts();
+            }
+        });
+    }
 
     Effect::new(move |_| {
-        let _seq = live.pulse_seq.get();
-        if let Some(ev) = live.last_event.get() {
+        let Some(_seq) = live.pulse_seq.try_get() else {
+            return;
+        };
+        if let Some(ev) = live.last_event.try_get().flatten() {
             if ev.entity_kind == "notification" {
                 if ev.op == "insert" {
                     if let Ok(item) = serde_json::from_value::<NotificationItem>(ev.payload.clone()) {
                         let title_push = item.title.clone();
                         let body_push = item.body.clone();
-                        set_notifications.update(|list| {
+                        let _ = set_notifications.try_update(|list| {
                             if !list.iter().any(|x| x.id == item.id) {
                                 list.insert(0, item);
                             }
                         });
-                        set_unread_count.set(
-                            notifications
-                                .get_untracked()
-                                .iter()
-                                .filter(|n| !n.is_read)
-                                .count(),
-                        );
+                        let unread = notifications
+                            .try_get_untracked()
+                            .unwrap_or_default()
+                            .iter()
+                            .filter(|n| !n.is_read)
+                            .count();
+                        let _ = set_unread_count.try_set(unread);
                         fire_browser_push_ping(&title_push, &body_push);
                     } else if let Some(t) = ev.payload.get("title").and_then(|v| v.as_str()) {
                         let b = ev.payload.get("body").and_then(|v| v.as_str()).unwrap_or("");
@@ -830,7 +864,7 @@ fn HomeView(
                 } else if ev.op == "update" {
                     let target_pad = ev.payload.get("scratchpadId").and_then(|v| v.as_str());
                     let target_id = ev.entity_id.as_str();
-                    set_notifications.update(|list| {
+                    let _ = set_notifications.try_update(|list| {
                         for n in list.iter_mut() {
                             if target_id == "all"
                                 || n.id == target_id
@@ -853,13 +887,13 @@ fn HomeView(
                             }
                         }
                     });
-                    set_unread_count.set(
-                        notifications
-                            .get_untracked()
-                            .iter()
-                            .filter(|n| !n.is_read)
-                            .count(),
-                    );
+                    let unread = notifications
+                        .try_get_untracked()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|n| !n.is_read)
+                        .count();
+                    let _ = set_unread_count.try_set(unread);
                 }
                 reload_notifications();
             }
@@ -867,8 +901,8 @@ fn HomeView(
     });
 
     Effect::new(move |_| {
-        let seq = live.resync_seq.get();
-        if seq > 0 && is_authenticated.get_untracked() {
+        let seq = live.resync_seq.try_get().unwrap_or(0);
+        if seq > 0 && is_authenticated.try_get_untracked().unwrap_or(false) {
             reload_notifications();
         }
     });
@@ -1084,6 +1118,8 @@ fn HomeView(
                 let _ = set_session_jwt.try_set(Some(final_jwt));
                 apply_user_profile_state(&final_user);
                 let _ = set_current_user.try_set(Some(final_user));
+                reload_notifications();
+                reload_device_accounts();
                 let _ = set_loading_session.try_set(false);
             });
         }
@@ -1278,6 +1314,8 @@ fn HomeView(
             let _ = persona_menu_open.try_set(false);
             let _ = set_adding_account.try_set(false);
             remove_session_storage("exo_adding_account");
+            notif_fetch_scope.abort_and_reset();
+            acct_fetch_scope.abort_and_reset();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() {
@@ -1309,7 +1347,6 @@ fn HomeView(
                 let _ = set_current_user.try_set(None);
                 let _ = set_session_jwt.try_set(None);
                 let _ = set_device_accounts.try_set(Vec::new());
-                let _ = set_last_sse_key.try_set(None);
                 let _ = set_show_signin.try_set(false);
                 let _ = set_show_guides.try_set(false);
                 let _ = set_active_tab.try_set(ActiveTab::Workspace);
@@ -1381,13 +1418,20 @@ fn HomeView(
                 </div>
 
                 <div class="navbar-menu">
-                    {move || match current_user.get() {
-                        Some(user) => {
-                            let can_read_docs = user.authorized;
+                    {
+                        let chip_name_sig = Signal::derive(move || {
+                            current_user
+                                .try_get()
+                                .flatten()
+                                .map(|u| display_name_for_user(&u))
+                                .unwrap_or_default()
+                        });
+                        let chip_avatar_info = Signal::derive(move || {
+                            let Some(user) = current_user.try_get().flatten() else {
+                                return (String::new(), String::new(), String::new(), "W".to_string());
+                            };
                             let active_p = active_persona_for_user(&user);
                             let chip_name = display_name_for_user(&user);
-                            let chip_aria = chip_name.clone();
-                            let chip_alt = chip_name.clone();
                             let chip_avatar = if !active_p.avatar_thumb_url.is_empty() {
                                 active_p.avatar_thumb_url.clone()
                             } else {
@@ -1400,523 +1444,235 @@ fn HomeView(
                                 active_p.persona_did,
                                 chip_avatar
                             );
-                            let chip_presence_val = Signal::derive(move || {
-                                current_user
-                                    .get()
-                                    .and_then(|u| u.profile)
-                                    .map(|p| p.presence_status)
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| "Active".to_string())
-                            });
-                            let chip_presence_options = Signal::derive(move || {
-                                let prof_opt = current_user.get().and_then(|u| u.profile);
-                                let cur = prof_opt
-                                    .as_ref()
-                                    .map(|p| p.presence_status.clone())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| "Active".to_string());
-                                let mut list = prof_opt
-                                    .map(|p| p.presence_statuses)
-                                    .filter(|v| !v.is_empty())
-                                    .unwrap_or_else(|| {
-                                        vec![
-                                            "Active".to_string(),
-                                            "Working".to_string(),
-                                            "Away".to_string(),
-                                        ]
-                                    });
-                                if !list.iter().any(|s| s == &cur) {
-                                    list.push(cur);
-                                }
-                                list.into_iter()
-                                    .map(|st| {
-                                        let lbl = match st.as_str() {
-                                            "Active" => i18n.tr("active_badge", "Active"),
-                                            "Away" => i18n.tr("status_away", "Away"),
-                                            "Working" => i18n.tr("status_working", "Working"),
-                                            "Writing" => i18n.tr("status_writing", "Writing"),
-                                            "Offline" => i18n.tr("status_offline", "Offline"),
-                                            other => other.to_string(),
-                                        };
-                                        select_opt(st, lbl)
-                                    })
-                                    .collect::<Vec<_>>()
-                            });
+                            (avatar_key, chip_avatar, chip_name, chip_initial)
+                        });
+                        let chip_presence_val = Signal::derive(move || {
+                            current_user
+                                .try_get()
+                                .flatten()
+                                .and_then(|u| u.profile)
+                                .map(|p| p.presence_status)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "Active".to_string())
+                        });
+                        let chip_presence_options = Signal::derive(move || {
+                            let prof_opt = current_user.try_get().flatten().and_then(|u| u.profile);
+                            let cur = prof_opt
+                                .as_ref()
+                                .map(|p| p.presence_status.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "Active".to_string());
+                            let mut list = prof_opt
+                                .map(|p| p.presence_statuses)
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| {
+                                    vec![
+                                        "Active".to_string(),
+                                        "Working".to_string(),
+                                        "Away".to_string(),
+                                    ]
+                                });
+                            if !list.iter().any(|s| s == &cur) {
+                                list.push(cur);
+                            }
+                            list.into_iter()
+                                .map(|st| {
+                                    let lbl = match st.as_str() {
+                                        "Active" => i18n.tr("active_badge", "Active"),
+                                        "Away" => i18n.tr("status_away", "Away"),
+                                        "Working" => i18n.tr("status_working", "Working"),
+                                        "Writing" => i18n.tr("status_writing", "Writing"),
+                                        "Offline" => i18n.tr("status_offline", "Offline"),
+                                        other => other.to_string(),
+                                    };
+                                    select_opt(st, lbl)
+                                })
+                                .collect::<Vec<_>>()
+                        });
 
-                            view! {
-                                <>
-                                    <div class="exo-desktop-nav-links">
+                        view! {
+                            <Show
+                                when=move || is_authenticated.get()
+                                fallback=move || view! {
+                                    <>
                                         <button
                                             type="button"
-                                            class=move || if active_tab.get() == ActiveTab::Workspace { "nav-link nav-link-active" } else { "nav-link" }
+                                            class=move || if show_guides.get() && !show_signin.get() { "nav-link nav-link-active" } else { "nav-link" }
                                             on:click=move |_| {
-                                                set_chip_open.set(false);
-                                                set_bell_open.set(false);
-                                                persona_menu_open.set(false);
-                                                set_active_tab.set(ActiveTab::Workspace);
-                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
-                                            }
-                                        >
-                                            {move || i18n.tr("nav_desk", "Desk")}
-                                        </button>
-
-                                        <button
-                                            type="button"
-                                            class=move || if active_tab.get() == ActiveTab::Guides { "nav-link nav-link-active" } else { "nav-link" }
-                                            on:click=move |_| {
-                                                set_chip_open.set(false);
-                                                set_bell_open.set(false);
-                                                persona_menu_open.set(false);
-                                                set_active_tab.set(ActiveTab::Guides);
-                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "guides" }));
+                                                set_show_signin.set(false);
+                                                set_show_guides.set(true);
                                             }
                                         >
                                             {move || i18n.tr("nav_dear_world", "Dear World")}
                                         </button>
-                                    </div>
-
-                                    <div class="exo-bell-wrap">
                                         <button
                                             type="button"
-                                            class="ctl"
-                                            aria-label=move || i18n.tr("notifications_aria", "Notifications")
+                                            class="exo-btn exo-btn-primary"
                                             on:click=move |_| {
-                                                set_chip_open.set(false);
-                                                persona_menu_open.set(false);
-                                                set_bell_open.update(|v| *v = !*v);
+                                                set_show_guides.set(false);
+                                                set_show_signin.set(true);
                                             }
                                         >
-                                            <BellIcon />
-                                            <Show when=move || { unread_count.get() > 0 }>
-                                                <span class="exo-bell-badge tabular-nums">{move || unread_count.get()}</span>
-                                            </Show>
+                                            {move || i18n.tr("nav_sign_in", "Sign in")}
                                         </button>
-                                        <Show when=move || bell_open.get()>
-                                            <div class="exo-bell-menu">
-                                                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-                                                    <strong>{move || i18n.tr("notifications_title", "Notifications")}</strong>
-                                                    <button
-                                                        type="button"
-                                                        class="exo-btn"
-                                                        style="min-height: 30px; padding: 0 8px; font-size: 13px;"
-                                                        on:click=move |_| mark_notification_read("all".to_string())
-                                                    >
-                                                        {move || i18n.tr("mark_all_read", "Mark all read")}
-                                                    </button>
-                                                </div>
-                                                {move || {
-                                                    let list = notifications.get();
-                                                    if list.is_empty() {
-                                                        view! { <p class="exo-sub">{move || i18n.tr("no_notifications", "No notifications yet.")}</p> }.into_any()
-                                                    } else {
-                                                        list.into_iter().take(12).map(|n| {
-                                                            let nid = n.id.clone();
-                                                            let nid_accept = n.id.clone();
-                                                            let nid_anim = n.id.clone();
-                                                            let is_scratch_inv = n.kind == "scratchpad_invite" || n.kind == "reader_invite";
-                                                            let pad_id = n
-                                                                .meta_json
-                                                                .get("scratchpadId")
-                                                                .and_then(|v| v.as_str())
-                                                                .unwrap_or("")
-                                                                .to_string();
-                                                            let inv_status = n
-                                                                .meta_json
-                                                                .get("inviteStatus")
-                                                                .and_then(|v| v.as_str())
-                                                                .unwrap_or("pending")
-                                                                .to_string();
-                                                            let can_accept_inline = is_scratch_inv
-                                                                && !pad_id.is_empty()
-                                                                && inv_status != "accepted";
-                                                            let is_accepted = is_scratch_inv && inv_status == "accepted";
-                                                            let base_cls = if n.is_read { "exo-notif-row" } else { "exo-notif-row exo-notif-row-unread" };
-                                                            view! {
-                                                                <div class=move || format!("{base_cls} {}", live.anim_class("notification", &nid_anim))>
-                                                                    <div style="font-weight: 600; font-size: 15px;">{n.title}</div>
-                                                                    <div class="exo-sub" style="font-size: 14px; margin-top: 2px;">{n.body}</div>
-                                                                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
-                                                                        {can_accept_inline.then(|| {
-                                                                            let p_click = pad_id.clone();
-                                                                            let n_click = nid_accept.clone();
-                                                                            view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="exo-btn exo-btn-primary"
-                                                                                    style="min-height: 30px; padding: 0 12px; font-size: 13px;"
-                                                                                    on:click=move |_| accept_scratchpad_invite(p_click.clone(), n_click.clone())
-                                                                                >
-                                                                                    {move || i18n.tr("notif_accept_btn", "Accept")}
-                                                                                </button>
-                                                                            }
-                                                                        })}
-                                                                        {is_accepted.then(|| view! {
-                                                                            <span class="exo-tag exo-tag-ok" style="font-size: 12px;">
-                                                                                {move || i18n.tr("notif_accepted_badge", "Accepted")}
-                                                                            </span>
-                                                                        })}
-                                                                        {(!n.is_read && !can_accept_inline).then(|| view! {
-                                                                            <button
-                                                                                type="button"
-                                                                                class="exo-btn"
-                                                                                style="min-height: 28px; padding: 0 8px; font-size: 13px;"
-                                                                                on:click=move |_| mark_notification_read(nid.clone())
-                                                                            >
-                                                                                {move || i18n.tr("mark_read", "Mark read")}
-                                                                            </button>
-                                                                        })}
-                                                                    </div>
-                                                                </div>
-                                                            }
-                                                        }).collect_view().into_any()
-                                                    }
-                                                }}
-                                            </div>
-                                        </Show>
-                                    </div>
-
-                                    <span class="gadget-row">
-                                        <button
-                                            type="button"
-                                            class="ctl"
-                                            title=move || {
-                                                let m = appearance.get();
-                                                i18n.tr(m.label_key(), m.label())
-                                            }
-                                            aria-label=move || {
-                                                let m = appearance.get();
-                                                i18n.tr(m.label_key(), m.label())
-                                            }
-                                            on:click=move |_| {
-                                                let next = appearance.get_untracked().next();
-                                                set_appearance.set(next);
-                                                persist_profile_patch(serde_json::json!({ "appearanceMode": next.as_str() }));
-                                            }
-                                        >
-                                            {move || match appearance.get() {
-                                                AppearanceMode::Light => view! { <SunIcon /> }.into_any(),
-                                                AppearanceMode::Dark => view! { <MoonIcon /> }.into_any(),
-                                                AppearanceMode::System => view! { <MonitorIcon /> }.into_any(),
-                                            }}
-                                        </button>
-                                    </span>
-
-                                    <div class="exo-user-chip-wrap">
-                                        <button
-                                            type="button"
-                                            class="exo-user-chip"
-                                            aria-label=chip_aria
-                                            aria-expanded=move || if chip_open.get() { "true" } else { "false" }
-                                            on:click=move |_| {
-                                                set_bell_open.set(false);
-                                                persona_menu_open.set(false);
-                                                set_chip_open.update(|v| *v = !*v);
-                                            }
-                                        >
-                                            <For
-                                                each=move || std::iter::once((
-                                                    avatar_key.clone(),
-                                                    chip_avatar.clone(),
-                                                    chip_alt.clone(),
-                                                    chip_initial.clone(),
-                                                ))
-                                                key=|(k, _, _, _)| k.clone()
-                                                children=|(_, av, alt, init)| {
-                                                    if is_safe_avatar_url(&av) {
-                                                        view! { <img src=av alt=alt class="exo-avatar-sm" /> }.into_any()
-                                                    } else {
-                                                        view! { <div class="exo-avatar-sm">{init}</div> }.into_any()
-                                                    }
+                                        <span class="gadget-row">
+                                            <button
+                                                type="button"
+                                                class="ctl"
+                                                title=move || {
+                                                    let m = appearance.get();
+                                                    i18n.tr(m.label_key(), m.label())
                                                 }
-                                            />
-                                            <span class="exo-user-chip-name">{chip_name}</span>
-                                            <span class="exo-user-chip-caret">"▾"</span>
-                                        </button>
-
-                                        <Show when=move || chip_open.get()>
-                                            <div class="exo-chip-menu" role="menu">
-                                                <div class="exo-mobile-nav-section">
-                                                    <div class="exo-mobile-nav-desk-row">
-                                                        <button
-                                                            type="button"
-                                                            class=move || if active_tab.get() == ActiveTab::Workspace { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
-                                                            on:click=move |_| {
-                                                                set_chip_open.set(false);
-                                                                set_bell_open.set(false);
-                                                                persona_menu_open.set(false);
-                                                                set_active_tab.set(ActiveTab::Workspace);
-                                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
-                                                            }
-                                                        >
-                                                            <span>{move || i18n.tr("nav_desk", "Desk")}</span>
-                                                        </button>
-                                                        <span
-                                                            class="exo-live-indicator exo-mobile-live"
-                                                            title=move || {
-                                                                if !live.connected.get() {
-                                                                    i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
-                                                                } else if live.content_arriving.get() {
-                                                                    i18n.tr("live_arriving_aria", "Live community updates arriving")
-                                                                } else {
-                                                                    i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
-                                                                }
-                                                            }
-                                                            aria-label=move || {
-                                                                if !live.connected.get() {
-                                                                    i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
-                                                                } else if live.content_arriving.get() {
-                                                                    i18n.tr("live_arriving_aria", "Live community updates arriving")
-                                                                } else {
-                                                                    i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
-                                                                }
-                                                            }
-                                                        >
-                                                            <span class=move || {
-                                                                if !live.connected.get() {
-                                                                    "exo-live-dot exo-live-dot-warn"
-                                                                } else if live.content_arriving.get() {
-                                                                    "exo-live-dot exo-live-dot-pulse"
-                                                                } else {
-                                                                    "exo-live-dot exo-live-dot-on"
-                                                                }
-                                                            } />
-                                                            <span>{move || i18n.tr("live_sync_label", "Live")}</span>
-                                                        </span>
-                                                    </div>
-                                                    <button
-                                                        type="button"
-                                                        class=move || if active_tab.get() == ActiveTab::Guides { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
-                                                        on:click=move |_| {
-                                                            set_chip_open.set(false);
-                                                            set_bell_open.set(false);
-                                                            persona_menu_open.set(false);
-                                                            set_active_tab.set(ActiveTab::Guides);
-                                                            persist_profile_patch(serde_json::json!({ "lastActiveTab": "guides" }));
-                                                        }
-                                                    >
-                                                        <span>{move || i18n.tr("nav_dear_world", "Dear World")}</span>
-                                                    </button>
-                                                    <div class="exo-chip-menu-divider" />
-                                                </div>
-
-                                                <button
-                                                    type="button"
-                                                    class=move || if active_tab.get() == ActiveTab::Profile { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
-                                                    on:click=move |_| {
-                                                        profile_initial_tab.set(Some(ProfileTab::Overview));
-                                                        navigate_to_subpage(ActiveTab::Profile);
-                                                    }
-                                                >
-                                                    <span>{move || i18n.tr("nav_profile", "Profile")}</span>
-                                                </button>
-
-                                                {if can_read_docs {
-                                                    view! {
-                                                        <button
-                                                            type="button"
-                                                            class=move || if active_tab.get() == ActiveTab::Docs { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
-                                                            on:click=move |_| {
-                                                                set_chip_open.set(false);
-                                                                set_bell_open.set(false);
-                                                                persona_menu_open.set(false);
-                                                                set_active_tab.set(ActiveTab::Docs);
-                                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "docs" }));
-                                                            }
-                                                        >
-                                                            <span lang="en" dir="ltr">"Docs & ADRs"</span>
-                                                        </button>
-                                                    }.into_any()
-                                                } else {
-                                                    view! { <span /> }.into_any()
+                                                aria-label=move || {
+                                                    let m = appearance.get();
+                                                    i18n.tr(m.label_key(), m.label())
+                                                }
+                                                on:click=move |_| {
+                                                    let next = appearance.get_untracked().next();
+                                                    set_appearance.set(next);
+                                                    persist_profile_patch(serde_json::json!({ "appearanceMode": next.as_str() }));
+                                                }
+                                            >
+                                                {move || match appearance.get() {
+                                                    AppearanceMode::Light => view! { <SunIcon /> }.into_any(),
+                                                    AppearanceMode::Dark => view! { <MoonIcon /> }.into_any(),
+                                                    AppearanceMode::System => view! { <MonitorIcon /> }.into_any(),
                                                 }}
-
-                                                <div class="exo-chip-menu-divider" />
-                                                <div class="exo-chip-menu-presence">
-                                                    <span class="exo-chip-menu-label" style="padding: 0;">
-                                                        {move || i18n.tr("presence_current_label", "Current Status")}
-                                                    </span>
-                                                    <ExoSelect
-                                                        value=chip_presence_val
-                                                        options=chip_presence_options
-                                                        aria_label=Signal::derive(move || i18n.tr("presence_current_label", "Current Status"))
-                                                        style_extra="min-width: 126px;"
-                                                        on_change=Callback::new(move |next_status: String| {
-                                                            persist_profile_patch(serde_json::json!({ "presenceStatus": next_status }));
-                                                            show_toast(i18n.tr_untracked("presence_toast_saved", "Status updated"));
-                                                        })
-                                                    />
-                                                </div>
-
-                                                <div class="exo-chip-menu-divider" />
-                                                {move || {
-                                                    let accts = device_accounts.get();
-                                                    view! {
-                                                        <>
-                                                            {(!accts.is_empty()).then(|| view! {
-                                                                <div class="exo-chip-menu-label">
-                                                                    {move || i18n.tr("device_acct_switch_title", "Switch Account on This Device")}
-                                                                </div>
-                                                            })}
-                                                            {accts.into_iter().map(|acct| {
-                                                                let slot_switch = acct.slot_id.clone();
-                                                                let slot_forget = acct.slot_id.clone();
-                                                                let is_cur = acct.is_current;
-                                                                let av_url = acct.avatar_thumb_url.clone();
-                                                                let raw_name = acct.display_name.trim().to_string();
-                                                                let email_opt = acct.email.clone().filter(|e| !e.trim().is_empty());
-                                                                let label = if !raw_name.is_empty() {
-                                                                    raw_name
-                                                                } else if let Some(ref em) = email_opt {
-                                                                    em.clone()
-                                                                } else {
-                                                                    short_did_preview(&acct.did_peer)
-                                                                };
-                                                                let av_alt = label.clone();
-                                                                let av_init = label.chars().next().unwrap_or('W').to_uppercase().to_string();
-                                                                let pending_did_lbl = i18n.tr("device_acct_pending_did", "Pending key");
-                                                                let sub_line = email_opt.unwrap_or_else(|| {
-                                                                    if acct.did_peer.is_empty() {
-                                                                        pending_did_lbl
-                                                                    } else {
-                                                                        short_did_preview(&acct.did_peer)
-                                                                    }
-                                                                });
-                                                                let active_lbl = i18n.tr("device_acct_active", "Signed in");
-                                                                let forget_lbl = i18n.tr("device_acct_forget", "Remove remembered account from this device");
-                                                                view! {
-                                                                    <div class="exo-chip-menu-acct-row">
-                                                                        <button
-                                                                            type="button"
-                                                                            class="exo-chip-menu-acct-btn"
-                                                                            disabled=move || is_cur || switching_account.get()
-                                                                            on:click=move |_| {
-                                                                                if !is_cur {
-                                                                                    switch_device_account(slot_switch.clone());
-                                                                                }
-                                                                            }
-                                                                        >
-                                                                            <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
-                                                                                {if is_safe_avatar_url(&av_url) {
-                                                                                    view! { <img src=av_url alt=av_alt class="exo-avatar-inline" /> }.into_any()
-                                                                                } else {
-                                                                                    view! { <span class="exo-avatar-inline">{av_init}</span> }.into_any()
-                                                                                }}
-                                                                                <span style="display: flex; flex-direction: column; min-width: 0;">
-                                                                                    <span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{label}</span>
-                                                                                    <span class="exo-sub" style="font-size: 11px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{sub_line}</span>
-                                                                                </span>
-                                                                            </span>
-                                                                            {is_cur.then(|| view! {
-                                                                                <span class="exo-acct-current-check" title=active_lbl.clone() aria-label=active_lbl>"✓"</span>
-                                                                            })}
-                                                                        </button>
-                                                                        <button
-                                                                            type="button"
-                                                                            class="exo-chip-menu-acct-forget"
-                                                                            title=forget_lbl.clone()
-                                                                            aria-label=forget_lbl
-                                                                            on:click=move |_| forget_device_account(slot_forget.clone(), is_cur)
-                                                                        >
-                                                                            "×"
-                                                                        </button>
-                                                                    </div>
-                                                                }
-                                                            }).collect_view()}
-                                                            <button
-                                                                type="button"
-                                                                class="exo-chip-menu-item"
-                                                                on:click=move |_| {
-                                                                    invalidate_jwt_cache();
-                                                                    session_ctrl.begin_add_account();
-                                                                    set_chip_open.set(false);
-                                                                    set_bell_open.set(false);
-                                                                    persona_menu_open.set(false);
-                                                                    set_show_signin.set(true);
-                                                                    set_adding_account.set(true);
-                                                                }
-                                                            >
-                                                                <span>{move || i18n.tr("device_acct_add", "Add Account")}</span>
-                                                            </button>
-                                                        </>
-                                                    }.into_any()
-                                                }}
-
-                                                <div class="exo-chip-menu-divider" />
-                                                <button
-                                                    type="button"
-                                                    class=move || if active_tab.get() == ActiveTab::Preferences { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
-                                                    on:click=move |_| navigate_to_subpage(ActiveTab::Preferences)
-                                                >
-                                                    <span>{move || i18n.tr("nav_preferences", "Preferences")}</span>
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="exo-chip-menu-item"
-                                                    on:click=move |_| sign_out()
-                                                >
-                                                    <span>{move || i18n.tr("nav_sign_out", "Sign out")}</span>
-                                                </button>
-                                            </div>
-                                        </Show>
-                                    </div>
-
-                                    <div
-                                        class="exo-live-indicator exo-desktop-live"
-                                        title=move || {
-                                            if !live.connected.get() {
-                                                i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
-                                            } else if live.content_arriving.get() {
-                                                i18n.tr("live_arriving_aria", "Live community updates arriving")
-                                            } else {
-                                                i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
-                                            }
-                                        }
-                                        aria-label=move || {
-                                            if !live.connected.get() {
-                                                i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
-                                            } else if live.content_arriving.get() {
-                                                i18n.tr("live_arriving_aria", "Live community updates arriving")
-                                            } else {
-                                                i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
-                                            }
+                                            </button>
+                                        </span>
+                                    </>
+                                }
+                            >
+                                <div class="exo-desktop-nav-links">
+                                    <button
+                                        type="button"
+                                        class=move || if active_tab.get() == ActiveTab::Workspace { "nav-link nav-link-active" } else { "nav-link" }
+                                        on:click=move |_| {
+                                            set_chip_open.set(false);
+                                            set_bell_open.set(false);
+                                            persona_menu_open.set(false);
+                                            set_active_tab.set(ActiveTab::Workspace);
+                                            persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
                                         }
                                     >
-                                        <span class=move || {
-                                            if !live.connected.get() {
-                                                "exo-live-dot exo-live-dot-warn"
-                                            } else if live.content_arriving.get() {
-                                                "exo-live-dot exo-live-dot-pulse"
-                                            } else {
-                                                "exo-live-dot exo-live-dot-on"
-                                            }
-                                        } />
-                                        <span>{move || i18n.tr("live_sync_label", "Live")}</span>
-                                    </div>
-                                </>
-                            }.into_any()
-                        }
-                        None => view! {
-                            <>
-                                <button
-                                    type="button"
-                                    class=move || if show_guides.get() && !show_signin.get() { "nav-link nav-link-active" } else { "nav-link" }
-                                    on:click=move |_| {
-                                        set_show_signin.set(false);
-                                        set_show_guides.set(true);
-                                    }
-                                >
-                                    {move || i18n.tr("nav_dear_world", "Dear World")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="exo-btn exo-btn-primary"
-                                    on:click=move |_| {
-                                        set_show_guides.set(false);
-                                        set_show_signin.set(true);
-                                    }
-                                >
-                                    {move || i18n.tr("nav_sign_in", "Sign in")}
-                                </button>
+                                        {move || i18n.tr("nav_desk", "Desk")}
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        class=move || if active_tab.get() == ActiveTab::Guides { "nav-link nav-link-active" } else { "nav-link" }
+                                        on:click=move |_| {
+                                            set_chip_open.set(false);
+                                            set_bell_open.set(false);
+                                            persona_menu_open.set(false);
+                                            set_active_tab.set(ActiveTab::Guides);
+                                            persist_profile_patch(serde_json::json!({ "lastActiveTab": "guides" }));
+                                        }
+                                    >
+                                        {move || i18n.tr("nav_dear_world", "Dear World")}
+                                    </button>
+                                </div>
+
+                                <div class="exo-bell-wrap">
+                                    <button
+                                        type="button"
+                                        class="ctl"
+                                        aria-label=move || i18n.tr("notifications_aria", "Notifications")
+                                        on:click=move |_| {
+                                            set_chip_open.set(false);
+                                            persona_menu_open.set(false);
+                                            set_bell_open.update(|v| *v = !*v);
+                                        }
+                                    >
+                                        <BellIcon />
+                                        <Show when=move || { unread_count.get() > 0 }>
+                                            <span class="exo-bell-badge tabular-nums">{move || unread_count.get()}</span>
+                                        </Show>
+                                    </button>
+                                    <Show when=move || bell_open.get()>
+                                        <div class="exo-bell-menu">
+                                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                                                <strong>{move || i18n.tr("notifications_title", "Notifications")}</strong>
+                                                <button
+                                                    type="button"
+                                                    class="exo-btn"
+                                                    style="min-height: 30px; padding: 0 8px; font-size: 13px;"
+                                                    on:click=move |_| mark_notification_read("all".to_string())
+                                                >
+                                                    {move || i18n.tr("mark_all_read", "Mark all read")}
+                                                </button>
+                                            </div>
+                                            {move || {
+                                                let list = notifications.get();
+                                                if list.is_empty() {
+                                                    view! { <p class="exo-sub">{move || i18n.tr("no_notifications", "No notifications yet.")}</p> }.into_any()
+                                                } else {
+                                                    list.into_iter().take(12).map(|n| {
+                                                        let nid = n.id.clone();
+                                                        let nid_accept = n.id.clone();
+                                                        let nid_anim = n.id.clone();
+                                                        let is_scratch_inv = n.kind == "scratchpad_invite" || n.kind == "reader_invite";
+                                                        let pad_id = n
+                                                            .meta_json
+                                                            .get("scratchpadId")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("")
+                                                            .to_string();
+                                                        let inv_status = n
+                                                            .meta_json
+                                                            .get("inviteStatus")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("pending")
+                                                            .to_string();
+                                                        let can_accept_inline = is_scratch_inv
+                                                            && !pad_id.is_empty()
+                                                            && inv_status != "accepted";
+                                                        let is_accepted = is_scratch_inv && inv_status == "accepted";
+                                                        let base_cls = if n.is_read { "exo-notif-row" } else { "exo-notif-row exo-notif-row-unread" };
+                                                        view! {
+                                                            <div class=move || format!("{base_cls} {}", live.anim_class("notification", &nid_anim))>
+                                                                <div style="font-weight: 600; font-size: 15px;">{n.title}</div>
+                                                                <div class="exo-sub" style="font-size: 14px; margin-top: 2px;">{n.body}</div>
+                                                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+                                                                    {can_accept_inline.then(|| {
+                                                                        let p_click = pad_id.clone();
+                                                                        let n_click = nid_accept.clone();
+                                                                        view! {
+                                                                            <button
+                                                                                type="button"
+                                                                                class="exo-btn exo-btn-primary"
+                                                                                style="min-height: 30px; padding: 0 12px; font-size: 13px;"
+                                                                                on:click=move |_| accept_scratchpad_invite(p_click.clone(), n_click.clone())
+                                                                            >
+                                                                                {move || i18n.tr("notif_accept_btn", "Accept")}
+                                                                            </button>
+                                                                        }
+                                                                    })}
+                                                                    {is_accepted.then(|| view! {
+                                                                        <span class="exo-tag exo-tag-ok" style="font-size: 12px;">
+                                                                            {move || i18n.tr("notif_accepted_badge", "Accepted")}
+                                                                        </span>
+                                                                    })}
+                                                                    {(!n.is_read && !can_accept_inline).then(|| view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="exo-btn"
+                                                                            style="min-height: 28px; padding: 0 8px; font-size: 13px;"
+                                                                            on:click=move |_| mark_notification_read(nid.clone())
+                                                                        >
+                                                                            {move || i18n.tr("mark_read", "Mark read")}
+                                                                        </button>
+                                                                    })}
+                                                                </div>
+                                                            </div>
+                                                        }
+                                                    }).collect_view().into_any()
+                                                }
+                                            }}
+                                        </div>
+                                    </Show>
+                                </div>
+
                                 <span class="gadget-row">
                                     <button
                                         type="button"
@@ -1942,9 +1698,333 @@ fn HomeView(
                                         }}
                                     </button>
                                 </span>
-                            </>
-                        }.into_any(),
-                    }}
+
+                                <div class="exo-user-chip-wrap">
+                                    <button
+                                        type="button"
+                                        class="exo-user-chip"
+                                        aria-label=move || chip_name_sig.get()
+                                        aria-expanded=move || if chip_open.get() { "true" } else { "false" }
+                                        on:click=move |_| {
+                                            set_bell_open.set(false);
+                                            persona_menu_open.set(false);
+                                            set_chip_open.update(|v| *v = !*v);
+                                        }
+                                    >
+                                        <For
+                                            each=move || std::iter::once(chip_avatar_info.get())
+                                            key=|(k, _, _, _)| k.clone()
+                                            children=|(_, av, alt, init)| {
+                                                if is_safe_avatar_url(&av) {
+                                                    view! { <img src=av alt=alt class="exo-avatar-sm" /> }.into_any()
+                                                } else {
+                                                    view! { <div class="exo-avatar-sm">{init}</div> }.into_any()
+                                                }
+                                            }
+                                        />
+                                        <span class="exo-user-chip-name">{move || chip_name_sig.get()}</span>
+                                        <span class="exo-user-chip-caret">"▾"</span>
+                                    </button>
+
+                                    <Show when=move || chip_open.get()>
+                                        <div class="exo-chip-menu" role="menu">
+                                            <div class="exo-mobile-nav-section">
+                                                <div class="exo-mobile-nav-desk-row">
+                                                    <button
+                                                        type="button"
+                                                        class=move || if active_tab.get() == ActiveTab::Workspace { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
+                                                        on:click=move |_| {
+                                                            set_chip_open.set(false);
+                                                            set_bell_open.set(false);
+                                                            persona_menu_open.set(false);
+                                                            set_active_tab.set(ActiveTab::Workspace);
+                                                            persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
+                                                        }
+                                                    >
+                                                        <span>{move || i18n.tr("nav_desk", "Desk")}</span>
+                                                    </button>
+                                                    <span
+                                                        class="exo-live-indicator exo-mobile-live"
+                                                        title=move || {
+                                                            if !live.connected.get() {
+                                                                i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                                            } else if live.content_arriving.get() {
+                                                                i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                                            } else {
+                                                                i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                                            }
+                                                        }
+                                                        aria-label=move || {
+                                                            if !live.connected.get() {
+                                                                i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                                            } else if live.content_arriving.get() {
+                                                                i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                                            } else {
+                                                                i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                                            }
+                                                        }
+                                                    >
+                                                        <span class=move || {
+                                                            if !live.connected.get() {
+                                                                "exo-live-dot exo-live-dot-warn"
+                                                            } else if live.content_arriving.get() {
+                                                                "exo-live-dot exo-live-dot-pulse"
+                                                            } else {
+                                                                "exo-live-dot exo-live-dot-on"
+                                                            }
+                                                        } />
+                                                        <span>{move || i18n.tr("live_sync_label", "Live")}</span>
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tab.get() == ActiveTab::Guides { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
+                                                    on:click=move |_| {
+                                                        set_chip_open.set(false);
+                                                        set_bell_open.set(false);
+                                                        persona_menu_open.set(false);
+                                                        set_active_tab.set(ActiveTab::Guides);
+                                                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "guides" }));
+                                                    }
+                                                >
+                                                    <span>{move || i18n.tr("nav_dear_world", "Dear World")}</span>
+                                                </button>
+                                                <div class="exo-chip-menu-divider" />
+                                            </div>
+
+                                            <button
+                                                type="button"
+                                                class=move || if active_tab.get() == ActiveTab::Profile { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
+                                                on:click=move |_| {
+                                                    profile_initial_tab.set(Some(ProfileTab::Overview));
+                                                    navigate_to_subpage(ActiveTab::Profile);
+                                                }
+                                            >
+                                                <span>{move || i18n.tr("nav_profile", "Profile")}</span>
+                                            </button>
+
+                                            <Show when=move || tenant_authorized.get()>
+                                                <button
+                                                    type="button"
+                                                    class=move || if active_tab.get() == ActiveTab::Docs { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
+                                                    on:click=move |_| {
+                                                        set_chip_open.set(false);
+                                                        set_bell_open.set(false);
+                                                        persona_menu_open.set(false);
+                                                        set_active_tab.set(ActiveTab::Docs);
+                                                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "docs" }));
+                                                    }
+                                                >
+                                                    <span lang="en" dir="ltr">"Docs & ADRs"</span>
+                                                </button>
+                                            </Show>
+
+                                            <div class="exo-chip-menu-divider" />
+                                            <div class="exo-chip-menu-presence">
+                                                <span class="exo-chip-menu-label" style="padding: 0;">
+                                                    {move || i18n.tr("presence_current_label", "Current Status")}
+                                                </span>
+                                                <ExoSelect
+                                                    value=chip_presence_val
+                                                    options=chip_presence_options
+                                                    aria_label=Signal::derive(move || i18n.tr("presence_current_label", "Current Status"))
+                                                    style_extra="min-width: 126px;"
+                                                    on_change=Callback::new(move |next_status: String| {
+                                                        persist_profile_patch(serde_json::json!({ "presenceStatus": next_status }));
+                                                        show_toast(i18n.tr_untracked("presence_toast_saved", "Status updated"));
+                                                    })
+                                                />
+                                            </div>
+
+                                            <div class="exo-chip-menu-divider" />
+                                            <Show when=move || !device_accounts.get().is_empty()>
+                                                <div class="exo-chip-menu-label">
+                                                    {move || i18n.tr("device_acct_switch_title", "Switch Account on This Device")}
+                                                </div>
+                                            </Show>
+                                            <For
+                                                each=move || device_accounts.get()
+                                                key=|acct| acct.slot_id.clone()
+                                                children=move |acct| {
+                                                    let slot_key = acct.slot_id.clone();
+                                                    let slot_find = slot_key.clone();
+                                                    let acct_memo = Memo::new(move |_| {
+                                                        device_accounts
+                                                            .get()
+                                                            .into_iter()
+                                                            .find(|a| a.slot_id == slot_find)
+                                                    });
+                                                    let is_cur_sig = Memo::new(move |_| {
+                                                        acct_memo.get().is_some_and(|a| a.is_current)
+                                                    });
+                                                    let av_url_sig = Signal::derive(move || {
+                                                        acct_memo
+                                                            .get()
+                                                            .map(|a| a.avatar_thumb_url)
+                                                            .unwrap_or_default()
+                                                    });
+                                                    let label_sig = Signal::derive(move || {
+                                                        let Some(a) = acct_memo.get() else {
+                                                            return String::new();
+                                                        };
+                                                        let raw_name = a.display_name.trim().to_string();
+                                                        if !raw_name.is_empty() {
+                                                            raw_name
+                                                        } else if let Some(em) = a.email.filter(|e| !e.trim().is_empty()) {
+                                                            em
+                                                        } else {
+                                                            short_did_preview(&a.did_peer)
+                                                        }
+                                                    });
+                                                    let av_init_sig = Signal::derive(move || {
+                                                        label_sig
+                                                            .get()
+                                                            .chars()
+                                                            .next()
+                                                            .unwrap_or('W')
+                                                            .to_uppercase()
+                                                            .to_string()
+                                                    });
+                                                    let sub_line_sig = Signal::derive(move || {
+                                                        let Some(a) = acct_memo.get() else {
+                                                            return String::new();
+                                                        };
+                                                        if let Some(em) = a.email.filter(|e| !e.trim().is_empty()) {
+                                                            em
+                                                        } else if a.did_peer.is_empty() {
+                                                            i18n.tr("device_acct_pending_did", "Pending key")
+                                                        } else {
+                                                            short_did_preview(&a.did_peer)
+                                                        }
+                                                    });
+                                                    let slot_switch = StoredValue::new(slot_key.clone());
+                                                    let slot_forget = StoredValue::new(slot_key);
+                                                    view! {
+                                                        <div class="exo-chip-menu-acct-row">
+                                                            <button
+                                                                type="button"
+                                                                class="exo-chip-menu-acct-btn"
+                                                                disabled=move || is_cur_sig.get() || switching_account.get()
+                                                                on:click=move |_| {
+                                                                    if !is_cur_sig.get_untracked() {
+                                                                        if let Some(sid) = slot_switch.try_get_value() {
+                                                                            switch_device_account(sid);
+                                                                        }
+                                                                    }
+                                                                }
+                                                            >
+                                                                <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
+                                                                    {move || {
+                                                                        let av_url = av_url_sig.get();
+                                                                        if is_safe_avatar_url(&av_url) {
+                                                                            let alt_txt = label_sig.get();
+                                                                            view! { <img src=av_url alt=alt_txt class="exo-avatar-inline" /> }.into_any()
+                                                                        } else {
+                                                                            view! { <span class="exo-avatar-inline">{move || av_init_sig.get()}</span> }.into_any()
+                                                                        }
+                                                                    }}
+                                                                    <span style="display: flex; flex-direction: column; min-width: 0;">
+                                                                        <span style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{move || label_sig.get()}</span>
+                                                                        <span class="exo-sub" style="font-size: 11px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{move || sub_line_sig.get()}</span>
+                                                                    </span>
+                                                                </span>
+                                                                <Show when=move || is_cur_sig.get()>
+                                                                    <span
+                                                                        class="exo-acct-current-check"
+                                                                        title=move || i18n.tr("device_acct_active", "Signed in")
+                                                                        aria-label=move || i18n.tr("device_acct_active", "Signed in")
+                                                                    >
+                                                                        "✓"
+                                                                    </span>
+                                                                </Show>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="exo-chip-menu-acct-forget"
+                                                                title=move || i18n.tr("device_acct_forget", "Remove remembered account from this device")
+                                                                aria-label=move || i18n.tr("device_acct_forget", "Remove remembered account from this device")
+                                                                on:click=move |_| {
+                                                                    if let Some(sid) = slot_forget.try_get_value() {
+                                                                        forget_device_account(sid, is_cur_sig.get_untracked());
+                                                                    }
+                                                                }
+                                                            >
+                                                                "×"
+                                                            </button>
+                                                        </div>
+                                                    }
+                                                }
+                                            />
+                                            <button
+                                                type="button"
+                                                class="exo-chip-menu-item"
+                                                on:click=move |_| {
+                                                    invalidate_jwt_cache();
+                                                    session_ctrl.begin_add_account();
+                                                    set_chip_open.set(false);
+                                                    set_bell_open.set(false);
+                                                    persona_menu_open.set(false);
+                                                    set_show_signin.set(true);
+                                                    set_adding_account.set(true);
+                                                }
+                                            >
+                                                <span>{move || i18n.tr("device_acct_add", "Add Account")}</span>
+                                            </button>
+
+                                            <div class="exo-chip-menu-divider" />
+                                            <button
+                                                type="button"
+                                                class=move || if active_tab.get() == ActiveTab::Preferences { "exo-chip-menu-item exo-chip-menu-item-active" } else { "exo-chip-menu-item" }
+                                                on:click=move |_| navigate_to_subpage(ActiveTab::Preferences)
+                                            >
+                                                <span>{move || i18n.tr("nav_preferences", "Preferences")}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="exo-chip-menu-item"
+                                                on:click=move |_| sign_out()
+                                            >
+                                                <span>{move || i18n.tr("nav_sign_out", "Sign out")}</span>
+                                            </button>
+                                        </div>
+                                    </Show>
+                                </div>
+
+                                <div
+                                    class="exo-live-indicator exo-desktop-live"
+                                    title=move || {
+                                        if !live.connected.get() {
+                                            i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                        } else if live.content_arriving.get() {
+                                            i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                        } else {
+                                            i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                        }
+                                    }
+                                    aria-label=move || {
+                                        if !live.connected.get() {
+                                            i18n.tr("live_disconnected_aria", "Real-time stream disconnected — reconnecting")
+                                        } else if live.content_arriving.get() {
+                                            i18n.tr("live_arriving_aria", "Live community updates arriving")
+                                        } else {
+                                            i18n.tr("live_idle_aria", "Connected to real-time stream (idle)")
+                                        }
+                                    }
+                                >
+                                    <span class=move || {
+                                        if !live.connected.get() {
+                                            "exo-live-dot exo-live-dot-warn"
+                                        } else if live.content_arriving.get() {
+                                            "exo-live-dot exo-live-dot-pulse"
+                                        } else {
+                                            "exo-live-dot exo-live-dot-on"
+                                        }
+                                    } />
+                                    <span>{move || i18n.tr("live_sync_label", "Live")}</span>
+                                </div>
+                            </Show>
+                        }
+                    }
                 </div>
             </nav>
 
@@ -1963,167 +2043,180 @@ fn HomeView(
             })}
 
             {
-                let session_view_key = Memo::new(move |_| {
+                let is_add_or_anon = Memo::new(move |_| adding_account.get() || !is_authenticated.get());
+                let tenant_tab = Memo::new(move |_| active_tab.get());
+                let active_tenant_slot = Memo::new(move |_| {
                     if adding_account.get() {
-                        None
+                        Vec::new()
                     } else {
                         current_user
-                            .get()
-                            .map(|u| (u.did_peer, u.authorized, u.is_admin, u.auth_user_id))
+                            .try_get()
+                            .flatten()
+                            .map(|u| (u.did_peer.unwrap_or_default(), u.auth_user_id))
+                            .into_iter()
+                            .collect::<Vec<_>>()
                     }
                 });
-                move || match session_view_key.get() {
-                    None => {
-                        if show_signin.get() || adding_account.get() {
-                            view! {
-                                <SignInView
-                                    auth_config=auth_config
-                                    pending_invite=pending_invite
-                                    loading_session=loading_session
-                                    is_add_account=Signal::derive(move || adding_account.get())
-                                    on_back_home=move || {
-                                        let u_opt = current_user.get_untracked();
-                                        let odid = u_opt.as_ref().and_then(|u| u.did_peer.clone());
-                                        let pdid = u_opt
-                                            .as_ref()
-                                            .map(|u| active_persona_for_user(u).persona_did);
-                                        session_ctrl.cancel_add_account(odid, pdid);
-                                        set_adding_account.set(false);
-                                        set_show_signin.set(false);
-                                    }
-                                    on_authenticated=Callback::new(complete_authenticated_session)
-                                />
-                            }.into_any()
-                        } else if show_guides.get() {
-                            view! {
-                                <DearWorldGuidesView
-                                    auth_config=auth_config
-                                    initial_jwt=session_jwt
-                                    current_user=current_user
-                                    set_current_user=set_current_user
-                                    is_authenticated=false
-                                    on_open_desk=move || set_show_guides.set(false)
-                                    on_open_signin=move || {
-                                        set_show_guides.set(false);
-                                        set_show_signin.set(true);
-                                    }
-                                />
-                            }.into_any()
-                        } else {
-                            view! {
-                                <PublicLandingView
-                                    on_open_signin=move || set_show_signin.set(true)
-                                />
-                            }.into_any()
-                        }
-                    }
-                    Some((_did, authorized, _is_admin, _uid)) => {
-                        let tab = active_tab.get();
-                        match tab {
-                            ActiveTab::Guides => view! {
-                                <DearWorldGuidesView
-                                    auth_config=auth_config
-                                    initial_jwt=session_jwt
-                                    current_user=current_user
-                                    set_current_user=set_current_user
-                                    is_authenticated=true
-                                    on_open_desk=move || {
-                                        set_active_tab.set(ActiveTab::Workspace);
-                                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
-                                    }
-                                    on_open_signin=move || {}
-                                />
-                            }.into_any(),
-                            ActiveTab::Docs if authorized => view! {
-                                <DocsCmsView
-                                    auth_config=auth_config
-                                    initial_jwt=session_jwt
-                                    current_user=current_user
-                                    set_current_user=set_current_user
-                                    active_doc_path=active_doc_path
-                                    set_active_doc_path=set_active_doc_path
-                                    on_toast=show_toast
-                                />
-                            }.into_any(),
-                            ActiveTab::Profile => view! {
-                                <ProfileView
-                                    auth_config=auth_config
-                                    initial_jwt=session_jwt
-                                    current_user=current_user
-                                    set_current_user=set_current_user
-                                    return_tab=return_tab
-                                    on_copy_did=show_did_copied_toast
-                                    on_toast=show_toast
-                                    initial_tab=profile_initial_tab
-                                    on_open_scratchpad=Callback::new(move |pad_id: String| {
-                                        active_scratchpad_id.set(Some(pad_id));
-                                        set_active_tab.set(ActiveTab::Workspace);
-                                        persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
-                                    })
-                                    on_back=move || {
-                                        let dest = return_tab.get_untracked();
-                                        let is_auth = current_user.get_untracked().is_some_and(|u| u.authorized);
-                                        if dest == ActiveTab::Docs && is_auth {
-                                            set_active_tab.set(ActiveTab::Docs);
-                                        } else if dest == ActiveTab::Guides {
-                                            set_active_tab.set(ActiveTab::Guides);
-                                        } else {
-                                            set_active_tab.set(ActiveTab::Workspace);
-                                        }
-                                    }
-                                />
-                            }.into_any(),
-                            ActiveTab::Preferences => view! {
-                                <Show when=move || current_user.get().is_some()>
-                                    <PreferencesView
-                                        auth_config=auth_config
-                                        initial_jwt=session_jwt
-                                        current_user=current_user
-                                        return_tab=return_tab
-                                        on_copy_did=show_did_copied_toast
-                                        on_toast=show_toast
-                                        on_open_profile_plans=move || {
-                                            profile_initial_tab.set(Some(ProfileTab::Plans));
-                                            navigate_to_subpage(ActiveTab::Profile);
-                                        }
-                                        on_profile_updated=move |updated: ProfilePatchResponse| {
-                                            i18n.pinned_ui_locales.set(updated.profile.preferred_ui_locales.clone());
-                                            set_current_user.update(|u_opt| {
-                                                if let Some(u) = u_opt {
-                                                    u.profile = Some(updated.profile);
-                                                    u.personas = updated.personas;
-                                                    u.active_persona = updated.active_persona;
-                                                }
-                                            });
-                                        }
-                                        initial_section=preferences_initial_section
-                                        on_back=move || {
-                                            let dest = return_tab.get_untracked();
-                                            let is_auth = current_user.get_untracked().is_some_and(|u| u.authorized);
-                                            if dest == ActiveTab::Docs && is_auth {
-                                                set_active_tab.set(ActiveTab::Docs);
-                                            } else if dest == ActiveTab::Guides {
-                                                set_active_tab.set(ActiveTab::Guides);
-                                            } else {
-                                                set_active_tab.set(ActiveTab::Workspace);
+
+                view! {
+                    <>
+                        <Show when=move || is_add_or_anon.get()>
+                            {move || {
+                                if show_signin.get() || adding_account.get() {
+                                    view! {
+                                        <SignInView
+                                            auth_config=auth_config
+                                            pending_invite=pending_invite
+                                            loading_session=loading_session
+                                            is_add_account=Signal::derive(move || adding_account.get())
+                                            on_back_home=move || {
+                                                let u_opt = current_user.get_untracked();
+                                                let odid = u_opt.as_ref().and_then(|u| u.did_peer.clone());
+                                                let pdid = u_opt
+                                                    .as_ref()
+                                                    .map(|u| active_persona_for_user(u).persona_did);
+                                                session_ctrl.cancel_add_account(odid, pdid);
+                                                set_adding_account.set(false);
+                                                set_show_signin.set(false);
                                             }
-                                        }
-                                    />
-                                </Show>
-                            }.into_any(),
-                            _ => view! {
-                                <WorkspaceHomeView
-                                    auth_config=auth_config
-                                    initial_jwt=session_jwt
-                                    current_user=current_user
-                                    set_current_user=set_current_user
-                                    active_scratchpad_id=active_scratchpad_id
-                                    on_copy_did=show_did_copied_toast
-                                    on_toast=show_toast
-                                />
-                            }.into_any(),
-                        }
-                    }
+                                            on_authenticated=Callback::new(complete_authenticated_session)
+                                        />
+                                    }.into_any()
+                                } else if show_guides.get() {
+                                    view! {
+                                        <DearWorldGuidesView
+                                            auth_config=auth_config
+                                            initial_jwt=session_jwt
+                                            current_user=current_user
+                                            set_current_user=set_current_user
+                                            is_authenticated=false
+                                            on_open_desk=move || set_show_guides.set(false)
+                                            on_open_signin=move || {
+                                                set_show_guides.set(false);
+                                                set_show_signin.set(true);
+                                            }
+                                        />
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <PublicLandingView
+                                            on_open_signin=move || set_show_signin.set(true)
+                                        />
+                                    }.into_any()
+                                }
+                            }}
+                        </Show>
+                        <For
+                            each=move || active_tenant_slot.get()
+                            key=|(did, uid)| format!("{did}:{uid}")
+                            children=move |_| {
+                                move || match tenant_tab.get() {
+                                    ActiveTab::Guides => view! {
+                                        <DearWorldGuidesView
+                                            auth_config=auth_config
+                                            initial_jwt=session_jwt
+                                            current_user=current_user
+                                            set_current_user=set_current_user
+                                            is_authenticated=true
+                                            on_open_desk=move || {
+                                                set_active_tab.set(ActiveTab::Workspace);
+                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
+                                            }
+                                            on_open_signin=move || {}
+                                        />
+                                    }.into_any(),
+                                    ActiveTab::Docs if tenant_authorized.get() => view! {
+                                        <DocsCmsView
+                                            auth_config=auth_config
+                                            initial_jwt=session_jwt
+                                            current_user=current_user
+                                            set_current_user=set_current_user
+                                            active_doc_path=active_doc_path
+                                            set_active_doc_path=set_active_doc_path
+                                            on_toast=show_toast
+                                        />
+                                    }.into_any(),
+                                    ActiveTab::Profile => view! {
+                                        <ProfileView
+                                            auth_config=auth_config
+                                            initial_jwt=session_jwt
+                                            current_user=current_user
+                                            set_current_user=set_current_user
+                                            return_tab=return_tab
+                                            on_copy_did=show_did_copied_toast
+                                            on_toast=show_toast
+                                            initial_tab=profile_initial_tab
+                                            on_open_scratchpad=Callback::new(move |pad_id: String| {
+                                                active_scratchpad_id.set(Some(pad_id));
+                                                set_active_tab.set(ActiveTab::Workspace);
+                                                persist_profile_patch(serde_json::json!({ "lastActiveTab": "workspace" }));
+                                            })
+                                            on_back=move || {
+                                                let dest = return_tab.get_untracked();
+                                                let is_auth = current_user.get_untracked().is_some_and(|u| u.authorized);
+                                                if dest == ActiveTab::Docs && is_auth {
+                                                    set_active_tab.set(ActiveTab::Docs);
+                                                } else if dest == ActiveTab::Guides {
+                                                    set_active_tab.set(ActiveTab::Guides);
+                                                } else {
+                                                    set_active_tab.set(ActiveTab::Workspace);
+                                                }
+                                            }
+                                        />
+                                    }.into_any(),
+                                    ActiveTab::Preferences => view! {
+                                        <Show when=move || current_user.get().is_some()>
+                                            <PreferencesView
+                                                auth_config=auth_config
+                                                initial_jwt=session_jwt
+                                                current_user=current_user
+                                                return_tab=return_tab
+                                                on_copy_did=show_did_copied_toast
+                                                on_toast=show_toast
+                                                on_open_profile_plans=move || {
+                                                    profile_initial_tab.set(Some(ProfileTab::Plans));
+                                                    navigate_to_subpage(ActiveTab::Profile);
+                                                }
+                                                on_profile_updated=move |updated: ProfilePatchResponse| {
+                                                    i18n.pinned_ui_locales.set(updated.profile.preferred_ui_locales.clone());
+                                                    set_current_user.update(|u_opt| {
+                                                        if let Some(u) = u_opt {
+                                                            u.profile = Some(updated.profile);
+                                                            u.personas = updated.personas;
+                                                            u.active_persona = updated.active_persona;
+                                                        }
+                                                    });
+                                                }
+                                                initial_section=preferences_initial_section
+                                                on_back=move || {
+                                                    let dest = return_tab.get_untracked();
+                                                    let is_auth = current_user.get_untracked().is_some_and(|u| u.authorized);
+                                                    if dest == ActiveTab::Docs && is_auth {
+                                                        set_active_tab.set(ActiveTab::Docs);
+                                                    } else if dest == ActiveTab::Guides {
+                                                        set_active_tab.set(ActiveTab::Guides);
+                                                    } else {
+                                                        set_active_tab.set(ActiveTab::Workspace);
+                                                    }
+                                                }
+                                            />
+                                        </Show>
+                                    }.into_any(),
+                                    _ => view! {
+                                        <WorkspaceHomeView
+                                            auth_config=auth_config
+                                            initial_jwt=session_jwt
+                                            current_user=current_user
+                                            set_current_user=set_current_user
+                                            active_scratchpad_id=active_scratchpad_id
+                                            on_copy_did=show_did_copied_toast
+                                            on_toast=show_toast
+                                        />
+                                    }.into_any(),
+                                }
+                            }
+                        />
+                    </>
                 }
             }
 
@@ -2151,17 +2244,15 @@ fn WorkspaceHomeView(
     let i18n = use_i18n();
     let alive = use_alive_guard();
     let (selected_format, set_selected_format) = signal("novel".to_string());
-    let desk_render_key = Memo::new(move |_| {
-        current_user.get().map(|u| (u.did_peer, u.auth_user_id))
-    });
     let self_did_sig = Signal::derive(move || {
         current_user
-            .get()
+            .try_get()
+            .flatten()
             .and_then(|u| u.did_peer)
             .unwrap_or_default()
     });
     let persona_did_sig = Signal::derive(move || {
-        let Some(u) = current_user.get() else {
+        let Some(u) = current_user.try_get().flatten() else {
             return String::new();
         };
         let persona = active_persona_for_user(&u);
@@ -2173,12 +2264,13 @@ fn WorkspaceHomeView(
     });
     let active_persona_did_sig = Signal::derive(move || {
         current_user
-            .get()
+            .try_get()
+            .flatten()
             .map(|u| active_persona_for_user(&u).persona_did)
             .unwrap_or_default()
     });
     let author_display_name_sig = Signal::derive(move || {
-        let Some(u) = current_user.get() else {
+        let Some(u) = current_user.try_get().flatten() else {
             return String::new();
         };
         let persona = active_persona_for_user(&u);
@@ -2189,7 +2281,7 @@ fn WorkspaceHomeView(
         }
     });
     let author_avatar_url_sig = Signal::derive(move || {
-        let Some(u) = current_user.get() else {
+        let Some(u) = current_user.try_get().flatten() else {
             return String::new();
         };
         let persona = active_persona_for_user(&u);
@@ -2201,177 +2293,173 @@ fn WorkspaceHomeView(
     });
     let pinned_input_sig = Signal::derive(move || {
         current_user
-            .get()
+            .try_get()
+            .flatten()
             .and_then(|u| u.profile)
             .map(|p| p.preferred_input_locales)
             .unwrap_or_default()
     });
 
+    let initial_collabs_collapsed = current_user
+        .try_get_untracked()
+        .flatten()
+        .and_then(|u| u.profile)
+        .is_some_and(|p| p.scratchpad_collabs_collapsed);
+    let alive_toggle = alive.clone();
+    let on_toggle_collabs_collapsed = Callback::new(move |collapsed: bool| {
+        let auth_url = auth_config
+            .try_get_untracked()
+            .flatten()
+            .and_then(|c| c.auth_url);
+        let fallback_jwt = initial_jwt.try_get_untracked().flatten();
+        let alive = alive_toggle.clone();
+        leptos::task::spawn_local(async move {
+            if !alive.is_alive() {
+                return;
+            }
+            if let Ok(updated) = save_profile_patch(
+                auth_url.as_deref(),
+                fallback_jwt.as_deref(),
+                serde_json::json!({ "scratchpadCollabsCollapsed": collapsed }),
+            )
+            .await
+            {
+                if !alive.is_alive() {
+                    return;
+                }
+                let _ = set_current_user.try_update(|u_opt| {
+                    if let Some(u) = u_opt {
+                        u.profile = Some(updated.profile);
+                    }
+                });
+            }
+        });
+    });
+
+    let starter_formats = [
+        ("novel", "format_novel_title", "Novels", "format_novel_desc", "Build entire worlds from scratch. Organize characters, plot twists, and chapters in one place so big stories never get messy.", "desk_starter_novel_hint", "Ready on your shelf: Story Outline · Character Cards · Chapter 1 Draft · World Timeline."),
+        ("article", "format_article_title", "Articles & Nonfiction", "format_article_desc", "Turn ideas and research into sharp essays, blog posts, or school papers with clear outlines and neat sources.", "desk_starter_article_hint", "Ready on your shelf: Thesis Hook · Section Outline · Source Notes · Final Essay Draft."),
+        ("short", "format_short_title", "Short Stories", "format_short_desc", "Nail the hook, the twist, and the ending—great for flash fiction, standalone stories, or your own story collection.", "desk_starter_short_hint", "Ready on your shelf: Opening Hook · Turning Point · Character Beat · Scene Draft."),
+        ("screenplay", "format_screenplay_title", "Screenplays & Scripts", "format_screenplay_desc", "Write scenes and dialogue that look like real movie or video scripts, formatted cleanly as you type.", "desk_starter_script_hint", "Ready on your shelf: Scene Heading · Cast & Voices · Beat Sheet · Script Pages."),
+        ("poetry", "format_poetry_title", "Poetry", "format_poetry_desc", "Shape rhythm, stanzas, and line breaks that stay right where you put them—from a single poem to a full book.", "desk_starter_poetry_hint", "Ready on your shelf: Stanza Draft · Line Rhythm Notes · Collection Order · Author Dedication."),
+    ];
+
     view! {
         <main class="page-main">
-            {move || {
-                let _key = desk_render_key.get()?;
-                let user = current_user.get_untracked()?;
-                let initial_collabs_collapsed = user
-                    .profile
-                    .as_ref()
-                    .is_some_and(|p| p.scratchpad_collabs_collapsed);
-                let alive_toggle = alive.clone();
-                let on_toggle_collabs_collapsed = Callback::new(move |collapsed: bool| {
-                    let auth_url = auth_config
-                        .try_get_untracked()
-                        .flatten()
-                        .and_then(|c| c.auth_url);
-                    let fallback_jwt = initial_jwt.try_get_untracked().flatten();
-                    let alive = alive_toggle.clone();
-                    leptos::task::spawn_local(async move {
-                        if !alive.is_alive() {
-                            return;
-                        }
-                        if let Ok(updated) = save_profile_patch(
-                            auth_url.as_deref(),
-                            fallback_jwt.as_deref(),
-                            serde_json::json!({ "scratchpadCollabsCollapsed": collapsed }),
-                        )
-                        .await
-                        {
-                            if !alive.is_alive() {
-                                return;
-                            }
-                            let _ = set_current_user.try_update(|u_opt| {
-                                if let Some(u) = u_opt {
-                                    u.profile = Some(updated.profile);
+            <div class="exo-card exo-desk-card">
+                <div class="exo-desk-header">
+                    <h1 class="exo-h1">{move || i18n.tr("nav_desk", "Desk")}</h1>
+                    <div class="exo-desk-did-chip">
+                        <button
+                            type="button"
+                            class="exo-copy-btn"
+                            title=move || i18n.tr("copy_text_label", "Copy Text")
+                            aria-label=move || i18n.tr("copy_text_label", "Copy Text")
+                            on:click=move |_| {
+                                let did = persona_did_sig.get_untracked();
+                                if !did.is_empty() {
+                                    on_copy_did(did);
                                 }
-                            });
-                        }
-                    });
-                });
-
-                let starter_formats = [
-                    ("novel", "format_novel_title", "Novels", "format_novel_desc", "Build entire worlds from scratch. Organize characters, plot twists, and chapters in one place so big stories never get messy.", "desk_starter_novel_hint", "Ready on your shelf: Story Outline · Character Cards · Chapter 1 Draft · World Timeline."),
-                    ("article", "format_article_title", "Articles & Nonfiction", "format_article_desc", "Turn ideas and research into sharp essays, blog posts, or school papers with clear outlines and neat sources.", "desk_starter_article_hint", "Ready on your shelf: Thesis Hook · Section Outline · Source Notes · Final Essay Draft."),
-                    ("short", "format_short_title", "Short Stories", "format_short_desc", "Nail the hook, the twist, and the ending—great for flash fiction, standalone stories, or your own story collection.", "desk_starter_short_hint", "Ready on your shelf: Opening Hook · Turning Point · Character Beat · Scene Draft."),
-                    ("screenplay", "format_screenplay_title", "Screenplays & Scripts", "format_screenplay_desc", "Write scenes and dialogue that look like real movie or video scripts, formatted cleanly as you type.", "desk_starter_script_hint", "Ready on your shelf: Scene Heading · Cast & Voices · Beat Sheet · Script Pages."),
-                    ("poetry", "format_poetry_title", "Poetry", "format_poetry_desc", "Shape rhythm, stanzas, and line breaks that stay right where you put them—from a single poem to a full book.", "desk_starter_poetry_hint", "Ready on your shelf: Stanza Draft · Line Rhythm Notes · Collection Order · Author Dedication."),
-                ];
-
-                Some(view! {
-                    <div class="exo-card exo-desk-card">
-                        <div class="exo-desk-header">
-                            <h1 class="exo-h1">{move || i18n.tr("nav_desk", "Desk")}</h1>
-                            <div class="exo-desk-did-chip">
-                                <button
-                                    type="button"
-                                    class="exo-copy-btn"
-                                    title=move || i18n.tr("copy_text_label", "Copy Text")
-                                    aria-label=move || i18n.tr("copy_text_label", "Copy Text")
-                                    on:click=move |_| {
-                                        let did = persona_did_sig.get_untracked();
-                                        if !did.is_empty() {
-                                            on_copy_did(did);
-                                        }
-                                    }
-                                >
-                                    <CopyIcon />
-                                </button>
-                                <span class="exo-mono" title=move || persona_did_sig.get()>
-                                    {move || {
-                                        let did = persona_did_sig.get();
-                                        if did.is_empty() {
-                                            i18n.tr("pending_did_label", "Pending did:peer")
-                                        } else {
-                                            short_did_preview(&did)
-                                        }
-                                    }}
-                                </span>
-                            </div>
-                            <p class="exo-sub exo-desk-intro">
-                                {move || i18n.tr(
-                                    "workspace_desc",
-                                    "Your writing desk keeps everything you're working on close at hand—whether you're outlining your very first story for class, shaping characters with friends, or drafting poems on your own. Every character, timeline, scene, and comment you add stays credited to your pen name, so you can share ideas freely, learn together, and know your work always remains yours.",
-                                )}
-                            </p>
-                        </div>
-
-                        <div class="exo-desk-sections">
-                            <section class="exo-desk-section">
-                                <div class="exo-eyebrow">{move || i18n.tr("desk_start_eyebrow", "Start a New Project")}</div>
-                                <h2 class="exo-h2">{move || i18n.tr("desk_start_title", "What would you like to write today?")}</h2>
-                                <div class="exo-desk-starter-grid">
-                                    {starter_formats.into_iter().map(|(id, t_key, t_fb, d_key, d_fb, _, _)| {
-                                        let id_str = id.to_string();
-                                        let id_cmp = id_str.clone();
-                                        let id_click = id_str.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if selected_format.get() == id_cmp {
-                                                    "exo-desk-starter-btn exo-desk-starter-btn-active"
-                                                } else {
-                                                    "exo-desk-starter-btn"
-                                                }
-                                                on:click=move |_| set_selected_format.set(id_click.clone())
-                                            >
-                                                <strong>{move || i18n.tr(t_key, t_fb)}</strong>
-                                                <span>{move || i18n.tr(d_key, d_fb)}</span>
-                                            </button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                                <div class="exo-dep-card" style="margin-top: 12px;">
-                                    {move || {
-                                        let cur = selected_format.get();
-                                        let (_, t_key, t_fb, _, _, h_key, h_fb) = starter_formats
-                                            .iter()
-                                            .find(|(id, ..)| *id == cur)
-                                            .copied()
-                                            .unwrap_or(starter_formats[0]);
-                                        format!("{} — {}", i18n.tr(t_key, t_fb), i18n.tr(h_key, h_fb))
-                                    }}
-                                </div>
-                            </section>
-
-                            <section class="exo-desk-section">
-                                <div class="exo-eyebrow">{move || i18n.tr("desk_blocks_eyebrow", "Story Building Blocks")}</div>
-                                <h2 class="exo-h2">{move || i18n.tr("desk_blocks_title", "Your Shelf of Story Pieces")}</h2>
-                                <div class="exo-grid-2">
-                                    <div class="exo-format-tile">
-                                        <h3>{move || i18n.tr("desk_block_chars_title", "Characters")}</h3>
-                                        <p>{move || i18n.tr("desk_block_chars_desc", "Keep track of heroes, rivals, sidekicks, and their backstories—even bring a friend's character into a scene with clear credit.")}</p>
-                                    </div>
-                                    <div class="exo-format-tile">
-                                        <h3>{move || i18n.tr("desk_block_plots_title", "Plots")}</h3>
-                                        <p>{move || i18n.tr("desk_block_plots_desc", "Sketch turning points, chapter beats, and surprises so your story moves smoothly from beginning to ending.")}</p>
-                                    </div>
-                                    <div class="exo-format-tile">
-                                        <h3>{move || i18n.tr("desk_block_timelines_title", "Timelines")}</h3>
-                                        <p>{move || i18n.tr("desk_block_timelines_desc", "Line up what happened first, next, and years before—helpful when writing mysteries, trilogies, or class projects together.")}</p>
-                                    </div>
-                                    <div class="exo-format-tile">
-                                        <h3>{move || i18n.tr("desk_block_themes_title", "Themes")}</h3>
-                                        <p>{move || i18n.tr("desk_block_themes_desc", "Pin the big questions, moods, and motifs at the heart of your writing so every co-writer stays on the same page.")}</p>
-                                    </div>
-                                </div>
-                            </section>
-
-                            <ScratchpadEditor
-                                auth_config=auth_config
-                                initial_jwt=initial_jwt
-                                self_did=self_did_sig
-                                active_persona_did=active_persona_did_sig
-                                author_display_name=author_display_name_sig
-                                author_avatar_url=author_avatar_url_sig
-                                pinned_codes=pinned_input_sig
-                                selected_format=selected_format
-                                active_scratchpad_id=active_scratchpad_id
-                                on_toast=on_toast
-                                initial_collabs_collapsed=initial_collabs_collapsed
-                                on_toggle_collabs_collapsed=on_toggle_collabs_collapsed
-                            />
-                        </div>
+                            }
+                        >
+                            <CopyIcon />
+                        </button>
+                        <span class="exo-mono" title=move || persona_did_sig.get()>
+                            {move || {
+                                let did = persona_did_sig.get();
+                                if did.is_empty() {
+                                    i18n.tr("pending_did_label", "Pending did:peer")
+                                } else {
+                                    short_did_preview(&did)
+                                }
+                            }}
+                        </span>
                     </div>
-                })
-            }}
+                    <p class="exo-sub exo-desk-intro">
+                        {move || i18n.tr(
+                            "workspace_desc",
+                            "Your writing desk keeps everything you're working on close at hand—whether you're outlining your very first story for class, shaping characters with friends, or drafting poems on your own. Every character, timeline, scene, and comment you add stays credited to your pen name, so you can share ideas freely, learn together, and know your work always remains yours.",
+                        )}
+                    </p>
+                </div>
+
+                <div class="exo-desk-sections">
+                    <section class="exo-desk-section">
+                        <div class="exo-eyebrow">{move || i18n.tr("desk_start_eyebrow", "Start a New Project")}</div>
+                        <h2 class="exo-h2">{move || i18n.tr("desk_start_title", "What would you like to write today?")}</h2>
+                        <div class="exo-desk-starter-grid">
+                            {starter_formats.into_iter().map(|(id, t_key, t_fb, d_key, d_fb, _, _)| {
+                                let id_str = id.to_string();
+                                let id_cmp = id_str.clone();
+                                let id_click = id_str.clone();
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=move || if selected_format.get() == id_cmp {
+                                            "exo-desk-starter-btn exo-desk-starter-btn-active"
+                                        } else {
+                                            "exo-desk-starter-btn"
+                                        }
+                                        on:click=move |_| set_selected_format.set(id_click.clone())
+                                    >
+                                        <strong>{move || i18n.tr(t_key, t_fb)}</strong>
+                                        <span>{move || i18n.tr(d_key, d_fb)}</span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                        <div class="exo-dep-card" style="margin-top: 12px;">
+                            {move || {
+                                let cur = selected_format.get();
+                                let (_, t_key, t_fb, _, _, h_key, h_fb) = starter_formats
+                                    .iter()
+                                    .find(|(id, ..)| *id == cur)
+                                    .copied()
+                                    .unwrap_or(starter_formats[0]);
+                                format!("{} — {}", i18n.tr(t_key, t_fb), i18n.tr(h_key, h_fb))
+                            }}
+                        </div>
+                    </section>
+
+                    <section class="exo-desk-section">
+                        <div class="exo-eyebrow">{move || i18n.tr("desk_blocks_eyebrow", "Story Building Blocks")}</div>
+                        <h2 class="exo-h2">{move || i18n.tr("desk_blocks_title", "Your Shelf of Story Pieces")}</h2>
+                        <div class="exo-grid-2">
+                            <div class="exo-format-tile">
+                                <h3>{move || i18n.tr("desk_block_chars_title", "Characters")}</h3>
+                                <p>{move || i18n.tr("desk_block_chars_desc", "Keep track of heroes, rivals, sidekicks, and their backstories—even bring a friend's character into a scene with clear credit.")}</p>
+                            </div>
+                            <div class="exo-format-tile">
+                                <h3>{move || i18n.tr("desk_block_plots_title", "Plots")}</h3>
+                                <p>{move || i18n.tr("desk_block_plots_desc", "Sketch turning points, chapter beats, and surprises so your story moves smoothly from beginning to ending.")}</p>
+                            </div>
+                            <div class="exo-format-tile">
+                                <h3>{move || i18n.tr("desk_block_timelines_title", "Timelines")}</h3>
+                                <p>{move || i18n.tr("desk_block_timelines_desc", "Line up what happened first, next, and years before—helpful when writing mysteries, trilogies, or class projects together.")}</p>
+                            </div>
+                            <div class="exo-format-tile">
+                                <h3>{move || i18n.tr("desk_block_themes_title", "Themes")}</h3>
+                                <p>{move || i18n.tr("desk_block_themes_desc", "Pin the big questions, moods, and motifs at the heart of your writing so every co-writer stays on the same page.")}</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <ScratchpadEditor
+                        auth_config=auth_config
+                        initial_jwt=initial_jwt
+                        self_did=self_did_sig
+                        active_persona_did=active_persona_did_sig
+                        author_display_name=author_display_name_sig
+                        author_avatar_url=author_avatar_url_sig
+                        pinned_codes=pinned_input_sig
+                        selected_format=selected_format
+                        active_scratchpad_id=active_scratchpad_id
+                        on_toast=on_toast
+                        initial_collabs_collapsed=initial_collabs_collapsed
+                        on_toggle_collabs_collapsed=on_toggle_collabs_collapsed
+                    />
+                </div>
+            </div>
         </main>
     }
 }
@@ -2390,7 +2478,8 @@ fn DearWorldGuidesView(
     let alive = use_alive_guard();
     let session_ctrl = use_context::<SessionController>();
     let (initial_guides_w, initial_guides_collapsed) = current_user
-        .get_untracked()
+        .try_get_untracked()
+        .flatten()
         .and_then(|u| u.profile)
         .map(|p| (p.guides_nav_width, p.guides_nav_collapsed))
         .unwrap_or((260, false));
@@ -2466,12 +2555,12 @@ fn DearWorldGuidesView(
     );
 
     Effect::new(move |_| {
-        if let Some(prof) = current_user.get().and_then(|u| u.profile) {
-            if !resize.dragging.get_untracked() {
-                resize
+        if let Some(prof) = current_user.try_get().flatten().and_then(|u| u.profile) {
+            if !resize.dragging.try_get_untracked().unwrap_or(false) {
+                let _ = resize
                     .width
-                    .set(normalize_split_nav_width(prof.guides_nav_width));
-                resize.collapsed.set(prof.guides_nav_collapsed);
+                    .try_set(normalize_split_nav_width(prof.guides_nav_width));
+                let _ = resize.collapsed.try_set(prof.guides_nav_collapsed);
             }
         }
     });
@@ -2491,8 +2580,12 @@ fn DearWorldGuidesView(
 
     let alive_guides = alive.clone();
     Effect::new(move |_| {
-        let loc = i18n.ui_locale.get();
-        let slug = selected_slug.get();
+        let Some(loc) = i18n.ui_locale.try_get() else {
+            return;
+        };
+        let Some(slug) = selected_slug.try_get() else {
+            return;
+        };
         let cached = session_ctrl
             .and_then(|sc| sc.dear_world.try_get_untracked())
             .unwrap_or_default();

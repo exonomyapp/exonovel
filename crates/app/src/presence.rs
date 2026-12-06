@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -18,12 +18,12 @@ use crate::{
     i18n::use_i18n,
     models::{
         char_to_utf16_offset, collaborator_color_for_did, decode_loro_cursor_char_pos,
-        is_safe_avatar_url, use_alive_guard, AliveGuard, AuthConfigResponse,
-        ScratchpadCursorPayload,
+        is_safe_avatar_url, use_alive_guard, AliveGuard, AuthConfigResponse, DebounceTimer,
+        OwnerScope, ScratchpadCursorPayload,
     },
 };
 #[cfg(not(feature = "ssr"))]
-use crate::models::{encode_loro_cursor_b64, resolve_fresh_jwt, sleep_ms, utf16_to_char_offset};
+use crate::models::{encode_loro_cursor_b64, resolve_fresh_jwt, utf16_to_char_offset};
 
 const CURSOR_TTL_MS: i64 = 35_000;
 const CURSOR_TYPING_TTL_MS: i64 = 2_400;
@@ -152,8 +152,12 @@ pub fn extract_remote_cursors_from_store(
 pub struct PresenceWasmRuntime {
     pub store: Rc<RefCell<EphemeralStore>>,
     pub ws: Rc<RefCell<Option<web_sys::WebSocket>>>,
+    pub ws_done: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    pub ws_waker: Rc<RefCell<Option<Rc<RefCell<Option<std::task::Waker>>>>>>,
     pub pending_http_payload: Rc<RefCell<Option<ScratchpadCursorPayload>>>,
-    pub http_flush_scheduled: Rc<AtomicBool>,
+    pub http_debounce: DebounceTimer,
+    pub room_scope: OwnerScope,
+    pub last_local_store_key: Rc<RefCell<String>>,
 }
 
 #[derive(Clone)]
@@ -162,25 +166,75 @@ pub struct PresenceClientHandle {
     pub join_leave_notice: RwSignal<String>,
     pub local_client_id: String,
     pub active_flag: Arc<AtomicBool>,
+    pub room_gen: Arc<AtomicU64>,
+    pub parent_scope: OwnerScope,
     #[cfg(not(feature = "ssr"))]
     pub runtime: StoredValue<PresenceWasmRuntime, LocalStorage>,
 }
 
 impl PresenceClientHandle {
-    pub fn new(client_id: String) -> Self {
+    pub fn new(client_id: String, parent_scope: OwnerScope) -> Self {
+        #[cfg(not(feature = "ssr"))]
+        let room_scope = OwnerScope::child_of(parent_scope);
+        #[cfg(not(feature = "ssr"))]
+        let http_debounce = DebounceTimer::new(room_scope);
         Self {
             remote_cursors: RwSignal::new(Vec::new()),
             join_leave_notice: RwSignal::new(String::new()),
             local_client_id: client_id,
-            active_flag: Arc::new(AtomicBool::new(true)),
+            active_flag: Arc::new(AtomicBool::new(false)),
+            room_gen: Arc::new(AtomicU64::new(0)),
+            parent_scope,
             #[cfg(not(feature = "ssr"))]
             runtime: StoredValue::new_local(PresenceWasmRuntime {
                 store: Rc::new(RefCell::new(EphemeralStore::new(CURSOR_TTL_MS))),
                 ws: Rc::new(RefCell::new(None)),
+                ws_done: Rc::new(RefCell::new(None)),
+                ws_waker: Rc::new(RefCell::new(None)),
                 pending_http_payload: Rc::new(RefCell::new(None)),
-                http_flush_scheduled: Rc::new(AtomicBool::new(false)),
+                http_debounce,
+                room_scope,
+                last_local_store_key: Rc::new(RefCell::new(String::new())),
             }),
         }
+    }
+
+    pub fn is_room_gen_current(&self, gen: u64) -> bool {
+        self.active_flag.load(Ordering::SeqCst) && self.room_gen.load(Ordering::SeqCst) == gen
+    }
+
+    #[cfg(not(feature = "ssr"))]
+    pub fn enter_room(&self) -> (u64, OwnerScope) {
+        self.close_and_clear("");
+        let next_gen = self.room_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let next_room_scope = OwnerScope::child_of(self.parent_scope);
+        let _ = self.runtime.try_with_value(|rt| {
+            let old_keys: Vec<String> = {
+                let store = rt.store.borrow();
+                store.get_all_states().into_keys().collect()
+            };
+            {
+                let store = rt.store.borrow();
+                for k in &old_keys {
+                    store.delete(k);
+                }
+            }
+            *rt.last_local_store_key.borrow_mut() = String::new();
+            rt.room_scope = next_room_scope;
+            rt.http_debounce = DebounceTimer::new(next_room_scope);
+        });
+        let _ = self.remote_cursors.try_set(Vec::new());
+        let _ = self.join_leave_notice.try_set(String::new());
+        self.active_flag.store(true, Ordering::SeqCst);
+        (next_gen, next_room_scope)
+    }
+
+    #[cfg(feature = "ssr")]
+    pub fn enter_room(&self) -> (u64, OwnerScope) {
+        let next_gen = self.room_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let next_room_scope = OwnerScope::child_of(self.parent_scope);
+        self.active_flag.store(true, Ordering::SeqCst);
+        (next_gen, next_room_scope)
     }
 
     #[cfg(not(feature = "ssr"))]
@@ -389,6 +443,7 @@ impl PresenceClientHandle {
 
         let mut sent_over_ws = false;
         let _ = self.runtime.try_with_value(|rt| {
+            *rt.last_local_store_key.borrow_mut() = store_key.clone();
             let bytes = {
                 let store = rt.store.borrow();
                 store.set(&store_key, LoroValue::from(json_str));
@@ -405,47 +460,58 @@ impl PresenceClientHandle {
             }
             if !sent_over_ws && !scratchpad_id.is_empty() {
                 *rt.pending_http_payload.borrow_mut() = Some(payload.clone());
-                if !rt.http_flush_scheduled.swap(true, Ordering::SeqCst) {
-                    let pending_ref = rt.pending_http_payload.clone();
-                    let sched_ref = rt.http_flush_scheduled.clone();
-                    let ws_ref = rt.ws.clone();
-                    let pad_id = scratchpad_id.to_string();
-                    let expected_did = did_peer.to_string();
-                    let active_flag = self.active_flag.clone();
-                    leptos::task::spawn_local(async move {
-                        sleep_ms(85).await;
-                        sched_ref.store(false, Ordering::SeqCst);
-                        if !alive.is_alive() || !active_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let ws_is_open = ws_ref
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|w| w.ready_state() == web_sys::WebSocket::OPEN);
-                        let latest_cursor = pending_ref.borrow_mut().take();
-                        if ws_is_open {
-                            return;
-                        }
-                        let Some(cursor_val) = latest_cursor else {
-                            return;
-                        };
-                        let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                            return;
-                        };
-                        if !alive.is_alive() || !active_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        if let Ok(req) = crate::models::authed_post("/api/scratchpad/presence", Some(&jwt))
-                            .json(&serde_json::json!({
-                                "scratchpadId": pad_id,
-                                "expectedDid": expected_did,
-                                "cursor": cursor_val,
-                            }))
-                        {
-                            let _ = req.send().await;
-                        }
-                    });
-                }
+                let pending_ref = rt.pending_http_payload.clone();
+                let ws_ref = rt.ws.clone();
+                let pad_id = scratchpad_id.to_string();
+                let expected_did = did_peer.to_string();
+                let active_flag = self.active_flag.clone();
+                let room_gen_ref = Arc::clone(&self.room_gen);
+                let captured_gen = room_gen_ref.load(Ordering::SeqCst);
+                let debounce = rt.http_debounce;
+                let room_scope = rt.room_scope;
+                leptos::task::spawn_local(async move {
+                    if !debounce.wait_ms(85).await {
+                        return;
+                    }
+                    if !alive.is_alive()
+                        || !room_scope.is_alive()
+                        || !active_flag.load(Ordering::SeqCst)
+                        || room_gen_ref.load(Ordering::SeqCst) != captured_gen
+                    {
+                        return;
+                    }
+                    let ws_is_open = ws_ref
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|w| w.ready_state() == web_sys::WebSocket::OPEN);
+                    let latest_cursor = pending_ref.borrow_mut().take();
+                    if ws_is_open {
+                        return;
+                    }
+                    let Some(cursor_val) = latest_cursor else {
+                        return;
+                    };
+                    let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                        return;
+                    };
+                    if !alive.is_alive()
+                        || !room_scope.is_alive()
+                        || !active_flag.load(Ordering::SeqCst)
+                        || room_gen_ref.load(Ordering::SeqCst) != captured_gen
+                    {
+                        return;
+                    }
+                    if let Ok(req) = crate::models::authed_post("/api/scratchpad/presence", Some(&jwt))
+                        .abort_signal(room_scope.abort_signal().as_ref())
+                        .json(&serde_json::json!({
+                            "scratchpadId": pad_id,
+                            "expectedDid": expected_did,
+                            "cursor": cursor_val,
+                        }))
+                    {
+                        let _ = req.send().await;
+                    }
+                });
             }
         });
     }
@@ -474,10 +540,25 @@ impl PresenceClientHandle {
     #[cfg(not(feature = "ssr"))]
     pub fn close_and_clear(&self, self_identity_key: &str) {
         self.active_flag.store(false, Ordering::SeqCst);
-        let store_key = format!("{self_identity_key}:{}", self.local_client_id);
+        self.room_gen.fetch_add(1, Ordering::SeqCst);
+        let explicit_key = self_identity_key.trim().to_string();
         let _ = self.runtime.try_with_value(|rt| {
+            rt.http_debounce.cancel();
+            rt.room_scope.dispose();
             *rt.pending_http_payload.borrow_mut() = None;
-            let delete_bytes = {
+            let effective_key = if !explicit_key.is_empty() {
+                explicit_key
+            } else {
+                rt.last_local_store_key.borrow().clone()
+            };
+            let delete_bytes = if effective_key.is_empty() {
+                Vec::new()
+            } else {
+                let store_key = if effective_key.ends_with(&format!(":{}", self.local_client_id)) {
+                    effective_key
+                } else {
+                    format!("{effective_key}:{}", self.local_client_id)
+                };
                 let store = rt.store.borrow();
                 store.delete(&store_key);
                 store.encode(&store_key)
@@ -486,7 +567,19 @@ impl PresenceClientHandle {
                 if ws.ready_state() == web_sys::WebSocket::OPEN && !delete_bytes.is_empty() {
                     let _ = ws.send_with_u8_array(&delete_bytes);
                 }
+                ws.set_onopen(None);
+                ws.set_onmessage(None);
+                ws.set_onclose(None);
+                ws.set_onerror(None);
                 let _ = ws.close();
+            }
+            if let Some(done_arc) = rt.ws_done.borrow_mut().take() {
+                done_arc.store(true, Ordering::SeqCst);
+            }
+            if let Some(waker_ref) = rt.ws_waker.borrow_mut().take() {
+                if let Some(w) = waker_ref.borrow_mut().take() {
+                    w.wake();
+                }
             }
         });
     }
@@ -494,6 +587,7 @@ impl PresenceClientHandle {
     #[cfg(feature = "ssr")]
     pub fn close_and_clear(&self, _self_identity_key: &str) {
         self.active_flag.store(false, Ordering::SeqCst);
+        self.room_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -501,6 +595,8 @@ impl PresenceClientHandle {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_scratchpad_presence_ws(
     alive: AliveGuard,
+    room_gen: u64,
+    room_scope: OwnerScope,
     scratchpad_id: String,
     self_identity_key: String,
     joined_label_tpl: String,
@@ -531,21 +627,24 @@ pub fn spawn_scratchpad_presence_ws(
         let known_peers: Rc<RefCell<BTreeMap<String, String>>> =
             Rc::new(RefCell::new(BTreeMap::new()));
 
-        while alive.is_alive() && handle.active_flag.load(Ordering::SeqCst) {
+        while alive.is_alive() && room_scope.is_alive() && handle.is_room_gen_current(room_gen) {
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
-                if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
+                if !alive.is_alive() || !room_scope.is_alive() || !handle.is_room_gen_current(room_gen) {
                     break;
                 }
-                sleep_ms(backoff_ms).await;
+                if !room_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(60_000);
                 continue;
             };
-            if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
+            if !alive.is_alive() || !room_scope.is_alive() || !handle.is_room_gen_current(room_gen) {
                 break;
             }
 
             let mut auth_conflict = false;
             let ticket_opt = match crate::models::authed_post("/api/events/ticket", Some(&jwt))
+                .abort_signal(room_scope.abort_signal().as_ref())
                 .send()
                 .await
             {
@@ -560,14 +659,16 @@ pub fn spawn_scratchpad_presence_ws(
             if auth_conflict {
                 break;
             }
+            if !alive.is_alive() || !room_scope.is_alive() || !handle.is_room_gen_current(room_gen) {
+                break;
+            }
             let Some(ticket) = ticket_opt else {
-                sleep_ms(backoff_ms).await;
+                if !room_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(60_000);
                 continue;
             };
-            if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
-                break;
-            }
 
             let Some(ws_url) = web_sys::window().and_then(|w| {
                 let loc = w.location();
@@ -588,18 +689,25 @@ pub fn spawn_scratchpad_presence_ws(
             };
 
             let Ok(ws) = web_sys::WebSocket::new(&ws_url) else {
-                sleep_ms(backoff_ms).await;
+                if !room_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(60_000);
                 continue;
             };
             ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-            let _ = handle.runtime.try_with_value(|rt| {
-                *rt.ws.borrow_mut() = Some(ws.clone());
-            });
-
             let done_flag = Arc::new(AtomicBool::new(false));
             let opened_flag = Rc::new(AtomicBool::new(false));
             let waker: Rc<RefCell<Option<std::task::Waker>>> = Rc::new(RefCell::new(None));
+            if !handle.is_room_gen_current(room_gen) {
+                let _ = ws.close();
+                break;
+            }
+            let _ = handle.runtime.try_with_value(|rt| {
+                *rt.ws.borrow_mut() = Some(ws.clone());
+                *rt.ws_done.borrow_mut() = Some(done_flag.clone());
+                *rt.ws_waker.borrow_mut() = Some(waker.clone());
+            });
 
             struct WsWait {
                 done: Arc<AtomicBool>,
@@ -624,6 +732,9 @@ pub fn spawn_scratchpad_presence_ws(
             let handle_open = handle.clone();
             let opened_on_open = opened_flag.clone();
             let on_open = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                if !handle_open.is_room_gen_current(room_gen) {
+                    return;
+                }
                 opened_on_open.store(true, Ordering::SeqCst);
                 let _ = handle_open.runtime.try_with_value(|rt| {
                     let encoded = {
@@ -637,14 +748,14 @@ pub fn spawn_scratchpad_presence_ws(
             }) as Box<dyn FnMut(web_sys::Event)>);
             ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
-            let alive_msg = alive.clone();
+            let alive_msg = alive;
             let handle_msg = handle.clone();
             let self_key_msg = self_identity_key.clone();
             let peers_msg = known_peers.clone();
             let join_tpl = joined_label_tpl.clone();
             let leave_tpl = left_label_tpl.clone();
             let on_msg = Closure::wrap(Box::new(move |ev: web_sys::MessageEvent| {
-                if !alive_msg.is_alive() || !handle_msg.active_flag.load(Ordering::SeqCst) {
+                if !alive_msg.is_alive() || !handle_msg.is_room_gen_current(room_gen) {
                     return;
                 }
                 let data = ev.data();
@@ -742,15 +853,19 @@ pub fn spawn_scratchpad_presence_ws(
             ws.set_onclose(None);
             ws.set_onerror(None);
             let _ = ws.close();
-            let _ = handle.runtime.try_with_value(|rt| {
-                *rt.ws.borrow_mut() = None;
-            });
+            if handle.is_room_gen_current(room_gen) {
+                let _ = handle.runtime.try_with_value(|rt| {
+                    *rt.ws.borrow_mut() = None;
+                    *rt.ws_done.borrow_mut() = None;
+                    *rt.ws_waker.borrow_mut() = None;
+                });
+            }
             drop(on_open);
             drop(on_msg);
             drop(on_close);
             drop(on_error);
 
-            if !alive.is_alive() || !handle.active_flag.load(Ordering::SeqCst) {
+            if !alive.is_alive() || !room_scope.is_alive() || !handle.is_room_gen_current(room_gen) {
                 break;
             }
             if opened_flag.load(Ordering::SeqCst) {
@@ -758,7 +873,9 @@ pub fn spawn_scratchpad_presence_ws(
             } else {
                 backoff_ms = (backoff_ms * 2).min(60_000);
             }
-            sleep_ms(backoff_ms).await;
+            if !room_scope.sleep_ms(backoff_ms).await {
+                break;
+            }
         }
     });
 }
@@ -767,6 +884,8 @@ pub fn spawn_scratchpad_presence_ws(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_scratchpad_presence_ws(
     _alive: AliveGuard,
+    _room_gen: u64,
+    _room_scope: OwnerScope,
     _scratchpad_id: String,
     _self_identity_key: String,
     _joined_label_tpl: String,
@@ -992,14 +1111,15 @@ pub fn DocumentOccupancyBar(
 
     view! {
         <div class="exo-doc-occupancy-wrap">
-            <Show when=move || !cursors.get().is_empty()>
+            <Show when=move || !cursors.try_get().unwrap_or_default().is_empty()>
                 <div
                     class="exo-doc-occupancy"
                     aria-label=move || i18n.tr("scratchpad_occupancy_aria", "Active collaborators in this document")
                 >
                     {move || {
                         cursors
-                            .get()
+                            .try_get()
+                            .unwrap_or_default()
                             .into_iter()
                             .map(|c| {
                                 let init = c
@@ -1056,7 +1176,7 @@ pub fn DocumentOccupancyBar(
             </Show>
 
             <span class="exo-sr-only" aria-live="polite" aria-atomic="true">
-                {move || join_leave_notice.get()}
+                {move || join_leave_notice.try_get().unwrap_or_default()}
             </span>
         </div>
     }
@@ -1070,7 +1190,8 @@ pub fn LoroCursorOverlay(boxes: ReadSignal<Vec<MeasuredCursorBox>>) -> impl Into
         <div class="exo-cursor-overlay" aria-hidden="true">
             {move || {
                 boxes
-                    .get()
+                    .try_get()
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|b| {
                         let caret_style = format!(

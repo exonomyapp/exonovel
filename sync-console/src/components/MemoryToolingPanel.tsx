@@ -1596,13 +1596,38 @@ export function MemoryToolingPanel({
 
                   {/* Operation Intent Stacked Bar */}
                   <div className="space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between gap-2 whitespace-nowrap text-[11px]">
+                    <div className="flex items-center justify-between gap-2 whitespace-nowrap text-[11px] overflow-x-auto">
                       <span className="text-[#57534E] dark:text-[#9CA3AF] shrink-0">
                         Operation Intent
                       </span>
-                      <span className="font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
-                        Reads {opBreakdown.reads} · Writes {opBreakdown.writes} · Decisions{' '}
-                        {opBreakdown.decisions} · Discovery {opBreakdown.discovery}
+                      <span className="font-mono tabular-nums inline-flex items-center gap-1.5 shrink-0">
+                        <span>
+                          <span className="text-blue-900 dark:text-blue-200">Reads</span>{' '}
+                          <span className="text-blue-600 dark:text-blue-400 font-medium">
+                            {opBreakdown.reads}
+                          </span>
+                        </span>
+                        <span className="text-[#57534E] dark:text-[#9CA3AF]">·</span>
+                        <span>
+                          <span className="text-emerald-900 dark:text-emerald-200">Writes</span>{' '}
+                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                            {opBreakdown.writes}
+                          </span>
+                        </span>
+                        <span className="text-[#57534E] dark:text-[#9CA3AF]">·</span>
+                        <span>
+                          <span className="text-violet-900 dark:text-violet-200">Decisions</span>{' '}
+                          <span className="text-violet-600 dark:text-violet-400 font-medium">
+                            {opBreakdown.decisions}
+                          </span>
+                        </span>
+                        <span className="text-[#57534E] dark:text-[#9CA3AF]">·</span>
+                        <span>
+                          <span className="text-amber-900 dark:text-amber-200">Discovery</span>{' '}
+                          <span className="text-amber-600 dark:text-amber-400 font-medium">
+                            {opBreakdown.discovery}
+                          </span>
+                        </span>
                       </span>
                     </div>
                     <div className="h-2.5 w-full rounded-[3px] overflow-hidden flex bg-[#E5E0D5] dark:bg-[#262B36]">

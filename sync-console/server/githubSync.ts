@@ -290,6 +290,8 @@ export interface ProductionProbeResult {
   siteUrl: string;
   checkedAt: string;
   allHealthy: boolean;
+  gitSha: string | null;
+  buildTime: string | null;
   results: ProductionProbeItem[];
 }
 
@@ -708,6 +710,8 @@ function buildPreparedCommitSuggestion(
 export async function probeProductionSite(): Promise<ProductionProbeResult> {
   const paths = ['/', '/api/health'];
   const results: ProductionProbeItem[] = [];
+  let gitSha: string | null = null;
+  let buildTime: string | null = null;
 
   for (const p of paths) {
     const start = Date.now();
@@ -723,8 +727,18 @@ export async function probeProductionSite(): Promise<ProductionProbeResult> {
         if (probe.ok) {
           const body = (await probe.json().catch(() => null)) as {
             runtime?: string;
+            gitSha?: string | null;
+            buildTime?: string | null;
           } | null;
-          note = body?.runtime ? `${probe.status} (${body.runtime})` : `${probe.status}`;
+          gitSha = typeof body?.gitSha === 'string' && body.gitSha.trim() ? body.gitSha.trim() : null;
+          buildTime =
+            typeof body?.buildTime === 'string' && body.buildTime.trim()
+              ? body.buildTime.trim()
+              : null;
+          const shortSha = gitSha ? ` · ${gitSha.slice(0, 7)}` : '';
+          note = body?.runtime
+            ? `${probe.status} (${body.runtime}${shortSha})`
+            : `${probe.status}${shortSha}`;
         } else {
           note = `${probe.status} Error`;
         }
@@ -760,6 +774,8 @@ export async function probeProductionSite(): Promise<ProductionProbeResult> {
     siteUrl: PRODUCTION_SITE_URL,
     checkedAt: new Date().toISOString(),
     allHealthy: results.every((r) => r.ok),
+    gitSha,
+    buildTime,
     results,
   };
 }

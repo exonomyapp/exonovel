@@ -12,8 +12,8 @@ ExoNovel supports three orthogonal identity concepts simultaneously:
 2. Multiple **Personas** owned within a single user's account (`persona_did` sub-identities scoped under one `owner_did`).
 3. Multiple **Login Aliases** (`auth_user_id` UUIDs, verified email addresses, and external OAuth `provider`/`subject` links) resolving to that single `owner_did`.
 
-Incremental additions across client signals (`last_sse_key`, `session_view_key`, `desk_render_key`), unguarded WASM `spawn_local` async closures, and shared UI views exposed two architectural failure modes:
-- **Reactive Lifecycle Panics on Account Switch**: Unmounting `WorkspaceHomeView`, `ScratchpadEditor`, or `DearWorldGuidesView` while timers, CRDT debouncers, or HTTP fetches are in flight leaves detached `spawn_local` futures reading or mutating disposed Leptos `0.8` (`reactive_graph`) signals, panicking in WASM and wedging global event delegation after one or two switches.
+Incremental additions across ad-hoc client diffing closures (`session_view_key`, `desk_render_key`), unguarded WASM `spawn_local` async closures, and effect-allocated reactive state exposed two architectural failure modes:
+- **Reactive Lifecycle Panics on Account Switch**: Unmounting `WorkspaceHomeView`, `ScratchpadEditor`, or `DearWorldGuidesView` while timers, CRDT debouncers, or HTTP fetches are in flight—or allocating `RwSignal`/`StoredValue`/`PresenceClientHandle` inside `Effect::new`—leaves detached futures mutating disposed Leptos `0.8` (`reactive_graph`) signals or tearing down navbar DOM nodes mid-click.
 - **Ambiguous Tenant vs. Persona Keying**: Keying UI effects on `(auth_user_id, did_peer)` rather than anchoring strictly on `did:peer`, exposing Persona management inside the Account/Avatar dropdown, and omitting `expectedDid` fencing on CRDT/document writes blur tenant boundaries with intra-tenant persona switches.
 
 ## Decision
@@ -22,7 +22,7 @@ Incremental additions across client signals (`last_sse_key`, `session_view_key`,
 
 1. **Root Tenant (`owner_did: did:peer`) — Sole Ownership & Isolation Key**:
    - Every tenant-owned database row, SSE ticket principal (`SseTicketPrincipal.did_peer`), PostgreSQL Row-Level Security context (`app.current_did_peer`), Willow subspace, and CRDT author identity uses **`did:peer` (`owner_did`)** as its primary key.
-   - Client shell identity keys (`last_sse_key`, `session_view_key`, `desk_render_key`) key primarily on **`did_peer`** (`owner_did`), treating `auth_user_id` strictly as secondary session metadata.
+   - Client shell identity boundaries (`sse_identity_key`, `<For each=active_tenant_slot>`) key primarily on **`did_peer`** (`owner_did`), treating `auth_user_id` strictly as secondary session metadata without recreating child `Owner` subtrees on profile or `@Persona` updates.
 2. **Workspace Persona (`persona_did: did:peer` -> `owner_did` in `user_personas`)**:
    - Represents an author's public pen name, role-playing handle, or classroom identity under one tenant (`owner_did`).
    - Controls outbound editorial attribution (`owner_persona_did`, `collaborator_persona_did`, `author_persona_did` on `scratchpad_updates`, `group_members.member_persona_did`, and `invites.inviter_persona_did`) without creating a separate tenant, separate wallet, or separate SSE stream.
@@ -37,7 +37,7 @@ Incremental additions across client signals (`last_sse_key`, `session_view_key`,
 | Authoritative Key Changed | `owner_did` (`did:peer`) | `active_persona_did` only (`owner_did` unchanged) |
 | Monotonic `identity_epoch` | **Incremented** (cancels/ignores all stale in-flight fetches & CRDT debounces from prior tenant) | Unchanged |
 | Global SSE Stream (`/api/events/stream`) | **Closed and re-authenticated** with a fresh `did:peer`-scoped `SseTicketPrincipal` | **Kept open** (same `did:peer` principal) |
-| Tenant-Private Client State & CRDT Docs | **Reset/unmounted cleanly** via `session_view_key = did_peer` after atomic user commit | **Preserved**; only active persona badge (`@<Persona>`) and attribution headers update |
+| Tenant-Private Client State & CRDT Docs | **Disposed & remounted cleanly** via keyed `<For each=active_tenant_slot>` `Owner` boundary + `OwnerScope` / `AbortController` | **Preserved**; only active persona badge (`@<Persona>`) and attribution headers update |
 | Public Cross-Tenant Catalogs (`Dear World`) | **Preserved** in root shell cache so switching accounts never drops chapters or left navigation | **Preserved** |
 | Navbar Control Surface | **User Avatar Menu** (account list, `Add Account`, Current Status, Sign Out) | **Brand-Adjacent `@<Persona>` Dropdown** (right of ExoNovel branding) |
 
@@ -72,7 +72,7 @@ Because full Rust compilation runs in GitHub Actions while static auditing runs 
 2. **Tier 2 — Server Boundary, HTTP Router & Isolation Tests (`crates/server`, `cargo test`)**:
    - Unit and `tower::ServiceExt::oneshot` HTTP router integration tests verifying `did:peer` primacy in `resolve_effective_session` and `SseTicketPrincipal`, HMAC-signed `exo_device_accounts` / `exo_active_account` cookie validation, fail-closed `HTTP 409 Conflict` `X-Expected-Did` / `expectedDid` rejection, `HTTP 403 Forbidden` SSO email locks, Reader write rejection, and cross-tenant PostgreSQL RLS isolation inside `with_tenant_tx`.
 3. **Tier 3 — Static WASM Async-Safety & Pinning Audit (`.agents/skills/exonovel-rust-audit/scripts/audit.py`)**:
-   - Automated static gate verifying `spawn_local` `AliveGuard`/`.try_*` liveness, zero raw `Request::*` bypasses of `authed_*` (`X-Expected-Did`), and zero static `user: VerifiedUser` view snapshots across `crates/app/src/*.rs`.
+   - Automated static gate verifying `spawn_local` `AliveGuard`/`.try_*` liveness, zero reactive allocations inside `Effect::new(...)` (`check_no_reactive_alloc_in_effect`), zero unsafe reactive reads inside `on_cleanup` (`check_on_cleanup_safety`), zero raw `Request::*` bypasses of `authed_*` (`X-Expected-Did`), and zero static `user: VerifiedUser` view snapshots across `crates/app/src/*.rs`.
 4. **Tier 4 — Cross-Viewport Playwright Registry & Feature Matrix (`tests/e2e/switching.spec.ts`)**:
    - Extensible `FEATURE_SWITCH_CONTRACTS` Playwright suite executing across both Desktop (`1280×800`) and Mobile (`390×844` touch) Chromium contexts to verify responsive navbar dropdown stacking (`elementFromPoint` hit-testing above `.exo-footer`) and tenant switching contracts as new features ship.
 

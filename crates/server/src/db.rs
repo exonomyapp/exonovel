@@ -4210,4 +4210,190 @@ mod tests {
         assert!(joined.contains("exo_prevent_persona_owner_change"));
         assert!(joined.contains("exo_can_edit_scratchpad"));
     }
+
+    #[tokio::test]
+    async fn postgres_18_schema_rls_and_tenant_isolation_hold() {
+        let Ok(db_url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        if db_url.trim().is_empty() {
+            return;
+        }
+
+        let pool = super::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url)
+            .await
+            .expect("connect to CI PostgreSQL 18 instance");
+
+        let version_num: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&pool)
+            .await
+            .expect("query PostgreSQL server_version_num");
+        assert!(
+            version_num >= 180000,
+            "CI PostgreSQL must be major version 18+ to match Neon production, got {version_num}"
+        );
+
+        sqlx::query(
+            r#"
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'exonovel_app_test') THEN
+                    CREATE ROLE exonovel_app_test LOGIN NOSUPERUSER NOBYPASSRLS;
+                ELSE
+                    ALTER ROLE exonovel_app_test NOSUPERUSER NOBYPASSRLS;
+                END IF;
+            END $$;
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("create non-bypass runtime role");
+
+        super::ensure_schema(&pool)
+            .await
+            .expect("ensure_schema succeeds on PostgreSQL 18");
+        crate::scratchpad::ensure_scratchpad_schema(&pool)
+            .await
+            .expect("ensure_scratchpad_schema succeeds on PostgreSQL 18");
+        super::ensure_rls_policies(&pool)
+            .await
+            .expect("ensure_rls_policies succeeds on PostgreSQL 18");
+
+        sqlx::query("GRANT USAGE ON SCHEMA public TO exonovel_app_test;")
+            .execute(&pool)
+            .await
+            .expect("grant schema usage");
+        sqlx::query(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO exonovel_app_test;",
+        )
+        .execute(&pool)
+        .await
+        .expect("grant table permissions");
+        sqlx::query("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO exonovel_app_test;")
+            .execute(&pool)
+            .await
+            .expect("grant sequence permissions");
+
+        let bypass: bool =
+            sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'exonovel_app_test'")
+                .fetch_one(&pool)
+                .await
+                .expect("query rolbypassrls");
+        assert!(!bypass, "runtime role must never have BYPASSRLS");
+
+        for tbl in ["user_profiles", "user_personas", "scratchpads", "notifications"] {
+            let rls_enabled: bool = sqlx::query_scalar(
+                "SELECT rowsecurity FROM pg_tables WHERE schemaname = 'public' AND tablename = $1",
+            )
+            .bind(tbl)
+            .fetch_one(&pool)
+            .await
+            .expect("query pg_tables.rowsecurity");
+            assert!(rls_enabled, "RLS must be enabled on {tbl}");
+        }
+
+        let (alice_did, alice_pub, alice_priv) =
+            mint_did_peer_keypair().expect("mint alice did:peer:4");
+        let (bob_did, bob_pub, bob_priv) = mint_did_peer_keypair().expect("mint bob did:peer:4");
+        let nonce = super::random_token("ci", 6);
+        let alice_sp_id = format!("sp_ci_{nonce}");
+
+        for (did, pk, sk, disp) in [
+            (&alice_did, &alice_pub, &alice_priv, "Alice CI"),
+            (&bob_did, &bob_pub, &bob_priv, "Bob CI"),
+        ] {
+            sqlx::query(
+                "INSERT INTO user_identities (did_peer, public_key, encrypted_private_key, provider) VALUES ($1, $2, $3, 'credential') ON CONFLICT (did_peer) DO NOTHING",
+            )
+            .bind(did)
+            .bind(pk)
+            .bind(sk)
+            .execute(&pool)
+            .await
+            .expect("insert test identity");
+
+            sqlx::query(
+                "INSERT INTO user_profiles (did_peer, display_name) VALUES ($1, $2) ON CONFLICT (did_peer) DO NOTHING",
+            )
+            .bind(did)
+            .bind(disp)
+            .execute(&pool)
+            .await
+            .expect("insert test profile");
+        }
+
+        sqlx::query(
+            "INSERT INTO scratchpads (scratchpad_id, owner_did, title, body) VALUES ($1, $2, 'Alice Secret', 'Draft body')",
+        )
+        .bind(&alice_sp_id)
+        .bind(&alice_did)
+        .execute(&pool)
+        .await
+        .expect("insert alice scratchpad");
+
+        // Verify Alice sees her own scratchpad and profile under NOBYPASSRLS role.
+        let mut alice_tx = pool.begin().await.expect("begin alice tx");
+        sqlx::query("SET LOCAL ROLE exonovel_app_test")
+            .execute(&mut *alice_tx)
+            .await
+            .expect("set local role for alice");
+        sqlx::query("SELECT set_config('app.current_did_peer', $1, true)")
+            .bind(&alice_did)
+            .execute(&mut *alice_tx)
+            .await
+            .expect("set alice tenant context");
+        let alice_seen: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scratchpads WHERE scratchpad_id = $1")
+                .bind(&alice_sp_id)
+                .fetch_one(&mut *alice_tx)
+                .await
+                .expect("alice scratchpad query");
+        assert_eq!(alice_seen, 1, "Alice must see her own scratchpad under RLS");
+        alice_tx.rollback().await.expect("rollback alice tx");
+
+        // Verify Bob sees zero rows from Alice's scratchpad or profile under NOBYPASSRLS role.
+        let mut bob_tx = pool.begin().await.expect("begin bob tx");
+        sqlx::query("SET LOCAL ROLE exonovel_app_test")
+            .execute(&mut *bob_tx)
+            .await
+            .expect("set local role for bob");
+        sqlx::query("SELECT set_config('app.current_did_peer', $1, true)")
+            .bind(&bob_did)
+            .execute(&mut *bob_tx)
+            .await
+            .expect("set bob tenant context");
+        let bob_sp_seen: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scratchpads WHERE scratchpad_id = $1")
+                .bind(&alice_sp_id)
+                .fetch_one(&mut *bob_tx)
+                .await
+                .expect("bob scratchpad query");
+        assert_eq!(
+            bob_sp_seen, 0,
+            "Bob must see zero rows of Alice's private scratchpad under NOBYPASSRLS RLS"
+        );
+        let bob_prof_seen: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_profiles WHERE did_peer = $1")
+                .bind(&alice_did)
+                .fetch_one(&mut *bob_tx)
+                .await
+                .expect("bob profile query");
+        assert_eq!(
+            bob_prof_seen, 0,
+            "Bob must see zero rows of Alice's private profile under NOBYPASSRLS RLS"
+        );
+        bob_tx.rollback().await.expect("rollback bob tx");
+
+        let _ = sqlx::query("DELETE FROM scratchpads WHERE scratchpad_id = $1")
+            .bind(&alice_sp_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM user_identities WHERE did_peer IN ($1, $2)")
+            .bind(&alice_did)
+            .bind(&bob_did)
+            .execute(&pool)
+            .await;
+    }
 }

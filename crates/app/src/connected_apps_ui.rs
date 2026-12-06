@@ -239,19 +239,21 @@ pub fn ConnectedAppsPreferencesPanel(
 
     let last_tenant_did = StoredValue::new(Option::<Option<String>>::None);
     Effect::new(move |_| {
-        let cur_did = current_user.get().and_then(|u| u.did_peer);
-        let changed = last_tenant_did.with_value(|prev| prev.as_ref() != Some(&cur_did));
+        let cur_did = current_user.try_get().flatten().and_then(|u| u.did_peer);
+        let changed = last_tenant_did
+            .try_with_value(|prev| prev.as_ref() != Some(&cur_did))
+            .unwrap_or(false);
         if changed {
-            last_tenant_did.set_value(Some(cur_did));
-            set_apps_data.set(None);
-            set_drive_files.set(Vec::new());
-            set_preview_doc.set(None);
-            set_last_saved_link.set(None);
-            set_error_msg.set(None);
-            set_status_msg.set(None);
-            set_renaming_id.set(None);
-            set_delete_confirm_id.set(None);
-            set_folder_stack.set(vec![(
+            let _ = last_tenant_did.try_set_value(Some(cur_did));
+            let _ = set_apps_data.try_set(None);
+            let _ = set_drive_files.try_set(Vec::new());
+            let _ = set_preview_doc.try_set(None);
+            let _ = set_last_saved_link.try_set(None);
+            let _ = set_error_msg.try_set(None);
+            let _ = set_status_msg.try_set(None);
+            let _ = set_renaming_id.try_set(None);
+            let _ = set_delete_confirm_id.try_set(None);
+            let _ = set_folder_stack.try_set(vec![(
                 "root".to_string(),
                 i18n.tr_untracked("drive_my_drive_root", "My Drive"),
             )]);
@@ -1060,11 +1062,13 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                 type="button"
                                                                 class="exo-email-trigger"
                                                                 on:click=move |_| {
-                                                                    set_folder_stack.update(|s| {
-                                                                        s.push((file_id.get_value(), file_name.get_value()));
-                                                                    });
-                                                                    set_drive_search.set(String::new());
-                                                                    load_drive_files();
+                                                                    if let (Some(fid), Some(fname)) = (file_id.try_get_value(), file_name.try_get_value()) {
+                                                                        let _ = set_folder_stack.try_update(|s| {
+                                                                            s.push((fid, fname));
+                                                                        });
+                                                                        let _ = set_drive_search.try_set(String::new());
+                                                                        load_drive_files();
+                                                                    }
                                                                 }
                                                             >
                                                                 <span>{file.name.clone()}</span>
@@ -1073,20 +1077,30 @@ pub fn ConnectedAppsPreferencesPanel(
                                                     } else {
                                                         view! { <span>{file.name.clone()}</span> }.into_any()
                                                     }}
-                                                    <Show when=move || renaming_id.get().as_deref() == Some(file_id.get_value().as_str())>
+                                                    <Show when=move || {
+                                                        let cur = renaming_id.try_get().flatten();
+                                                        let fid = file_id.try_get_value();
+                                                        cur.is_some() && cur == fid
+                                                    }>
                                                         <div style="display: flex; gap: 6px; margin-top: 6px;">
                                                             <input
                                                                 type="text"
                                                                 class="exo-input"
                                                                 style="min-width: 160px;"
-                                                                prop:value=move || rename_draft.get()
-                                                                on:input=move |ev| set_rename_draft.set(event_target_value(&ev))
+                                                                prop:value=move || rename_draft.try_get().unwrap_or_default()
+                                                                on:input=move |ev| {
+                                                                    let _ = set_rename_draft.try_set(event_target_value(&ev));
+                                                                }
                                                             />
                                                             <button
                                                                 type="button"
                                                                 class="exo-btn exo-btn-primary"
                                                                 style="min-height: 32px; font-size: 13px;"
-                                                                on:click=move |_| run_file_action(file_id.get_value(), "rename", Some(rename_draft.get_untracked()))
+                                                                on:click=move |_| {
+                                                                    if let Some(fid) = file_id.try_get_value() {
+                                                                        run_file_action(fid, "rename", Some(rename_draft.try_get_untracked().unwrap_or_default()));
+                                                                    }
+                                                                }
                                                             >
                                                                 {move || i18n.tr("drive_save_inline", "Save")}
                                                             </button>
@@ -1094,7 +1108,9 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                 type="button"
                                                                 class="exo-btn"
                                                                 style="min-height: 32px; font-size: 13px;"
-                                                                on:click=move |_| set_renaming_id.set(None)
+                                                                on:click=move |_| {
+                                                                    let _ = set_renaming_id.try_set(None);
+                                                                }
                                                             >
                                                                 {move || i18n.tr("cancel_label", "Cancel")}
                                                             </button>
@@ -1121,7 +1137,11 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                 type="button"
                                                                 class="exo-btn"
                                                                 style="min-height: 30px; font-size: 13px; padding: 0 10px;"
-                                                                on:click=move |_| preview_drive_file(file_for_preview.get_value())
+                                                                on:click=move |_| {
+                                                                    if let Some(f) = file_for_preview.try_get_value() {
+                                                                        preview_drive_file(f);
+                                                                    }
+                                                                }
                                                             >
                                                                 {move || i18n.tr("drive_preview_btn", "Preview")}
                                                             </button>
@@ -1131,8 +1151,10 @@ pub fn ConnectedAppsPreferencesPanel(
                                                             class="exo-btn"
                                                             style="min-height: 30px; font-size: 13px; padding: 0 10px;"
                                                             on:click=move |_| {
-                                                                set_rename_draft.set(file_name.get_value());
-                                                                set_renaming_id.set(Some(file_id.get_value()));
+                                                                if let (Some(fname), Some(fid)) = (file_name.try_get_value(), file_id.try_get_value()) {
+                                                                    let _ = set_rename_draft.try_set(fname);
+                                                                    let _ = set_renaming_id.try_set(Some(fid));
+                                                                }
                                                             }
                                                         >
                                                             {move || i18n.tr("drive_rename_btn", "Rename")}
@@ -1144,7 +1166,11 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                         type="button"
                                                                         class="exo-btn"
                                                                         style="min-height: 30px; font-size: 13px; padding: 0 10px;"
-                                                                        on:click=move |_| run_file_action(file_id.get_value(), "restore", None)
+                                                                        on:click=move |_| {
+                                                                            if let Some(fid) = file_id.try_get_value() {
+                                                                                run_file_action(fid, "restore", None);
+                                                                            }
+                                                                        }
                                                                     >
                                                                         {move || i18n.tr("drive_restore_btn", "Restore")}
                                                                     </button>
@@ -1152,7 +1178,11 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                         type="button"
                                                                         class="exo-btn"
                                                                         style="min-height: 30px; font-size: 13px; padding: 0 10px;"
-                                                                        on:click=move |_| set_delete_confirm_id.set(Some(file_id.get_value()))
+                                                                        on:click=move |_| {
+                                                                            if let Some(fid) = file_id.try_get_value() {
+                                                                                let _ = set_delete_confirm_id.try_set(Some(fid));
+                                                                            }
+                                                                        }
                                                                     >
                                                                         {move || i18n.tr("drive_delete_forever_btn", "Delete Forever")}
                                                                     </button>
@@ -1164,21 +1194,33 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                     type="button"
                                                                     class="exo-btn"
                                                                     style="min-height: 30px; font-size: 13px; padding: 0 10px;"
-                                                                    on:click=move |_| run_file_action(file_id.get_value(), "trash", None)
+                                                                    on:click=move |_| {
+                                                                        if let Some(fid) = file_id.try_get_value() {
+                                                                            run_file_action(fid, "trash", None);
+                                                                        }
+                                                                    }
                                                                 >
                                                                     {move || i18n.tr("drive_trash_item_btn", "Trash")}
                                                                 </button>
                                                             }.into_any()
                                                         }}
                                                     </div>
-                                                    <Show when=move || delete_confirm_id.get().as_deref() == Some(file_id.get_value().as_str())>
+                                                    <Show when=move || {
+                                                        let cur = delete_confirm_id.try_get().flatten();
+                                                        let fid = file_id.try_get_value();
+                                                        cur.is_some() && cur == fid
+                                                    }>
                                                         <div style="display: flex; gap: 6px; align-items: center; margin-top: 6px;">
                                                             <span class="exo-sub">{move || i18n.tr("drive_confirm_perm_delete", "Confirm permanent delete?")}</span>
                                                             <button
                                                                 type="button"
                                                                 class="exo-btn exo-btn-primary"
                                                                 style="min-height: 28px; font-size: 12px;"
-                                                                on:click=move |_| run_file_action(file_id.get_value(), "delete", None)
+                                                                on:click=move |_| {
+                                                                    if let Some(fid) = file_id.try_get_value() {
+                                                                        run_file_action(fid, "delete", None);
+                                                                    }
+                                                                }
                                                             >
                                                                 {move || i18n.tr("confirm_label", "Confirm")}
                                                             </button>
@@ -1186,7 +1228,9 @@ pub fn ConnectedAppsPreferencesPanel(
                                                                 type="button"
                                                                 class="exo-btn"
                                                                 style="min-height: 28px; font-size: 12px;"
-                                                                on:click=move |_| set_delete_confirm_id.set(None)
+                                                                on:click=move |_| {
+                                                                    let _ = set_delete_confirm_id.try_set(None);
+                                                                }
                                                             >
                                                                 {move || i18n.tr("cancel_label", "Cancel")}
                                                             </button>
@@ -1221,7 +1265,7 @@ pub fn ConnectedAppsPreferencesPanel(
                                             class="exo-btn"
                                             style="min-height: 32px; font-size: 13px;"
                                             on:click=move |_| {
-                                                copy_body.with_value(|c| copy_text_to_clipboard(c));
+                                                let _ = copy_body.try_with_value(|c| copy_text_to_clipboard(c));
                                                 on_toast(i18n.tr_untracked("drive_toast_doc_copied", "Document content copied"));
                                             }
                                         >

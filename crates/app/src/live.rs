@@ -1,18 +1,25 @@
 use std::collections::HashMap;
 #[cfg(not(feature = "ssr"))]
 use std::rc::Rc;
-#[cfg(not(feature = "ssr"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use leptos::prelude::*;
 
-use crate::models::{use_alive_guard, AliveGuard, AuthConfigResponse, LivePatchEvent};
+use crate::models::{
+    use_alive_guard, use_owner_scope, AliveGuard, AuthConfigResponse, DebounceTimer,
+    LivePatchEvent, OwnerScope,
+};
 
 /// Global App-Wide Live UI Subscription & Arrival Motion Registry (ADR 009).
 /// Supports store-agnostic "cloud" (PostgreSQL/SSE) and "willow" (local store) origins.
 #[derive(Clone, Copy)]
 pub struct LiveSyncState {
     pub alive: AliveGuard,
+    pub scope: OwnerScope,
+    pub arrival_timer: DebounceTimer,
     pub connected: RwSignal<bool>,
     pub content_arriving: RwSignal<bool>,
     pub arrival_seq: RwSignal<u64>,
@@ -26,8 +33,11 @@ pub struct LiveSyncState {
 
 impl LiveSyncState {
     pub fn new() -> Self {
+        let scope = use_owner_scope();
         Self {
             alive: use_alive_guard(),
+            scope,
+            arrival_timer: DebounceTimer::new(scope),
             connected: RwSignal::new(false),
             content_arriving: RwSignal::new(false),
             arrival_seq: RwSignal::new(0),
@@ -56,7 +66,7 @@ impl LiveSyncState {
 
     #[cfg_attr(feature = "ssr", allow(dead_code))]
     pub fn record_event(&self, ev: LivePatchEvent) {
-        if !self.alive.is_alive() {
+        if !self.alive.is_alive() || !self.scope.is_alive() {
             return;
         }
         let should_pulse = Self::should_pulse_entity(&ev);
@@ -86,10 +96,11 @@ impl LiveSyncState {
         let anim_map = self.active_animations;
         let arriving_sig = self.content_arriving;
         let arrival_seq_sig = self.arrival_seq;
-        let alive = self.alive.clone();
+        let alive = self.alive;
+        let scope = self.scope;
+        let arrival_timer = self.arrival_timer;
         leptos::task::spawn_local(async move {
-            crate::models::sleep_ms(1100).await;
-            if !alive.is_alive() {
+            if !scope.sleep_ms(1100).await || !alive.is_alive() {
                 return;
             }
             let _ = anim_map.try_update(|map| {
@@ -99,8 +110,7 @@ impl LiveSyncState {
                     }
                 }
             });
-            crate::models::sleep_ms(700).await;
-            if !alive.is_alive() {
+            if !arrival_timer.wait_ms(700).await || !alive.is_alive() {
                 return;
             }
             if arrival_seq_sig.try_get_untracked() == Some(next_arrival) {
@@ -112,7 +122,8 @@ impl LiveSyncState {
     pub fn anim_class(&self, entity_kind: &str, entity_id: &str) -> &'static str {
         let key = format!("{entity_kind}:{entity_id}");
         self.active_animations
-            .get()
+            .try_get()
+            .unwrap_or_default()
             .get(&key)
             .map(|(cls, _)| *cls)
             .unwrap_or("")
@@ -120,7 +131,8 @@ impl LiveSyncState {
 
     pub fn matches_kind(&self, kinds: &[&str]) -> bool {
         self.last_event
-            .get()
+            .try_get()
+            .unwrap_or(None)
             .is_some_and(|ev| kinds.contains(&ev.entity_kind.as_str()))
     }
 }
@@ -129,15 +141,43 @@ pub fn use_live_sync() -> LiveSyncState {
     expect_context::<LiveSyncState>()
 }
 
+/// Owner-scoped cancellation handle for the global EventSource stream.
+/// Disposes a dedicated child `OwnerScope` to cancel backoff timers and in-flight ticket fetches.
+#[derive(Clone, Default)]
+pub struct LiveSseHandle {
+    #[cfg(not(feature = "ssr"))]
+    sse_scope: Option<OwnerScope>,
+    #[cfg(not(feature = "ssr"))]
+    active_flag: Arc<AtomicBool>,
+    #[cfg(not(feature = "ssr"))]
+    active_done: Arc<Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>>,
+}
+
+impl LiveSseHandle {
+    pub fn stop(&self) {
+        #[cfg(not(feature = "ssr"))]
+        {
+            self.active_flag.store(false, Ordering::SeqCst);
+            if let Some(sc) = self.sse_scope {
+                sc.dispose();
+            }
+            if let Ok(mut guard) = self.active_done.lock() {
+                if let Some(done) = guard.take() {
+                    done();
+                }
+            }
+        }
+    }
+}
+
 /// Start authenticated EventSource subscription using one-time /api/events/ticket exchange.
 #[cfg(not(feature = "ssr"))]
 pub fn spawn_live_sse_connector(
     live: LiveSyncState,
     auth_config: ReadSignal<Option<AuthConfigResponse>>,
     initial_jwt: ReadSignal<Option<String>>,
-    active: Signal<bool>,
-) {
-    use crate::models::{authed_post, resolve_fresh_jwt, sleep_ms};
+) -> LiveSseHandle {
+    use crate::models::{authed_post, resolve_fresh_jwt};
     use serde::Deserialize;
     use wasm_bindgen::{closure::Closure, JsCast};
     use web_sys::{EventSource, MessageEvent};
@@ -147,22 +187,20 @@ pub fn spawn_live_sse_connector(
         ticket: String,
     }
 
-    let alive = live.alive.clone();
+    let alive = live.alive;
+    let sse_scope = OwnerScope::child_of(live.scope);
     let wake_flag = Rc::new(AtomicBool::new(false));
-    let active_done_top: Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
-        Rc::new(std::cell::RefCell::new(None));
+    let active_flag = Arc::new(AtomicBool::new(true));
+    let active_done_top: Arc<Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>> =
+        Arc::new(Mutex::new(None));
 
-    {
-        let active_done_eff = active_done_top.clone();
-        Effect::new(move |_| {
-            if !active.get() {
-                if let Some(done) = active_done_eff.borrow_mut().take() {
-                    done();
-                }
-            }
-        });
-    }
+    let handle = LiveSseHandle {
+        sse_scope: Some(sse_scope),
+        active_flag: active_flag.clone(),
+        active_done: active_done_top.clone(),
+    };
 
+    let task_active = active_flag;
     leptos::task::spawn_local(async move {
         let active_done = active_done_top;
         let immediate_wake = wake_flag;
@@ -170,16 +208,23 @@ pub fn spawn_live_sse_connector(
         let wake_conn = {
             let active_done = active_done.clone();
             let immediate_wake = immediate_wake.clone();
-            let live_wake = live.clone();
-            let alive_wake = alive.clone();
+            let live_wake = live;
+            let alive_wake = alive;
+            let scope_wake = sse_scope;
+            let task_active_wake = task_active.clone();
             move || {
-                if !alive_wake.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+                if !alive_wake.is_alive()
+                    || !scope_wake.is_alive()
+                    || !task_active_wake.load(Ordering::SeqCst)
+                {
                     return;
                 }
                 immediate_wake.store(true, Ordering::Relaxed);
                 live_wake.bump_resync();
-                if let Some(done) = active_done.borrow_mut().take() {
-                    done();
+                if let Ok(mut guard) = active_done.lock() {
+                    if let Some(done) = guard.take() {
+                        done();
+                    }
                 }
             }
         };
@@ -221,20 +266,23 @@ pub fn spawn_live_sse_connector(
         }
 
         let mut backoff_ms = 1500_i32;
-        while alive.is_alive() && active.try_get_untracked().unwrap_or(false) {
+        while alive.is_alive() && sse_scope.is_alive() && task_active.load(Ordering::SeqCst) {
             immediate_wake.store(false, Ordering::Relaxed);
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 let _ = live.connected.try_set(false);
-                sleep_ms(backoff_ms).await;
+                if !sse_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(15_000);
                 continue;
             };
-            if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+            if !alive.is_alive() || !sse_scope.is_alive() || !task_active.load(Ordering::SeqCst) {
                 break;
             }
 
             let mut auth_conflict = false;
             let ticket_opt = match authed_post("/api/events/ticket", Some(&jwt))
+                .abort_signal(sse_scope.abort_signal().as_ref())
                 .send()
                 .await
             {
@@ -245,7 +293,7 @@ pub fn spawn_live_sse_connector(
                 }
                 _ => None,
             };
-            if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+            if !alive.is_alive() || !sse_scope.is_alive() || !task_active.load(Ordering::SeqCst) {
                 break;
             }
             if auth_conflict {
@@ -255,7 +303,9 @@ pub fn spawn_live_sse_connector(
 
             let Some(ticket) = ticket_opt else {
                 let _ = live.connected.try_set(false);
-                sleep_ms(backoff_ms).await;
+                if !sse_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(15_000);
                 continue;
             };
@@ -263,19 +313,24 @@ pub fn spawn_live_sse_connector(
             let stream_url = format!("/api/events/stream?ticket={ticket}");
             let Ok(es) = EventSource::new(&stream_url) else {
                 let _ = live.connected.try_set(false);
-                sleep_ms(backoff_ms).await;
+                if !sse_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 continue;
             };
 
             let (done_tx, done_rx) = futures_channel_oneshot();
-            *active_done.borrow_mut() = Some(done_tx);
+            if let Ok(mut guard) = active_done.lock() {
+                *guard = Some(done_tx);
+            }
             let opened_ok = Rc::new(AtomicBool::new(false));
 
-            let live_open = live.clone();
-            let alive_open = alive.clone();
+            let live_open = live;
+            let alive_open = alive;
+            let active_open = task_active.clone();
             let opened_flag = opened_ok.clone();
             let on_open = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
-                if !alive_open.is_alive() {
+                if !alive_open.is_alive() || !active_open.load(Ordering::SeqCst) {
                     return;
                 }
                 opened_flag.store(true, Ordering::Relaxed);
@@ -284,10 +339,11 @@ pub fn spawn_live_sse_connector(
             }) as Box<dyn FnMut(web_sys::Event)>);
             let _ = es.add_event_listener_with_callback("open", on_open.as_ref().unchecked_ref());
 
-            let live_patch = live.clone();
-            let alive_patch = alive.clone();
+            let live_patch = live;
+            let alive_patch = alive;
+            let active_patch = task_active.clone();
             let on_patch = Closure::wrap(Box::new(move |ev: MessageEvent| {
-                if !alive_patch.is_alive() {
+                if !alive_patch.is_alive() || !active_patch.load(Ordering::SeqCst) {
                     return;
                 }
                 if let Some(raw) = ev.data().as_string() {
@@ -301,8 +357,8 @@ pub fn spawn_live_sse_connector(
                 on_patch.as_ref().unchecked_ref(),
             );
 
-            let live_err = live.clone();
-            let alive_err = alive.clone();
+            let live_err = live;
+            let alive_err = alive;
             let es_err_close = es.clone();
             let done_err = active_done.clone();
             let on_err = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
@@ -310,15 +366,26 @@ pub fn spawn_live_sse_connector(
                     let _ = live_err.connected.try_set(false);
                 }
                 es_err_close.close();
-                if let Some(notify) = done_err.borrow_mut().take() {
-                    notify();
+                if let Ok(mut guard) = done_err.lock() {
+                    if let Some(notify) = guard.take() {
+                        notify();
+                    }
                 }
             }) as Box<dyn FnMut(web_sys::Event)>);
             let _ = es.add_event_listener_with_callback("error", on_err.as_ref().unchecked_ref());
 
-            // Wait until connection drops, window wakes, or session signs out
+            // Wait until connection drops, window wakes, or session switches/signs out
+            if !task_active.load(Ordering::SeqCst) || !sse_scope.is_alive() {
+                if let Ok(mut guard) = active_done.lock() {
+                    if let Some(notify) = guard.take() {
+                        notify();
+                    }
+                }
+            }
             done_rx.await;
-            *active_done.borrow_mut() = None;
+            if let Ok(mut guard) = active_done.lock() {
+                *guard = None;
+            }
             es.close();
             drop(on_open);
             drop(on_patch);
@@ -327,7 +394,7 @@ pub fn spawn_live_sse_connector(
                 let _ = live.connected.try_set(false);
             }
 
-            if !alive.is_alive() || !active.try_get_untracked().unwrap_or(false) {
+            if !alive.is_alive() || !sse_scope.is_alive() || !task_active.load(Ordering::SeqCst) {
                 break;
             }
             if opened_ok.load(Ordering::Relaxed) {
@@ -336,9 +403,13 @@ pub fn spawn_live_sse_connector(
             if immediate_wake.load(Ordering::Relaxed) {
                 immediate_wake.store(false, Ordering::Relaxed);
                 backoff_ms = 1500;
-                sleep_ms(120).await;
+                if !sse_scope.sleep_ms(120).await {
+                    break;
+                }
             } else {
-                sleep_ms(backoff_ms).await;
+                if !sse_scope.sleep_ms(backoff_ms).await {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(15_000);
             }
         }
@@ -357,6 +428,8 @@ pub fn spawn_live_sse_connector(
         drop(on_online);
         drop(on_focus);
     });
+
+    handle
 }
 
 #[cfg(feature = "ssr")]
@@ -364,19 +437,21 @@ pub fn spawn_live_sse_connector(
     _live: LiveSyncState,
     _auth_config: ReadSignal<Option<AuthConfigResponse>>,
     _initial_jwt: ReadSignal<Option<String>>,
-    _active: Signal<bool>,
-) {
+) -> LiveSseHandle {
+    LiveSseHandle::default()
 }
 
 #[cfg(not(feature = "ssr"))]
-fn futures_channel_oneshot() -> (Box<dyn FnOnce()>, std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) {
-    let resolved = Rc::new(AtomicBool::new(false));
-    let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> =
-        Rc::new(std::cell::RefCell::new(None));
+fn futures_channel_oneshot() -> (
+    Box<dyn FnOnce() + Send + Sync>,
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+) {
+    let resolved = Arc::new(AtomicBool::new(false));
+    let waker: Arc<Mutex<Option<std::task::Waker>>> = Arc::new(Mutex::new(None));
 
     struct SimpleOneshot {
-        resolved: Rc<AtomicBool>,
-        waker: Rc<std::cell::RefCell<Option<std::task::Waker>>>,
+        resolved: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<std::task::Waker>>>,
     }
     impl std::future::Future for SimpleOneshot {
         type Output = ();
@@ -387,7 +462,9 @@ fn futures_channel_oneshot() -> (Box<dyn FnOnce()>, std::pin::Pin<Box<dyn std::f
             if self.resolved.load(Ordering::SeqCst) {
                 std::task::Poll::Ready(())
             } else {
-                *self.waker.borrow_mut() = Some(cx.waker().clone());
+                if let Ok(mut guard) = self.waker.lock() {
+                    *guard = Some(cx.waker().clone());
+                }
                 std::task::Poll::Pending
             }
         }
@@ -397,8 +474,10 @@ fn futures_channel_oneshot() -> (Box<dyn FnOnce()>, std::pin::Pin<Box<dyn std::f
     let w_trig = waker.clone();
     let trigger = Box::new(move || {
         r_trig.store(true, Ordering::SeqCst);
-        if let Some(w) = w_trig.borrow_mut().take() {
-            w.wake();
+        if let Ok(mut guard) = w_trig.lock() {
+            if let Some(w) = guard.take() {
+                w.wake();
+            }
         }
     });
 

@@ -144,6 +144,44 @@ export async function getSyncNeonPool(): Promise<Pool | null> {
   return resolvedPoolPromise;
 }
 
+export interface NeonPostgresVersionInfo {
+  fullVersion: string;
+  serverVersion: string;
+  majorVersion: number | null;
+}
+
+let cachedPgVersion: NeonPostgresVersionInfo | null = null;
+
+export async function getNeonPostgresVersion(): Promise<NeonPostgresVersionInfo | null> {
+  if (cachedPgVersion) return cachedPgVersion;
+  const pool = await getSyncNeonPool();
+  if (!pool) return null;
+  try {
+    const res = await pool.query<{
+      full_version: string;
+      server_version: string;
+      server_version_num: string;
+    }>(
+      `SELECT version() AS full_version,
+              current_setting('server_version') AS server_version,
+              current_setting('server_version_num') AS server_version_num`
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    const num = Number.parseInt(row.server_version_num, 10);
+    const major = Number.isFinite(num) && num >= 100000 ? Math.floor(num / 10000) : null;
+    cachedPgVersion = {
+      fullVersion: row.full_version,
+      serverVersion: row.server_version,
+      majorVersion: major,
+    };
+    return cachedPgVersion;
+  } catch (err) {
+    console.warn('Failed to query Neon PostgreSQL version:', err);
+    return null;
+  }
+}
+
 function readAndClearLegacyUiPrefs(): Partial<SyncConsoleUiPrefs> | null {
   try {
     const prefsPath = getLegacyUiPrefsPath();

@@ -8,10 +8,11 @@ use crate::{
         account_role_key, account_status_key, allowlist_status_key, authed_delete, authed_get,
         authed_post, authed_put, detect_browser_timezone, display_name_for_user,
         is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt, save_profile_patch,
-        upload_avatar_file, use_alive_guard, ActiveTab, AliveGuard, AllowlistEntry,
-        AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse, IdentityRecord,
-        LocaleFlag, NotificationDevice, NotificationPreferences, NotificationPrefsResponse,
-        PreferencesSection, ProfilePatchResponse, VerifiedUser,
+        upload_avatar_file, use_alive_guard, use_owner_scope, ActiveTab, AliveGuard,
+        AllowlistEntry, AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse,
+        IdentityRecord, LocaleFlag, NotificationDevice, NotificationPreferences,
+        NotificationPrefsResponse, OwnerScope, PreferencesSection, ProfilePatchResponse,
+        VerifiedUser,
     },
     session::SessionController,
     ui::{
@@ -72,6 +73,8 @@ pub fn PreferencesView(
     let live = use_live_sync();
     let i18n = use_i18n();
     let alive = use_alive_guard();
+    let scope = use_owner_scope();
+    let fetch_scope = OwnerScope::child_of(scope);
     let session_ctrl = use_context::<SessionController>();
 
     let init_user = current_user.get_untracked().unwrap_or_default();
@@ -254,6 +257,8 @@ pub fn PreferencesView(
         move || {
             let captured_epoch = current_epoch();
             let admin_flag = is_admin.try_get_untracked().unwrap_or(false);
+            fetch_scope.abort_and_reset();
+            let fetch_sig = fetch_scope.abort_signal();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
@@ -266,6 +271,7 @@ pub fn PreferencesView(
                     return;
                 }
                 if let Ok(resp) = authed_get("/api/notifications/preferences", Some(&jwt))
+                    .abort_signal(fetch_sig.as_ref())
                     .send()
                     .await
                 {
@@ -285,6 +291,7 @@ pub fn PreferencesView(
                 }
                 if admin_flag {
                     if let Ok(resp) = authed_get("/api/admin/allowlist", Some(&jwt))
+                        .abort_signal(fetch_sig.as_ref())
                         .send()
                         .await
                     {
@@ -301,6 +308,7 @@ pub fn PreferencesView(
                         }
                     }
                     if let Ok(resp) = authed_get("/api/admin/identities", Some(&jwt))
+                        .abort_signal(fetch_sig.as_ref())
                         .send()
                         .await
                     {
@@ -331,32 +339,34 @@ pub fn PreferencesView(
     );
     let initial_loaded = StoredValue::new(false);
     Effect::new(move |_| {
-        let next_user = current_user.get();
+        let next_user = current_user.try_get().flatten();
         let next_did = next_user.as_ref().and_then(|u| {
             u.did_peer
                 .clone()
                 .or_else(|| u.profile.as_ref().map(|p| p.did_peer.clone()))
         });
-        let prev_did = last_did.get_value();
-        if !initial_loaded.get_value() {
-            initial_loaded.set_value(true);
-            last_did.set_value(next_did.clone());
+        let Some(prev_did) = last_did.try_get_value() else {
+            return;
+        };
+        if !initial_loaded.try_get_value().unwrap_or(true) {
+            let _ = initial_loaded.try_set_value(true);
+            let _ = last_did.try_set_value(next_did.clone());
             if next_did.is_some() {
                 reload_channels_and_admin();
             }
             return;
         }
         if next_did != prev_did {
-            last_did.set_value(next_did.clone());
-            set_entries.set(Vec::new());
-            set_identities.set(Vec::new());
-            set_notif_prefs.set(NotificationPreferences::default());
-            set_devices.set(Vec::new());
-            set_email_configured.set(false);
-            set_expanded_did.set(None);
-            set_profile_msg.set(None);
-            set_admin_msg.set(None);
-            set_edit_msg.set(None);
+            let _ = last_did.try_set_value(next_did.clone());
+            let _ = set_entries.try_set(Vec::new());
+            let _ = set_identities.try_set(Vec::new());
+            let _ = set_notif_prefs.try_set(NotificationPreferences::default());
+            let _ = set_devices.try_set(Vec::new());
+            let _ = set_email_configured.try_set(false);
+            let _ = set_expanded_did.try_set(None);
+            let _ = set_profile_msg.try_set(None);
+            let _ = set_admin_msg.try_set(None);
+            let _ = set_edit_msg.try_set(None);
             if let Some(u) = next_user {
                 let p = u.profile.clone().unwrap_or_default();
                 let disp = if p.display_name.is_empty() {
@@ -364,43 +374,43 @@ pub fn PreferencesView(
                 } else {
                     p.display_name.clone()
                 };
-                set_display_name.set(disp);
-                set_pen_name.set(p.pen_name.clone());
-                set_bio.set(p.bio.clone());
-                set_avatar_url.set(p.avatar_url.clone());
-                set_avatar_thumb_url.set(p.avatar_thumb_url.clone());
-                set_avatar_asset_id.set(p.avatar_asset_id.clone());
-                set_website.set(p.website.clone());
-                set_location.set(p.location.clone());
-                set_timezone.set(if p.timezone.is_empty() {
+                let _ = set_display_name.try_set(disp);
+                let _ = set_pen_name.try_set(p.pen_name.clone());
+                let _ = set_bio.try_set(p.bio.clone());
+                let _ = set_avatar_url.try_set(p.avatar_url.clone());
+                let _ = set_avatar_thumb_url.try_set(p.avatar_thumb_url.clone());
+                let _ = set_avatar_asset_id.try_set(p.avatar_asset_id.clone());
+                let _ = set_website.try_set(p.website.clone());
+                let _ = set_location.try_set(p.location.clone());
+                let _ = set_timezone.try_set(if p.timezone.is_empty() {
                     detect_browser_timezone()
                 } else {
                     p.timezone.clone()
                 });
-                set_preferred_format.set(if p.preferred_format.is_empty() {
+                let _ = set_preferred_format.try_set(if p.preferred_format.is_empty() {
                     "novel".to_string()
                 } else {
                     p.preferred_format.clone()
                 });
-                set_ui_loc.set(if p.ui_locale.is_empty() {
-                    i18n.ui_locale.get_untracked()
+                let _ = set_ui_loc.try_set(if p.ui_locale.is_empty() {
+                    i18n.ui_locale.try_get_untracked().unwrap_or_else(|| "en".to_string())
                 } else {
                     p.ui_locale.clone()
                 });
-                set_in_loc.set(if p.default_input_locale.is_empty() {
-                    i18n.input_locale.get_untracked()
+                let _ = set_in_loc.try_set(if p.default_input_locale.is_empty() {
+                    i18n.input_locale.try_get_untracked().unwrap_or_else(|| "en".to_string())
                 } else {
                     p.default_input_locale.clone()
                 });
-                set_pinned_ui_locs.set(p.preferred_ui_locales.clone());
-                set_pinned_in_locs.set(p.preferred_input_locales.clone());
-                set_presence_status.set(if p.presence_status.trim().is_empty() {
+                let _ = set_pinned_ui_locs.try_set(p.preferred_ui_locales.clone());
+                let _ = set_pinned_in_locs.try_set(p.preferred_input_locales.clone());
+                let _ = set_presence_status.try_set(if p.presence_status.trim().is_empty() {
                     "Writing".to_string()
                 } else {
                     p.presence_status.clone()
                 });
-                set_show_presence_status.set(p.show_presence_status);
-                set_presence_statuses.set(if p.presence_statuses.is_empty() {
+                let _ = set_show_presence_status.try_set(p.show_presence_status);
+                let _ = set_presence_statuses.try_set(if p.presence_statuses.is_empty() {
                     vec![
                         "Writing".to_string(),
                         "Working".to_string(),
@@ -411,15 +421,16 @@ pub fn PreferencesView(
                     p.presence_statuses.clone()
                 });
                 if !u.is_admin
-                    && active_section.get_untracked() == PreferencesSection::AdminDocsAndMaturity
+                    && active_section.try_get_untracked()
+                        == Some(PreferencesSection::AdminDocsAndMaturity)
                 {
-                    set_active_section.set(PreferencesSection::Account);
+                    let _ = set_active_section.try_set(PreferencesSection::Account);
                 }
-                if !resize.dragging.get_untracked() {
-                    resize
+                if !resize.dragging.try_get_untracked().unwrap_or(false) {
+                    let _ = resize
                         .width
-                        .set(normalize_split_nav_width(p.preferences_nav_width));
-                    resize.collapsed.set(p.preferences_nav_collapsed);
+                        .try_set(normalize_split_nav_width(p.preferences_nav_width));
+                    let _ = resize.collapsed.try_set(p.preferences_nav_collapsed);
                 }
                 if next_did.is_some() {
                     reload_channels_and_admin();
@@ -1983,7 +1994,15 @@ pub fn PreferencesView(
                                                                                 <input type="text" class="exo-input" placeholder=move || i18n.tr("admin_pen_name_ph", "Pen Name") prop:value=move || edit_pen_name.get() on:input=move |ev| set_edit_pen_name.set(event_target_value(&ev)) />
                                                                             </div>
                                                                             <div style="margin-top: 12px; display: flex; gap: 10px; align-items: center;">
-                                                                                <button type="button" class="exo-btn exo-btn-primary" on:click=move |_| save_identity_accordion(did_save.get_value())>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    class="exo-btn exo-btn-primary"
+                                                                                    on:click=move |_| {
+                                                                                        if let Some(d) = did_save.try_get_value() {
+                                                                                            save_identity_accordion(d);
+                                                                                        }
+                                                                                    }
+                                                                                >
                                                                                     {move || i18n.tr("admin_save_account_btn", "Save Account Changes")}
                                                                                 </button>
                                                                                 {move || edit_msg.get().map(|m| view! { <span class="exo-sub">{m}</span> })}

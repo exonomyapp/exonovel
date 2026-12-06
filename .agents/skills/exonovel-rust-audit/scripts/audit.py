@@ -337,6 +337,52 @@ def check_wasm_spawn_local_cleanup(path: str, masked: str) -> list[str]:
     return errors
 
 
+def check_on_cleanup_safety(path: str, masked: str) -> list[str]:
+    """Flag unguarded Leptos arena signal/StoredValue calls inside `on_cleanup` hooks where owner disposal may run first."""
+    if not path.startswith("crates/app/src/"):
+        return []
+    scan_txt = strip_cfg_tests(masked)
+    errors: list[str] = []
+    for m in re.finditer(r"\bon_cleanup\s*\(\s*(?:move\s*)?\|\s*\|\s*\{", scan_txt):
+        open_idx = m.end() - 1
+        close_idx = find_matching_brace(scan_txt, open_idx, "{", "}")
+        if close_idx == -1:
+            continue
+        ln = scan_txt[: m.start()].count("\n") + 1
+        body = scan_txt[open_idx + 1 : close_idx]
+        if re.search(
+            r"(?<![a-zA-Z0-9_])(?:get|get_untracked|get_value|set|set_value|update|update_value|with|with_value)\(",
+            body,
+        ):
+            errors.append(
+                f"{path}:{ln}: unguarded reactive/StoredValue access inside `on_cleanup`; use `Arc<Mutex<...>>` or fallible `.try_*` methods"
+            )
+    return errors
+
+
+def check_no_reactive_alloc_in_effect(path: str, masked: str) -> list[str]:
+    """Flag reactive primitive allocations inside `Effect::new(...)` where component/owner setup belongs instead."""
+    if not path.startswith("crates/app/src/"):
+        return []
+    scan_txt = strip_cfg_tests(masked)
+    errors: list[str] = []
+    alloc_re = re.compile(
+        r"\b(?:StoredValue::new(?:_local)?|RwSignal::new|Memo::new|PresenceClientHandle::new)\s*\(|\bsignal\s*(?:::<[^>]+>)?\s*\("
+    )
+    for m in re.finditer(r"\bEffect::new\s*\(\s*(?:move\s*)?\|[^|]*\|\s*\{", scan_txt):
+        open_idx = m.end() - 1
+        close_idx = find_matching_brace(scan_txt, open_idx, "{", "}")
+        if close_idx == -1:
+            continue
+        body = scan_txt[open_idx + 1 : close_idx]
+        for alloc_m in alloc_re.finditer(body):
+            ln = scan_txt[: open_idx + 1 + alloc_m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: reactive primitive `{alloc_m.group(0).strip()}` allocated inside `Effect::new(...)`; hoist to component/For-owner setup"
+            )
+    return errors
+
+
 def check_show_move_capture(path: str, masked: str) -> list[str]:
     """Flag `<Show when=move || !?ident...>` when `ident` is a local non-signal binding reused afterward in the same view."""
     if not path.startswith("crates/app/"):
@@ -663,6 +709,8 @@ def main() -> int:
         issues.extend(check_view_attribute_clone_move(p, masked))
         issues.extend(check_show_move_capture(p, masked))
         issues.extend(check_wasm_spawn_local_cleanup(p, masked))
+        issues.extend(check_on_cleanup_safety(p, masked))
+        issues.extend(check_no_reactive_alloc_in_effect(p, masked))
         issues.extend(check_std_sync_rc(p, masked))
         issues.extend(check_alive_guard_copy(p, raw))
         issues.extend(check_verified_user_default(p, raw))
@@ -677,7 +725,7 @@ def main() -> int:
         for item in issues:
             print(" -", item)
         return 1
-    print("AUDIT PASSED: npm lockfile, braces, view-tags, iterator-closure captures, component imports, view-move checks, wasm async safety, std::sync::Rc, AliveGuard Copy, VerifiedUser Default, LiveSyncState Copy, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
+    print("AUDIT PASSED: npm lockfile, braces, view-tags, iterator-closure captures, component imports, view-move checks, wasm async safety, no-Effect reactive allocs, std::sync::Rc, AliveGuard Copy, VerifiedUser Default, LiveSyncState Copy, X-Expected-Did request pinning, reactive user props, tenant_tx/axum error parity, i18n keys, and workspace boundaries clean.")
     return 0
 
 

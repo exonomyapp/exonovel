@@ -46,15 +46,20 @@ During documentation interviews inside the **preview container**, the preview sa
   - Ensure **Account Deletion Parity**: provide an in-app **Delete Account & Personal Data** flow plus a public web deletion-request URL (Apple Guideline 5.1.1(v) and Google Play User Data Policy).
   - Satisfy Apple and Google **external payment / anti-steering** program entitlements (Reader / External Link / User Choice Billing rules) before distributing builds that link to `exonovel.exosystems.net` subscriptions.
 
-### 4. Leptos 0.8 Reactive Lifecycle Standard & Three-Tier Verification
-- **Async Owner Safety (`on_cleanup` + `.try_*` Discipline)**:
-  - All `spawn_local` tasks and timers spawned inside unmountable views (such as `WorkspaceHomeView`, `ScratchpadEditor`, `DearWorldGuidesView`, `ProfilePage`, `PreferencesPage`, and `CmsView`) must bind an `Owner::on_cleanup` liveness guard (plus `AbortController` / timer cancellation handles where applicable) and mutate or read reactive state strictly through `.try_set()`, `.try_update()`, and `.try_get_untracked()`. Never issue bare `.set()`, `.update()`, or `.get_untracked()` after `.await` or async timeout boundaries.
-- **Persistent Public Shell State**:
-  - Public non-tenant caches (such as the **Dear World** onboarding guide catalog and active chapter state) live in the root shell above keyed account-remount boundaries (`session_view_key = did_peer`) so switching accounts never disposes active public view frames or strands views in loading states.
-- **Three-Tier Verification Pipeline (`001-006`)**:
-  1. **Tier 1 (`crates/app` `cargo test` in CI)**: Pure-Rust unit tests for `SessionPhase` transitions, `identity_epoch` staleness fencing, non-sticky error recovery, and account-vs-persona isolation invariants.
-  2. **Tier 2 (`crates/server` `cargo test` in CI)**: Session resolution (`did:peer` primacy), HMAC cookie validation, dual-cookie `api_remember_device`, `SseTicketPrincipal` filtering, PostgreSQL `with_tenant_tx` RLS tests, `expectedDid` (`409`) checks, and SSO email lock checks.
-  3. **Tier 3 (`.agents/skills/exonovel-rust-audit/scripts/audit.py` locally & in CI)**: Static AST/pattern enforcement flagging `spawn_local` blocks referencing `.set()`, `.update()`, `.get()`, or `.get_untracked()` without `on_cleanup` / `.try_*` guards alongside existing `ssr`/`hydrate` parity and macro-move checks.
+### 4. Leptos 0.8 Reactive Lifecycle Standard, PostgreSQL 18 CI Parity & Build-Identity Verification
+- **Idiomatic `Owner`-Tree, `OwnerScope`, `DebounceTimer`, `AbortController` & Async `.try_*` Boundary (`crates/app/src/models.rs`)**:
+  - Account-scoped UI lives inside keyed Leptos `<For>`/`<Show>` `Owner` subtrees (`active_tenant_slot`, remembered device accounts) rather than outer match closures (`session_view_key`/`desk_render_key`/`nav_user_key`) or reactive allocations inside `Effect::new(...)`.
+  - Component-scoped `OwnerScope`, `DebounceTimer`, and `web_sys::AbortController` bind timers and HTTP fetches directly to `Owner::on_cleanup` (without storing `Owner`/arena lookups inside cleanup closures). Because already-queued JS microtasks in `spawn_local` cannot be synchronously unscheduled mid-`await` on `Owner` disposal, `.try_*` accessors remain strictly at the `spawn_local` async boundary alongside `is_alive()`/`is_epoch_current()` checks.
+- **Persistent Public Shell State & Stable Identity Keys**:
+  - Public non-tenant caches (such as the **Dear World** onboarding guide catalog) and root SSE subscriptions (`sse_identity_key`) live above transient profile/view remount boundaries so Desk <-> Dear World navigation, profile patches, and scratchpad selection changes never tear down active listeners.
+- **PostgreSQL 18 CI Service & Live Build-Identity Probe**:
+  - `.github/workflows/deploy.yml` runs a `postgres:18-alpine` service container mirroring Neon production (`PostgreSQL 18.7`) and injects `EXONOVEL_GIT_SHA` + `EXONOVEL_BUILD_TIME` at build and systemd deploy time.
+  - `/api/health` exposes `runtime`, `gitSha`, and `buildTime`, which both the deploy health loop and Sync Console's `probeProductionSite()` check compare against `main` HEAD SHA.
+- **Multi-Tier Verification Pipeline (`001-006`)**:
+  1. **Tier 1 (`crates/app` `cargo test` in CI)**: Pure-Rust unit tests for `OwnerScope` parent-child disposal & `DebounceTimer` supersession (`tier1_owner_scope_hierarchy_and_debounce_supersession`), `SessionPhase` transitions, `identity_epoch` staleness fencing, non-sticky error recovery, and account-vs-persona isolation invariants.
+  2. **Tier 2 (`crates/server` `cargo test` against PostgreSQL 18 in CI)**: `postgres_18_schema_rls_and_tenant_isolation_hold` (`ensure_schema`, `ensure_scratchpad_schema`, `ensure_rls_policies`, non-owner `NOBYPASSRLS` role verification, and `with_tenant_tx` isolation) alongside HMAC cookie, `SseTicketPrincipal`, `expectedDid` (`409`), `/api/health` build-identity, and SSO email lock checks.
+  3. **Tier 3 (`.agents/skills/exonovel-rust-audit/scripts/audit.py` locally & in CI)**: Static AST/pattern enforcement flagging unguarded `spawn_local`, unsafe `on_cleanup` closures, reactive allocations inside `Effect::new(...)`, `ssr`/`hydrate` parity defects, and macro-move bugs.
+  4. **Editable World & Human UX Script (`docs/testing/world-cast.md`, `docs/testing/ux-script.md`)**: Present-day Student Exchange simulation across the exact 8 countries (`USA`, `Palestine`, `Israel`, `Ukraine`, `Russia`, `China`, `Iran`, `Nigeria`) and four bedroom swaps (`1<->5`, `2<->3`, `6<->7`, `4<->8`) uniting around `journal8.online` with DIF `did:peer:4` keys.
 
 ## Sub-ADRs
 

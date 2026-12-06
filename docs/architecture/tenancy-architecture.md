@@ -10,14 +10,16 @@ Every persisted record, WebSocket/SSE stream, and decentralized capability ancho
 
 ![ExoNovel Multi-Tenant did:peer, Persona and Security Architecture](/diagrams/tenancy-overview.svg)
 
-## 2. Client `SessionPhase` FSM, `identity_epoch` & Modular Frontend Boundaries
+## 2. Client `SessionPhase` FSM, `Owner`-Tree Isolation & Modular Frontend Boundaries
 
-To prevent WASM disposed-signal panics (`Leptos 0.8` `reactive_graph`) and cross-tenant async races when users switch accounts (`A <-> B`) or complete `Add Account`, client session orchestration is decomposed into focused modules inside `crates/app/src/`:
+To prevent WASM disposed-signal panics (`Leptos 0.8` `reactive_graph`) and cross-tenant async races when users switch accounts (`A <-> B`) or complete `Add Account`, client session orchestration follows Leptos's native `Owner` hierarchy (`<Show>` + `<For each=active_tenant_slot>` without redundant closure remount wrappers or `Effect`-allocated signals) and decomposes orchestration across focused modules inside `crates/app/src/`:
 
-- `models.rs` — Pure client FSM (`EpochSessionModel`, `SessionPhase`), `DearWorldCache`, `AliveGuard`, Loro cursor offset converters, and deterministic unit tests.
-- `session.rs` — Root `SessionController` context provider, sequential `POST /api/auth/remember-device` dual-cookie synchronization, `SwitchAccount` / `AddAccount` orchestration, and the brand-adjacent `<BrandPersonaMenu />` (`@<Persona>` dropdown) completely decoupled from the user Avatar account switcher.
-- `presence.rs` — Reusable Loro `EphemeralStore` cursor awareness client, document occupancy bar, and invisible mirror-div `LoroCursorOverlay`.
-- `live.rs` — Global `LiveSyncState` SSE connector keyed on `(did_peer, auth_user_id)` with 3-state disconnection/idle/content-arrival signals.
+- `models.rs` — Pure client FSM (`EpochSessionModel`, `SessionPhase`), `DearWorldCache`, RAII `OwnerScope` & `DebounceTimer` handles wired to `Owner::on_cleanup` and `web_sys::AbortController`, Loro cursor offset converters, and deterministic unit tests.
+- `session.rs` — Root `SessionController` context provider, sequential `POST /api/auth/remember-device` dual-cookie synchronization, `SwitchAccount` / `AddAccount` orchestration, and the brand-adjacent `<BrandPersonaMenu />` (`@<Persona>` dropdown) completely decoupled from the user Avatar account switcher (whose remembered-account rows remain mounted under keyed `<For>`).
+- `presence.rs` — Reusable Loro `EphemeralStore` cursor awareness client bound to parent/room `OwnerScope` + `DebounceTimer` + `AbortController` teardown, document occupancy bar, and invisible mirror-div `LoroCursorOverlay`.
+- `live.rs` — Global `LiveSyncState` SSE connector (`OwnerScope` + `DebounceTimer`) keyed on `(did_peer, authorized, is_admin, auth_user_id)` with 3-state disconnection/idle/content-arrival signals, cleanly decoupled from workspace tab navigation.
+
+All `crates/app/src/` modules are gated statically by `.agents/skills/exonovel-rust-audit/scripts/audit.py` (`check_no_reactive_alloc_in_effect`, `check_on_cleanup_safety`, and `spawn_local` `.try_*` WASM microtask discipline).
 
 ![Client SessionPhase FSM and Sequential Add Account Hydration](/diagrams/session-fsm-lifecycle.svg)
 

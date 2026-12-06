@@ -128,6 +128,8 @@ interface ProductionProbeResult {
   siteUrl: string;
   checkedAt: string;
   allHealthy: boolean;
+  gitSha: string | null;
+  buildTime: string | null;
   results: ProductionProbeItem[];
 }
 
@@ -1529,25 +1531,45 @@ export function GitHubSyncPanel({
                                 Checking exonovel.exosystems.net...
                               </span>
                             ) : (
-                              prodProbe.results.map((item) => (
-                                <span
-                                  key={item.path}
-                                  className="inline-flex items-center gap-1.5"
-                                >
-                                  <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                                    {item.path}
+                              <>
+                                {prodProbe.results.map((item) => (
+                                  <span
+                                    key={item.path}
+                                    className="inline-flex items-center gap-1.5"
+                                  >
+                                    <span className="text-[#57534E] dark:text-[#9CA3AF]">
+                                      {item.path}
+                                    </span>
+                                    <span
+                                      className={
+                                        item.ok
+                                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                          : 'text-red-700 dark:text-red-400 font-medium'
+                                      }
+                                    >
+                                      {item.note}
+                                    </span>
                                   </span>
+                                ))}
+                                {prodProbe.gitSha && githubStatus.headSha && (
                                   <span
                                     className={
-                                      item.ok
+                                      prodProbe.gitSha === githubStatus.headSha
                                         ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                                        : 'text-red-700 dark:text-red-400 font-medium'
+                                        : 'text-amber-700 dark:text-amber-400 font-medium'
+                                    }
+                                    title={
+                                      prodProbe.buildTime
+                                        ? `Built ${prodProbe.buildTime}`
+                                        : undefined
                                     }
                                   >
-                                    {item.note}
+                                    {prodProbe.gitSha === githubStatus.headSha
+                                      ? `matches main (${prodProbe.gitSha.slice(0, 7)})`
+                                      : `stale vs main (${prodProbe.gitSha.slice(0, 7)} != ${githubStatus.headSha.slice(0, 7)})`}
                                   </span>
-                                </span>
-                              ))
+                                )}
+                              </>
                             )}
                           </div>
                         </div>

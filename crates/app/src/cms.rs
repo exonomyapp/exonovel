@@ -7,9 +7,10 @@ use crate::{
     models::{
         authed_get, authed_post, authed_put, copy_text_to_clipboard, extract_api_error_message,
         resolve_fresh_jwt, save_profile_patch, start_google_connect_flow, use_alive_guard,
-        AdrRecord, AuthConfigResponse, CmsAdrsResponse, CmsTasksResponse, CmsToolingResponse,
-        ConnectedAppsResponse, DriveBackupResponse, DriveSaveResponse, MaturityNoteItem,
-        OwnerExternalTask, ProviderModelInfo, ToolCatalogItem, VerifiedUser,
+        use_owner_scope, AdrRecord, AuthConfigResponse, CmsAdrsResponse, CmsTasksResponse,
+        CmsToolingResponse, ConnectedAppsResponse, DriveBackupResponse, DriveSaveResponse,
+        MaturityNoteItem, OwnerExternalTask, OwnerScope, ProviderModelInfo, ToolCatalogItem,
+        VerifiedUser,
     },
     session::SessionController,
     ui::{
@@ -115,6 +116,9 @@ pub fn DocsCmsView(
 ) -> impl IntoView {
     let live = use_live_sync();
     let alive = use_alive_guard();
+    let scope = use_owner_scope();
+    let google_fetch_scope = OwnerScope::child_of(scope);
+    let cms_fetch_scope = OwnerScope::child_of(scope);
     let session_ctrl = use_context::<SessionController>();
     let current_epoch = move || -> u64 {
         session_ctrl
@@ -125,7 +129,7 @@ pub fn DocsCmsView(
     let is_epoch_current = move |captured_epoch: u64| -> bool {
         session_ctrl.is_none_or(|sc| sc.is_epoch_current(captured_epoch))
     };
-    let last_tenant_did = StoredValue::new(None::<String>);
+    let last_tenant_did = StoredValue::new(Option::<Option<String>>::None);
 
     let initial_docs_w = current_user
         .get_untracked()
@@ -207,12 +211,12 @@ pub fn DocsCmsView(
     );
 
     Effect::new(move |_| {
-        if let Some(prof) = current_user.get().and_then(|u| u.profile) {
-            if !resize.dragging.get_untracked() {
-                resize
+        if let Some(prof) = current_user.try_get().flatten().and_then(|u| u.profile) {
+            if !resize.dragging.try_get_untracked().unwrap_or(false) {
+                let _ = resize
                     .width
-                    .set(normalize_split_nav_width(prof.docs_nav_width));
-                resize.collapsed.set(prof.docs_nav_collapsed);
+                    .try_set(normalize_split_nav_width(prof.docs_nav_width));
+                let _ = resize.collapsed.try_set(prof.docs_nav_collapsed);
             }
         }
     });
@@ -275,6 +279,8 @@ pub fn DocsCmsView(
         let alive = alive.clone();
         move || {
             let captured_epoch = current_epoch();
+            google_fetch_scope.abort_and_reset();
+            let google_sig = google_fetch_scope.abort_signal();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
@@ -286,7 +292,11 @@ pub fn DocsCmsView(
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = authed_get("/api/connected-apps", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/connected-apps", Some(&jwt))
+                    .abort_signal(google_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -318,6 +328,8 @@ pub fn DocsCmsView(
         move || {
             reload_google_status();
             let captured_epoch = current_epoch();
+            cms_fetch_scope.abort_and_reset();
+            let cms_sig = cms_fetch_scope.abort_signal();
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
@@ -329,7 +341,11 @@ pub fn DocsCmsView(
                 if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                     return;
                 }
-                if let Ok(resp) = authed_get("/api/cms/adrs?locale=en", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/cms/adrs?locale=en", Some(&jwt))
+                    .abort_signal(cms_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -353,7 +369,11 @@ pub fn DocsCmsView(
                         }
                     }
                 }
-                if let Ok(resp) = authed_get("/api/cms/tooling", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/cms/tooling", Some(&jwt))
+                    .abort_signal(cms_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -365,7 +385,11 @@ pub fn DocsCmsView(
                         }
                     }
                 }
-                if let Ok(resp) = authed_get("/api/cms/tasks", Some(&jwt)).send().await {
+                if let Ok(resp) = authed_get("/api/cms/tasks", Some(&jwt))
+                    .abort_signal(cms_sig.as_ref())
+                    .send()
+                    .await
+                {
                     if !alive.is_alive() || !is_epoch_current(captured_epoch) {
                         return;
                     }
@@ -380,9 +404,15 @@ pub fn DocsCmsView(
     };
 
     Effect::new(move |_| {
-        let next_did = current_user.get().and_then(|u| u.did_peer);
-        if next_did != last_tenant_did.get_value() {
-            last_tenant_did.set_value(next_did);
+        let Some(prev_opt) = last_tenant_did.try_get_value() else {
+            return;
+        };
+        let target_opt = current_user
+            .try_get()
+            .flatten()
+            .map(|u| u.did_peer.clone());
+        if prev_opt != target_opt {
+            let _ = last_tenant_did.try_set_value(target_opt.clone());
             let _ = set_adrs.try_set(Vec::new());
             let _ = set_tools.try_set(Vec::new());
             let _ = set_notes.try_set(Vec::new());
@@ -392,8 +422,13 @@ pub fn DocsCmsView(
             let _ = set_google_email.try_set(String::new());
             let _ = set_drive_link.try_set(None);
             let _ = set_busy_msg.try_set(None);
+            if target_opt.is_some() {
+                reload_cms();
+            } else {
+                google_fetch_scope.abort_and_reset();
+                cms_fetch_scope.abort_and_reset();
+            }
         }
-        reload_cms();
     });
 
     // Global Live UI reaction for ADR / Tooling / Maturity Notes / Owner Task / Connected Apps mutations
@@ -1355,8 +1390,12 @@ pub fn DocsCmsView(
                                                                     type="button"
                                                                     class="exo-btn exo-btn-primary"
                                                                     style="min-height: 34px; font-size: 14px;"
-                                                                    disabled=move || drive_busy.get()
-                                                                    on:click=move |_| save_active_doc_to_drive(doc_path_gdoc.get_value(), "google-doc")
+                                                                    disabled=move || drive_busy.try_get().unwrap_or(false)
+                                                                    on:click=move |_| {
+                                                                        if let Some(p) = doc_path_gdoc.try_get_value() {
+                                                                            save_active_doc_to_drive(p, "google-doc");
+                                                                        }
+                                                                    }
                                                                 >
                                                                     "Save to Google Docs"
                                                                 </button>
@@ -1364,8 +1403,12 @@ pub fn DocsCmsView(
                                                                     type="button"
                                                                     class="exo-btn"
                                                                     style="min-height: 34px; font-size: 14px;"
-                                                                    disabled=move || drive_busy.get()
-                                                                    on:click=move |_| save_active_doc_to_drive(doc_path_md.get_value(), "markdown")
+                                                                    disabled=move || drive_busy.try_get().unwrap_or(false)
+                                                                    on:click=move |_| {
+                                                                        if let Some(p) = doc_path_md.try_get_value() {
+                                                                            save_active_doc_to_drive(p, "markdown");
+                                                                        }
+                                                                    }
                                                                 >
                                                                     "Save .md to Drive"
                                                                 </button>
@@ -1379,7 +1422,9 @@ pub fn DocsCmsView(
                                                             type="button"
                                                             class="exo-btn"
                                                             style="min-height: 34px; font-size: 14px;"
-                                                            on:click=move |_| doc_for_edit.with_value(|d| load_adr_into_form(d))
+                                                            on:click=move |_| {
+                                                                let _ = doc_for_edit.try_with_value(|d| load_adr_into_form(d));
+                                                            }
                                                         >
                                                             "Edit in MADR CMS"
                                                         </button>
@@ -1972,7 +2017,7 @@ pub fn DocsCmsView(
                                                                             class="exo-btn"
                                                                             style="min-height: 32px; font-size: 13px; padding: 0 12px;"
                                                                             on:click=move |_| {
-                                                                                snippet_sv.with_value(|s| copy_text_to_clipboard(s));
+                                                                                let _ = snippet_sv.try_with_value(|s| copy_text_to_clipboard(s));
                                                                                 on_toast("Copied text to clipboard".to_string());
                                                                             }
                                                                         >

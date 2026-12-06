@@ -182,22 +182,38 @@ pub fn BrandPersonaMenu(
     on_manage_personas: Callback<()>,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let persona_render_key = Memo::new(move |_| {
+        current_user.try_get().flatten().map(|u| {
+            let active_p = active_persona_for_user(&u);
+            (
+                u.did_peer,
+                u.auth_user_id,
+                active_p.persona_did,
+                active_p.display_name,
+                active_p.avatar_thumb_url,
+                active_p.avatar_url,
+                u.personas
+                    .into_iter()
+                    .map(|p| (p.persona_did, p.display_name, p.handle, p.avatar_thumb_url, p.avatar_url))
+                    .collect::<Vec<_>>(),
+            )
+        })
+    });
 
     view! {
         {move || {
-            let user = current_user.get()?;
-            let active_p = active_persona_for_user(&user);
-            let raw_name = active_p.display_name.trim().to_string();
+            let (_did, _uid, active_did, active_raw, active_thumb, active_full, personas) =
+                persona_render_key.try_get().flatten()?;
+            let raw_name = active_raw.trim().to_string();
             let active_label = if raw_name.is_empty() {
                 i18n.tr("default_persona_label", "Default Persona")
             } else {
                 raw_name
             };
-            let active_did = active_p.persona_did.clone();
-            let active_avatar = if !active_p.avatar_thumb_url.is_empty() {
-                active_p.avatar_thumb_url.clone()
+            let active_avatar = if !active_thumb.is_empty() {
+                active_thumb
             } else {
-                active_p.avatar_url.clone()
+                active_full
             };
             let active_init = active_label
                 .chars()
@@ -205,9 +221,7 @@ pub fn BrandPersonaMenu(
                 .unwrap_or('P')
                 .to_uppercase()
                 .to_string();
-            let personas = user.personas.clone();
             let has_multiple = personas.len() > 1;
-
             let active_label_aria = active_label.clone();
 
             Some(view! {
@@ -216,7 +230,7 @@ pub fn BrandPersonaMenu(
                         type="button"
                         class="exo-brand-persona-trigger"
                         aria-haspopup="menu"
-                        aria-expanded=move || if persona_menu_open.get() { "true" } else { "false" }
+                        aria-expanded=move || if persona_menu_open.try_get().unwrap_or(false) { "true" } else { "false" }
                         aria-label=move || {
                             format!(
                                 "{}: @{}",
@@ -226,7 +240,7 @@ pub fn BrandPersonaMenu(
                         }
                         on:click=move |_| {
                             on_before_open.run(());
-                            persona_menu_open.update(|v| *v = !*v);
+                            let _ = persona_menu_open.try_update(|v| *v = !*v);
                         }
                     >
                         <span class="exo-brand-persona-sep" aria-hidden="true">"/"</span>
@@ -254,7 +268,7 @@ pub fn BrandPersonaMenu(
                         <span class="exo-user-chip-caret" aria-hidden="true">"▾"</span>
                     </button>
 
-                    <Show when=move || persona_menu_open.get()>
+                    <Show when=move || persona_menu_open.try_get().unwrap_or(false)>
                         <div class="exo-persona-menu" role="menu">
                             <div class="exo-chip-menu-label">
                                 {move || if has_multiple {
@@ -267,11 +281,10 @@ pub fn BrandPersonaMenu(
                             {personas
                                 .clone()
                                 .into_iter()
-                                .map(|p| {
-                                    let p_did = p.persona_did.clone();
+                                .map(|(p_did, p_name_raw, p_handle_raw, p_thumb, p_full)| {
                                     let p_did_click = p_did.clone();
                                     let is_cur = p_did == active_did;
-                                    let p_raw = p.display_name.trim().to_string();
+                                    let p_raw = p_name_raw.trim().to_string();
                                     let p_empty = p_raw.is_empty();
                                     let p_label = if p_empty {
                                         i18n.tr_untracked("default_persona_label", "Default Persona")
@@ -279,11 +292,11 @@ pub fn BrandPersonaMenu(
                                         p_raw.clone()
                                     };
                                     let p_label_click = p_label.clone();
-                                    let p_handle = p.handle.trim().trim_start_matches('@').to_string();
-                                    let p_avatar = if !p.avatar_thumb_url.is_empty() {
-                                        p.avatar_thumb_url.clone()
+                                    let p_handle = p_handle_raw.trim().trim_start_matches('@').to_string();
+                                    let p_avatar = if !p_thumb.is_empty() {
+                                        p_thumb
                                     } else {
-                                        p.avatar_url.clone()
+                                        p_full
                                     };
                                     let p_init = p_label
                                         .chars()
@@ -301,7 +314,7 @@ pub fn BrandPersonaMenu(
                                                 "exo-chip-menu-item"
                                             }
                                             on:click=move |_| {
-                                                persona_menu_open.set(false);
+                                                let _ = persona_menu_open.try_set(false);
                                                 if !is_cur {
                                                     on_select_persona.run((
                                                         p_did_click.clone(),
@@ -351,7 +364,7 @@ pub fn BrandPersonaMenu(
                                 role="menuitem"
                                 class="exo-chip-menu-item"
                                 on:click=move |_| {
-                                    persona_menu_open.set(false);
+                                    let _ = persona_menu_open.try_set(false);
                                     on_manage_personas.run(());
                                 }
                             >
