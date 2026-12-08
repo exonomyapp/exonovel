@@ -382,3 +382,30 @@ jobs:
           }
           print(json.dumps(payload))
           PY
+
+  cleanup-dependabot-branches:
+    name: Remove Orphaned Dependabot Branches
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+
+    steps:
+      - name: Delete orphaned Dependabot branches with zero open PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mapfile -t branches < <(gh api --paginate "repos/${{ github.repository }}/branches" --jq '.[].name | select(startswith("dependabot/"))')
+          for branch in "${branches[@]}"; do
+            [ -n "$branch" ] || continue
+            open_count=$(gh pr list --repo "${{ github.repository }}" --state open --head "$branch" --json number --jq 'length')
+            if [ "${open_count:-0}" -eq 0 ]; then
+              encoded_ref=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote("heads/" + sys.argv[1], safe="/"))' "$branch")
+              echo "Deleting orphaned Dependabot branch: $branch"
+              gh api --method DELETE "repos/${{ github.repository }}/git/refs/${encoded_ref}" || true
+            else
+              echo "Keeping active Dependabot branch with open PR: $branch"
+            fi
+          done
+
