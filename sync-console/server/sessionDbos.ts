@@ -8,6 +8,11 @@ import {
   getSyncNeonPool,
   getSyncNeonUnpooledConnectionString,
   getSyncNeonUnpooledPool,
+  upsertToolUpgradeSnapshotInDb,
+  upsertWorkspaceHeadInDb,
+  createToolUpgradeProposalInDb,
+  type ToolUpgradeProposalRecord,
+  type ToolUpgradeRecord,
 } from './neonDb.ts';
 
 export type SessionEventStatus = 'completed' | 'in_progress' | 'blocked' | 'failed';
@@ -146,6 +151,49 @@ FROM dbos.workflow_status
 ORDER BY created_at DESC
 LIMIT 50;`,
   },
+  {
+    id: 'chat-history',
+    label: 'Chat & Decisions',
+    description: 'Blow-by-blow conversation turns, decisions, and design discussions recorded across sessions.',
+    sql: `SELECT id,
+       author_email,
+       action_type,
+       title,
+       metadata->>'userPrompt' AS user_prompt,
+       metadata->>'decisions' AS decisions,
+       summary,
+       created_at
+FROM sync_console.session_events_view
+WHERE action_type IN ('chat-turn', 'decision', 'discussion')
+ORDER BY created_at DESC, id DESC
+LIMIT 50;`,
+  },
+  {
+    id: 'workspace-heads',
+    label: 'Workspace Heads',
+    description: 'Synchronized commit heads tracked per isolated AI Studio workspace.',
+    sql: `SELECT workspace_id,
+       head_sha,
+       tree_count,
+       updated_at
+FROM sync_console.workspace_heads
+ORDER BY updated_at DESC
+LIMIT 50;`,
+  },
+  {
+    id: 'tool-upgrades',
+    label: 'Tracked Tools & Releases',
+    description: 'Monitored SDKs, memory tooling, and latest upstream release checks.',
+    sql: `SELECT tool_key,
+       display_name,
+       ecosystem,
+       installed_version,
+       latest_version,
+       upgrade_available,
+       checked_at
+FROM sync_console.tool_upgrades
+ORDER BY upgrade_available DESC, tool_key ASC;`,
+  },
 ];
 
 let cachedDbosSdkVersion: string | null = null;
@@ -176,24 +224,35 @@ export function getDbosSdkVersion(): string {
   return cachedDbosSdkVersion;
 }
 
+let resolvedPatAuthorEmail: string | null = null;
+const recordedCiRunKeys = new Set<string>();
+
+export function setResolvedAuthorEmail(email?: string | null): void {
+  const clean = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  resolvedPatAuthorEmail = clean || null;
+}
+
 export function __resetSessionEventsSchemaCacheForTests(): void {
   sessionSchemaReady = false;
   sessionViewJoinedDbos = false;
   lastDbosInitError = null;
+  resolvedPatAuthorEmail = null;
+  recordedCiRunKeys.clear();
 }
 
 export function resolveDefaultAuthorEmail(): string {
   const candidates = [
     process.env.EXONOVEL_SESSION_AUTHOR,
+    resolvedPatAuthorEmail,
     process.env.GIT_AUTHOR_EMAIL,
     process.env.ADMIN_EMAIL,
-    'tamiroslaw@gmail.com',
+    'workspace@exonovel.local',
   ];
   for (const item of candidates) {
     const trimmed = typeof item === 'string' ? item.trim() : '';
     if (trimmed) return trimmed.slice(0, 200);
   }
-  return 'tamiroslaw@gmail.com';
+  return 'workspace@exonovel.local';
 }
 
 function normalizeStatus(raw: unknown): SessionEventStatus {
@@ -219,8 +278,8 @@ function sanitizeFilesChanged(raw: unknown): string[] {
 }
 
 export function normalizeSessionEventInput(input: SessionEventInput): NormalizedSessionEvent {
-  const title = typeof input.title === 'string' ? input.title.trim().slice(0, 240) : '';
-  const summary = typeof input.summary === 'string' ? input.summary.trim().slice(0, 4000) : '';
+  const title = typeof input.title === 'string' ? input.title.trim() : '';
+  const summary = typeof input.summary === 'string' ? input.summary.trim() : '';
   if (!title) {
     throw new Error('Session event title is required.');
   }
@@ -330,11 +389,14 @@ export async function ensureSessionEventsSchema(poolArg?: Pool | null): Promise<
         search_tsv TSVECTOR GENERATED ALWAYS AS (
           to_tsvector(
             'english',
-            coalesce(author_email, '') || ' ' ||
-            coalesce(action_type, '') || ' ' ||
-            coalesce(title, '') || ' ' ||
-            coalesce(summary, '') || ' ' ||
-            coalesce(files_text, '')
+            left(
+              coalesce(author_email, '') || ' ' ||
+              coalesce(action_type, '') || ' ' ||
+              coalesce(title, '') || ' ' ||
+              coalesce(summary, '') || ' ' ||
+              coalesce(files_text, ''),
+              250000
+            )
           )
         ) STORED
       );
@@ -347,6 +409,45 @@ export async function ensureSessionEventsSchema(poolArg?: Pool | null): Promise<
       CREATE INDEX IF NOT EXISTS session_events_search_gin_idx
         ON sync_console.session_events USING GIN (search_tsv);
     `);
+
+    // Ensure existing pre-migration tables also enforce left(..., 250000) inside search_tsv
+    // so arbitrarily long TEXT summaries never hit PostgreSQL's 1,048,575-byte tsvector cap.
+    try {
+      const exprRes = await pool.query<{ expr: string | null }>(
+        `SELECT pg_get_expr(d.adbin, d.adrelid) AS expr
+         FROM pg_attribute a
+         JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+         JOIN pg_class c ON c.oid = a.attrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'sync_console'
+           AND c.relname = 'session_events'
+           AND a.attname = 'search_tsv'
+         LIMIT 1`
+      );
+      const currentExpr = exprRes.rows[0]?.expr || '';
+      if (currentExpr && !currentExpr.includes('250000')) {
+        await pool.query(`
+          ALTER TABLE sync_console.session_events
+          ALTER COLUMN search_tsv
+          SET EXPRESSION AS (
+            to_tsvector(
+              'english',
+              left(
+                coalesce(author_email, '') || ' ' ||
+                coalesce(action_type, '') || ' ' ||
+                coalesce(title, '') || ' ' ||
+                coalesce(summary, '') || ' ' ||
+                coalesce(files_text, ''),
+                250000
+              )
+            )
+          );
+        `);
+      }
+    } catch {
+      // Non-fatal on mocked pools or already-migrated schemas
+    }
+
     sessionSchemaReady = true;
   }
 
@@ -654,6 +755,342 @@ export async function recordSessionEvent(input: SessionEventInput): Promise<{
   };
 }
 
+export interface SyncMutationWorkflowInput {
+  actionType: 'sync-pull' | 'sync-push' | 'sync-pr' | 'sync-delete' | 'merge';
+  authorEmail?: string;
+  title: string;
+  summary: string;
+  headSha?: string | null;
+  treeCount?: number;
+  commitSha?: string | null;
+  branchName?: string | null;
+  prNumber?: number | null;
+  filesChanged?: string[];
+  deletedPaths?: string[];
+  restoredPaths?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+async function calibrateWorkspaceHeadStep(params: {
+  headSha?: string | null;
+  treeCount?: number;
+}): Promise<void> {
+  if (params.headSha && /^[a-f0-9]{40}$/i.test(params.headSha)) {
+    await upsertWorkspaceHeadInDb({
+      headSha: params.headSha,
+      treeCount: params.treeCount,
+    });
+  }
+}
+
+const recordSyncMutationWorkflow = DBOS.registerWorkflow(
+  async (params: {
+    normalized: NormalizedSessionEvent;
+    headSha?: string | null;
+    treeCount?: number;
+  }): Promise<SessionEventRecord> => {
+    const workflowId = DBOS.workflowID ?? null;
+    await DBOS.runStep(
+      () =>
+        calibrateWorkspaceHeadStep({
+          headSha: params.headSha,
+          treeCount: params.treeCount,
+        }),
+      { name: 'calibrateWorkspaceHead' }
+    );
+    const saved = await DBOS.runStep(
+      () => persistSessionEventStep(params.normalized, workflowId),
+      { name: 'persistSyncMutationEvent' }
+    );
+    return {
+      ...saved,
+      workflowId: saved.workflowId || workflowId,
+      dbosWorkflowStatus: saved.dbosWorkflowStatus ?? (workflowId ? 'SUCCESS' : null),
+    };
+  },
+  { name: 'recordSyncMutationWorkflow' }
+);
+
+export async function recordSyncMutationWorkflowExecution(
+  input: SyncMutationWorkflowInput
+): Promise<{
+  event: SessionEventRecord | null;
+  workflowId: string | null;
+  durableViaDbos: boolean;
+}> {
+  const deletedPaths = sanitizeFilesChanged(input.deletedPaths || []);
+  const restoredPaths = sanitizeFilesChanged(input.restoredPaths || []);
+  const combinedFiles = Array.from(
+    new Set([...(input.filesChanged || []), ...deletedPaths, ...restoredPaths])
+  );
+  const normalized = normalizeSessionEventInput({
+    actionType: input.actionType,
+    authorEmail: input.authorEmail,
+    title: input.title,
+    summary: input.summary,
+    filesChanged: combinedFiles,
+    status: 'completed',
+    metadata: {
+      ...(input.metadata || {}),
+      ...(input.headSha ? { headSha: input.headSha } : {}),
+      ...(input.commitSha ? { commitSha: input.commitSha } : {}),
+      ...(input.branchName ? { branchName: input.branchName } : {}),
+      ...(typeof input.prNumber === 'number' ? { prNumber: input.prNumber } : {}),
+      ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
+      ...(restoredPaths.length > 0 ? { restoredPaths } : {}),
+    },
+  });
+
+  if (DBOS.isInitialized()) {
+    const workflowID = `sync-${input.actionType}-${crypto.randomBytes(6).toString('hex')}`;
+    const handle = await DBOS.startWorkflow(recordSyncMutationWorkflow, {
+      workflowID,
+    })({
+      normalized,
+      headSha: input.headSha,
+      treeCount: input.treeCount,
+    });
+    const saved = await handle.getResult();
+    return {
+      event: saved,
+      workflowId: handle.workflowID || saved.workflowId || workflowID,
+      durableViaDbos: true,
+    };
+  }
+
+  await calibrateWorkspaceHeadStep({
+    headSha: input.headSha,
+    treeCount: input.treeCount,
+  });
+  const pool = await getSessionSchemaPool();
+  if (!pool) {
+    return { event: null, workflowId: null, durableViaDbos: false };
+  }
+  const saved = await persistSessionEventStep(normalized, null);
+  return {
+    event: saved,
+    workflowId: saved.workflowId,
+    durableViaDbos: false,
+  };
+}
+
+export interface CiCheckRunAuditInput {
+  headSha: string;
+  authorEmail?: string;
+  checkRuns: Array<{
+    id: number;
+    name: string;
+    status: string;
+    conclusion: string | null;
+    htmlUrl: string;
+    completedAt: string | null;
+  }>;
+}
+
+const recordCiCheckRunsWorkflow = DBOS.registerWorkflow(
+  async (events: NormalizedSessionEvent[]): Promise<number> => {
+    const workflowId = DBOS.workflowID ?? null;
+    let savedCount = 0;
+    for (const ev of events) {
+      await DBOS.runStep(() => persistSessionEventStep(ev, workflowId), {
+        name: `persistCiCheckRun:${ev.eventId}`,
+      });
+      savedCount += 1;
+    }
+    return savedCount;
+  },
+  { name: 'recordCiCheckRunsWorkflow' }
+);
+
+export async function recordCiCheckRunsWorkflowExecution(
+  input: CiCheckRunAuditInput
+): Promise<{ recordedCount: number; workflowId: string | null }> {
+  const headSha = typeof input.headSha === 'string' ? input.headSha.trim() : '';
+  if (!/^[a-f0-9]{40}$/i.test(headSha)) {
+    return { recordedCount: 0, workflowId: null };
+  }
+
+  const eventsToRecord: NormalizedSessionEvent[] = [];
+  const pendingKeys: string[] = [];
+  for (const run of input.checkRuns || []) {
+    if (run.status !== 'completed') continue;
+    const dedupeKey = `${headSha}:${run.id}:${run.status}:${run.conclusion || 'none'}`;
+    if (recordedCiRunKeys.has(dedupeKey)) continue;
+    const slug =
+      run.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || String(run.id);
+    const conclusion = run.conclusion || 'neutral';
+    const isFailure =
+      conclusion === 'failure' || conclusion === 'cancelled' || conclusion === 'timed_out';
+    eventsToRecord.push(
+      normalizeSessionEventInput({
+        eventId: `ci-${headSha.slice(0, 8)}-${slug}`,
+        authorEmail: input.authorEmail || resolveDefaultAuthorEmail(),
+        actionType: 'ci-check',
+        title: `CI ${run.name}: ${conclusion} (${headSha.slice(0, 8)})`,
+        summary: `GitHub Actions check run "${run.name}" finished with conclusion "${conclusion}" on main commit ${headSha.slice(0, 8)}.`,
+        status: isFailure ? 'failed' : 'completed',
+        metadata: {
+          headSha,
+          checkRunId: run.id,
+          conclusion,
+          htmlUrl: run.htmlUrl,
+          completedAt: run.completedAt,
+        },
+      })
+    );
+    pendingKeys.push(dedupeKey);
+  }
+
+  if (eventsToRecord.length === 0) {
+    return { recordedCount: 0, workflowId: null };
+  }
+
+  if (recordedCiRunKeys.size > 500) {
+    recordedCiRunKeys.clear();
+  }
+  for (const key of pendingKeys) {
+    recordedCiRunKeys.add(key);
+  }
+
+  if (DBOS.isInitialized()) {
+    const workflowID = `ci-${headSha.slice(0, 8)}-${crypto.randomBytes(4).toString('hex')}`;
+    const handle = await DBOS.startWorkflow(recordCiCheckRunsWorkflow, {
+      workflowID,
+    })(eventsToRecord);
+    const count = await handle.getResult();
+    return { recordedCount: count, workflowId: handle.workflowID || workflowID };
+  }
+
+  const pool = await getSessionSchemaPool();
+  if (!pool) return { recordedCount: 0, workflowId: null };
+  for (const ev of eventsToRecord) {
+    await persistSessionEventStep(ev, null);
+  }
+  return { recordedCount: eventsToRecord.length, workflowId: null };
+}
+
+export interface ToolUpgradeWatchInput {
+  triggerSource?: string;
+  snapshots: ToolUpgradeRecord[];
+  proposalsToCreate: Array<{
+    proposalId: string;
+    toolKey: string;
+    displayName: string;
+    fromVersion: string | null;
+    toVersion: string;
+    triggerKind: string;
+    title: string;
+    summary: string;
+    releaseUrl: string | null;
+  }>;
+}
+
+async function saveToolSnapshotsStep(snapshots: ToolUpgradeRecord[]): Promise<void> {
+  for (const snapshot of snapshots) {
+    await upsertToolUpgradeSnapshotInDb(snapshot);
+  }
+}
+
+async function createToolProposalsStep(
+  proposals: ToolUpgradeWatchInput['proposalsToCreate']
+): Promise<ToolUpgradeProposalRecord[]> {
+  const inserted: ToolUpgradeProposalRecord[] = [];
+  for (const proposal of proposals) {
+    const res = await createToolUpgradeProposalInDb(proposal);
+    if (res.inserted && res.proposal) {
+      inserted.push(res.proposal);
+    }
+  }
+  return inserted;
+}
+
+const runToolUpgradeWatchWorkflow = DBOS.registerWorkflow(
+  async (
+    input: ToolUpgradeWatchInput
+  ): Promise<{ createdProposals: ToolUpgradeProposalRecord[]; workflowId: string | null }> => {
+    const workflowId = DBOS.workflowID ?? null;
+    await DBOS.runStep(() => saveToolSnapshotsStep(input.snapshots), {
+      name: 'saveToolUpgradeSnapshots',
+    });
+    const createdProposals = await DBOS.runStep(
+      () => createToolProposalsStep(input.proposalsToCreate),
+      { name: 'createToolUpgradeProposals' }
+    );
+    if (createdProposals.length > 0) {
+      const names = createdProposals
+        .map((p) => `${p.displayName} (${p.toVersion})`)
+        .join(', ');
+      const ev = normalizeSessionEventInput({
+        actionType: 'tool-upgrade',
+        title: `Proposed ${createdProposals.length} tool upgrade(s)`,
+        summary: `Scan (${input.triggerSource || 'manual'}) detected upstream release/news updates and opened upgrade proposals for: ${names}.`,
+        status: 'completed',
+        metadata: {
+          triggerSource: input.triggerSource || 'manual',
+          proposalIds: createdProposals.map((p) => p.proposalId),
+        },
+      });
+      await DBOS.runStep(() => persistSessionEventStep(ev, workflowId), {
+        name: 'persistToolUpgradeEvent',
+      });
+    }
+    return { createdProposals, workflowId };
+  },
+  { name: 'runToolUpgradeWatchWorkflow' }
+);
+
+export async function runToolUpgradeWatchWorkflowExecution(
+  input: ToolUpgradeWatchInput
+): Promise<{
+  createdProposals: ToolUpgradeProposalRecord[];
+  workflowId: string | null;
+  durableViaDbos: boolean;
+}> {
+  if (DBOS.isInitialized()) {
+    const workflowID = `toolwatch-${crypto.randomBytes(6).toString('hex')}`;
+    const handle = await DBOS.startWorkflow(runToolUpgradeWatchWorkflow, {
+      workflowID,
+    })(input);
+    const result = await handle.getResult();
+    return {
+      createdProposals: result.createdProposals,
+      workflowId: handle.workflowID || result.workflowId || workflowID,
+      durableViaDbos: true,
+    };
+  }
+
+  await saveToolSnapshotsStep(input.snapshots);
+  const createdProposals = await createToolProposalsStep(input.proposalsToCreate);
+  if (createdProposals.length > 0) {
+    const pool = await getSessionSchemaPool();
+    if (pool) {
+      const names = createdProposals
+        .map((p) => `${p.displayName} (${p.toVersion})`)
+        .join(', ');
+      const ev = normalizeSessionEventInput({
+        actionType: 'tool-upgrade',
+        title: `Proposed ${createdProposals.length} tool upgrade(s)`,
+        summary: `Scan (${input.triggerSource || 'manual'}) detected upstream release/news updates and opened upgrade proposals for: ${names}.`,
+        status: 'completed',
+        metadata: {
+          triggerSource: input.triggerSource || 'manual',
+          proposalIds: createdProposals.map((p) => p.proposalId),
+        },
+      });
+      await persistSessionEventStep(ev, null);
+    }
+  }
+  return {
+    createdProposals,
+    workflowId: null,
+    durableViaDbos: false,
+  };
+}
+
 export async function listSessionEvents(filters?: {
   authorEmail?: string;
   actionType?: string;
@@ -673,10 +1110,19 @@ export async function listSessionEvents(filters?: {
     clauses.push(`LOWER(e.author_email) = $${params.length}`);
   }
 
-  const action = typeof filters?.actionType === 'string' ? filters.actionType.trim().toLowerCase() : '';
-  if (action && action !== 'all') {
-    params.push(action);
-    clauses.push(`LOWER(e.action_type) = $${params.length}`);
+  const actionRaw = typeof filters?.actionType === 'string' ? filters.actionType.trim().toLowerCase() : '';
+  if (actionRaw && actionRaw !== 'all') {
+    const actionList = actionRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (actionList.length === 1) {
+      params.push(actionList[0]);
+      clauses.push(`LOWER(e.action_type) = $${params.length}`);
+    } else if (actionList.length > 1) {
+      params.push(actionList);
+      clauses.push(`LOWER(e.action_type) = ANY($${params.length}::text[])`);
+    }
   }
 
   const q = typeof filters?.q === 'string' ? filters.q.trim() : '';
@@ -684,7 +1130,7 @@ export async function listSessionEvents(filters?: {
     params.push(q);
     const idx = params.length;
     clauses.push(
-      `(e.search_tsv @@ websearch_to_tsquery('english', $${idx}) OR e.title ILIKE '%' || $${idx} || '%' OR e.summary ILIKE '%' || $${idx} || '%' OR e.files_text ILIKE '%' || $${idx} || '%')`
+      `(e.search_tsv @@ websearch_to_tsquery('english', $${idx}) OR e.title ILIKE '%' || $${idx} || '%' OR e.summary ILIKE '%' || $${idx} || '%' OR e.files_text ILIKE '%' || $${idx} || '%' OR e.metadata::text ILIKE '%' || $${idx} || '%')`
     );
   }
 
@@ -725,6 +1171,121 @@ export async function listSessionEvents(filters?: {
   );
 
   return res.rows.map(mapSessionEventRow);
+}
+
+export async function listAvailableSessionFilterOptions(poolArg?: Pool | null): Promise<{
+  authors: string[];
+  actions: string[];
+}> {
+  const pool = poolArg || (await getSessionSchemaPool());
+  if (!pool) return { authors: [], actions: [] };
+  await ensureSessionEventsSchema(pool);
+
+  const [authorRes, actionRes] = await Promise.all([
+    pool.query<{ author_email: string }>(
+      `SELECT DISTINCT LOWER(author_email) AS author_email
+       FROM sync_console.session_events
+       WHERE COALESCE(TRIM(author_email), '') <> ''
+       ORDER BY LOWER(author_email) ASC`
+    ),
+    pool.query<{ action_type: string }>(
+      `SELECT DISTINCT LOWER(action_type) AS action_type
+       FROM sync_console.session_events
+       WHERE COALESCE(TRIM(action_type), '') <> ''
+       ORDER BY LOWER(action_type) ASC`
+    ),
+  ]);
+
+  return {
+    authors: authorRes.rows
+      .map((r) => (typeof r.author_email === 'string' ? r.author_email.trim().toLowerCase() : ''))
+      .filter(Boolean),
+    actions: actionRes.rows
+      .map((r) => (typeof r.action_type === 'string' ? r.action_type.trim().toLowerCase() : ''))
+      .filter(Boolean),
+  };
+}
+
+export async function getSessionContextSnapshot(filters?: {
+  authorEmail?: string;
+  limit?: number;
+}): Promise<{
+  defaultAuthorEmail: string;
+  authorFilter: string | null;
+  chatAndDecisions: SessionEventRecord[];
+  recentActivity: SessionEventRecord[];
+  byAuthor: Array<{
+    authorEmail: string;
+    totalEvents: number;
+    chatTurns: number;
+    latestAt: string;
+  }>;
+}> {
+  const safeLimit = Math.max(5, Math.min(100, Math.floor(Number(filters?.limit ?? 25))));
+  const cleanAuthor =
+    typeof filters?.authorEmail === 'string' && filters.authorEmail.trim()
+      ? filters.authorEmail.trim().toLowerCase()
+      : undefined;
+
+  const [chatAndDecisions, recentActivity, runtimeInfo] = await Promise.all([
+    listSessionEvents({
+      authorEmail: cleanAuthor,
+      actionType: 'chat-turn,decision,discussion',
+      limit: safeLimit,
+    }),
+    listSessionEvents({
+      authorEmail: cleanAuthor,
+      limit: safeLimit,
+    }),
+    getSessionEventsRuntimeStatus().catch(() => null),
+  ]);
+
+  const pool = runtimeInfo?.schemaReady ? await getSessionSchemaPool() : await getSessionSchemaPool();
+  const byAuthor: Array<{
+    authorEmail: string;
+    totalEvents: number;
+    chatTurns: number;
+    latestAt: string;
+  }> = [];
+
+  if (pool) {
+    try {
+      await ensureSessionEventsSchema(pool);
+      const authorRes = await pool.query<{
+        author_email: string;
+        total_events: number;
+        chat_turns: number;
+        latest_at: string | Date;
+      }>(
+        `SELECT author_email,
+                COUNT(*)::int AS total_events,
+                COUNT(*) FILTER (WHERE action_type IN ('chat-turn', 'decision', 'discussion'))::int AS chat_turns,
+                MAX(created_at) AS latest_at
+         FROM sync_console.session_events
+         GROUP BY author_email
+         ORDER BY latest_at DESC`
+      );
+      for (const row of authorRes.rows) {
+        byAuthor.push({
+          authorEmail: row.author_email,
+          totalEvents: Number(row.total_events || 0),
+          chatTurns: Number(row.chat_turns || 0),
+          latestAt:
+            row.latest_at instanceof Date ? row.latest_at.toISOString() : String(row.latest_at),
+        });
+      }
+    } catch {
+      // Non-fatal summary aggregation
+    }
+  }
+
+  return {
+    defaultAuthorEmail: resolveDefaultAuthorEmail(),
+    authorFilter: cleanAuthor || null,
+    chatAndDecisions,
+    recentActivity,
+    byAuthor,
+  };
 }
 
 const FORBIDDEN_SQL_KEYWORDS = new Set([

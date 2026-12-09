@@ -9,6 +9,8 @@ import json
 import os
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -20,6 +22,7 @@ OPENCODE_BIN = Path("/usr/local/bin/opencode")
 MEM_ROOT = Path(os.environ.get("EXONOVEL_MEMORY_ROOT", "/root/.exonovel-memory"))
 OPENCODE_CFG_FILE = MEM_ROOT / "opencode-config" / "opencode.jsonc"
 STATE_FILE = MEM_ROOT / "runtime" / "state.json"
+DBOS_BRIDGE_FILE = MEM_ROOT / "runtime" / "dbos-bridge.json"
 LADYBUG_HOST = os.environ.get("LADYBUG_HOST", "127.0.0.1")
 LADYBUG_PORT = int(os.environ.get("LADYBUG_PORT", "3177"))
 DECISION_PORT = int(os.environ.get("DECISION_PORT", "3178"))
@@ -75,6 +78,46 @@ def _call_ladybug_tool(name: str, arguments: dict) -> None:
             printed = True
     if not printed:
         print(json.dumps(res, indent=2))
+
+
+def _bridge_request(method: str, bridge_path: str, payload: dict | None = None) -> dict:
+    if not DBOS_BRIDGE_FILE.is_file():
+        return {
+            "ok": False,
+            "error": "Sync Console DBOS loopback bridge is unavailable (dbos-bridge.json missing). Ensure the dev server on port 3000 is running.",
+        }
+    try:
+        cfg = json.loads(DBOS_BRIDGE_FILE.read_text(encoding="utf-8"))
+        host = str(cfg.get("host") or "127.0.0.1")
+        port = int(cfg.get("port") or 3000)
+        token = str(cfg.get("token") or "")
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to read dbos-bridge.json: {exc}"}
+
+    if not token:
+        return {"ok": False, "error": "DBOS bridge token missing in dbos-bridge.json."}
+
+    url = f"http://{host}:{port}{bridge_path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "X-ExoNovel-Bridge-Token": token,
+        "Accept": "application/json",
+    }
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, method=method, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(body)
+        except Exception:
+            return {"ok": False, "error": f"HTTP {exc.code}: {body}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"DBOS bridge request failed: {exc}"}
 
 
 def _persist_lesson_to_repo(lesson_id: str, category: str, summary: str, status: str) -> None:
@@ -296,7 +339,109 @@ def main() -> int:
     p_or.add_argument("--tier", default="L", help="Generative model tier L, M, or S (default: L; D is Julia-1-ONNX)")
     p_or.add_argument("prompt", help="Task prompt for OpenCode")
 
+    p_slog = sub.add_parser("session-log", help="Query DBOS-backed shared session_events via local bridge")
+    p_slog.add_argument("--author", default="", help="Filter by author email")
+    p_slog.add_argument("--action", default="", help="Filter by actionType (comma-separated allowed)")
+    p_slog.add_argument("--q", default="", help="Search text or file filter")
+    p_slog.add_argument("--limit", type=int, default=25)
+
+    p_sctx = sub.add_parser("session-context", help="Load recent blow-by-blow chat/decision turns and sibling account activity for compaction recovery")
+    p_sctx.add_argument("--author", default="", help="Optional author email filter")
+    p_sctx.add_argument("--limit", type=int, default=25)
+
+    p_ssearch = sub.add_parser("session-search", help="Search shared DBOS session_events history")
+    p_ssearch.add_argument("query", help="Search terms or file path")
+    p_ssearch.add_argument("--limit", type=int, default=25)
+
+    p_srec = sub.add_parser("session-record", help="Record an engineering event or blow-by-blow chat turn through DBOS")
+    p_srec.add_argument("title", help="Concise action or turn title")
+    p_srec.add_argument("summary", help="Outcome, discussion summary, or technical details")
+    p_srec.add_argument("--action", default="work", help="Action type (chat-turn, decision, discussion, work, schema, doc-edit, etc.)")
+    p_srec.add_argument("--author", default="", help="Active author account email (e.g. session User Email)")
+    p_srec.add_argument("--user-prompt", default="", help="User prompt / request summary for chat-turn records")
+    p_srec.add_argument("--decisions", default="", help="Key decisions agreed in the discussion")
+    p_srec.add_argument("--response", default="", help="Concise assistant response / conclusion summary")
+    p_srec.add_argument("--open-questions", default="", help="Unresolved questions carried forward")
+    p_srec.add_argument("--status", default="completed", choices=["completed", "in_progress", "blocked", "failed"])
+    p_srec.add_argument("--files", nargs="*", default=[], help="Modified file paths")
+
+    p_ssql = sub.add_parser("session-sql", help="Run read-only SELECT/WITH SQL against shared Neon DBOS views")
+    p_ssql.add_argument("sql", help="Single read-only SELECT or WITH statement")
+    p_ssql.add_argument("--max-rows", type=int, default=100)
+
+    p_tu = sub.add_parser("tool-upgrades", help="Show tracked memory/runtime tool versions & upgrade proposals")
+    p_tu.add_argument("--scan", action="store_true", help="Trigger an upstream npm/PyPI/GitHub release & news scan")
+
     args = parser.parse_args()
+
+    if args.cmd == "session-log":
+        qs = {}
+        if args.author.strip():
+            qs["authorEmail"] = args.author.strip()
+        if args.action.strip():
+            qs["actionType"] = args.action.strip()
+        if args.q.strip():
+            qs["q"] = args.q.strip()
+        qs["limit"] = str(max(1, min(200, args.limit)))
+        res = _bridge_request("GET", f"/internal/mem-dbos/session-events?{urllib.parse.urlencode(qs)}")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "session-context":
+        qs = {"limit": str(max(5, min(100, args.limit)))}
+        if args.author.strip():
+            qs["authorEmail"] = args.author.strip()
+        res = _bridge_request("GET", f"/internal/mem-dbos/session-context?{urllib.parse.urlencode(qs)}")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "session-search":
+        qs = {"q": args.query, "limit": str(max(1, min(200, args.limit)))}
+        res = _bridge_request("GET", f"/internal/mem-dbos/session-events?{urllib.parse.urlencode(qs)}")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "session-record":
+        resolved_author = (
+            args.author.strip()
+            or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
+            or os.environ.get("GIT_AUTHOR_EMAIL", "").strip()
+        )
+        metadata: dict = {}
+        if args.user_prompt.strip():
+            metadata["userPrompt"] = args.user_prompt.strip()
+        if args.decisions.strip():
+            metadata["decisions"] = args.decisions.strip()
+        if args.response.strip():
+            metadata["assistantSummary"] = args.response.strip()
+        if args.open_questions.strip():
+            metadata["openQuestions"] = args.open_questions.strip()
+        payload: dict = {
+            "title": args.title,
+            "summary": args.summary,
+            "actionType": args.action,
+            "status": args.status,
+            "filesChanged": args.files,
+        }
+        if metadata:
+            payload["metadata"] = metadata
+        if resolved_author:
+            payload["authorEmail"] = resolved_author
+        res = _bridge_request("POST", "/internal/mem-dbos/session-events", payload)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "session-sql":
+        res = _bridge_request(
+            "POST",
+            "/internal/mem-dbos/session-events/query",
+            {"sql": args.sql, "maxRows": args.max_rows},
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "tool-upgrades":
+        if args.scan:
+            res = _bridge_request("POST", "/internal/mem-dbos/tool-upgrades/scan", {})
+        else:
+            res = _bridge_request("GET", "/internal/mem-dbos/tool-upgrades")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "ensure":
         _ensure(offline=args.offline, force=args.force)

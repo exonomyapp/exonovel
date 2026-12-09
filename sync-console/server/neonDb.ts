@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Pool } from 'pg';
@@ -33,6 +34,8 @@ export interface SyncConsoleUiPrefs {
   memQueryEngine: 'code' | 'docs';
   memQueryInput: string;
   memQueryResultText: string | null;
+  collapsedPanels: Record<string, boolean>;
+  openHelpPanels: Record<string, boolean>;
 }
 
 export interface MemoryLessonRecord {
@@ -56,6 +59,8 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   memQueryEngine: 'code',
   memQueryInput: '.*Sync.*',
   memQueryResultText: null,
+  collapsedPanels: {},
+  openHelpPanels: {},
 };
 
 let resolvedPoolPromise: Promise<Pool | null> | null = null;
@@ -68,7 +73,36 @@ let cachedUnpooledPool: Pool | null = null;
 let testUnpooledPoolOverride: Pool | null = null;
 let settingsSchemaReady = false;
 let baselinesSchemaReady = false;
+let workspaceHeadsSchemaReady = false;
 let memoryLessonsSchemaReady = false;
+let toolUpgradesSchemaReady = false;
+
+export function resolveWorkspaceId(rootDir?: string): string {
+  const explicit = process.env.SYNC_CONSOLE_WORKSPACE_ID?.trim();
+  if (explicit) return explicit.slice(0, 64);
+
+  const defaultRoot = path.resolve(getSyncRootDir());
+  const targetRoot = path.resolve(rootDir || defaultRoot);
+
+  if (targetRoot !== defaultRoot) {
+    return `ws-${crypto.createHash('sha1').update(targetRoot).digest('hex').slice(0, 12)}`;
+  }
+
+  const appletId = process.env.APPLET_ID?.trim();
+  if (appletId) return appletId.slice(0, 64);
+
+  const appUrl = process.env.APP_URL?.trim();
+  if (appUrl) {
+    try {
+      const host = new URL(appUrl).hostname.trim();
+      if (host) return host.slice(0, 64);
+    } catch {
+      // Fall through to root path hash
+    }
+  }
+
+  return `ws-${crypto.createHash('sha1').update(targetRoot).digest('hex').slice(0, 12)}`;
+}
 
 export function __setSyncNeonPoolForTests(pool: Pool | null): void {
   testPoolOverride = pool;
@@ -76,8 +110,10 @@ export function __setSyncNeonPoolForTests(pool: Pool | null): void {
     testUnpooledPoolOverride = null;
   }
   baselinesSchemaReady = false;
+  workspaceHeadsSchemaReady = false;
   settingsSchemaReady = false;
   memoryLessonsSchemaReady = false;
+  toolUpgradesSchemaReady = false;
 }
 
 export function __setSyncNeonUnpooledPoolForTests(pool: Pool | null): void {
@@ -90,8 +126,10 @@ export function __resetSyncBaselineTestState(): void {
   cachedUnpooledUrl = null;
   resolvedUnpooledUrlPromise = null;
   baselinesSchemaReady = false;
+  workspaceHeadsSchemaReady = false;
   settingsSchemaReady = false;
   memoryLessonsSchemaReady = false;
+  toolUpgradesSchemaReady = false;
 }
 
 export function deriveUnpooledConnectionString(rawUrl: string): string | null {
@@ -404,6 +442,27 @@ function sanitizeIndexedDocPath(raw: unknown): string | null {
   return clean;
 }
 
+function sanitizeBooleanPanelMap(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, boolean> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof val !== 'boolean') continue;
+    const cleanKey = key.trim();
+    if (!cleanKey || cleanKey.length > 80 || !/^[a-zA-Z0-9_.:-]+$/.test(cleanKey)) {
+      continue;
+    }
+    if (val) {
+      out[cleanKey] = true;
+    }
+    count += 1;
+    if (count >= 100) break;
+  }
+  return out;
+}
+
 function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   const input =
     raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -447,6 +506,22 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
     } else if (typeof input.memQueryResultText === 'string') {
       out.memQueryResultText = input.memQueryResultText.slice(0, 12_000);
     }
+  }
+  if (
+    'collapsedPanels' in input &&
+    input.collapsedPanels &&
+    typeof input.collapsedPanels === 'object' &&
+    !Array.isArray(input.collapsedPanels)
+  ) {
+    out.collapsedPanels = sanitizeBooleanPanelMap(input.collapsedPanels);
+  }
+  if (
+    'openHelpPanels' in input &&
+    input.openHelpPanels &&
+    typeof input.openHelpPanels === 'object' &&
+    !Array.isArray(input.openHelpPanels)
+  ) {
+    out.openHelpPanels = sanitizeBooleanPanelMap(input.openHelpPanels);
   }
   return out;
 }
@@ -504,6 +579,8 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
       memQueryEngine: rawMemQueryEngine,
       memQueryInput: rawMemQueryInput,
       memQueryResultText: rawMemQueryResultText,
+      collapsedPanels: sanitizeBooleanPanelMap(sj.collapsedPanels),
+      openHelpPanels: sanitizeBooleanPanelMap(sj.openHelpPanels),
     };
   } catch (err) {
     console.error('Failed to read Sync Console UI prefs from Neon:', err);
@@ -544,6 +621,10 @@ export async function updateSyncConsoleUiPrefsInDb(
       'memQueryResultText' in patch
         ? (patch.memQueryResultText ?? null)
         : current.memQueryResultText,
+    collapsedPanels:
+      patch.collapsedPanels !== undefined ? patch.collapsedPanels : current.collapsedPanels,
+    openHelpPanels:
+      patch.openHelpPanels !== undefined ? patch.openHelpPanels : current.openHelpPanels,
   };
 
   const settingsPatchJson = JSON.stringify({
@@ -556,6 +637,8 @@ export async function updateSyncConsoleUiPrefsInDb(
     memQueryEngine: next.memQueryEngine,
     memQueryInput: next.memQueryInput,
     memQueryResultText: next.memQueryResultText,
+    collapsedPanels: next.collapsedPanels,
+    openHelpPanels: next.openHelpPanels,
   });
 
   const pool = await getSyncNeonPool();
@@ -582,13 +665,33 @@ async function ensureSyncBaselinesTable(pool: Pool): Promise<void> {
   await pool.query(`
     CREATE SCHEMA IF NOT EXISTS sync_console;
     CREATE TABLE IF NOT EXISTS sync_console.baselines (
-      rel_path TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL DEFAULT 'legacy',
+      rel_path TEXT NOT NULL,
       blob_sha TEXT NOT NULL,
       head_sha TEXT,
       source TEXT NOT NULL DEFAULT 'seed',
       content_b64 TEXT NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (workspace_id, rel_path)
     );
+    ALTER TABLE sync_console.baselines
+      ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'legacy';
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'sync_console'
+          AND t.relname = 'baselines'
+          AND c.contype = 'p'
+          AND array_length(c.conkey, 1) = 1
+      ) THEN
+        ALTER TABLE sync_console.baselines DROP CONSTRAINT baselines_pkey;
+        ALTER TABLE sync_console.baselines ADD PRIMARY KEY (workspace_id, rel_path);
+      END IF;
+    END $$;
   `);
   baselinesSchemaReady = true;
 }
@@ -599,24 +702,28 @@ export async function saveSyncBaselineInDb(record: {
   headSha: string | null;
   source: string;
   content: Buffer;
+  workspaceId?: string;
+  rootDir?: string;
 }): Promise<void> {
   const relPath = record.relPath.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!relPath || !/^[a-f0-9]{40}$/i.test(record.blobSha)) {
     return;
   }
+  const workspaceId = (record.workspaceId || resolveWorkspaceId(record.rootDir)).trim() || 'default';
   const pool = await getSyncNeonPool();
   if (!pool) return;
   await ensureSyncBaselinesTable(pool);
   await pool.query(
-    `INSERT INTO sync_console.baselines (rel_path, blob_sha, head_sha, source, content_b64, updated_at)
-     VALUES ($1, $2, $3, $4, $5, NOW())
-     ON CONFLICT (rel_path) DO UPDATE
+    `INSERT INTO sync_console.baselines (workspace_id, rel_path, blob_sha, head_sha, source, content_b64, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (workspace_id, rel_path) DO UPDATE
      SET blob_sha = EXCLUDED.blob_sha,
          head_sha = EXCLUDED.head_sha,
          source = EXCLUDED.source,
          content_b64 = EXCLUDED.content_b64,
          updated_at = NOW()`,
     [
+      workspaceId,
       relPath,
       record.blobSha,
       record.headSha,
@@ -626,15 +733,21 @@ export async function saveSyncBaselineInDb(record: {
   );
 }
 
-export async function deleteSyncBaselineInDb(relPathRaw: string): Promise<void> {
+export async function deleteSyncBaselineInDb(
+  relPathRaw: string,
+  workspaceIdArg?: string,
+  rootDir?: string
+): Promise<void> {
   const relPath = relPathRaw.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!relPath) return;
+  const workspaceId = (workspaceIdArg || resolveWorkspaceId(rootDir)).trim() || 'default';
   const pool = await getSyncNeonPool();
   if (!pool) return;
   await ensureSyncBaselinesTable(pool);
-  await pool.query(`DELETE FROM sync_console.baselines WHERE rel_path = $1`, [
-    relPath,
-  ]);
+  await pool.query(
+    `DELETE FROM sync_console.baselines WHERE workspace_id = $1 AND rel_path = $2`,
+    [workspaceId, relPath]
+  );
 }
 
 function normalizeBaselineSource(raw: string): SyncBaseSource {
@@ -644,10 +757,14 @@ function normalizeBaselineSource(raw: string): SyncBaseSource {
   return 'seed';
 }
 
-export async function hydrateSyncBaselinesFromDb(rootDir?: string): Promise<number> {
+export async function hydrateSyncBaselinesFromDb(
+  rootDir?: string,
+  workspaceIdArg?: string
+): Promise<number> {
   const pool = await getSyncNeonPool();
   if (!pool) return 0;
   await ensureSyncBaselinesTable(pool);
+  const workspaceId = (workspaceIdArg || resolveWorkspaceId(rootDir)).trim() || 'default';
   const res = await pool.query<{
     rel_path: string;
     blob_sha: string;
@@ -657,7 +774,9 @@ export async function hydrateSyncBaselinesFromDb(rootDir?: string): Promise<numb
     updated_at: string;
   }>(
     `SELECT rel_path, blob_sha, head_sha, source, content_b64, updated_at
-     FROM sync_console.baselines`
+     FROM sync_console.baselines
+     WHERE workspace_id = $1`,
+    [workspaceId]
   );
 
   let restored = 0;
@@ -685,6 +804,72 @@ export async function hydrateSyncBaselinesFromDb(rootDir?: string): Promise<numb
     restored += 1;
   }
   return restored;
+}
+
+async function ensureWorkspaceHeadsTable(pool: Pool): Promise<void> {
+  if (workspaceHeadsSchemaReady) return;
+  await pool.query(`
+    CREATE SCHEMA IF NOT EXISTS sync_console;
+    CREATE TABLE IF NOT EXISTS sync_console.workspace_heads (
+      workspace_id TEXT PRIMARY KEY,
+      head_sha TEXT NOT NULL,
+      tree_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    DROP TABLE IF EXISTS sync_console.deletion_tombstones;
+  `);
+  workspaceHeadsSchemaReady = true;
+}
+
+export async function upsertWorkspaceHeadInDb(params: {
+  headSha: string;
+  treeCount?: number;
+  workspaceId?: string;
+  rootDir?: string;
+}): Promise<void> {
+  if (!/^[a-f0-9]{40}$/i.test(params.headSha || '')) return;
+  const pool = await getSyncNeonPool();
+  if (!pool) return;
+  await ensureWorkspaceHeadsTable(pool);
+  const workspaceId = (params.workspaceId || resolveWorkspaceId(params.rootDir)).trim() || 'default';
+  await pool.query(
+    `INSERT INTO sync_console.workspace_heads (workspace_id, head_sha, tree_count, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (workspace_id) DO UPDATE
+     SET head_sha = EXCLUDED.head_sha,
+         tree_count = EXCLUDED.tree_count,
+         updated_at = NOW()`,
+    [workspaceId, params.headSha, Math.max(0, Math.floor(params.treeCount ?? 0))]
+  );
+}
+
+export async function getWorkspaceHeadFromDb(
+  workspaceIdArg?: string,
+  rootDir?: string
+): Promise<{ headSha: string; treeCount: number; updatedAt: string } | null> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return null;
+  await ensureWorkspaceHeadsTable(pool);
+  const workspaceId = (workspaceIdArg || resolveWorkspaceId(rootDir)).trim() || 'default';
+  const res = await pool.query<{
+    head_sha: string;
+    tree_count: number;
+    updated_at: string | Date;
+  }>(
+    `SELECT head_sha, tree_count, updated_at
+     FROM sync_console.workspace_heads
+     WHERE workspace_id = $1
+     LIMIT 1`,
+    [workspaceId]
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    headSha: row.head_sha,
+    treeCount: Number(row.tree_count ?? 0),
+    updatedAt:
+      row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+  };
 }
 
 function getLessonsJsonPath(rootDir?: string): string {
@@ -945,5 +1130,309 @@ export async function syncMemoryLessonsWithDb(rootDir?: string): Promise<{
     pushedToDb,
     pulledFromDb,
     lessons: ordered,
+  };
+}
+
+export interface ToolUpgradeRecord {
+  toolKey: string;
+  displayName: string;
+  ecosystem: string;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  releaseUrl: string | null;
+  releaseTitle: string | null;
+  releasePublishedAt: string | null;
+  releaseNews: string | null;
+  upgradeAvailable: boolean;
+  checkedAt: string;
+}
+
+export interface ToolUpgradeProposalRecord {
+  proposalId: string;
+  toolKey: string;
+  displayName: string;
+  fromVersion: string | null;
+  toVersion: string;
+  triggerKind: string;
+  title: string;
+  summary: string;
+  releaseUrl: string | null;
+  status: 'open' | 'accepted' | 'dismissed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+async function ensureToolUpgradesSchema(pool: Pool): Promise<void> {
+  if (toolUpgradesSchemaReady) return;
+  await pool.query(`
+    CREATE SCHEMA IF NOT EXISTS sync_console;
+    CREATE TABLE IF NOT EXISTS sync_console.tool_upgrades (
+      tool_key TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      ecosystem TEXT NOT NULL,
+      installed_version TEXT,
+      latest_version TEXT,
+      release_url TEXT,
+      release_title TEXT,
+      release_published_at TEXT,
+      release_news TEXT,
+      upgrade_available BOOLEAN NOT NULL DEFAULT FALSE,
+      checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS sync_console.tool_upgrade_proposals (
+      proposal_id TEXT PRIMARY KEY,
+      tool_key TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      from_version TEXT,
+      to_version TEXT NOT NULL,
+      trigger_kind TEXT NOT NULL DEFAULT 'release',
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      release_url TEXT,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'accepted', 'dismissed')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  toolUpgradesSchemaReady = true;
+}
+
+export async function upsertToolUpgradeSnapshotInDb(record: ToolUpgradeRecord): Promise<void> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return;
+  await ensureToolUpgradesSchema(pool);
+  await pool.query(
+    `INSERT INTO sync_console.tool_upgrades (
+       tool_key, display_name, ecosystem, installed_version, latest_version,
+       release_url, release_title, release_published_at, release_news,
+       upgrade_available, checked_at
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz)
+     ON CONFLICT (tool_key) DO UPDATE
+     SET display_name = EXCLUDED.display_name,
+         ecosystem = EXCLUDED.ecosystem,
+         installed_version = EXCLUDED.installed_version,
+         latest_version = EXCLUDED.latest_version,
+         release_url = EXCLUDED.release_url,
+         release_title = EXCLUDED.release_title,
+         release_published_at = EXCLUDED.release_published_at,
+         release_news = EXCLUDED.release_news,
+         upgrade_available = EXCLUDED.upgrade_available,
+         checked_at = EXCLUDED.checked_at`,
+    [
+      record.toolKey,
+      record.displayName,
+      record.ecosystem,
+      record.installedVersion,
+      record.latestVersion,
+      record.releaseUrl,
+      record.releaseTitle,
+      record.releasePublishedAt,
+      record.releaseNews,
+      record.upgradeAvailable,
+      record.checkedAt || new Date().toISOString(),
+    ]
+  );
+}
+
+export async function listToolUpgradesFromDb(): Promise<ToolUpgradeRecord[]> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return [];
+  await ensureToolUpgradesSchema(pool);
+  const res = await pool.query<{
+    tool_key: string;
+    display_name: string;
+    ecosystem: string;
+    installed_version: string | null;
+    latest_version: string | null;
+    release_url: string | null;
+    release_title: string | null;
+    release_published_at: string | null;
+    release_news: string | null;
+    upgrade_available: boolean;
+    checked_at: string | Date;
+  }>(
+    `SELECT tool_key, display_name, ecosystem, installed_version, latest_version,
+            release_url, release_title, release_published_at, release_news,
+            upgrade_available, checked_at
+     FROM sync_console.tool_upgrades
+     ORDER BY upgrade_available DESC, tool_key ASC`
+  );
+  return res.rows.map((row) => ({
+    toolKey: row.tool_key,
+    displayName: row.display_name,
+    ecosystem: row.ecosystem,
+    installedVersion: row.installed_version,
+    latestVersion: row.latest_version,
+    releaseUrl: row.release_url,
+    releaseTitle: row.release_title,
+    releasePublishedAt: row.release_published_at,
+    releaseNews: row.release_news,
+    upgradeAvailable: Boolean(row.upgrade_available),
+    checkedAt:
+      row.checked_at instanceof Date ? row.checked_at.toISOString() : String(row.checked_at),
+  }));
+}
+
+export async function createToolUpgradeProposalInDb(input: {
+  proposalId: string;
+  toolKey: string;
+  displayName: string;
+  fromVersion: string | null;
+  toVersion: string;
+  triggerKind: string;
+  title: string;
+  summary: string;
+  releaseUrl: string | null;
+}): Promise<{ inserted: boolean; proposal: ToolUpgradeProposalRecord | null }> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return { inserted: false, proposal: null };
+  await ensureToolUpgradesSchema(pool);
+  const res = await pool.query<{
+    proposal_id: string;
+    tool_key: string;
+    display_name: string;
+    from_version: string | null;
+    to_version: string;
+    trigger_kind: string;
+    title: string;
+    summary: string;
+    release_url: string | null;
+    status: string;
+    created_at: string | Date;
+    updated_at: string | Date;
+  }>(
+    `INSERT INTO sync_console.tool_upgrade_proposals (
+       proposal_id, tool_key, display_name, from_version, to_version,
+       trigger_kind, title, summary, release_url, status
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open')
+     ON CONFLICT (proposal_id) DO NOTHING
+     RETURNING proposal_id, tool_key, display_name, from_version, to_version,
+               trigger_kind, title, summary, release_url, status, created_at, updated_at`,
+    [
+      input.proposalId,
+      input.toolKey,
+      input.displayName,
+      input.fromVersion,
+      input.toVersion,
+      input.triggerKind,
+      input.title,
+      input.summary,
+      input.releaseUrl,
+    ]
+  );
+  const row = res.rows[0];
+  if (!row) return { inserted: false, proposal: null };
+  return {
+    inserted: true,
+    proposal: {
+      proposalId: row.proposal_id,
+      toolKey: row.tool_key,
+      displayName: row.display_name,
+      fromVersion: row.from_version,
+      toVersion: row.to_version,
+      triggerKind: row.trigger_kind,
+      title: row.title,
+      summary: row.summary,
+      releaseUrl: row.release_url,
+      status:
+        row.status === 'accepted' || row.status === 'dismissed' ? row.status : 'open',
+      createdAt:
+        row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+      updatedAt:
+        row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+    },
+  };
+}
+
+export async function listToolUpgradeProposalsFromDb(): Promise<ToolUpgradeProposalRecord[]> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return [];
+  await ensureToolUpgradesSchema(pool);
+  const res = await pool.query<{
+    proposal_id: string;
+    tool_key: string;
+    display_name: string;
+    from_version: string | null;
+    to_version: string;
+    trigger_kind: string;
+    title: string;
+    summary: string;
+    release_url: string | null;
+    status: string;
+    created_at: string | Date;
+    updated_at: string | Date;
+  }>(
+    `SELECT proposal_id, tool_key, display_name, from_version, to_version,
+            trigger_kind, title, summary, release_url, status, created_at, updated_at
+     FROM sync_console.tool_upgrade_proposals
+     ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END,
+              created_at DESC
+     LIMIT 60`
+  );
+  return res.rows.map((row) => ({
+    proposalId: row.proposal_id,
+    toolKey: row.tool_key,
+    displayName: row.display_name,
+    fromVersion: row.from_version,
+    toVersion: row.to_version,
+    triggerKind: row.trigger_kind,
+    title: row.title,
+    summary: row.summary,
+    releaseUrl: row.release_url,
+    status: row.status === 'accepted' || row.status === 'dismissed' ? row.status : 'open',
+    createdAt:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    updatedAt:
+      row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
+  }));
+}
+
+export async function updateToolUpgradeProposalStatusInDb(
+  proposalId: string,
+  status: 'accepted' | 'dismissed' | 'open'
+): Promise<ToolUpgradeProposalRecord | null> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return null;
+  await ensureToolUpgradesSchema(pool);
+  const res = await pool.query<{
+    proposal_id: string;
+    tool_key: string;
+    display_name: string;
+    from_version: string | null;
+    to_version: string;
+    trigger_kind: string;
+    title: string;
+    summary: string;
+    release_url: string | null;
+    status: string;
+    created_at: string | Date;
+    updated_at: string | Date;
+  }>(
+    `UPDATE sync_console.tool_upgrade_proposals
+     SET status = $2, updated_at = NOW()
+     WHERE proposal_id = $1
+     RETURNING proposal_id, tool_key, display_name, from_version, to_version,
+               trigger_kind, title, summary, release_url, status, created_at, updated_at`,
+    [proposalId, status]
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    proposalId: row.proposal_id,
+    toolKey: row.tool_key,
+    displayName: row.display_name,
+    fromVersion: row.from_version,
+    toVersion: row.to_version,
+    triggerKind: row.trigger_kind,
+    title: row.title,
+    summary: row.summary,
+    releaseUrl: row.release_url,
+    status: row.status === 'accepted' || row.status === 'dismissed' ? row.status : 'open',
+    createdAt:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    updatedAt:
+      row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
   };
 }

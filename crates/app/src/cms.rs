@@ -261,6 +261,7 @@ pub fn DocsCmsView(
     // Add Tool Form
     let (new_tool_key, set_new_tool_key) = signal(String::new());
     let (new_tool_name, set_new_tool_name) = signal(String::new());
+    let (new_tool_eco, set_new_tool_eco) = signal("crates.io".to_string());
     let (new_tool_pkg, set_new_tool_pkg) = signal(String::new());
     let (new_tool_ver, set_new_tool_ver) = signal("0.1.0".to_string());
     let (new_tool_purpose, set_new_tool_purpose) = signal(String::new());
@@ -924,6 +925,7 @@ pub fn DocsCmsView(
             ev.prevent_default();
             let key = new_tool_key.try_get_untracked().unwrap_or_default();
             let name = new_tool_name.try_get_untracked().unwrap_or_default();
+            let eco = new_tool_eco.try_get_untracked().unwrap_or_else(|| "crates.io".to_string());
             let pkg = new_tool_pkg.try_get_untracked().unwrap_or_default();
             let ver = new_tool_ver.try_get_untracked().unwrap_or_default();
             let purpose = new_tool_purpose.try_get_untracked().unwrap_or_default();
@@ -942,7 +944,7 @@ pub fn DocsCmsView(
                     &serde_json::json!({
                         "toolKey": key,
                         "name": name,
-                        "ecosystem": "crates.io",
+                        "ecosystem": eco,
                         "packageName": pkg,
                         "installedVersion": ver,
                         "purpose": purpose,
@@ -1649,12 +1651,12 @@ pub fn DocsCmsView(
                                                             "Tooling Catalog & Release Scanner"
                                                         </h2>
                                                         <p class="exo-sub" style="margin: 4px 0 0;">
-                                                            "Deterministic crates.io version monitoring linked to architectural decision records."
+                                                            "Deterministic multi-ecosystem (crates.io, npm, PyPI, GitHub) version monitoring linked to architectural decision records."
                                                         </p>
                                                     </div>
                                                     <Show when=is_admin>
                                                         <button type="button" class="exo-btn exo-btn-primary" on:click=run_crates_scan>
-                                                            "Run crates.io Scan"
+                                                            "Run Release Scan"
                                                         </button>
                                                     </Show>
                                                 </div>
@@ -1691,7 +1693,7 @@ pub fn DocsCmsView(
                                                 <Show when=is_admin>
                                                     <form on:submit=add_tool_catalog style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
                                                         <div class="exo-label">
-                                                            "Track Another Underlying Crate / Tool"
+                                                            "Track Another Crate, Package, or GitHub Tool"
                                                         </div>
                                                         <div class="exo-grid-3">
                                                             <input
@@ -1710,11 +1712,22 @@ pub fn DocsCmsView(
                                                                 prop:value=move || new_tool_name.get()
                                                                 on:input=move |ev| set_new_tool_name.set(event_target_value(&ev))
                                                             />
+                                                            <ExoSelect
+                                                                value=Signal::derive(move || new_tool_eco.get())
+                                                                options=Signal::derive(|| vec![
+                                                                    select_opt("crates.io", "crates.io (Rust)"),
+                                                                    select_opt("npm", "npm (Node/TS)"),
+                                                                    select_opt("pypi", "pypi (Python)"),
+                                                                    select_opt("github", "github (owner/repo)"),
+                                                                ])
+                                                                aria_label=Signal::derive(|| "Ecosystem".to_string())
+                                                                on_change=Callback::new(move |val: String| set_new_tool_eco.set(val))
+                                                            />
                                                             <input
                                                                 type="text"
                                                                 class="exo-input"
                                                                 required=true
-                                                                placeholder="crates.io package"
+                                                                placeholder="Package name or owner/repo"
                                                                 prop:value=move || new_tool_pkg.get()
                                                                 on:input=move |ev| set_new_tool_pkg.set(event_target_value(&ev))
                                                             />

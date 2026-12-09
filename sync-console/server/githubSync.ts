@@ -3,10 +3,13 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
+  clearKeepLocalAck,
+  getKeepLocalAck,
   getSyncBaseSnapshot,
   getSyncRootDir,
   isRemoteAncestorIncluded,
   loadSyncBaseIndex,
+  markKeepLocalAck,
   removeSyncBaseSnapshot,
   runThreeWayMergeText,
   saveSyncBaseSnapshot,
@@ -16,7 +19,18 @@ import {
   deleteSyncBaselineInDb,
   hydrateSyncBaselinesFromDb,
   saveSyncBaselineInDb,
+  upsertWorkspaceHeadInDb,
 } from './neonDb.ts';
+import {
+  ensureGitMirrorSynced,
+  findDeletedHistoryPathsGit,
+  syncGitMirrorHeadRef,
+} from './gitEngine.ts';
+import {
+  recordCiCheckRunsWorkflowExecution,
+  recordSyncMutationWorkflowExecution,
+  setResolvedAuthorEmail,
+} from './sessionDbos.ts';
 
 const require = createRequire(import.meta.url);
 const ignoreFactory = require('ignore') as (options?: {
@@ -826,6 +840,58 @@ export interface GitHubSyncStatus {
   error: string | null;
 }
 
+async function probeRemoteDeletedPaths(
+  token: string,
+  headSha: string,
+  candidatePaths: string[]
+): Promise<Set<string>> {
+  const deleted = new Set<string>();
+  if (candidatePaths.length === 0) {
+    return deleted;
+  }
+
+  await ensureGitMirrorSynced({
+    owner: GITHUB_OWNER,
+    repo: GITHUB_REPO,
+    branch: GITHUB_BASE_BRANCH,
+    token,
+  }).catch(() => null);
+
+  const gitDeleted = await findDeletedHistoryPathsGit({
+    paths: candidatePaths,
+    branch: GITHUB_BASE_BRANCH,
+  }).catch(() => new Map());
+
+  const restFallback: string[] = [];
+  for (const relPath of candidatePaths) {
+    if (gitDeleted.has(relPath)) {
+      deleted.add(relPath);
+    } else {
+      restFallback.push(relPath);
+    }
+  }
+
+  if (restFallback.length > 0) {
+    await runWithConcurrency(restFallback.slice(0, 12), 4, async (relPath) => {
+      try {
+        const res = await githubRequest<Array<{ sha: string }>>(
+          `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits?sha=${encodeURIComponent(
+            headSha
+          )}&path=${encodeURIComponent(relPath)}&per_page=1`,
+          { token }
+        );
+        if (Array.isArray(res.data) && res.data.length > 0) {
+          deleted.add(relPath);
+        }
+      } catch {
+        // Non-fatal in offline/test environments without history mocks
+      }
+    });
+  }
+
+  return deleted;
+}
+
 export async function getGitHubSyncStatus(): Promise<GitHubSyncStatus> {
   const token = getGitHubToken();
   const baseStatus: GitHubSyncStatus = {
@@ -849,8 +915,12 @@ export async function getGitHubSyncStatus(): Promise<GitHubSyncStatus> {
   }
 
   try {
-    const [userRes, repoRes, branchRes, pullsRes, checksRes] = await Promise.all([
-      githubRequest<{ login: string }>('/user', { token }),
+    const [userRes, emailsRes, repoRes, branchRes, pullsRes, checksRes] = await Promise.all([
+      githubRequest<{ login: string; email?: string | null }>('/user', { token }),
+      githubRequest<Array<{ email: string; primary?: boolean; verified?: boolean }>>(
+        '/user/emails',
+        { token }
+      ).catch(() => null),
       githubRequest<{
         permissions?: {
           admin?: boolean;
@@ -903,6 +973,14 @@ export async function getGitHubSyncStatus(): Promise<GitHubSyncStatus> {
 
     const rawScopes = userRes.headers.get('x-oauth-scopes');
     baseStatus.tokenUser = userRes.data.login || null;
+    const primaryEmail =
+      emailsRes?.data?.find((e) => e.primary && e.verified)?.email ||
+      emailsRes?.data?.find((e) => e.primary)?.email ||
+      emailsRes?.data?.[0]?.email ||
+      userRes.data.email ||
+      (baseStatus.tokenUser ? `${baseStatus.tokenUser}@users.noreply.github.com` : null);
+    setResolvedAuthorEmail(primaryEmail);
+
     baseStatus.scopes = rawScopes
       ? rawScopes
           .split(',')
@@ -948,6 +1026,14 @@ export async function getGitHubSyncStatus(): Promise<GitHubSyncStatus> {
       outputSummary: run.output?.summary || null,
       outputText: run.output?.text || null,
     }));
+
+    if (baseStatus.headSha && baseStatus.checkRuns.length > 0) {
+      void recordCiCheckRunsWorkflowExecution({
+        headSha: baseStatus.headSha,
+        authorEmail: primaryEmail || undefined,
+        checkRuns: baseStatus.checkRuns,
+      }).catch(() => {});
+    }
   } catch (err) {
     baseStatus.error =
       err instanceof Error ? err.message : 'Unable to query GitHub repository status.';
@@ -1011,10 +1097,17 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
   }
   const localPaths = collectWorkspaceFiles(getSyncRootDir());
   const localPathSet = new Set(localPaths);
+  void upsertWorkspaceHeadInDb({ headSha, treeCount: remoteBlobs.size }).catch(() => {});
 
   const changed: WorkspaceDiffEntry[] = [];
   const ignoredFiles: IgnoredFileEntry[] = [];
   const matchedCounts = new Map<string, number>();
+  const untrackedNoBaseEntries: Array<{
+    entry: WorkspaceDiffEntry;
+    relPath: string;
+    localSha: string;
+    category: SyncFileCategory;
+  }> = [];
   const staleBaseCandidates: Array<{
     entry: WorkspaceDiffEntry;
     relPath: string;
@@ -1050,22 +1143,38 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
     const category = classifyPath(relPath);
 
     if (!remote) {
-      const wasOnRemoteBefore = Boolean(baseRecord);
-      const localUpdatedSinceBase = wasOnRemoteBefore
-        ? baseRecord!.blobSha !== localSha
-        : true;
-      changed.push({
-        path: relPath,
-        status: wasOnRemoteBefore ? 'deleted_remote' : 'added_local',
-        category,
-        sizeBytes: content.length,
-        hasBase: wasOnRemoteBefore,
-        localUpdatedSinceBase,
-        remoteUpdatedSinceBase: wasOnRemoteBefore,
-        canPush: !wasOnRemoteBefore && category !== 'superseded',
-        canPull: wasOnRemoteBefore,
-        canDeleteRemote: false,
-      });
+      const keepAck = getKeepLocalAck(relPath);
+      const keptLocal = Boolean(keepAck && keepAck.blobSha === localSha);
+      if (baseRecord) {
+        const localUpdatedSinceBase = baseRecord.blobSha !== localSha;
+        changed.push({
+          path: relPath,
+          status: 'deleted_remote',
+          category,
+          sizeBytes: content.length,
+          hasBase: true,
+          localUpdatedSinceBase,
+          remoteUpdatedSinceBase: true,
+          canPush: keptLocal && category !== 'superseded',
+          canPull: !keptLocal,
+          canDeleteRemote: false,
+        });
+      } else {
+        const entry: WorkspaceDiffEntry = {
+          path: relPath,
+          status: 'added_local',
+          category,
+          sizeBytes: content.length,
+          hasBase: false,
+          localUpdatedSinceBase: true,
+          remoteUpdatedSinceBase: false,
+          canPush: category !== 'superseded',
+          canPull: false,
+          canDeleteRemote: false,
+        };
+        changed.push(entry);
+        untrackedNoBaseEntries.push({ entry, relPath, localSha, category });
+      }
     } else if (remote.sha !== localSha) {
       const hasBase = Boolean(baseRecord);
       const localUpdatedSinceBase = hasBase
@@ -1108,7 +1217,32 @@ export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
       if (!baseRecord || baseRecord.blobSha !== remote.sha) {
         await persistBaselineSnapshot(relPath, remote.sha, content, 'seed', headSha);
       }
+      clearKeepLocalAck(relPath);
     }
+  }
+
+  if (untrackedNoBaseEntries.length > 0) {
+    const confirmedDeleted = await probeRemoteDeletedPaths(
+      token,
+      headSha,
+      untrackedNoBaseEntries.map((item) => item.relPath)
+    );
+    for (const item of untrackedNoBaseEntries) {
+      if (!confirmedDeleted.has(item.relPath)) continue;
+      const keepAck = getKeepLocalAck(item.relPath);
+      const keptLocal = Boolean(keepAck && keepAck.blobSha === item.localSha);
+      item.entry.status = 'deleted_remote';
+      item.entry.remoteUpdatedSinceBase = true;
+      item.entry.canPush = keptLocal && item.category !== 'superseded';
+      item.entry.canPull = !keptLocal;
+    }
+  } else {
+    void ensureGitMirrorSynced({
+      owner: GITHUB_OWNER,
+      repo: GITHUB_REPO,
+      branch: GITHUB_BASE_BRANCH,
+      token,
+    }).catch(() => null);
   }
 
   if (staleBaseCandidates.length > 0) {
@@ -1455,7 +1589,13 @@ export async function pullFilesFromGitHub(
     )
   );
   const targets: Array<{ relPath: string; absPath: string; sha: string }> = [];
-  const deletedTargets: Array<{ relPath: string; absPath: string; baseSha: string; baseBuf: Buffer }> = [];
+  const missingRemoteCandidates: Array<{ relPath: string; absPath: string }> = [];
+  const deletedTargets: Array<{
+    relPath: string;
+    absPath: string;
+    baseSha: string | null;
+    baseBuf: Buffer | null;
+  }> = [];
   const seen = new Set<string>();
 
   for (const rawPath of params.paths) {
@@ -1477,10 +1617,34 @@ export async function pullFilesFromGitHub(
         });
         continue;
       }
-      throw new Error(`File does not exist on main: ${resolved.relPath}`);
+      seen.add(resolved.relPath);
+      missingRemoteCandidates.push({
+        relPath: resolved.relPath,
+        absPath: resolved.absPath,
+      });
+      continue;
     }
     seen.add(resolved.relPath);
     targets.push({ relPath: resolved.relPath, absPath: resolved.absPath, sha: remote.sha });
+  }
+
+  if (missingRemoteCandidates.length > 0) {
+    const confirmedDeleted = await probeRemoteDeletedPaths(
+      token,
+      headSha,
+      missingRemoteCandidates.map((m) => m.relPath)
+    );
+    for (const candidate of missingRemoteCandidates) {
+      if (!confirmedDeleted.has(candidate.relPath)) {
+        throw new Error(`File does not exist on main: ${candidate.relPath}`);
+      }
+      deletedTargets.push({
+        relPath: candidate.relPath,
+        absPath: candidate.absPath,
+        baseSha: null,
+        baseBuf: null,
+      });
+    }
   }
 
   const fetched = await runWithConcurrency(targets, 6, async (item) => {
@@ -1505,11 +1669,13 @@ export async function pullFilesFromGitHub(
     const existsLocal =
       fs.existsSync(delTarget.absPath) && fs.statSync(delTarget.absPath).isFile();
     if (!existsLocal) {
+      clearKeepLocalAck(delTarget.relPath);
       await removeBaselineSnapshotAndDb(delTarget.relPath);
       continue;
     }
 
     if (LOCKED_GITIGNORE_PATTERNS.has(delTarget.relPath)) {
+      clearKeepLocalAck(delTarget.relPath);
       await removeBaselineSnapshotAndDb(delTarget.relPath);
       keptLocalPaths.push(delTarget.relPath);
       continue;
@@ -1517,8 +1683,12 @@ export async function pullFilesFromGitHub(
 
     const localBuf = fs.readFileSync(delTarget.absPath);
     const localSha = computeGitBlobSha(localBuf);
-    if (overwriteSet.has(delTarget.relPath) || localSha === delTarget.baseSha) {
+    if (
+      overwriteSet.has(delTarget.relPath) ||
+      (delTarget.baseSha && localSha === delTarget.baseSha)
+    ) {
       fs.unlinkSync(delTarget.absPath);
+      clearKeepLocalAck(delTarget.relPath);
       await removeBaselineSnapshotAndDb(delTarget.relPath);
       deletedLocalPaths.push(delTarget.relPath);
       continue;
@@ -1526,7 +1696,7 @@ export async function pullFilesFromGitHub(
 
     const isBinary =
       isBufferBinary(localBuf, delTarget.relPath) ||
-      isBufferBinary(delTarget.baseBuf, delTarget.relPath);
+      Boolean(delTarget.baseBuf && isBufferBinary(delTarget.baseBuf, delTarget.relPath));
     conflicts.push({
       path: delTarget.relPath,
       direction: 'pull',
@@ -1534,7 +1704,8 @@ export async function pullFilesFromGitHub(
       remoteSha: '',
       baseSha: delTarget.baseSha,
       isBinary,
-      baseContent: isBinary ? null : delTarget.baseBuf.toString('utf8'),
+      baseContent:
+        !isBinary && delTarget.baseBuf ? delTarget.baseBuf.toString('utf8') : null,
       localContent: isBinary ? null : localBuf.toString('utf8'),
       remoteContent: null,
       suggestedContent: null,
@@ -1549,6 +1720,7 @@ export async function pullFilesFromGitHub(
 
     if (!existsLocal || overwriteSet.has(file.relPath)) {
       fs.writeFileSync(file.absPath, file.buffer);
+      clearKeepLocalAck(file.relPath);
       await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'pull', headSha);
       pulledPaths.push(file.relPath);
       continue;
@@ -1557,6 +1729,7 @@ export async function pullFilesFromGitHub(
     const localBuf = fs.readFileSync(file.absPath);
     const localSha = computeGitBlobSha(localBuf);
     if (localSha === file.sha) {
+      clearKeepLocalAck(file.relPath);
       await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'seed', headSha);
       keptLocalPaths.push(file.relPath);
       continue;
@@ -1565,6 +1738,7 @@ export async function pullFilesFromGitHub(
     const baseSnapshot = getSyncBaseSnapshot(file.relPath);
     if (baseSnapshot && localSha === baseSnapshot.blobSha) {
       fs.writeFileSync(file.absPath, file.buffer);
+      clearKeepLocalAck(file.relPath);
       await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'pull', headSha);
       pulledPaths.push(file.relPath);
       continue;
@@ -1593,6 +1767,7 @@ export async function pullFilesFromGitHub(
 
       if (!merged.hasConflict) {
         fs.writeFileSync(file.absPath, Buffer.from(merged.text, 'utf8'));
+        clearKeepLocalAck(file.relPath);
         await persistBaselineSnapshot(file.relPath, file.sha, file.buffer, 'merge', headSha);
         pulledPaths.push(file.relPath);
         autoMergedPaths.push(file.relPath);
@@ -1626,6 +1801,26 @@ export async function pullFilesFromGitHub(
       remoteContent: isBinary ? null : file.buffer.toString('utf8'),
       suggestedContent: null,
     });
+  }
+
+  void syncGitMirrorHeadRef({ branch: GITHUB_BASE_BRANCH, headSha }).catch(() => {});
+  if (pulledPaths.length > 0 || deletedLocalPaths.length > 0) {
+    await recordSyncMutationWorkflowExecution({
+      actionType: 'sync-pull',
+      title: `Pulled ${pulledPaths.length} file(s) from GitHub main`,
+      summary: `Pulled ${pulledPaths.length} file(s)${
+        autoMergedPaths.length > 0 ? ` (${autoMergedPaths.length} 3-way merged)` : ''
+      }${deletedLocalPaths.length > 0 ? `, removed ${deletedLocalPaths.length} remotely deleted file(s)` : ''}.`,
+      headSha,
+      treeCount: remoteBlobs.size,
+      filesChanged: [...pulledPaths, ...deletedLocalPaths],
+      metadata: {
+        pulledCount: pulledPaths.length,
+        autoMergedCount: autoMergedPaths.length,
+        deletedLocalCount: deletedLocalPaths.length,
+        conflictCount: conflicts.length,
+      },
+    }).catch(() => {});
   }
 
   return {
@@ -1663,7 +1858,15 @@ export async function resolveWorkspaceMerge(
     if (fs.existsSync(resolved.absPath) && fs.statSync(resolved.absPath).isFile()) {
       fs.unlinkSync(resolved.absPath);
     }
+    clearKeepLocalAck(resolved.relPath);
     await removeBaselineSnapshotAndDb(resolved.relPath);
+    await recordSyncMutationWorkflowExecution({
+      actionType: 'merge',
+      title: `Removed local ${resolved.relPath} to match remote deletion`,
+      summary: `Accepted remote deletion of ${resolved.relPath} during conflict resolution.`,
+      filesChanged: [resolved.relPath],
+      metadata: { mergeAction: 'delete_local' },
+    }).catch(() => {});
     return { path: resolved.relPath, baseSha: null };
   }
 
@@ -1691,6 +1894,7 @@ export async function resolveWorkspaceMerge(
         blobRes.data.content.replace(/\n/g, ''),
         blobRes.data.encoding === 'base64' ? 'base64' : 'utf8'
       );
+      clearKeepLocalAck(resolved.relPath);
       await persistBaselineSnapshot(
         resolved.relPath,
         anchorRemoteSha,
@@ -1698,9 +1902,30 @@ export async function resolveWorkspaceMerge(
         'merge',
         currentHeadSha
       );
+      await recordSyncMutationWorkflowExecution({
+        actionType: 'merge',
+        title: `Kept local version of ${resolved.relPath}`,
+        summary: `Resolved ${resolved.relPath} with keep_local anchored to remote ${anchorRemoteSha.slice(0, 8)}.`,
+        headSha: currentHeadSha,
+        filesChanged: [resolved.relPath],
+        metadata: { mergeAction: 'keep_local', anchorRemoteSha },
+      }).catch(() => {});
       return { path: resolved.relPath, baseSha: anchorRemoteSha };
     }
+
+    if (fs.existsSync(resolved.absPath) && fs.statSync(resolved.absPath).isFile()) {
+      const localSha = computeGitBlobSha(fs.readFileSync(resolved.absPath));
+      markKeepLocalAck(resolved.relPath, localSha);
+    }
     await removeBaselineSnapshotAndDb(resolved.relPath);
+    await recordSyncMutationWorkflowExecution({
+      actionType: 'merge',
+      title: `Marked ${resolved.relPath} to keep local and re-add`,
+      summary: `Marked remotely deleted ${resolved.relPath} for explicit local re-add on push.`,
+      headSha: currentHeadSha,
+      filesChanged: [resolved.relPath],
+      metadata: { mergeAction: 'keep_local_readd' },
+    }).catch(() => {});
     return { path: resolved.relPath, baseSha: null };
   }
 
@@ -1722,7 +1947,15 @@ export async function resolveWorkspaceMerge(
 
   fs.mkdirSync(path.dirname(resolved.absPath), { recursive: true });
   fs.writeFileSync(resolved.absPath, Buffer.from(params.resolvedContent, 'utf8'));
+  clearKeepLocalAck(resolved.relPath);
   await persistBaselineSnapshot(resolved.relPath, params.remoteSha, remoteBuf, 'merge');
+  await recordSyncMutationWorkflowExecution({
+    actionType: 'merge',
+    title: `Applied merged ${resolved.relPath}`,
+    summary: `Saved merged edits for ${resolved.relPath} against GitHub blob ${params.remoteSha.slice(0, 8)}.`,
+    filesChanged: [resolved.relPath],
+    metadata: { mergeAction: 'save', remoteSha: params.remoteSha },
+  }).catch(() => {});
 
   return { path: resolved.relPath, baseSha: params.remoteSha };
 }
@@ -1837,15 +2070,27 @@ export async function syncWorkspaceToGitHub(
 
   const remoteDeletedFiles: Array<{
     file: { relPath: string; content: Buffer };
-    baseSnapshot: NonNullable<ReturnType<typeof getSyncBaseSnapshot>>;
+    baseSnapshot: ReturnType<typeof getSyncBaseSnapshot>;
   }> = [];
+
+  const missingRemoteNoBaseFiles: Array<{ relPath: string; content: Buffer }> = [];
 
   for (const file of resolvedFiles) {
     const remote = remoteBlobs.get(file.relPath);
     const baseSnapshot = getSyncBaseSnapshot(file.relPath);
     if (!remote) {
+      const localSha = computeGitBlobSha(file.content);
+      const keepAck = getKeepLocalAck(file.relPath);
+      const approvedKeep =
+        knownRemoteShas[file.relPath] === 'deleted_remote:keep_local' ||
+        Boolean(keepAck && keepAck.blobSha === localSha);
+
       if (baseSnapshot) {
-        remoteDeletedFiles.push({ file, baseSnapshot });
+        if (!approvedKeep) {
+          remoteDeletedFiles.push({ file, baseSnapshot });
+        }
+      } else if (!approvedKeep) {
+        missingRemoteNoBaseFiles.push(file);
       }
       continue;
     }
@@ -1867,6 +2112,19 @@ export async function syncWorkspaceToGitHub(
         baseSnapshot: null,
         reasonHint: 'no_base_changed',
       });
+    }
+  }
+
+  if (missingRemoteNoBaseFiles.length > 0) {
+    const confirmedDeleted = await probeRemoteDeletedPaths(
+      token,
+      headSha,
+      missingRemoteNoBaseFiles.map((f) => f.relPath)
+    );
+    for (const file of missingRemoteNoBaseFiles) {
+      if (confirmedDeleted.has(file.relPath)) {
+        remoteDeletedFiles.push({ file, baseSnapshot: null });
+      }
     }
   }
 
@@ -1938,15 +2196,18 @@ export async function syncWorkspaceToGitHub(
     const deletedConflicts: MergeConflictEntry[] = remoteDeletedFiles.map((item) => {
       const isBinary =
         isBufferBinary(item.file.content, item.file.relPath) ||
-        isBufferBinary(item.baseSnapshot.buffer, item.file.relPath);
+        Boolean(item.baseSnapshot && isBufferBinary(item.baseSnapshot.buffer, item.file.relPath));
       return {
         path: item.file.relPath,
         direction: 'push',
         reason: 'deleted_remote',
         remoteSha: '',
-        baseSha: item.baseSnapshot.blobSha,
+        baseSha: item.baseSnapshot?.blobSha || null,
         isBinary,
-        baseContent: isBinary ? null : item.baseSnapshot.buffer.toString('utf8'),
+        baseContent:
+          !isBinary && item.baseSnapshot
+            ? item.baseSnapshot.buffer.toString('utf8')
+            : null,
         localContent: isBinary ? null : item.file.content.toString('utf8'),
         remoteContent: null,
         suggestedContent: null,
@@ -2081,12 +2342,31 @@ export async function syncWorkspaceToGitHub(
     );
 
     for (const item of uploadedTreeEntries) {
+      clearKeepLocalAck(item.path);
       await persistBaselineSnapshot(item.path, item.uploadedSha, item.rawContent, 'push', commitSha);
     }
     for (const delPath of resolvedDeletePaths) {
+      clearKeepLocalAck(delPath);
       await removeBaselineSnapshotAndDb(delPath);
     }
     clearPendingCommitMeta();
+    void syncGitMirrorHeadRef({ branch: GITHUB_BASE_BRANCH, headSha: commitSha }).catch(() => {});
+    const newlyAddedCount = uploadedTreeEntries.filter((e) => !remoteBlobs.has(e.path)).length;
+    await recordSyncMutationWorkflowExecution({
+      actionType:
+        resolvedDeletePaths.length > 0 && resolvedFiles.length === 0
+          ? 'sync-delete'
+          : 'sync-push',
+      title: commitMessage.split('\n')[0],
+      summary: `Direct push to main (${commitSha.slice(0, 8)}): ${resolvedFiles.length} updated/added, ${resolvedDeletePaths.length} deleted.`,
+      headSha: commitSha,
+      treeCount: remoteBlobs.size - resolvedDeletePaths.length + newlyAddedCount,
+      commitSha,
+      branchName: GITHUB_BASE_BRANCH,
+      filesChanged: resolvedFiles.map((f) => f.relPath),
+      deletedPaths: resolvedDeletePaths,
+      restoredPaths: uploadedTreeEntries.map((e) => e.path),
+    }).catch(() => {});
 
     return {
       mode: 'direct',
@@ -2134,6 +2414,15 @@ export async function syncWorkspaceToGitHub(
   );
 
   clearPendingCommitMeta();
+  await recordSyncMutationWorkflowExecution({
+    actionType: 'sync-pr',
+    title: prTitle,
+    summary: `Opened PR #${prRes.data.number} from branch ${targetBranch}: ${resolvedFiles.length} updated/added, ${resolvedDeletePaths.length} deleted.`,
+    commitSha,
+    branchName: targetBranch,
+    prNumber: prRes.data.number,
+    filesChanged: [...resolvedFiles.map((f) => f.relPath), ...resolvedDeletePaths],
+  }).catch(() => {});
 
   return {
     mode: 'pr',
@@ -2202,13 +2491,21 @@ export async function mergeGitHubPullRequest(params: {
     body: { merge_method: 'merge' },
   });
 
-  if (res.data.merged && prFiles.length > 0) {
+  if (res.data.merged) {
+    const mergedDeletedPaths: string[] = [];
+    const mergedTouchedPaths: string[] = [];
+    let mergedHeadSha: string | null = res.data.sha || null;
+    let mergedTreeCount: number | undefined;
     try {
-      const { headSha: mergedHeadSha, remoteBlobs } = await fetchMainTreeSnapshot(token);
+      const snapshot = await fetchMainTreeSnapshot(token);
+      mergedHeadSha = snapshot.headSha;
+      mergedTreeCount = snapshot.remoteBlobs.size;
+      const remoteBlobs = snapshot.remoteBlobs;
       await runWithConcurrency(prFiles, 6, async (prFile) => {
         if (prFile.previous_filename) {
           const prevResolved = resolveSafeSyncPath(prFile.previous_filename);
           if (prevResolved && !remoteBlobs.has(prevResolved.relPath)) {
+            mergedDeletedPaths.push(prevResolved.relPath);
             await removeBaselineSnapshotAndDb(prevResolved.relPath);
           }
         }
@@ -2220,12 +2517,17 @@ export async function mergeGitHubPullRequest(params: {
 
         const remoteMeta = remoteBlobs.get(resolved.relPath);
         if (!remoteMeta) {
-          if (prFile.status === 'removed' && !fs.existsSync(resolved.absPath)) {
-            await removeBaselineSnapshotAndDb(resolved.relPath);
+          if (prFile.status === 'removed') {
+            mergedDeletedPaths.push(resolved.relPath);
+            if (!fs.existsSync(resolved.absPath)) {
+              await removeBaselineSnapshotAndDb(resolved.relPath);
+            }
           }
           return;
         }
 
+        mergedTouchedPaths.push(resolved.relPath);
+        clearKeepLocalAck(resolved.relPath);
         const existsLocal =
           fs.existsSync(resolved.absPath) && fs.statSync(resolved.absPath).isFile();
         if (existsLocal) {
@@ -2256,6 +2558,28 @@ export async function mergeGitHubPullRequest(params: {
     } catch {
       // Non-fatal: the PR already merged on GitHub; baseline refreshes on next diff/pull
     }
+
+    if (mergedHeadSha) {
+      void syncGitMirrorHeadRef({ branch: GITHUB_BASE_BRANCH, headSha: mergedHeadSha }).catch(() => {});
+    }
+    await recordSyncMutationWorkflowExecution({
+      actionType:
+        mergedDeletedPaths.length > 0 && mergedTouchedPaths.length === 0
+          ? 'sync-delete'
+          : 'sync-push',
+      title: `Merged PR #${pullNumber} into main`,
+      summary: `Merged pull request #${pullNumber}${
+        mergedHeadSha ? ` (${mergedHeadSha.slice(0, 8)})` : ''
+      }: ${mergedTouchedPaths.length} updated, ${mergedDeletedPaths.length} deleted.`,
+      headSha: mergedHeadSha,
+      treeCount: mergedTreeCount,
+      commitSha: res.data.sha || mergedHeadSha,
+      branchName: GITHUB_BASE_BRANCH,
+      prNumber: pullNumber,
+      filesChanged: mergedTouchedPaths,
+      deletedPaths: mergedDeletedPaths,
+      restoredPaths: mergedTouchedPaths,
+    }).catch(() => {});
   }
 
   return {

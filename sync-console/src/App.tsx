@@ -59,6 +59,8 @@ export default function App() {
     memQueryEngine: 'code',
     memQueryInput: '.*Sync.*',
     memQueryResultText: null,
+    collapsedPanels: {},
+    openHelpPanels: {},
   });
   const syncTabRef = useRef<HTMLButtonElement | null>(null);
   const memoryTabRef = useRef<HTMLButtonElement | null>(null);
@@ -91,6 +93,8 @@ export default function App() {
               memQueryEngine?: 'code' | 'docs';
               memQueryInput?: string;
               memQueryResultText?: string | null;
+              collapsedPanels?: Record<string, boolean>;
+              openHelpPanels?: Record<string, boolean>;
             }>(res)
           : null
       )
@@ -125,6 +129,18 @@ export default function App() {
                 typeof data.memQueryResultText === 'string'
                   ? data.memQueryResultText
                   : null,
+              collapsedPanels:
+                data.collapsedPanels &&
+                typeof data.collapsedPanels === 'object' &&
+                !Array.isArray(data.collapsedPanels)
+                  ? data.collapsedPanels
+                  : {},
+              openHelpPanels:
+                data.openHelpPanels &&
+                typeof data.openHelpPanels === 'object' &&
+                !Array.isArray(data.openHelpPanels)
+                  ? data.openHelpPanels
+                  : {},
             });
           }
           setUiPrefsLoaded(true);

@@ -1,13 +1,13 @@
 # 005-005. Admin Services & Multi-Ecosystem Tooling Upgrade Control Plane
 
-Date: 2026-12-08
+Date: 2026-12-09
 Status: Proposed
 Parent: [005-docs-ui](../005-docs-ui.md)
-Related: [005-003](003-cms.md), [005-004](004-inference.md), [006-001](../../006-stack/001-releases.md), [014-agent-memory](../../014-agent-memory.md)
+Related: [005-003](003-cms.md), [005-004](004-inference.md), [006-001](../../006-stack/001-releases.md), [006-002](../../006-stack/002-sync-workflows.md), [014-agent-memory](../../014-agent-memory.md)
 
 ## Context
 
-In the active Rust/Leptos application (`crates/app/src/cms.rs`, `crates/app/src/lib.rs`, `crates/server/src/cms.rs`), administrative documentation, MADR editing, inference configuration, ops tasks, and `Tooling & Proposals` currently sit under the top-level label **`Docs & ADRs`**. Because the workspace now spans multiple runtime ecosystems beyond Cargo crates—including Python packages (`LadybugDB`, `onnxruntime`, `uvicorn`, `uv`), standalone CLI binaries (`OpenCode`, `codebase-memory-mcp`), Node/test packages (`@playwright/test`), GitHub Actions workflow actions, and Dependabot pull requests/branches—keeping dependency inventory split across static tables, separate admin screens, and manual GitHub UI checks fragments operational visibility.
+In the active Rust/Leptos application (`crates/app/src/cms.rs`, `crates/app/src/lib.rs`, `crates/server/src/cms.rs`), administrative documentation, MADR editing, inference configuration, ops tasks, and `Tooling & Proposals` currently sit under the top-level label **`Docs & ADRs`**. Because the workspace now spans multiple runtime ecosystems beyond Cargo crates—including Python packages (`LadybugDB`, `onnxruntime`, `uvicorn`, `uv`), standalone CLI binaries (`OpenCode`, `codebase-memory-mcp`), Node/DBOS workflow & test packages (`@dbos-inc/dbos-sdk`, `pg`, `@playwright/test`), GitHub Actions workflow actions, and Dependabot pull requests/branches—keeping dependency inventory split across static tables, separate admin screens, and manual GitHub UI checks fragments operational visibility.
 
 Operators need one unified admin control plane inside ExoNovel without relaxing ExoNovel's strict rule against silent automatic upgrades ([005-003](003-cms.md)).
 
@@ -23,13 +23,13 @@ Expand `Tooling & Proposals` into a live PostgreSQL-backed **Tooling & Releases*
 | Ecosystem | Source of Truth (Installed / Declared) | Upstream Discovery Channel | Parity & Action Behavior |
 | :--- | :--- | :--- | :--- |
 | **Rust Crates** | `Cargo.toml` / `Cargo.lock` (`crates/*`) | `crates.io` JSON API | Tracks declared range, lockfile resolved version, and breaking major readiness separately from `on-hold` watchlist crates |
-| **Python Runtime** | Container `.dist-info/METADATA` (`ladybug` / `LadybugDB`, `onnxruntime` / `Julia-1-ONNX`, `mcp`, `uvicorn`, `uv`) | PyPI JSON API (`/pypi/<pkg>/json`) | Surfaces exact installed vs. latest PyPI version so LadybugDB and inference runtime drift is visible immediately |
-| **Standalone CLI Binaries** | `opencode --version`, `codebase-memory-mcp --version` | GitHub `releases/latest` + `SHA256SUMS` / `checksums.txt` | Displays installed binary version, verified release tag, and changelog link |
-| **Node & Test Packages** | `package.json` / lockfile (`sync-console`, `@playwright/test`, `playwright`) | npm registry API | Tracks workspace tooling and browser verification runner versions |
-| **GitHub Actions Workflows** | `.github/workflows/*.yml` | GitHub Releases (`actions/*`, `taiki-e/install-action`, `Swatinem/rust-cache`) | Flags Node-24 compatibility and major action updates |
+| **Python Runtime** | Container `.dist-info/METADATA` (`ladybug` / `LadybugDB`, `onnxruntime` / `Julia-1-ONNX`, `mcp`, `uvicorn`, `uv`) | PyPI JSON API (`/pypi/<pkg>/json`) + `LadybugDB/ladybug` GitHub releases | Surfaces exact installed vs. latest PyPI version and auto-opens upgrade proposals when LadybugDB or inference runtimes drift |
+| **Standalone CLI Binaries** | `opencode --version`, `codebase-memory-mcp --version` | GitHub `releases/latest` + `SHA256SUMS` / `checksums.txt` | Displays installed binary version, verified release tag, changelog link, and auto-generated upgrade proposal |
+| **Node, DBOS & Test Packages** | `package.json` / lockfile (`@dbos-inc/dbos-sdk`, `pg`, `node-diff3`, `@playwright/test`) | npm registry API + `dbos-inc/dbos-transact-ts` GitHub releases/news | Tracks DBOS durable runtime, database driver, and verification runner versions and auto-opens proposals on new releases/news |
+| **GitHub Actions Workflows** | `.github/workflows/*.yml` | GitHub Releases (`actions/*`, `taiki-e/install-action`, `Swatinem/rust-cache`) | Flags Node-24 compatibility and major action updates; `.github/workflows/cleanup-dependabot.yml` prunes closed Dependabot PR branches |
 | **Dependabot PRs & Branches** | `GET /repos/{owner}/{repo}/pulls` + `git/matching-refs/heads/dependabot/*` | GitHub REST API | Surfaces open Dependabot PRs (CI pass/fail status, diff summary) and stale/orphaned `dependabot/*` branches alongside single-click cleanup/merge controls |
 
-- **Strict Manual Approval Boundary**: Background pollers ONLY discover new versions, compute checksums/diffs, and surface upgrade options (`Upgrade Available`). Automated background tasks **never** self-upgrade binaries, rewrite `Cargo.toml`, merge PRs, or mutate production runtimes without an explicit operator click.
+- **Strict Manual Approval Boundary**: Background pollers ONLY discover new versions, evaluate release news triggers, compute checksums/diffs, create draft `maturity_proposal_notes` / `tool_upgrade_proposals`, and surface upgrade options (`Upgrade Available`). Automated background tasks **never** self-upgrade binaries, rewrite `Cargo.toml`, merge PRs, or mutate production runtimes without an explicit operator click.
 
 ### 3. Single-Click Production Upgrade Execution via GitHub Actions
 When an administrator selects an available upgrade and clicks a single **Approve & Upgrade Production** control inside **Admin Services**:

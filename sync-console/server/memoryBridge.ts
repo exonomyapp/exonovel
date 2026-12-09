@@ -8,6 +8,7 @@ import {
   upsertMemoryLessonInDb,
   type MemoryLessonRecord,
 } from './neonDb.ts';
+import { getDbosSdkVersion } from './sessionDbos.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -81,6 +82,7 @@ export interface MemoryToolVersions {
   decisionClassifier: MemoryToolBrandInfo;
   codingCli: MemoryToolBrandInfo;
   lessonsDb: MemoryToolBrandInfo;
+  dbosSdk: MemoryToolBrandInfo;
 }
 
 export interface MemoryBridgeStatus {
@@ -803,6 +805,11 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
       detail: pgPkgVersion
         ? `sync_console.memory_lessons · pg driver ${pgPkgVersion}`
         : 'sync_console.memory_lessons',
+    },
+    dbosSdk: {
+      brand: 'DBOS SDK',
+      version: normalizeSemverLabel(getDbosSdkVersion()),
+      detail: 'Durable workflow runtime (dbos.workflow_status)',
     },
   };
 

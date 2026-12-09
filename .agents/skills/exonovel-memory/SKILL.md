@@ -72,8 +72,45 @@ python3 scripts/memory/mem.py ensure
 ### 4. Cross-Account Lesson Persistence
 - Lessons recorded via `mem.py record-lesson` or Sync Console Tab 2 (**Memory Tooling**) sync bi-directionally across **Neon PostgreSQL (`sync_console.memory_lessons`)**, **`docs/memory-lessons.json`**, and **LadybugDB (`:3177`)** so all AI Studio accounts sharing the database inherit verified guardrails without waiting for manual Git pushes.
 
+### 5. DBOS Shared Session History, Compaction Recovery & Read-Only SQL (`@dbos-inc/dbos-sdk` via loopback bridge)
+When Sync Console (port 3000) is running, CLI sessions recover compacted context and record blow-by-blow chat/decision turns directly against centralized `sync_console.session_events` and `sync_console.session_events_view`:
+- Recover blow-by-blow conversation, decisions, and sibling account activity (run at session start and immediately after AI Studio compaction):
+  ```bash
+  python3 scripts/memory/mem.py session-context --limit 25
+  python3 scripts/memory/mem.py session-context --author exonomyapp@gmail.com --limit 20
+  ```
+- List or full-text search shared session history (including `metadata` JSON fields) across accounts and containers:
+  ```bash
+  python3 scripts/memory/mem.py session-log --limit 20
+  python3 scripts/memory/mem.py session-log --action chat-turn,decision,discussion --limit 20
+  python3 scripts/memory/mem.py session-search "blobless"
+  ```
+- Record a durable chat turn, decision, discussion, or engineering milestone with explicit per-account `--author` attribution (matching the active AI Studio session `User Email` rather than relying solely on fallback env vars):
+  ```bash
+  python3 scripts/memory/mem.py session-record "<concise title>" "<summary>" \
+    --action chat-turn \
+    --author <session-account-email> \
+    --user-prompt "<user request>" \
+    --decisions "<agreed decisions>" \
+    --response "<assistant outcome summary>" \
+    --open-questions "<remaining open items>" \
+    --files path/a path/b
+  ```
+- Run read-only `SELECT` / `WITH` queries (`BEGIN READ ONLY`, 3s timeout):
+  ```bash
+  python3 scripts/memory/mem.py session-sql "SELECT author_email, action_type, title, status, created_at FROM sync_console.session_events_view ORDER BY created_at DESC LIMIT 10"
+  ```
+
+### 6. Monitored Tool Releases & Auto-Proposed Upgrades
+- Check tracked runtime/memory tools (`dbos`, `ladybugdb`, `codebase-memory-mcp`, `opencode`, `pg`, `excalidraw-rs`) and trigger upstream release + news scans:
+  ```bash
+  python3 scripts/memory/mem.py tool-upgrades
+  python3 scripts/memory/mem.py tool-upgrades --scan
+  ```
+
 ## Boundaries
 
-- All binaries, Python virtualenvs, `.lbug` databases, `julia-1-onnx` ONNX weights, and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.
-- Never install Archon or Excalidraw `factory/` runners inside ExoNovel; only `codebase-memory-mcp`, `LadybugDB` (`:3177`), `decision-model` (`:3178`), and `OpenCode` (Free tier) track `adamosophy/Excalidraw-rs`.
+- All binaries, Python virtualenvs, `.lbug` databases, `julia-1-onnx` ONNX weights, runtime bridge tokens (`dbos-bridge.json`), and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.
+- Never install Archon or Excalidraw `factory/` runners inside ExoNovel; only `codebase-memory-mcp`, `LadybugDB` (`:3177`), `decision-model` (`:3178`), `OpenCode` (Free tier), and `@dbos-inc/dbos-sdk` (loopback bridge) run inside container tooling.
+
 

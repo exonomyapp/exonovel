@@ -494,7 +494,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         .execute(pool)
         .await;
 
-    // Seed essential Tooling Catalog from ADR 006 / 002
+    // Seed essential Tooling Catalog from ADR 006 / 002 / 014
     let seed_tools = [
         ("leptos", "Leptos", "crates.io", "leptos", "https://github.com/leptos-rs/leptos", "0.8.x", "0.8.x", "Reactive Rust SSR + WASM web framework"),
         ("axum", "Axum", "crates.io", "axum", "https://github.com/tokio-rs/axum", "0.8.x", "0.8.x", "HTTP + SSE backend router"),
@@ -503,6 +503,10 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         ("iroh", "iroh", "crates.io", "iroh", "https://github.com/n0-computer/iroh", "0.97.x", "0.97.x", "Peer-to-peer QUIC networking & relays"),
         ("iroh-gossip", "iroh-gossip", "crates.io", "iroh-gossip", "https://github.com/n0-computer/iroh-gossip", "0.97.x", "0.97.x", "Ephemeral presence & cursor gossip"),
         ("willow25", "Willow (willow25)", "crates.io", "willow25", "https://github.com/earthstar-project/willow-rs", "0.3.x", "0.3.x", "Decentralized Meadowcap store & sync protocol"),
+        ("dbos", "DBOS SDK", "npm", "@dbos-inc/dbos-sdk", "https://github.com/dbos-inc/dbos-transact-ts", "5.7.0", "5.7.0", "Durable TypeScript workflow orchestration & PostgreSQL session execution"),
+        ("ladybugdb", "LadybugDB", "pypi", "ladybug", "https://github.com/LadybugDB/ladybug", "0.15.x", "0.15.x", "Embedded graph database powering workspace ADR & lesson memory"),
+        ("codebase-memory-mcp", "codebase-memory-mcp", "github", "DeusData/codebase-memory-mcp", "https://github.com/DeusData/codebase-memory-mcp", "0.7.x", "0.7.x", "AST symbol graph indexer for cross-crate structural queries"),
+        ("opencode", "OpenCode CLI", "github", "anomalyco/opencode", "https://github.com/anomalyco/opencode", "2.4.x", "2.4.x", "Coding CLI & Free-tier model router for development workflows"),
     ];
 
     for (key, name, eco, pkg, repo, inst, lat, purpose) in seed_tools {
@@ -1429,7 +1433,7 @@ pub async fn api_cms_upsert_tool(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// Deterministic scan against crates.io API for all crates.io dependencies in tooling_catalog
+/// Deterministic scan against crates.io, npm, PyPI, and GitHub Releases APIs for tooling_catalog
 pub async fn api_cms_run_deterministic_scan(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -1453,7 +1457,7 @@ pub async fn api_cms_run_deterministic_scan(
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let tools = sqlx::query(
-        "SELECT tool_key, ecosystem, package_name, latest_version FROM tooling_catalog WHERE ecosystem = 'crates.io'",
+        "SELECT tool_key, ecosystem, package_name, latest_version FROM tooling_catalog WHERE ecosystem IN ('crates.io', 'npm', 'pypi', 'github')",
     )
     .fetch_all(pool)
     .await
@@ -1462,71 +1466,190 @@ pub async fn api_cms_run_deterministic_scan(
     let mut updated_count = 0_usize;
     let mut new_notes = 0_usize;
 
+    let valid_simple = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    };
+    let valid_pair = |s: &str| {
+        let parts: Vec<&str> = s.split('/').collect();
+        parts.len() == 2 && valid_simple(parts[0]) && valid_simple(parts[1])
+    };
+    let valid_npm = |s: &str| {
+        if let Some(rest) = s.strip_prefix('@') {
+            valid_pair(rest)
+        } else {
+            valid_simple(s)
+        }
+    };
+
     for row in tools {
         let tool_key: String = row.try_get("tool_key").unwrap_or_default();
+        let ecosystem: String = row.try_get("ecosystem").unwrap_or_default();
         let pkg: String = row.try_get("package_name").unwrap_or_default();
         let prev_latest: String = row.try_get("latest_version").unwrap_or_default();
 
-        // Only allow strict alphanumeric/hyphen/underscore crate names against hardcoded host crates.io
-        if !pkg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            continue;
-        }
-        let url = format!("https://crates.io/api/v1/crates/{pkg}");
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if let Some(max_ver) = json
-                        .get("crate")
-                        .and_then(|c| c.get("max_stable_version").or_else(|| c.get("max_version")))
-                        .and_then(|v| v.as_str())
-                    {
-                        let _ = sqlx::query(
-                            "UPDATE tooling_catalog SET latest_version = $2, last_checked_at = NOW(), updated_at = NOW() WHERE tool_key = $1",
-                        )
-                        .bind(&tool_key)
-                        .bind(max_ver)
-                        .execute(pool)
-                        .await;
-
-                        let _ = sqlx::query(
-                            r#"
-                            INSERT INTO tooling_versions (tool_key, version, release_url, summary)
-                            VALUES ($1, $2, $3, 'Verified via deterministic crates.io registry scan.')
-                            ON CONFLICT (tool_key, version) DO NOTHING
-                            "#,
-                        )
-                        .bind(&tool_key)
-                        .bind(max_ver)
-                        .bind(format!("https://crates.io/crates/{pkg}/{max_ver}"))
-                        .execute(pool)
-                        .await;
-
-                        updated_count += 1;
-
-                        if !prev_latest.is_empty() && prev_latest != max_ver {
-                            let _ = sqlx::query(
-                                r#"
-                                INSERT INTO maturity_proposal_notes (
-                                    tool_key, target_version, note_kind, title, rationale,
-                                    proposed_feature_changes, provider_used, status
-                                )
-                                VALUES ($1, $2, 'new-opportunity', $3, $4, $5, 'deterministic', 'open')
-                                "#,
-                            )
-                            .bind(&tool_key)
-                            .bind(max_ver)
-                            .bind(format!("{pkg} {max_ver} released (was {prev_latest})"))
-                            .bind("Detected deterministically via crates.io release API without AI inference cost.")
-                            .bind(format!("Review release notes for {pkg} {max_ver} and verify linked ADR constraints."))
-                            .execute(pool)
-                            .await;
-                            new_notes += 1;
+        let (latest_ver, release_url, summary_note): (Option<String>, String, String) =
+            match ecosystem.as_str() {
+                "crates.io" => {
+                    if !valid_simple(&pkg) {
+                        continue;
+                    }
+                    let url = format!("https://crates.io/api/v1/crates/{pkg}");
+                    let mut found: Option<String> = None;
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                found = json
+                                    .get("crate")
+                                    .and_then(|c| {
+                                        c.get("max_stable_version").or_else(|| c.get("max_version"))
+                                    })
+                                    .and_then(|v| v.as_str())
+                                    .map(|v| v.trim().to_string());
+                            }
                         }
                     }
+                    let r_url = match &found {
+                        Some(v) => format!("https://crates.io/crates/{pkg}/{v}"),
+                        None => format!("https://crates.io/crates/{pkg}"),
+                    };
+                    (
+                        found,
+                        r_url,
+                        "Verified via deterministic crates.io registry scan.".to_string(),
+                    )
                 }
+                "npm" => {
+                    if !valid_npm(&pkg) {
+                        continue;
+                    }
+                    let url = format!("https://registry.npmjs.org/{pkg}/latest");
+                    let mut found: Option<String> = None;
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                found = json
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .map(|v| v.trim().to_string());
+                            }
+                        }
+                    }
+                    (
+                        found,
+                        format!("https://www.npmjs.com/package/{pkg}"),
+                        "Verified via deterministic npm registry scan.".to_string(),
+                    )
+                }
+                "pypi" => {
+                    if !valid_simple(&pkg) {
+                        continue;
+                    }
+                    let url = format!("https://pypi.org/pypi/{pkg}/json");
+                    let mut found: Option<String> = None;
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                found = json
+                                    .get("info")
+                                    .and_then(|i| i.get("version"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|v| v.trim().to_string());
+                            }
+                        }
+                    }
+                    (
+                        found,
+                        format!("https://pypi.org/project/{pkg}/"),
+                        "Verified via deterministic PyPI release scan.".to_string(),
+                    )
+                }
+                "github" => {
+                    if !valid_pair(&pkg) {
+                        continue;
+                    }
+                    let url = format!("https://api.github.com/repos/{pkg}/releases/latest");
+                    let mut found: Option<String> = None;
+                    let mut html_url = format!("https://github.com/{pkg}/releases");
+                    if let Ok(resp) = client
+                        .get(&url)
+                        .header("Accept", "application/vnd.github+json")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                found = json
+                                    .get("tag_name")
+                                    .and_then(|v| v.as_str())
+                                    .map(|v| v.trim().trim_start_matches('v').to_string())
+                                    .filter(|v| !v.is_empty());
+                                if let Some(u) = json.get("html_url").and_then(|v| v.as_str()) {
+                                    if u.starts_with("https://github.com/") {
+                                        html_url = u.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (
+                        found,
+                        html_url,
+                        "Verified via deterministic GitHub releases scan.".to_string(),
+                    )
+                }
+                _ => continue,
+            };
+
+        if let Some(max_ver) = latest_ver {
+            let _ = sqlx::query(
+                "UPDATE tooling_catalog SET latest_version = $2, last_checked_at = NOW(), updated_at = NOW() WHERE tool_key = $1",
+            )
+            .bind(&tool_key)
+            .bind(&max_ver)
+            .execute(pool)
+            .await;
+
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO tooling_versions (tool_key, version, release_url, summary)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (tool_key, version) DO NOTHING
+                "#,
+            )
+            .bind(&tool_key)
+            .bind(&max_ver)
+            .bind(&release_url)
+            .bind(&summary_note)
+            .execute(pool)
+            .await;
+
+            updated_count += 1;
+
+            if !prev_latest.is_empty() && prev_latest != max_ver {
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO maturity_proposal_notes (
+                        tool_key, target_version, note_kind, title, rationale,
+                        proposed_feature_changes, provider_used, status
+                    )
+                    VALUES ($1, $2, 'new-opportunity', $3, $4, $5, 'deterministic', 'open')
+                    "#,
+                )
+                .bind(&tool_key)
+                .bind(&max_ver)
+                .bind(format!("{pkg} {max_ver} released (was {prev_latest})"))
+                .bind(format!(
+                    "Detected deterministically via {ecosystem} release API without AI inference cost."
+                ))
+                .bind(format!(
+                    "Review release notes for {pkg} {max_ver} and verify linked ADR constraints."
+                ))
+                .execute(pool)
+                .await;
+                new_notes += 1;
             }
         }
     }

@@ -64,3 +64,4 @@ Container sandboxes lacking local Rust toolchains rely on static pre-push verifi
 ## Sub-ADRs
 
 - [001-releases](006-stack/001-releases.md) — Dependency version tracker, upstream release watch & running upgrade log
+- [002-sync-workflows](006-stack/002-sync-workflows.md) — Git-native Sync Console engine, workspace baselines, blobless Git deletion guard, DBOS workflows & Dependabot branch cleanup

@@ -25,6 +25,7 @@ interface MockGitHubState {
   headSha: string;
   files: Map<string, string>;
   blobsBySha: Map<string, Buffer>;
+  deletedPaths?: Set<string>;
   lastCreatedTreeEntries: Array<{ path: string; sha: string | null }>;
   commits: Array<{ sha: string; message: string; treeSha: string }>;
 }
@@ -41,6 +42,7 @@ function createMockGitHubState(initialFiles: Record<string, string>): MockGitHub
     headSha: 'a'.repeat(40),
     files,
     blobsBySha,
+    deletedPaths: new Set<string>(),
     lastCreatedTreeEntries: [],
     commits: [],
   };
@@ -159,6 +161,16 @@ function installMockGitHubFetch(state: MockGitHubState): void {
         JSON.stringify({ status: 'behind', behind_by: 1, ahead_by: 0, files: [] }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+
+    if (url.includes('/commits?') && method === 'GET') {
+      const parsed = new URL(url);
+      const qPath = parsed.searchParams.get('path') || '';
+      const hits = state.deletedPaths?.has(qPath) ? [{ sha: 'e'.repeat(40) }] : [];
+      return new Response(JSON.stringify(hits), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
 
     throw new Error(`Unexpected fetch in syncBaseline test: ${method} ${url}`);
@@ -331,19 +343,29 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
 
     const inMemoryRows = new Map<
       string,
-      { rel_path: string; blob_sha: string; head_sha: string | null; source: string; content_b64: string; updated_at: string }
+      {
+        workspace_id: string;
+        rel_path: string;
+        blob_sha: string;
+        head_sha: string | null;
+        source: string;
+        content_b64: string;
+        updated_at: string;
+      }
     >();
     const mockPool = {
       async query(sql: string, params: unknown[] = []) {
         if (sql.includes('INSERT INTO sync_console.baselines')) {
-          const [relPath, blobSha, headSha, source, contentB64] = params as [
+          const [workspaceId, relPath, blobSha, headSha, source, contentB64] = params as [
+            string,
             string,
             string,
             string | null,
             string,
             string,
           ];
-          inMemoryRows.set(relPath, {
+          inMemoryRows.set(`${workspaceId}:${relPath}`, {
+            workspace_id: workspaceId,
             rel_path: relPath,
             blob_sha: blobSha,
             head_sha: headSha,
@@ -354,7 +376,10 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
           return { rows: [] };
         }
         if (sql.includes('SELECT rel_path, blob_sha, head_sha, source, content_b64, updated_at')) {
-          return { rows: Array.from(inMemoryRows.values()) };
+          const requestedWs = String(params[0] || '');
+          return {
+            rows: Array.from(inMemoryRows.values()).filter((r) => r.workspace_id === requestedWs),
+          };
         }
         return { rows: [] };
       },
@@ -533,6 +558,8 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       memQueryEngine: 'docs',
       memQueryInput: 'RLS tenancy',
       memQueryResultText: 'Matched 2 docs.',
+      collapsedPanels: { 'panel-session-runtime': true },
+      openHelpPanels: { 'panel-session-events': true },
     });
 
     assert.equal(updated.theme, 'dark');
@@ -545,6 +572,8 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.equal(updated.memQueryEngine, 'docs');
     assert.equal(updated.memQueryInput, 'RLS tenancy');
     assert.equal(updated.memQueryResultText, 'Matched 2 docs.');
+    assert.deepEqual(updated.collapsedPanels, { 'panel-session-runtime': true });
+    assert.deepEqual(updated.openHelpPanels, { 'panel-session-events': true });
 
     const loaded = await neonDb.getSyncConsoleUiPrefsFromDb();
     assert.equal(loaded.indexedDocPath, 'docs/architecture/tenancy-architecture.md');
@@ -555,10 +584,17 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.equal(loaded.memQueryEngine, 'docs');
     assert.equal(loaded.memQueryInput, 'RLS tenancy');
     assert.equal(loaded.memQueryResultText, 'Matched 2 docs.');
+    assert.deepEqual(loaded.collapsedPanels, { 'panel-session-runtime': true });
+    assert.deepEqual(loaded.openHelpPanels, { 'panel-session-events': true });
 
-    const closed = await neonDb.updateSyncConsoleUiPrefsInDb({ memQueryOpen: false });
+    const closed = await neonDb.updateSyncConsoleUiPrefsInDb({
+      memQueryOpen: false,
+      collapsedPanels: { 'panel-session-runtime': false },
+    });
     assert.equal(closed.memQueryOpen, false);
     assert.equal(closed.memQueryResultText, 'Matched 2 docs.');
+    assert.deepEqual(closed.collapsedPanels, { 'panel-session-runtime': false });
+    assert.deepEqual(closed.openHelpPanels, { 'panel-session-events': true });
   });
 
   it('detects embedded doc images outside code blocks and excludes sync-console from ExoNovel crates', async () => {
@@ -810,6 +846,311 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
 
     neonDb.__resetSyncBaselineTestState();
     sessionDbos.__resetSessionEventsSchemaCacheForTests();
+  });
+
+  it('isolates sync_console.baselines per workspace_id without cross-account collisions', async () => {
+    const {
+      saveSyncBaselineInDb,
+      hydrateSyncBaselinesFromDb,
+      __setSyncNeonPoolForTests,
+      __resetSyncBaselineTestState,
+    } = await import('../neonDb.js');
+
+    const rows = new Map<
+      string,
+      {
+        workspace_id: string;
+        rel_path: string;
+        blob_sha: string;
+        head_sha: string | null;
+        source: string;
+        content_b64: string;
+        updated_at: string;
+      }
+    >();
+    __setSyncNeonPoolForTests({
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('INSERT INTO sync_console.baselines')) {
+          const [workspaceId, relPath, blobSha, headSha, source, contentB64] = params as [
+            string,
+            string,
+            string,
+            string | null,
+            string,
+            string,
+          ];
+          rows.set(`${workspaceId}:${relPath}`, {
+            workspace_id: workspaceId,
+            rel_path: relPath,
+            blob_sha: blobSha,
+            head_sha: headSha,
+            source,
+            content_b64: contentB64,
+            updated_at: new Date().toISOString(),
+          });
+          return { rows: [] };
+        }
+        if (sql.includes('SELECT rel_path, blob_sha, head_sha, source, content_b64, updated_at')) {
+          const ws = String(params[0] || '');
+          return { rows: Array.from(rows.values()).filter((r) => r.workspace_id === ws) };
+        }
+        return { rows: [] };
+      },
+    } as never);
+
+    const contentA = Buffer.from('account A baseline\n', 'utf8');
+    const contentB = Buffer.from('account B baseline\n', 'utf8');
+    await saveSyncBaselineInDb({
+      workspaceId: 'ws-account-a',
+      relPath: 'docs/shared.md',
+      blobSha: gitBlobSha(contentA.toString('utf8')),
+      headSha: 'a'.repeat(40),
+      source: 'push',
+      content: contentA,
+    });
+    await saveSyncBaselineInDb({
+      workspaceId: 'ws-account-b',
+      relPath: 'docs/shared.md',
+      blobSha: gitBlobSha(contentB.toString('utf8')),
+      headSha: 'b'.repeat(40),
+      source: 'push',
+      content: contentB,
+    });
+
+    const restoredA = await hydrateSyncBaselinesFromDb(TEMP_ROOT, 'ws-account-a');
+    assert.equal(restoredA, 1);
+    assert.equal(
+      syncMerge.getSyncBaseSnapshot('docs/shared.md')?.buffer.toString('utf8'),
+      'account A baseline\n'
+    );
+
+    const restoredB = await hydrateSyncBaselinesFromDb(TEMP_ROOT, 'ws-account-b');
+    assert.equal(restoredB, 1);
+    assert.equal(
+      syncMerge.getSyncBaseSnapshot('docs/shared.md')?.buffer.toString('utf8'),
+      'account B baseline\n'
+    );
+
+    __resetSyncBaselineTestState();
+  });
+
+  it('detects remote deletions via native git full history and blocks stale remnants until approved keep_local', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const gitEngine = await import('../gitEngine.js');
+
+    // 1. Verify native git deletion history lookup (`git log --full-history -n 1 --diff-filter=D`)
+    const gitWorkRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'exonovel-git-del-test-'));
+    try {
+      const originBare = path.join(gitWorkRoot, 'origin.git');
+      const scratchClone = path.join(gitWorkRoot, 'work');
+      const workspaceDir = path.join(gitWorkRoot, 'workspace');
+      fs.mkdirSync(workspaceDir, { recursive: true });
+
+      execFileSync('git', ['init', '--bare', originBare]);
+      execFileSync('git', ['clone', originBare, scratchClone]);
+      execFileSync('git', ['-C', scratchClone, 'config', 'user.email', 'test@exonovel.local']);
+      execFileSync('git', ['-C', scratchClone, 'config', 'user.name', 'Test User']);
+      execFileSync('git', ['-C', scratchClone, 'checkout', '-b', 'main']);
+
+      fs.mkdirSync(path.join(scratchClone, 'docs/i18n/de/adr'), { recursive: true });
+      fs.writeFileSync(path.join(scratchClone, 'README.md'), '# ExoNovel\n');
+      fs.writeFileSync(path.join(scratchClone, 'docs/i18n/de/adr/001-auth.md'), '# German ADR\n');
+      execFileSync('git', ['-C', scratchClone, 'add', '.']);
+      execFileSync('git', ['-C', scratchClone, 'commit', '-m', 'add docs']);
+      execFileSync('git', ['-C', scratchClone, 'push', '-u', 'origin', 'main']);
+
+      execFileSync('git', ['-C', scratchClone, 'rm', 'docs/i18n/de/adr/001-auth.md']);
+      execFileSync('git', ['-C', scratchClone, 'commit', '-m', 'remove internal german adr']);
+      execFileSync('git', ['-C', scratchClone, 'push', 'origin', 'main']);
+
+      const mirrorDir = gitEngine.resolveGitEngineDir(workspaceDir);
+      fs.mkdirSync(mirrorDir, { recursive: true });
+      execFileSync('git', ['--git-dir', mirrorDir, 'init', '--bare']);
+      execFileSync('git', ['--git-dir', mirrorDir, 'remote', 'add', 'origin', originBare]);
+      execFileSync('git', [
+        '--git-dir',
+        mirrorDir,
+        'fetch',
+        '--filter=blob:none',
+        'origin',
+        '+refs/heads/main:refs/remotes/origin/main',
+      ]);
+
+      const historyHits = await gitEngine.findDeletedHistoryPathsGit({
+        paths: ['docs/i18n/de/adr/001-auth.md', 'README.md'],
+        branch: 'main',
+        rootDir: workspaceDir,
+      });
+      assert.equal(historyHits.has('docs/i18n/de/adr/001-auth.md'), true);
+      assert.equal(historyHits.has('README.md'), false);
+    } finally {
+      fs.rmSync(gitWorkRoot, { recursive: true, force: true });
+    }
+
+    // 2. Verify Layer 2 Direct-Push resurrection guard blocks deleted_remote remnants unless approved keep_local
+    const state = createMockGitHubState({ 'README.md': '# ExoNovel\n' });
+    state.deletedPaths = new Set(['docs/i18n/de/adr/001-auth.md']);
+    installMockGitHubFetch(state);
+    writeWorkspaceFile('docs/i18n/de/adr/001-auth.md', '# Stale translated doc\n');
+
+    await assert.rejects(
+      () =>
+        githubSync.syncWorkspaceToGitHub({
+          mode: 'direct',
+          paths: ['docs/i18n/de/adr/001-auth.md'],
+          commitMessage: 'accidental stale restore',
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof githubSync.GitHubSyncConflictError);
+        assert.equal(err.conflicts[0]?.reason, 'deleted_remote');
+        assert.equal(err.conflicts[0]?.path, 'docs/i18n/de/adr/001-auth.md');
+        return true;
+      }
+    );
+
+    const pushApproved = await githubSync.syncWorkspaceToGitHub({
+      mode: 'direct',
+      paths: ['docs/i18n/de/adr/001-auth.md'],
+      knownRemoteShas: {
+        'docs/i18n/de/adr/001-auth.md': 'deleted_remote:keep_local',
+      },
+      commitMessage: 'explicit keep_local restore',
+    });
+    assert.equal(pushApproved.filesSynced, 1);
+    assert.equal(state.files.get('docs/i18n/de/adr/001-auth.md'), '# Stale translated doc\n');
+  });
+
+  it('performs clean 3-way merge and conflict annotation via native git merge-file', async () => {
+    const { tryGitThreeWayMergeText } = await import('../gitEngine.js');
+    const base = 'line 1\nline 2\nline 3\nline 4\nline 5\n';
+    const local = 'line 1 local\nline 2\nline 3\nline 4\nline 5\n';
+    const remote = 'line 1\nline 2\nline 3\nline 4\nline 5 remote\n';
+
+    const clean = tryGitThreeWayMergeText(local, base, remote);
+    assert.ok(clean, 'git merge-file must execute');
+    assert.equal(clean.hasConflict, false);
+    assert.equal(clean.text, 'line 1 local\nline 2\nline 3\nline 4\nline 5 remote\n');
+
+    const conflictLocal = 'line 1\nline 2 local\nline 3\n';
+    const conflictRemote = 'line 1\nline 2 remote\nline 3\n';
+    const conflicted = tryGitThreeWayMergeText(conflictLocal, 'line 1\nline 2\nline 3\n', conflictRemote);
+    assert.ok(conflicted);
+    assert.equal(conflicted.hasConflict, true);
+    assert.ok(conflicted.text.includes('<<<<<<< Local Container'));
+    assert.ok(conflicted.text.includes('>>>>>>> GitHub main'));
+  });
+
+  it('resolves dynamic author attribution without hardcoded personal emails and builds tool upgrade proposals', async () => {
+    const sessionDbos = await import('../sessionDbos.js');
+    const toolMonitor = await import('../toolMonitor.js');
+
+    const origSessionAuthor = process.env.EXONOVEL_SESSION_AUTHOR;
+    const origGitAuthor = process.env.GIT_AUTHOR_EMAIL;
+    const origAdminEmail = process.env.ADMIN_EMAIL;
+    try {
+      delete process.env.EXONOVEL_SESSION_AUTHOR;
+      delete process.env.GIT_AUTHOR_EMAIL;
+      delete process.env.ADMIN_EMAIL;
+      sessionDbos.__resetSessionEventsSchemaCacheForTests();
+      assert.equal(sessionDbos.resolveDefaultAuthorEmail(), 'workspace@exonovel.local');
+
+      sessionDbos.setResolvedAuthorEmail('ActiveUser@Example.org');
+      assert.equal(sessionDbos.resolveDefaultAuthorEmail(), 'activeuser@example.org');
+    } finally {
+      if (origSessionAuthor === undefined) delete process.env.EXONOVEL_SESSION_AUTHOR;
+      else process.env.EXONOVEL_SESSION_AUTHOR = origSessionAuthor;
+      if (origGitAuthor === undefined) delete process.env.GIT_AUTHOR_EMAIL;
+      else process.env.GIT_AUTHOR_EMAIL = origGitAuthor;
+      if (origAdminEmail === undefined) delete process.env.ADMIN_EMAIL;
+      else process.env.ADMIN_EMAIL = origAdminEmail;
+      sessionDbos.__resetSessionEventsSchemaCacheForTests();
+    }
+
+    assert.equal(toolMonitor.compareSemver('5.8.0', '5.7.0') > 0, true);
+    assert.equal(toolMonitor.compareSemver('0.15.2', '0.15.2'), 0);
+
+    const proposals = toolMonitor.buildProposalsFromToolSnapshots([
+      {
+        toolKey: 'dbos',
+        displayName: 'DBOS SDK (@dbos-inc/dbos-sdk)',
+        ecosystem: 'npm',
+        installedVersion: '5.7.0',
+        latestVersion: '5.8.0',
+        releaseUrl: 'https://github.com/dbos-inc/dbos-transact-ts/releases/tag/v5.8.0',
+        releaseTitle: 'v5.8.0',
+        releasePublishedAt: '2026-12-09T00:00:00Z',
+        releaseNews: 'Added durable step heartbeats.',
+        upgradeAvailable: true,
+        checkedAt: '2026-12-09T01:00:00Z',
+      },
+      {
+        toolKey: 'ladybugdb',
+        displayName: 'LadybugDB',
+        ecosystem: 'pypi',
+        installedVersion: '0.15.2',
+        latestVersion: '0.15.2',
+        releaseUrl: 'https://pypi.org/project/ladybug/',
+        releaseTitle: '0.15.2',
+        releasePublishedAt: null,
+        releaseNews: null,
+        upgradeAvailable: false,
+        checkedAt: '2026-12-09T01:00:00Z',
+      },
+    ]);
+
+    assert.equal(proposals.length, 1);
+    assert.equal(proposals[0]?.proposalId, 'prop-dbos-5.8.0');
+    assert.equal(proposals[0]?.toolKey, 'dbos');
+    assert.equal(proposals[0]?.triggerKind, 'release+news');
+    assert.ok(proposals[0]?.summary.includes('auto-upgrade disabled'));
+
+    // Verify uncapped title/summary preservation, discrete author normalization, and chat-turn metadata support
+    const longSummary = 'x'.repeat(17500);
+    const normalizedChat = sessionDbos.normalizeSessionEventInput({
+      authorEmail: 'Owner@Example.org',
+      actionType: 'chat-turn',
+      title: 'Blow-by-blow discussion log',
+      summary: longSummary,
+      metadata: {
+        userPrompt: 'Should we retire deletion_tombstones?',
+        decisions: 'Yes, use blobless full-history git fetch.',
+      },
+    });
+    assert.equal(normalizedChat.authorEmail, 'owner@example.org');
+    assert.equal(normalizedChat.actionType, 'chat-turn');
+    assert.equal(normalizedChat.summary.length, 17500);
+    assert.equal(normalizedChat.summary, longSummary);
+    assert.equal(
+      (normalizedChat.metadata as Record<string, unknown>).decisions,
+      'Yes, use blobless full-history git fetch.'
+    );
+
+    const filterOpts = await sessionDbos.listAvailableSessionFilterOptions({
+      async query(sql: string) {
+        if (sql.includes('to_regclass')) return { rows: [{ reg: 'sync_console.session_events' }] };
+        if (sql.includes('pg_get_expr')) return { rows: [{ expr: 'left(..., 250000)' }] };
+        if (sql.includes('DISTINCT LOWER(author_email)')) {
+          return {
+            rows: [
+              { author_email: 'exonomyapp@gmail.com' },
+              { author_email: 'tamiroslaw@gmail.com' },
+            ],
+          };
+        }
+        if (sql.includes('DISTINCT LOWER(action_type)')) {
+          return {
+            rows: [
+              { action_type: 'chat-turn' },
+              { action_type: 'decision' },
+              { action_type: 'sync-push' },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    } as never);
+    assert.deepEqual(filterOpts.authors, ['exonomyapp@gmail.com', 'tamiroslaw@gmail.com']);
+    assert.deepEqual(filterOpts.actions, ['chat-turn', 'decision', 'sync-push']);
   });
 });
 

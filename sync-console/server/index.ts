@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
@@ -56,16 +57,25 @@ import {
 
 import {
   executeReadOnlySessionSql,
+  getSessionContextSnapshot,
   getSessionEventsRuntimeStatus,
   initDbosSessionRuntime,
+  listAvailableSessionFilterOptions,
   listSessionEvents,
   recordSessionEvent,
   resolveDefaultAuthorEmail,
   SESSION_SQL_PRESETS,
   shutdownDbosSessionRuntime,
 } from './sessionDbos.ts';
+import {
+  getToolUpgradeMonitorStatus,
+  scanToolUpgradesAndNews,
+  updateToolUpgradeProposalAction,
+} from './toolMonitor.ts';
 
 const ROOT_DIR = process.cwd();
+const MEM_ROOT = process.env.EXONOVEL_MEMORY_ROOT || '/root/.exonovel-memory';
+const DBOS_BRIDGE_FILE = path.join(MEM_ROOT, 'runtime', 'dbos-bridge.json');
 const envLocalPath = path.join(ROOT_DIR, '.env.local');
 const envPath = path.join(ROOT_DIR, '.env');
 if (fs.existsSync(envLocalPath)) {
@@ -76,6 +86,43 @@ if (fs.existsSync(envPath)) {
 }
 
 const PORT = Number(process.env.PORT || 3000);
+
+function isDirectLoopbackSocket(req: Request): boolean {
+  if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) {
+    return false;
+  }
+  const host = String(req.headers.host || '')
+    .trim()
+    .toLowerCase();
+  const bareHost = host.replace(/:\d+$/, '');
+  if (bareHost !== '127.0.0.1' && bareHost !== 'localhost' && bareHost !== '[::1]') {
+    return false;
+  }
+  const remote = req.socket?.remoteAddress || req.ip || '';
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
+function writeLoopbackBridgeConfig(port: number, token: string): void {
+  try {
+    fs.mkdirSync(path.dirname(DBOS_BRIDGE_FILE), { recursive: true });
+    fs.writeFileSync(
+      DBOS_BRIDGE_FILE,
+      `${JSON.stringify(
+        {
+          url: `http://127.0.0.1:${port}`,
+          token,
+          pid: process.pid,
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      )}\n`,
+      { encoding: 'utf8', mode: 0o600 }
+    );
+  } catch (err) {
+    console.warn('Unable to write loopback DBOS bridge config:', err);
+  }
+}
 
 async function startServer() {
   const [, , dbosStartup] = await Promise.all([
@@ -112,6 +159,168 @@ async function startServer() {
       dbosInitialized: Boolean(dbosRuntime?.dbosInitialized),
       dbosSdkVersion: dbosRuntime?.dbosSdkVersion || null,
     });
+  });
+
+  const loopbackBridgeToken = crypto.randomBytes(32).toString('hex');
+  writeLoopbackBridgeConfig(PORT, loopbackBridgeToken);
+
+  const requireLoopbackBridge = (req: Request, res: Response, next: NextFunction): void => {
+    if (!isDirectLoopbackSocket(req)) {
+      res.status(403).json({ ok: false, error: 'Loopback access only.' });
+      return;
+    }
+    const providedRaw = req.get('x-exonovel-bridge-token') || '';
+    const providedBuf = Buffer.from(providedRaw, 'utf8');
+    const expectedBuf = Buffer.from(loopbackBridgeToken, 'utf8');
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      res.status(401).json({ ok: false, error: 'Invalid loopback bridge token.' });
+      return;
+    }
+    next();
+  };
+
+  app.get('/internal/mem-dbos/status', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const runtime = await getSessionEventsRuntimeStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, runtime, defaultAuthorEmail: resolveDefaultAuthorEmail() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to read DBOS status.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/session-events', requireLoopbackBridge, async (req, res) => {
+    const authorEmail =
+      typeof req.query?.authorEmail === 'string' ? req.query.authorEmail : undefined;
+    const actionType =
+      typeof req.query?.actionType === 'string' ? req.query.actionType : undefined;
+    const q = typeof req.query?.q === 'string' ? req.query.q : undefined;
+    const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
+    try {
+      const [runtime, events, filterOptions] = await Promise.all([
+        getSessionEventsRuntimeStatus(),
+        listSessionEvents({ authorEmail, actionType, q, limit }),
+        listAvailableSessionFilterOptions(),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        runtime,
+        defaultAuthorEmail: resolveDefaultAuthorEmail(),
+        availableAuthors: filterOptions.authors,
+        availableActions: filterOptions.actions,
+        events,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to list session events.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/session-context', requireLoopbackBridge, async (req, res) => {
+    const authorEmail =
+      typeof req.query?.authorEmail === 'string' ? req.query.authorEmail : undefined;
+    const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
+    try {
+      const [runtime, context] = await Promise.all([
+        getSessionEventsRuntimeStatus(),
+        getSessionContextSnapshot({ authorEmail, limit }),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, runtime, ...context });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to build DBOS session context.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/session-events', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const filesChanged = Array.isArray(body.filesChanged)
+      ? body.filesChanged.filter((f: unknown): f is string => typeof f === 'string')
+      : [];
+    try {
+      const result = await recordSessionEvent({
+        eventId: typeof body.eventId === 'string' ? body.eventId : undefined,
+        authorEmail: typeof body.authorEmail === 'string' ? body.authorEmail : undefined,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : 'mem-cli',
+        actionType: typeof body.actionType === 'string' ? body.actionType : undefined,
+        title: typeof body.title === 'string' ? body.title : '',
+        summary: typeof body.summary === 'string' ? body.summary : '',
+        filesChanged,
+        status:
+          body.status === 'in_progress' || body.status === 'blocked' || body.status === 'failed'
+            ? body.status
+            : 'completed',
+        metadata:
+          body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to record session event.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/session-events/query', requireLoopbackBridge, async (req, res) => {
+    const sql = typeof req.body?.sql === 'string' ? req.body.sql : '';
+    const maxRows = typeof req.body?.maxRows === 'number' ? req.body.maxRows : 200;
+    try {
+      const result = await executeReadOnlySessionSql(sql, maxRows);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Read-only SQL query failed.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/tool-upgrades', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const status = await getToolUpgradeMonitorStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to read tool upgrade monitor.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/tool-upgrades/scan', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const scanResult = await scanToolUpgradesAndNews('cli');
+      const status = await getToolUpgradeMonitorStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ...status,
+        createdProposals: scanResult.createdProposals,
+        workflowId: scanResult.workflowId,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to scan tool releases.',
+      });
+    }
   });
 
   app.use(requireAiStudioEnvironment);
@@ -383,15 +592,18 @@ async function startServer() {
     const q = typeof req.query?.q === 'string' ? req.query.q : undefined;
     const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
     try {
-      const [runtime, events] = await Promise.all([
+      const [runtime, events, filterOptions] = await Promise.all([
         getSessionEventsRuntimeStatus(),
         listSessionEvents({ authorEmail, actionType, q, limit }),
+        listAvailableSessionFilterOptions(),
       ]);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
         runtime,
         defaultAuthorEmail: resolveDefaultAuthorEmail(),
+        availableAuthors: filterOptions.authors,
+        availableActions: filterOptions.actions,
         presets: SESSION_SQL_PRESETS,
         events,
       });
@@ -399,6 +611,25 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to load shared session events.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/session-context', requireWorkspaceSession, async (req, res) => {
+    const authorEmail =
+      typeof req.query?.authorEmail === 'string' ? req.query.authorEmail : undefined;
+    const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
+    try {
+      const [runtime, context] = await Promise.all([
+        getSessionEventsRuntimeStatus(),
+        getSessionContextSnapshot({ authorEmail, limit }),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, runtime, ...context });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load shared session context.',
       });
     }
   });
@@ -456,6 +687,72 @@ async function startServer() {
       });
     }
   });
+
+  app.get('/api/admin/memory/tool-upgrades', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const status = await getToolUpgradeMonitorStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load tool upgrade status.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/tool-upgrades/scan', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const scanResult = await scanToolUpgradesAndNews('manual');
+      const status = await getToolUpgradeMonitorStatus();
+      if (scanResult.createdProposals.length > 0) {
+        notifyWorkspaceChange('tool-upgrade');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ...status,
+        createdProposals: scanResult.createdProposals,
+        workflowId: scanResult.workflowId,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to scan tool releases and news.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/admin/memory/tool-upgrades/proposals/:proposalId',
+    requireWorkspaceSession,
+    async (req, res) => {
+      const proposalId =
+        typeof req.params?.proposalId === 'string' ? req.params.proposalId.trim() : '';
+      const rawStatus = req.body?.status;
+      if (!proposalId || (rawStatus !== 'accepted' && rawStatus !== 'dismissed')) {
+        res.status(400).json({
+          ok: false,
+          error: 'Valid proposalId and status ("accepted" or "dismissed") are required.',
+        });
+        return;
+      }
+      try {
+        const updated = await updateToolUpgradeProposalAction(proposalId, rawStatus);
+        if (!updated) {
+          res.status(404).json({ ok: false, error: 'Upgrade proposal not found.' });
+          return;
+        }
+        notifyWorkspaceChange('tool-upgrade-proposal');
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: true, proposal: updated });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to update upgrade proposal.',
+        });
+      }
+    }
+  );
 
   app.get('/api/admin/memory/doc', requireWorkspaceSession, (req, res) => {
     const rawPath = typeof req.query?.path === 'string' ? req.query.path : '';
@@ -636,12 +933,6 @@ async function startServer() {
       });
       notifyWorkspaceChange('pull');
       void triggerMemoryRefresh('github-pull');
-      void recordSessionEvent({
-        actionType: 'sync-pull',
-        title: `Pulled ${paths.length} workspace file(s) from GitHub`,
-        summary: `Synchronized ${paths.slice(0, 8).join(', ')}${paths.length > 8 ? ` (+${paths.length - 8} more)` : ''} from GitHub.`,
-        filesChanged: paths,
-      }).catch(() => {});
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -699,13 +990,6 @@ async function startServer() {
         });
         notifyWorkspaceChange('resolve-merge');
         void triggerMemoryRefresh('resolve-merge');
-        void recordSessionEvent({
-          actionType: 'merge',
-          title: `Resolved merge (${action}): ${filePath}`,
-          summary: `Completed workspace merge conflict resolution for ${filePath} via action "${action}".`,
-          filesChanged: [filePath],
-          metadata: { action },
-        }).catch(() => {});
         res.setHeader('Cache-Control', 'no-store');
         res.json({ ok: true, ...result });
       } catch (err) {
@@ -757,15 +1041,6 @@ async function startServer() {
         knownRemoteShas,
       });
       notifyWorkspaceChange('sync');
-      void recordSessionEvent({
-        actionType: 'sync-push',
-        title: commitMessage.split('\n')[0]?.trim().slice(0, 140) || `GitHub ${mode} sync`,
-        summary:
-          commitMessage.trim() ||
-          `Synchronized ${paths.length} updated and ${deletePaths.length} deleted path(s) via ${mode}.`,
-        filesChanged: [...paths, ...deletePaths],
-        metadata: { mode },
-      }).catch(() => {});
       res.json(result);
     } catch (err) {
       if (err instanceof GitHubSyncConflictError) {
@@ -791,12 +1066,6 @@ async function startServer() {
         mergeMethod: 'merge',
       });
       notifyWorkspaceChange('merge');
-      void recordSessionEvent({
-        actionType: 'merge',
-        title: `Merged GitHub PR #${pullNumber}`,
-        summary: `Merged pull request #${pullNumber} on GitHub repository.`,
-        metadata: { pullNumber },
-      }).catch(() => {});
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -832,9 +1101,21 @@ async function startServer() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`ExoNovel Sync Console listening on http://0.0.0.0:${PORT}`);
     void startMemoryBridge();
+    void scanToolUpgradesAndNews('startup').catch(() => {});
+    const toolScanTimer = setInterval(() => {
+      void scanToolUpgradesAndNews('scheduled').catch(() => {});
+    }, 6 * 60 * 60 * 1000);
+    toolScanTimer.unref();
   });
 
   const handleShutdown = () => {
+    try {
+      if (fs.existsSync(DBOS_BRIDGE_FILE)) {
+        fs.rmSync(DBOS_BRIDGE_FILE, { force: true });
+      }
+    } catch {
+      // Ignore bridge file cleanup error
+    }
     void shutdownDbosSessionRuntime().finally(() => {
       server.close(() => {
         process.exit(0);

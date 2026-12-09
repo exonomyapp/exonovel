@@ -305,7 +305,9 @@ function buildFallbackSelectionCommit(
 }
 
 function statusDisplayLabel(file: WorkspaceDiffEntry): string {
-  if (file.status === 'deleted_remote') return 'Deleted on GitHub';
+  if (file.status === 'deleted_remote') {
+    return file.canPush ? 'Deleted on GitHub · re-add' : 'Deleted on GitHub';
+  }
   if (file.category === 'superseded') {
     if (file.status === 'remote_only') return 'Removed here';
     if (file.status === 'added_local') return 'Unused local';
@@ -329,7 +331,9 @@ function statusDisplayLabel(file: WorkspaceDiffEntry): string {
 
 function statusColorClass(file: WorkspaceDiffEntry): string {
   if (file.status === 'deleted_remote') {
-    return 'text-red-700 dark:text-red-400';
+    return file.canPush
+      ? 'text-amber-700 dark:text-amber-400'
+      : 'text-red-700 dark:text-red-400';
   }
   if (file.category === 'superseded') {
     if (file.status === 'added_local') {
@@ -1208,6 +1212,8 @@ export function GitHubSyncPanel({
     for (const file of selectedPushFiles) {
       if (file.remoteSha) {
         knownRemoteShas[file.path] = file.remoteSha;
+      } else if (file.status === 'deleted_remote') {
+        knownRemoteShas[file.path] = 'deleted_remote:keep_local';
       }
     }
 
@@ -2274,7 +2280,7 @@ export function GitHubSyncPanel({
                                 }
                                 className="px-3 py-1.5 rounded border border-[#1D4ED8] text-[#1D4ED8] dark:text-[#60A5FA] hover:bg-[#1D4ED8]/10 text-xs font-medium disabled:opacity-50"
                               >
-                                Keep Local File
+                                Keep Local File &amp; Re-Add
                               </button>
                               <button
                                 type="button"

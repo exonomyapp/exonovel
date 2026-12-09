@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { diffPatch, mergeDigIn } from 'node-diff3';
+import { tryGitThreeWayMergeText } from './gitEngine.ts';
 
 export function getSyncRootDir(): string {
   const envRoot = process.env.SYNC_CONSOLE_ROOT_DIR?.trim();
@@ -16,6 +17,7 @@ function getSyncPaths(rootDir?: string) {
     baseDir,
     blobsDir: path.join(baseDir, 'blobs'),
     indexFile: path.join(baseDir, 'index.json'),
+    keepLocalFile: path.join(baseDir, 'keep-local.json'),
   };
 }
 
@@ -179,6 +181,70 @@ export function removeSyncBaseSnapshot(relPath: string, rootDir?: string): void 
   }
 }
 
+export interface KeepLocalAckRecord {
+  blobSha: string;
+  acknowledgedAt: string;
+}
+
+function loadKeepLocalIndex(rootDir?: string): Record<string, KeepLocalAckRecord> {
+  const { keepLocalFile } = getSyncPaths(rootDir);
+  try {
+    if (!fs.existsSync(keepLocalFile)) return {};
+    const parsed = JSON.parse(fs.readFileSync(keepLocalFile, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, KeepLocalAckRecord>;
+  } catch {
+    return {};
+  }
+}
+
+export function getKeepLocalAck(
+  relPath: string,
+  rootDir?: string
+): KeepLocalAckRecord | null {
+  const normalized = normalizeRelPath(relPath);
+  const index = loadKeepLocalIndex(rootDir);
+  return index[normalized] || null;
+}
+
+export function markKeepLocalAck(
+  relPath: string,
+  blobSha: string,
+  rootDir?: string
+): void {
+  const normalized = normalizeRelPath(relPath);
+  if (!normalized || !/^[a-f0-9]{40}$/i.test(blobSha)) return;
+  ensureStorageDirs(rootDir);
+  const { keepLocalFile } = getSyncPaths(rootDir);
+  const index = loadKeepLocalIndex(rootDir);
+  index[normalized] = {
+    blobSha,
+    acknowledgedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(keepLocalFile, `${JSON.stringify(index, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+export function clearKeepLocalAck(relPath: string, rootDir?: string): void {
+  const normalized = normalizeRelPath(relPath);
+  if (!normalized) return;
+  const { keepLocalFile } = getSyncPaths(rootDir);
+  const index = loadKeepLocalIndex(rootDir);
+  if (normalized in index) {
+    delete index[normalized];
+    if (Object.keys(index).length === 0) {
+      fs.rmSync(keepLocalFile, { force: true });
+    } else {
+      fs.writeFileSync(keepLocalFile, `${JSON.stringify(index, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    }
+  }
+}
+
 function normalizeLineEndings(text: string): string {
   return text.replace(/\r\n/g, '\n');
 }
@@ -192,6 +258,18 @@ export function runThreeWayMergeText(
   const localNorm = normalizeLineEndings(localText);
   const baseNorm = normalizeLineEndings(baseText);
   const remoteNorm = normalizeLineEndings(remoteText);
+
+  const gitResult = tryGitThreeWayMergeText(localNorm, baseNorm, remoteNorm);
+  if (gitResult) {
+    let text = gitResult.text;
+    if (preferCrlf) {
+      text = text.replace(/\n/g, '\r\n');
+    }
+    return {
+      text,
+      hasConflict: gitResult.hasConflict,
+    };
+  }
 
   const merged = mergeDigIn(
     localNorm.split('\n'),

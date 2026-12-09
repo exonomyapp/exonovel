@@ -18,6 +18,7 @@ import {
   ChevronRight,
   Database,
   Edit3,
+  ExternalLink,
   Eye,
   FileCode,
   FileText,
@@ -81,6 +82,45 @@ export interface MemoryToolVersions {
   decisionClassifier: MemoryToolBrandInfo;
   codingCli: MemoryToolBrandInfo;
   lessonsDb: MemoryToolBrandInfo;
+  dbosSdk?: MemoryToolBrandInfo;
+}
+
+export interface ToolUpgradeRecord {
+  toolKey: string;
+  displayName: string;
+  ecosystem: string;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  releaseUrl: string | null;
+  releaseTitle: string | null;
+  releasePublishedAt: string | null;
+  releaseNews: string | null;
+  upgradeAvailable: boolean;
+  checkedAt: string | null;
+}
+
+export interface ToolUpgradeProposalRecord {
+  proposalId: string;
+  toolKey: string;
+  displayName: string;
+  fromVersion: string | null;
+  toVersion: string;
+  triggerKind: string;
+  title: string;
+  summary: string;
+  releaseUrl: string | null;
+  status: 'open' | 'accepted' | 'dismissed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ToolMonitorStatusPayload {
+  ok: boolean;
+  tools: ToolUpgradeRecord[];
+  proposals: ToolUpgradeProposalRecord[];
+  openProposalCount: number;
+  upgradeAvailableCount: number;
+  lastScanAt: string | null;
 }
 
 export interface MemoryStatusSnapshot {
@@ -290,6 +330,8 @@ export interface IndexedDocPrefs {
   memQueryEngine?: 'code' | 'docs';
   memQueryInput?: string;
   memQueryResultText?: string | null;
+  collapsedPanels?: Record<string, boolean>;
+  openHelpPanels?: Record<string, boolean>;
 }
 
 interface MemoryToolingPanelProps {
@@ -486,6 +528,8 @@ interface CollapsibleSectionCardProps {
   helpOpen: boolean;
   onToggleCollapse: () => void;
   onToggleHelp: () => void;
+  className?: string;
+  expandedClassName?: string;
   children: ReactNode;
 }
 
@@ -499,14 +543,16 @@ function CollapsibleSectionCard({
   helpOpen,
   onToggleCollapse,
   onToggleHelp,
+  className = '',
+  expandedClassName = '',
   children,
 }: CollapsibleSectionCardProps) {
   const showDivider = helpOpen || !collapsed;
   return (
     <section
       className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-visible ${
-        collapsed ? 'lg:self-start' : 'lg:h-full lg:flex lg:flex-col'
-      }`}
+        collapsed ? 'lg:self-start' : `lg:h-full lg:flex lg:flex-col ${expandedClassName}`
+      } ${className}`}
     >
       <div
         className={`relative px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 rounded-t-lg hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60 transition-colors ${
@@ -626,15 +672,33 @@ export function MemoryToolingPanel({
   const docSearchTimerRef = useRef<number | null>(null);
   const inFlightDocPathRef = useRef<string | null>(null);
 
-  // Collapsible card bodies & per-label explanation toggles
-  const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>({});
-  const [openHelpPanels, setOpenHelpPanels] = useState<Record<string, boolean>>({});
-  const togglePanelCollapsed = useCallback((panelId: string) => {
-    setCollapsedPanels((prev) => ({ ...prev, [panelId]: !prev[panelId] }));
-  }, []);
-  const togglePanelHelp = useCallback((panelId: string) => {
-    setOpenHelpPanels((prev) => ({ ...prev, [panelId]: !prev[panelId] }));
-  }, []);
+  // Persisted collapsible card bodies & per-label explanation toggles
+  const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>(
+    indexedDocPrefs.collapsedPanels || {}
+  );
+  const [openHelpPanels, setOpenHelpPanels] = useState<Record<string, boolean>>(
+    indexedDocPrefs.openHelpPanels || {}
+  );
+  const togglePanelCollapsed = useCallback(
+    (panelId: string) => {
+      setCollapsedPanels((prev) => {
+        const next = { ...prev, [panelId]: !prev[panelId] };
+        onPatchIndexedDocPrefs({ collapsedPanels: next });
+        return next;
+      });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+  const togglePanelHelp = useCallback(
+    (panelId: string) => {
+      setOpenHelpPanels((prev) => {
+        const next = { ...prev, [panelId]: !prev[panelId] };
+        onPatchIndexedDocPrefs({ openHelpPanels: next });
+        return next;
+      });
+    },
+    [onPatchIndexedDocPrefs]
+  );
 
   // Decision & read-only memory query bench state
   const [evalType, setEvalType] = useState<'choice' | 'score' | 'noul'>('choice');
@@ -680,11 +744,16 @@ export function MemoryToolingPanel({
   // DBOS Session History & SQL Query View state
   const [sessionRuntime, setSessionRuntime] = useState<SessionEventsRuntimeStatus | null>(null);
   const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
+  const [availableAuthors, setAvailableAuthors] = useState<string[]>([]);
+  const [availableActions, setAvailableActions] = useState<string[]>([]);
   const [sessionPresets, setSessionPresets] = useState<SessionSqlPreset[]>([]);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [sessionAuthorFilter, setSessionAuthorFilter] = useState('');
-  const [sessionActionFilter, setSessionActionFilter] = useState('all');
+  const [sessionSelectedActions, setSessionSelectedActions] = useState<string[]>([]);
+  const [actionDropdownOpen, setActionDropdownOpen] = useState(false);
+  const actionDropdownRef = useRef<HTMLDivElement | null>(null);
   const [sessionSearchQuery, setSessionSearchQuery] = useState('');
+  const sessionFilterMountedRef = useRef(false);
   const [newEventAuthor, setNewEventAuthor] = useState('');
   const [newEventAction, setNewEventAction] = useState('work');
   const [newEventStatus, setNewEventStatus] = useState<
@@ -700,7 +769,17 @@ export function MemoryToolingPanel({
   const [sqlRunning, setSqlRunning] = useState(false);
   const [sqlError, setSqlError] = useState<string | null>(null);
   const [sqlResult, setSqlResult] = useState<SessionSqlQueryResult | null>(null);
+  const [sqlColumnFilters, setSqlColumnFilters] = useState<Record<string, string>>({});
+  const [sqlTargetColumn, setSqlTargetColumn] = useState<string>('__all__');
+  const [sqlTextFilter, setSqlTextFilter] = useState<string>('');
   const sqlInitializedRef = useRef(false);
+
+  // Monitored external tools & auto-proposed upgrade suggestions
+  const [toolUpgrades, setToolUpgrades] = useState<ToolUpgradeRecord[]>([]);
+  const [toolProposals, setToolProposals] = useState<ToolUpgradeProposalRecord[]>([]);
+  const [toolLastScanAt, setToolLastScanAt] = useState<string | null>(null);
+  const [toolScanLoading, setToolScanLoading] = useState(false);
+  const [actingProposalId, setActingProposalId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const memoryWasActiveRef = useRef(false);
@@ -754,17 +833,17 @@ export function MemoryToolingPanel({
     async (opts?: {
       silent?: boolean;
       authorEmail?: string;
-      actionType?: string;
+      actionTypes?: string[];
       q?: string;
     }) => {
       if (!opts?.silent) setSessionLoading(true);
       try {
         const params = new URLSearchParams();
         const author = opts?.authorEmail ?? sessionAuthorFilter;
-        const action = opts?.actionType ?? sessionActionFilter;
+        const actions = opts?.actionTypes ?? sessionSelectedActions;
         const q = opts?.q ?? sessionSearchQuery;
         if (author.trim()) params.set('authorEmail', author.trim());
-        if (action && action !== 'all') params.set('actionType', action);
+        if (actions.length > 0) params.set('actionType', actions.join(','));
         if (q.trim()) params.set('q', q.trim());
         params.set('limit', '100');
 
@@ -777,12 +856,16 @@ export function MemoryToolingPanel({
           ok?: boolean;
           runtime?: SessionEventsRuntimeStatus;
           defaultAuthorEmail?: string;
+          availableAuthors?: string[];
+          availableActions?: string[];
           presets?: SessionSqlPreset[];
           events?: SessionEventRecord[];
         }>(res);
         if (!data || !mountedRef.current) return;
         if (data.runtime) setSessionRuntime(data.runtime);
         if (Array.isArray(data.events)) setSessionEvents(data.events);
+        if (Array.isArray(data.availableAuthors)) setAvailableAuthors(data.availableAuthors);
+        if (Array.isArray(data.availableActions)) setAvailableActions(data.availableActions);
         if (Array.isArray(data.presets) && data.presets.length > 0) {
           setSessionPresets(data.presets);
           if (!sqlInitializedRef.current) {
@@ -799,17 +882,56 @@ export function MemoryToolingPanel({
         if (mountedRef.current && !opts?.silent) setSessionLoading(false);
       }
     },
-    [authFetch, sessionActionFilter, sessionAuthorFilter, sessionSearchQuery]
+    [authFetch, sessionAuthorFilter, sessionSearchQuery, sessionSelectedActions]
   );
+
+  // Close actions multi-select menu on outside click or Escape
+  useEffect(() => {
+    if (!actionDropdownOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        actionDropdownRef.current &&
+        e.target instanceof Node &&
+        !actionDropdownRef.current.contains(e.target)
+      ) {
+        setActionDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActionDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [actionDropdownOpen]);
+
+  // Live debounced search filter for Shared Session Events
+  useEffect(() => {
+    if (!visible) return;
+    if (!sessionFilterMountedRef.current) {
+      sessionFilterMountedRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadSessionEvents({ silent: true });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [visible, sessionSearchQuery, loadSessionEvents]);
 
   const loadAll = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const [statusRes, graphRes, actRes] = await Promise.all([
+        const [statusRes, graphRes, actRes, toolsRes] = await Promise.all([
           authFetch('/api/admin/memory/status', { cache: 'no-store' }),
           authFetch('/api/admin/memory/graph', { cache: 'no-store' }),
           authFetch('/api/admin/memory/activity', { cache: 'no-store' }),
+          authFetch('/api/admin/memory/tool-upgrades', { cache: 'no-store' }),
         ]);
 
         if (!mountedRef.current) return;
@@ -850,6 +972,16 @@ export function MemoryToolingPanel({
         }
         if (actRes.ok) {
           setActivity(await readJsonSafe<MemoryActivityPayload>(actRes, 'Memory activity'));
+        }
+        if (toolsRes.ok) {
+          const toolsPayload = await tryReadJsonSafe<ToolMonitorStatusPayload>(toolsRes);
+          if (toolsPayload?.ok) {
+            setToolUpgrades(Array.isArray(toolsPayload.tools) ? toolsPayload.tools : []);
+            setToolProposals(
+              Array.isArray(toolsPayload.proposals) ? toolsPayload.proposals : []
+            );
+            setToolLastScanAt(toolsPayload.lastScanAt || null);
+          }
         }
         setError(null);
       } catch (err) {
@@ -1085,9 +1217,9 @@ export function MemoryToolingPanel({
     }
   };
 
-  const handleRunSessionSqlQuery = async (e?: FormEvent, overrideSql?: string) => {
+  const handleRunSessionSqlQuery = async (e?: FormEvent) => {
     if (e) e.preventDefault();
-    const targetSql = (overrideSql ?? sqlInput).trim();
+    const targetSql = sqlInput.trim();
     if (sqlRunning || !targetSql) return;
     setSqlRunning(true);
     setSqlError(null);
@@ -1102,10 +1234,90 @@ export function MemoryToolingPanel({
         throw new Error(data?.error || 'SQL query execution failed.');
       }
       setSqlResult(data);
+      setSqlColumnFilters({});
+      setSqlTargetColumn('__all__');
+      setSqlTextFilter('');
+      if (collapsedPanels['sessionSqlResults']) {
+        setCollapsedPanels((prev) => {
+          const next = { ...prev, sessionSqlResults: false };
+          onPatchIndexedDocPrefs({ collapsedPanels: next });
+          return next;
+        });
+      }
     } catch (err) {
       setSqlError(err instanceof Error ? err.message : 'SQL query failed.');
     } finally {
       setSqlRunning(false);
+    }
+  };
+
+  const handleScanToolUpgrades = async () => {
+    if (toolScanLoading) return;
+    setToolScanLoading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/admin/memory/tool-upgrades/scan', { method: 'POST' });
+      const data = await tryReadJsonSafe<
+        ToolMonitorStatusPayload & {
+          createdProposals?: ToolUpgradeProposalRecord[];
+          workflowId?: string | null;
+          error?: string;
+        }
+      >(res);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'Tool release & news scan failed.');
+      }
+      setToolUpgrades(Array.isArray(data.tools) ? data.tools : []);
+      setToolProposals(Array.isArray(data.proposals) ? data.proposals : []);
+      setToolLastScanAt(data.lastScanAt || new Date().toISOString());
+      const createdCount = Array.isArray(data.createdProposals) ? data.createdProposals.length : 0;
+      setNotice(
+        createdCount > 0
+          ? `Scanned ${data.tools.length} monitored tools and opened ${createdCount} new upgrade proposal(s).`
+          : `Scanned ${data.tools.length} monitored tools; ${data.upgradeAvailableCount} newer upstream release(s) tracked.`
+      );
+      void loadSessionEvents({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to scan monitored tools.');
+    } finally {
+      setToolScanLoading(false);
+    }
+  };
+
+  const handleProposalAction = async (
+    proposalId: string,
+    nextStatus: 'accepted' | 'dismissed'
+  ) => {
+    if (actingProposalId) return;
+    setActingProposalId(proposalId);
+    setError(null);
+    try {
+      const res = await authFetch(
+        `/api/admin/memory/tool-upgrades/proposals/${encodeURIComponent(proposalId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: nextStatus }),
+        }
+      );
+      const data = await tryReadJsonSafe<{
+        ok?: boolean;
+        proposal?: ToolUpgradeProposalRecord;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data?.ok || !data.proposal) {
+        throw new Error(data?.error || 'Unable to update upgrade proposal.');
+      }
+      setToolProposals((prev) =>
+        prev.map((p) => (p.proposalId === proposalId ? data.proposal! : p))
+      );
+      setNotice(`Upgrade proposal marked as ${nextStatus}.`);
+      void loadSessionEvents({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update upgrade proposal.');
+    } finally {
+      setActingProposalId(null);
     }
   };
 
@@ -1128,6 +1340,18 @@ export function MemoryToolingPanel({
     }
     if (typeof indexedDocPrefs.memQueryResultText === 'string' && indexedDocPrefs.memQueryResultText) {
       setMemQueryOutput({ text: indexedDocPrefs.memQueryResultText });
+    }
+    if (
+      indexedDocPrefs.collapsedPanels &&
+      typeof indexedDocPrefs.collapsedPanels === 'object'
+    ) {
+      setCollapsedPanels(indexedDocPrefs.collapsedPanels);
+    }
+    if (
+      indexedDocPrefs.openHelpPanels &&
+      typeof indexedDocPrefs.openHelpPanels === 'object'
+    ) {
+      setOpenHelpPanels(indexedDocPrefs.openHelpPanels);
     }
   }, [uiPrefsLoaded, indexedDocPrefs]);
 
@@ -1634,6 +1858,126 @@ export function MemoryToolingPanel({
     'exonovel-app': { x: 195, y: layer2CrateY, w: 230, h: crateH },
   };
 
+  // Distinct action choices for multi-select checklist (DB-present actions + standard actions)
+  const sessionActionOptions = useMemo(() => {
+    const standardActions = [
+      'chat-turn',
+      'decision',
+      'discussion',
+      'work',
+      'schema',
+      'doc-edit',
+      'sync-push',
+      'sync-pull',
+      'merge',
+      'ci-check',
+      'lesson',
+      'tool-upgrade',
+      'note',
+    ];
+    const seen = new Set<string>();
+    const combined: string[] = [];
+    for (const item of [...availableActions, ...standardActions, ...sessionSelectedActions]) {
+      const clean = item.trim().toLowerCase();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      combined.push(clean);
+    }
+    return combined;
+  }, [availableActions, sessionSelectedActions]);
+
+  // Dynamic column-aware filters derived directly from the executed SQL resultset
+  const sqlCategoricalColumns = useMemo(() => {
+    if (!sqlResult || sqlResult.rows.length === 0 || sqlResult.columns.length === 0) {
+      return [] as Array<{ column: string; values: string[] }>;
+    }
+    const preferredPriority = new Map<string, number>([
+      ['author_email', 0],
+      ['action_type', 1],
+      ['status', 2],
+      ['dbos_workflow_status', 3],
+      ['ecosystem', 4],
+      ['upgrade_available', 5],
+      ['executor_id', 6],
+      ['name', 7],
+      ['workspace_id', 8],
+    ]);
+    const candidates: Array<{ column: string; values: string[]; priority: number }> = [];
+
+    for (const col of sqlResult.columns) {
+      const unique = new Set<string>();
+      let maxLen = 0;
+      for (const row of sqlResult.rows) {
+        const raw = row[col];
+        if (raw === null || raw === undefined || typeof raw === 'object') continue;
+        const val = String(raw).trim();
+        if (!val) continue;
+        unique.add(val);
+        if (val.length > maxLen) maxLen = val.length;
+        if (unique.size > 25 || maxLen > 48) break;
+      }
+      if (unique.size >= 2 && unique.size <= 25 && maxLen <= 48) {
+        candidates.push({
+          column: col,
+          values: Array.from(unique).sort((a, b) => a.localeCompare(b)),
+          priority: preferredPriority.get(col) ?? 50,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => a.priority - b.priority || a.column.localeCompare(b.column));
+    return candidates.slice(0, 4).map(({ column, values }) => ({ column, values }));
+  }, [sqlResult]);
+
+  const sqlHasActiveFilters = useMemo(
+    () =>
+      Boolean(sqlTextFilter.trim()) ||
+      Object.values(sqlColumnFilters).some((v) => Boolean(v)),
+    [sqlColumnFilters, sqlTextFilter]
+  );
+
+  const filteredSqlRows = useMemo(() => {
+    if (!sqlResult) return [] as Array<Record<string, unknown>>;
+    const activeEntries = Object.entries(sqlColumnFilters).filter(([, val]) => Boolean(val));
+    const q = sqlTextFilter.trim().toLowerCase();
+    if (activeEntries.length === 0 && !q) {
+      return sqlResult.rows;
+    }
+    return sqlResult.rows.filter((row) => {
+      for (const [col, expected] of activeEntries) {
+        const raw = row[col];
+        const actual =
+          raw === null || raw === undefined
+            ? ''
+            : typeof raw === 'object'
+              ? JSON.stringify(raw)
+              : String(raw).trim();
+        if (actual !== expected) return false;
+      }
+      if (!q) return true;
+      const searchCols =
+        sqlTargetColumn !== '__all__' && sqlResult.columns.includes(sqlTargetColumn)
+          ? [sqlTargetColumn]
+          : sqlResult.columns;
+      return searchCols.some((col) => {
+        const raw = row[col];
+        if (raw === null || raw === undefined) return false;
+        const text = typeof raw === 'object' ? JSON.stringify(raw) : String(raw);
+        return text.toLowerCase().includes(q);
+      });
+    });
+  }, [sqlResult, sqlColumnFilters, sqlTextFilter, sqlTargetColumn]);
+
+  const toggleSessionActionChoice = (action: string) => {
+    const clean = action.trim().toLowerCase();
+    if (!clean) return;
+    const next = sessionSelectedActions.includes(clean)
+      ? sessionSelectedActions.filter((a) => a !== clean)
+      : [...sessionSelectedActions, clean];
+    setSessionSelectedActions(next);
+    void loadSessionEvents({ silent: true, actionTypes: next });
+  };
+
   return (
     <div className="space-y-4">
       {error && (
@@ -1690,6 +2034,8 @@ export function MemoryToolingPanel({
         const cliVer = tv?.codingCli.version || status?.opencodeVersion || null;
         const dbBrand = tv?.lessonsDb.brand || 'Neon PostgreSQL';
         const dbVer = tv?.lessonsDb.version || null;
+        const dbosBrand = tv?.dbosSdk?.brand || '@dbos-inc/dbos-sdk';
+        const dbosVer = tv?.dbosSdk?.version || sessionRuntime?.dbosSdkVersion || null;
         return (
           <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 sm:p-4 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1853,6 +2199,14 @@ export function MemoryToolingPanel({
                   <span className="text-[#1C1917] dark:text-[#ECEEF2]">
                     {dbBrand}
                     {dbVer ? ` (${dbVer})` : ''}
+                  </span>
+                </span>
+                <span>·</span>
+                <span>
+                  Workflow Runtime:{' '}
+                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    {dbosBrand}
+                    {dbosVer ? ` ${dbosVer}` : ''}
                   </span>
                 </span>
               </div>
@@ -2899,6 +3253,202 @@ export function MemoryToolingPanel({
             </div>
           )}
         </CollapsibleSectionCard>
+
+        {/* Panel 7: Monitored Tools & Auto-Proposed Upgrades */}
+        <CollapsibleSectionCard
+          id="panel-tool-upgrades"
+          title="Monitored Tools & Auto-Proposed Upgrades"
+          icon={<ShieldCheck className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          rightMeta={
+            <div className="flex items-center gap-2">
+              {toolLastScanAt && (
+                <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                  Scanned {formatClock(toolLastScanAt)}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleScanToolUpgrades();
+                }}
+                disabled={toolScanLoading}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${toolScanLoading ? 'animate-spin' : ''}`} />
+                <span>{toolScanLoading ? 'Scanning...' : 'Scan Releases & News'}</span>
+              </button>
+            </div>
+          }
+          explanation="Tracks installed vs. latest upstream versions across npm, PyPI, and GitHub for DBOS SDK, LadybugDB, codebase-memory-mcp, OpenCode CLI, pg, and Excalidraw-rs Memory Factory. Upstream release changes automatically generate reviewable upgrade proposals without auto-upgrading runtime packages."
+          collapsed={Boolean(collapsedPanels['toolUpgrades'])}
+          helpOpen={Boolean(openHelpPanels['toolUpgrades'])}
+          onToggleCollapse={() => togglePanelCollapsed('toolUpgrades')}
+          onToggleHelp={() => togglePanelHelp('toolUpgrades')}
+        >
+          <div className="p-3.5 space-y-4 text-xs">
+            {/* Monitored Tools Inventory */}
+            {toolUpgrades.length === 0 ? (
+              <div className="py-4 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                No monitored tool scan records loaded yet. Click Scan Releases &amp; News to inspect upstream versions.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {toolUpgrades.map((tool) => (
+                  <div
+                    key={tool.toolKey}
+                    className={`rounded border p-2.5 space-y-1.5 ${
+                      tool.upgradeAvailable
+                        ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20'
+                        : 'border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate">
+                          {tool.displayName}
+                        </div>
+                        <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                          {tool.ecosystem} · installed{' '}
+                          <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                            {tool.installedVersion || '—'}
+                          </span>{' '}
+                          · latest{' '}
+                          <span
+                            className={
+                              tool.upgradeAvailable
+                                ? 'font-semibold text-amber-700 dark:text-amber-400'
+                                : 'text-[#1C1917] dark:text-[#ECEEF2]'
+                            }
+                          >
+                            {tool.latestVersion || '—'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`font-mono text-[11px] ${
+                            tool.upgradeAvailable
+                              ? 'text-amber-700 dark:text-amber-400 font-medium'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {tool.upgradeAvailable ? 'Upgrade available' : 'Current'}
+                        </span>
+                        {tool.releaseUrl && (
+                          <a
+                            href={tool.releaseUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Open upstream release notes"
+                            aria-label={`Open release notes for ${tool.displayName}`}
+                            className="text-[#1D4ED8] dark:text-[#60A5FA] hover:opacity-80"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    {tool.releaseNews && (
+                      <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed line-clamp-2">
+                        {tool.releaseNews}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Auto-Proposed Upgrade Queue */}
+            <div className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  Upgrade Proposals ({toolProposals.filter((p) => p.status === 'open').length} open ·{' '}
+                  {toolProposals.length} total)
+                </h4>
+              </div>
+
+              {toolProposals.length === 0 ? (
+                <div className="py-3 text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                  No upgrade proposals generated yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] border border-[#E5E0D5] dark:border-[#262B36] rounded">
+                  {toolProposals.map((prop) => {
+                    const isOpen = prop.status === 'open';
+                    const isActing = actingProposalId === prop.proposalId;
+                    return (
+                      <div
+                        key={prop.proposalId}
+                        className="p-2.5 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 bg-[#FFFFFF] dark:bg-[#171A21]"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                              {prop.title}
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] ${
+                                prop.status === 'accepted'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : prop.status === 'dismissed'
+                                    ? 'text-[#57534E] dark:text-[#9CA3AF]'
+                                    : 'text-amber-700 dark:text-amber-400 font-medium'
+                              }`}
+                            >
+                              [{prop.status}]
+                            </span>
+                            {prop.releaseUrl && (
+                              <a
+                                href={prop.releaseUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
+                              >
+                                <span>Release</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed">
+                            {prop.summary}
+                          </p>
+                          <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            {prop.toolKey} · {prop.fromVersion || 'untracked'} -&gt; {prop.toVersion}{' '}
+                            · trigger: {prop.triggerKind}
+                          </div>
+                        </div>
+
+                        {isOpen && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isActing}
+                              onClick={() => void handleProposalAction(prop.proposalId, 'accepted')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>Accept</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isActing}
+                              onClick={() => void handleProposalAction(prop.proposalId, 'dismissed')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
+                            >
+                              <X className="w-3 h-3" />
+                              <span>Dismiss</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </CollapsibleSectionCard>
       </div>
 
       {/* Sub-Tab 2: Architecture Map */}
@@ -2909,21 +3459,27 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'architecture'}
         className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-stretch"
       >
-        <section className="lg:col-span-7 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2 shrink-0">
-            <h3 className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
-              <span>Architecture &amp; Dependency Map</span>
-            </h3>
+        <CollapsibleSectionCard
+          id="panel-arch-map"
+          title="Architecture & Dependency Map"
+          icon={<Layers className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          rightMeta={
             <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
               Click any crate to inspect
             </span>
-          </div>
-
-          <div
-            ref={archWrapRef}
-            className="rounded-md border border-[#E5E0D5] dark:border-[#262B36] overflow-hidden lg:relative lg:flex-1 min-h-[260px]"
-          >
+          }
+          explanation="Interactive workspace dependency diagram separating Layer 1 (WebAssembly frontend and native Axum server) from Layer 2 (shared isomorphic UI and CRDT state core). Selecting a crate highlights its dependency edges and updates the Module Inspector."
+          collapsed={Boolean(collapsedPanels['archMap'])}
+          helpOpen={Boolean(openHelpPanels['archMap'])}
+          onToggleCollapse={() => togglePanelCollapsed('archMap')}
+          onToggleHelp={() => togglePanelHelp('archMap')}
+          className="lg:col-span-7"
+        >
+          <div className="p-3.5 flex-1 flex flex-col">
+            <div
+              ref={archWrapRef}
+              className="rounded-md border border-[#E5E0D5] dark:border-[#262B36] overflow-hidden lg:relative lg:flex-1 min-h-[260px]"
+            >
             <svg
               viewBox={`0 0 620 ${svgH}`}
               preserveAspectRatio="xMidYMid meet"
@@ -3187,32 +3743,56 @@ export function MemoryToolingPanel({
                 );
               })}
             </svg>
+            </div>
           </div>
-        </section>
+        </CollapsibleSectionCard>
 
         {/* Right: Module Inspector */}
-        <section className="lg:col-span-5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-3 text-xs">
-          {!activeCrateData ? (
-            <div className="py-12 text-center text-[#57534E] dark:text-[#9CA3AF]">
-              Select a crate on the diagram to inspect its relationships.
-            </div>
-          ) : (
-            <>
-              <div className="flex items-start justify-between gap-2 pb-2 border-b border-[#E5E0D5] dark:border-[#262B36]">
-                <div>
-                  <h3 className="font-mono text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    {activeCrateData.crate.name}
-                  </h3>
-                  <div className="mt-0.5 font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    {activeCrateData.crate.path} · {activeCrateData.crate.layer} ·{' '}
-                    {activeCrateData.crate.status}
+        <CollapsibleSectionCard
+          id="panel-arch-inspector"
+          title={
+            activeCrateData
+              ? `Module Inspector · ${activeCrateData.crate.name}`
+              : 'Module Inspector'
+          }
+          icon={<GitBranch className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          rightMeta={
+            activeCrateData ? (
+              <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                {activeCrateData.crate.astFiles ?? 0} files ·{' '}
+                {(activeCrateData.crate.astNodes ?? 0).toLocaleString()} nodes
+              </span>
+            ) : undefined
+          }
+          explanation="Inspects crate purpose, internal workspace dependencies, upstream mappings, and governing architectural specifications for the crate currently selected on the dependency map."
+          collapsed={Boolean(collapsedPanels['archInspector'])}
+          helpOpen={Boolean(openHelpPanels['archInspector'])}
+          onToggleCollapse={() => togglePanelCollapsed('archInspector')}
+          onToggleHelp={() => togglePanelHelp('archInspector')}
+          className="lg:col-span-5"
+        >
+          <div className="p-3.5 space-y-3 text-xs">
+            {!activeCrateData ? (
+              <div className="py-12 text-center text-[#57534E] dark:text-[#9CA3AF]">
+                Select a crate on the diagram to inspect its relationships.
+              </div>
+            ) : (
+              <>
+                <div className="flex items-start justify-between gap-2 pb-2 border-b border-[#E5E0D5] dark:border-[#262B36]">
+                  <div>
+                    <div className="font-mono text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      {activeCrateData.crate.name}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                      {activeCrateData.crate.path} · {activeCrateData.crate.layer} ·{' '}
+                      {activeCrateData.crate.status}
+                    </div>
+                  </div>
+                  <div className="font-mono tabular-nums text-[11px] text-right text-[#57534E] dark:text-[#9CA3AF]">
+                    <div>{activeCrateData.crate.astFiles ?? 0} AST files</div>
+                    <div>{(activeCrateData.crate.astNodes ?? 0).toLocaleString()} nodes</div>
                   </div>
                 </div>
-                <div className="font-mono tabular-nums text-[11px] text-right text-[#57534E] dark:text-[#9CA3AF]">
-                  <div>{activeCrateData.crate.astFiles ?? 0} AST files</div>
-                  <div>{(activeCrateData.crate.astNodes ?? 0).toLocaleString()} nodes</div>
-                </div>
-              </div>
 
               <p className="text-[#57534E] dark:text-[#9CA3AF] leading-relaxed">
                 {activeCrateData.crate.responsibility}
@@ -3315,9 +3895,10 @@ export function MemoryToolingPanel({
                   </div>
                 )}
               </div>
-            </>
-          )}
-        </section>
+              </>
+            )}
+          </div>
+        </CollapsibleSectionCard>
       </div>
 
       {/* Sub-Tab 3: Indexed Docs (100% List <-> 50/50 Inline Split <-> 100% Editor) */}
@@ -3336,23 +3917,15 @@ export function MemoryToolingPanel({
           }`}
         >
           {(!docPaneOpen || !openDoc || !docListCollapsed) && (
-            <section
-              aria-label="Indexed documentation list"
-              className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden ${
-                docPaneOpen && openDoc ? 'lg:h-[144vh] min-h-[52rem]' : ''
-              }`}
-            >
-              <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between gap-2">
-                <div className="min-w-0 flex items-center gap-2">
-                  <FileText className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />
-                  <h2 className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap">
-                    Indexed Docs
-                  </h2>
-                  <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
-                    {filteredDocs.length} / {graph?.docs.length ?? 0}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+            <CollapsibleSectionCard
+              id="panel-docs-list"
+              title={`Indexed Docs (${filteredDocs.length} / ${graph?.docs.length ?? 0})`}
+              icon={<FileText className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+              rightMeta={
+                <div
+                  className="flex items-center gap-1.5 shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   {!docPaneOpen && selectedDocPath && (
                     <button
                       type="button"
@@ -3377,7 +3950,17 @@ export function MemoryToolingPanel({
                     </button>
                   )}
                 </div>
-              </div>
+              }
+              explanation="Searchable catalog of workspace ADRs, engineering guides, and project skills tracked in the documentation index. Selecting any document opens it in the split reader and Markdown editor beside this list."
+              collapsed={Boolean(collapsedPanels['docsList'])}
+              helpOpen={Boolean(openHelpPanels['docsList'])}
+              onToggleCollapse={() => togglePanelCollapsed('docsList')}
+              onToggleHelp={() => togglePanelHelp('docsList')}
+              expandedClassName={
+                docPaneOpen && openDoc ? 'lg:h-[144vh] min-h-[52rem] overflow-hidden' : ''
+              }
+            >
+              <div className="flex-1 min-h-0 flex flex-col">
 
               <div className="p-3.5 pb-2.5 space-y-2.5 border-b border-[#E5E0D5] dark:border-[#262B36]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3488,16 +4071,20 @@ export function MemoryToolingPanel({
                   </div>
                 )}
               </div>
-            </section>
+              </div>
+            </CollapsibleSectionCard>
           )}
 
           {docPaneOpen && openDoc && (
-            <section
-              aria-label={`Document viewer: ${openDoc.path}`}
-              className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden lg:h-[144vh] min-h-[56rem]"
-            >
-              <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 flex items-center gap-2 flex-1">
+            <CollapsibleSectionCard
+              id="panel-doc-viewer"
+              title={openDoc.path}
+              icon={<BookOpen className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+              rightMeta={
+                <div
+                  className="flex flex-wrap items-center gap-1.5 shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   {docListCollapsed && (
                     <button
                       type="button"
@@ -3509,10 +4096,6 @@ export function MemoryToolingPanel({
                       <PanelLeftOpen className="w-3.5 h-3.5" />
                     </button>
                   )}
-                  <BookOpen className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />
-                  <span className="font-mono text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate">
-                    {openDoc.path}
-                  </span>
                   <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0">
                     {(openDoc.sizeBytes / 1024).toFixed(1)} KB
                   </span>
@@ -3521,9 +4104,6 @@ export function MemoryToolingPanel({
                       · Unsaved
                     </span>
                   )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <div
                     role="group"
                     aria-label="Document view mode"
@@ -3599,7 +4179,14 @@ export function MemoryToolingPanel({
                     <PanelRightClose className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              </div>
+              }
+              explanation="Interactive reader and source editor for the selected Markdown document. Rendered mode previews formatted headings, diagrams, and cross-links; Edit mode writes changes to disk, refreshes knowledge graphs, and logs a session event."
+              collapsed={Boolean(collapsedPanels['docViewer'])}
+              helpOpen={Boolean(openHelpPanels['docViewer'])}
+              onToggleCollapse={() => togglePanelCollapsed('docViewer')}
+              onToggleHelp={() => togglePanelHelp('docViewer')}
+              expandedClassName="lg:h-[144vh] min-h-[56rem] overflow-hidden"
+            >
 
               {pendingDocAction && (
                 <div className="px-3.5 py-2 border-b border-amber-300 dark:border-amber-700/50 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
@@ -3700,7 +4287,7 @@ export function MemoryToolingPanel({
                   />
                 )}
               </div>
-            </section>
+            </CollapsibleSectionCard>
           )}
         </div>
       </div>
@@ -3713,43 +4300,19 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'lessons'}
         className="space-y-4"
       >
-        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-3 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                <span>Cross-Account Lesson Persistence</span>
-              </h2>
-              <p className="mt-0.5 text-[#57534E] dark:text-[#9CA3AF]">
-                Lessons synchronize automatically between{' '}
-                <OperationalBrandLabel
-                  label="Shared DB"
-                  brand={
-                    (status?.toolVersions || activity?.toolVersions)?.lessonsDb.brand ||
-                    'Neon PostgreSQL'
-                  }
-                  version={(status?.toolVersions || activity?.toolVersions)?.lessonsDb.version}
-                  detail="sync_console.memory_lessons"
-                  align="left"
-                />
-                , <code className="font-mono">docs/memory-lessons.json</code>, and the local{' '}
-                <OperationalBrandLabel
-                  label="Architecture & Docs Graph"
-                  brand={
-                    (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
-                    'LadybugDB'
-                  }
-                  version={(status?.toolVersions || activity?.toolVersions)?.docsGraph.version}
-                />{' '}
-                so every AI Studio account inherits verified guardrails without relying only on
-                manual Git pushes.
-              </p>
-            </div>
+        <CollapsibleSectionCard
+          id="panel-lessons-manage"
+          title="Cross-Account Lesson Persistence"
+          icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />}
+          rightMeta={
             <button
               type="button"
-              onClick={() => void handleLessonSync()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleLessonSync();
+              }}
               disabled={lessonSyncing}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${lessonSyncing ? 'animate-spin' : ''}`}
@@ -3758,80 +4321,117 @@ export function MemoryToolingPanel({
                 {lessonSyncing ? 'Syncing...' : 'Sync Shared DB <-> Git <-> Docs Graph'}
               </span>
             </button>
+          }
+          explanation="Synchronizes verified operational guardrails across Neon PostgreSQL, the repository lessons file, and the local documentation graph so every workspace account inherits discovered constraints before changes reach Git."
+          collapsed={Boolean(collapsedPanels['lessonsManage'])}
+          helpOpen={Boolean(openHelpPanels['lessonsManage'])}
+          onToggleCollapse={() => togglePanelCollapsed('lessonsManage')}
+          onToggleHelp={() => togglePanelHelp('lessonsManage')}
+        >
+          <div className="p-3.5 space-y-3 text-xs">
+            <p className="text-[#57534E] dark:text-[#9CA3AF]">
+              Lessons synchronize automatically between{' '}
+              <OperationalBrandLabel
+                label="Shared DB"
+                brand={
+                  (status?.toolVersions || activity?.toolVersions)?.lessonsDb.brand ||
+                  'Neon PostgreSQL'
+                }
+                version={(status?.toolVersions || activity?.toolVersions)?.lessonsDb.version}
+                detail="sync_console.memory_lessons"
+                align="left"
+              />
+              , <code className="font-mono">docs/memory-lessons.json</code>, and the local{' '}
+              <OperationalBrandLabel
+                label="Architecture & Docs Graph"
+                brand={
+                  (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
+                  'LadybugDB'
+                }
+                version={(status?.toolVersions || activity?.toolVersions)?.docsGraph.version}
+              />{' '}
+              so every AI Studio account inherits verified guardrails without relying only on
+              manual Git pushes.
+            </p>
+
+            <form
+              onSubmit={handleCreateLesson}
+              className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2.5"
+            >
+              <div className="font-medium text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5" />
+                <span>Record New Guardrail / Operational Lesson</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  required
+                  value={newLessonId}
+                  onChange={(e) => setNewLessonId(e.target.value)}
+                  placeholder="lesson-id (e.g. neon-pool-timeout)"
+                  className="px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+                <input
+                  type="text"
+                  required
+                  value={newLessonCategory}
+                  onChange={(e) => setNewLessonCategory(e.target.value)}
+                  placeholder="category (e.g. ci-cd, auth, db)"
+                  className="px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+                <select
+                  value={newLessonStatus}
+                  onChange={(e) => setNewLessonStatus(e.target.value)}
+                  aria-label="Lesson status"
+                  className="px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                >
+                  <option value="verified">verified</option>
+                  <option value="active">active</option>
+                  <option value="fixed">fixed</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  required
+                  value={newLessonSummary}
+                  onChange={(e) => setNewLessonSummary(e.target.value)}
+                  placeholder="Concise, actionable engineering lesson..."
+                  className="flex-1 min-w-[240px] px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+                <button
+                  type="submit"
+                  disabled={savingLesson || !newLessonId.trim() || !newLessonSummary.trim()}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  {savingLesson ? 'Saving...' : 'Save Across Accounts'}
+                </button>
+              </div>
+            </form>
           </div>
+        </CollapsibleSectionCard>
 
-          <form
-            onSubmit={handleCreateLesson}
-            className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2.5"
-          >
-            <div className="font-medium text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-              <Plus className="w-3.5 h-3.5" />
-              <span>Record New Guardrail / Operational Lesson</span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <input
-                type="text"
-                required
-                value={newLessonId}
-                onChange={(e) => setNewLessonId(e.target.value)}
-                placeholder="lesson-id (e.g. neon-pool-timeout)"
-                className="px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              />
-              <input
-                type="text"
-                required
-                value={newLessonCategory}
-                onChange={(e) => setNewLessonCategory(e.target.value)}
-                placeholder="category (e.g. ci-cd, auth, db)"
-                className="px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              />
-              <select
-                value={newLessonStatus}
-                onChange={(e) => setNewLessonStatus(e.target.value)}
-                aria-label="Lesson status"
-                className="px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              >
-                <option value="verified">verified</option>
-                <option value="active">active</option>
-                <option value="fixed">fixed</option>
-              </select>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                required
-                value={newLessonSummary}
-                onChange={(e) => setNewLessonSummary(e.target.value)}
-                placeholder="Concise, actionable engineering lesson..."
-                className="flex-1 min-w-[240px] px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              />
-              <button
-                type="submit"
-                disabled={savingLesson || !newLessonId.trim() || !newLessonSummary.trim()}
-                className="px-3 py-1.5 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
-              >
-                {savingLesson ? 'Saving...' : 'Save Across Accounts'}
-              </button>
-            </div>
-          </form>
-        </section>
-
-        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              Persisted Lessons ({filteredLessons.length})
-            </h3>
+        <CollapsibleSectionCard
+          id="panel-lessons-list"
+          title={`Persisted Lessons (${filteredLessons.length})`}
+          rightMeta={
             <input
               type="text"
               value={lessonFilter}
               onChange={(e) => setLessonFilter(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
               placeholder="Filter lessons..."
               aria-label="Filter persisted lessons"
               className="px-2.5 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
             />
-          </div>
-
-          <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
+          }
+          explanation="Chronological archive of engineering guardrails and resolved operational findings persisted across workspaces. Use the header search input to filter by lesson ID, category, or summary."
+          collapsed={Boolean(collapsedPanels['lessonsList'])}
+          helpOpen={Boolean(openHelpPanels['lessonsList'])}
+          onToggleCollapse={() => togglePanelCollapsed('lessonsList')}
+          onToggleHelp={() => togglePanelHelp('lessonsList')}
+        >
+          <div className="px-3.5 py-1.5 divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
             {filteredLessons.map((lesson) => (
               <div key={lesson.id} className="py-2.5 space-y-1 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3853,7 +4453,7 @@ export function MemoryToolingPanel({
               </div>
             )}
           </div>
-        </section>
+        </CollapsibleSectionCard>
       </div>
 
       {/* Sub-Tab 5: Shared Session History (DBOS + SQL Query View) */}
@@ -3864,65 +4464,81 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'sessions'}
         className="space-y-4"
       >
-        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-                <Database className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
-                <span>Shared Session Event Log &amp; DBOS Workflows</span>
-              </h2>
-              <div className="mt-1 font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span>
-                  Workflow Runtime:{' '}
-                  <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    DBOS v{sessionRuntime?.dbosSdkVersion || '5.7.0'}
-                  </strong>{' '}
-                  ({sessionRuntime?.dbosInitialized ? 'initialized' : 'standby'})
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Direct Connection:{' '}
-                  <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    {sessionRuntime?.unpooledConfigured ? 'unpooled Neon' : 'unconfigured'}
-                  </strong>
-                  {sessionRuntime?.dbName ? ` (${sessionRuntime.dbName})` : ''}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Relation:{' '}
-                  <code className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    sync_console.session_events_view
-                  </code>
-                </span>
-              </div>
-              {sessionRuntime?.lastError && (
-                <div className="mt-1 text-[11px] text-red-700 dark:text-red-400">
-                  {sessionRuntime.lastError}
-                </div>
-              )}
-            </div>
-
+        <CollapsibleSectionCard
+          id="panel-session-runtime"
+          title="Shared Session Event Log & DBOS Workflows"
+          icon={<Database className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          rightMeta={
             <button
               type="button"
-              onClick={() => void loadSessionEvents()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void loadSessionEvents();
+              }}
               disabled={sessionLoading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${sessionLoading ? 'animate-spin' : ''}`} />
               <span>{sessionLoading ? 'Loading...' : 'Refresh Log'}</span>
             </button>
+          }
+          explanation="Displays the live DBOS workflow runtime version and initialization status, the direct unpooled Neon PostgreSQL connection used for workflow state, and the SQL view uniting shared session events with workflow status."
+          collapsed={Boolean(collapsedPanels['sessionRuntime'])}
+          helpOpen={Boolean(openHelpPanels['sessionRuntime'])}
+          onToggleCollapse={() => togglePanelCollapsed('sessionRuntime')}
+          onToggleHelp={() => togglePanelHelp('sessionRuntime')}
+        >
+          <div className="px-3.5 py-2.5 text-xs">
+            <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span>
+                Workflow Runtime:{' '}
+                <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  DBOS v{sessionRuntime?.dbosSdkVersion || '5.7.0'}
+                </strong>{' '}
+                ({sessionRuntime?.dbosInitialized ? 'initialized' : 'standby'})
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Direct Connection:{' '}
+                <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  {sessionRuntime?.unpooledConfigured ? 'unpooled Neon' : 'unconfigured'}
+                </strong>
+                {sessionRuntime?.dbName ? ` (${sessionRuntime.dbName})` : ''}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Relation:{' '}
+                <code className="text-[#1C1917] dark:text-[#ECEEF2]">
+                  sync_console.session_events_view
+                </code>
+              </span>
+            </div>
+            {sessionRuntime?.lastError && (
+              <div className="mt-1.5 text-[11px] text-red-700 dark:text-red-400">
+                {sessionRuntime.lastError}
+              </div>
+            )}
           </div>
-        </section>
+        </CollapsibleSectionCard>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-stretch">
           {/* Left: Record Session Event Form (DBOS Workflow) */}
-          <section className="lg:col-span-5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5 text-xs">
-            <h3 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-              <Plus className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
-              <span>Record Session Event</span>
-            </h3>
-            <form onSubmit={handleRecordSessionEvent} className="space-y-2">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <CollapsibleSectionCard
+            id="panel-session-record"
+            title="Record Session Event"
+            icon={<Plus className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+            explanation="Records a durable milestone, decision, discussion summary, or operational note into the shared PostgreSQL session timeline through DBOS workflow execution."
+            collapsed={Boolean(collapsedPanels['sessionRecord'])}
+            helpOpen={Boolean(openHelpPanels['sessionRecord'])}
+            onToggleCollapse={() => togglePanelCollapsed('sessionRecord')}
+            onToggleHelp={() => togglePanelHelp('sessionRecord')}
+            className="lg:col-span-5"
+          >
+            <form
+              onSubmit={handleRecordSessionEvent}
+              className="p-3.5 flex-1 flex flex-col gap-2 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 shrink-0">
                 <input
                   type="email"
                   value={newEventAuthor}
@@ -3939,6 +4555,9 @@ export function MemoryToolingPanel({
                     className="px-2 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
                   >
                     <option value="work">work</option>
+                    <option value="chat-turn">chat-turn</option>
+                    <option value="decision">decision</option>
+                    <option value="discussion">discussion</option>
                     <option value="schema">schema</option>
                     <option value="doc-edit">doc-edit</option>
                     <option value="sync-push">sync-push</option>
@@ -3972,18 +4591,18 @@ export function MemoryToolingPanel({
                 onChange={(e) => setNewEventTitle(e.target.value)}
                 placeholder="Concise action title..."
                 aria-label="Session event title"
-                className="w-full px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                className="w-full px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] shrink-0"
               />
               <textarea
                 required
-                rows={3}
+                rows={4}
                 value={newEventSummary}
                 onChange={(e) => setNewEventSummary(e.target.value)}
                 placeholder="Engineering details and outcomes..."
                 aria-label="Session event summary"
-                className="w-full px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] resize-y"
+                className="w-full flex-1 min-h-[120px] px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] resize-y"
               />
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <input
                   type="text"
                   value={newEventFiles}
@@ -4001,15 +4620,21 @@ export function MemoryToolingPanel({
                 </button>
               </div>
             </form>
-          </section>
+          </CollapsibleSectionCard>
 
           {/* Right: Read-Only SQL Query View */}
-          <section className="lg:col-span-7 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-                <Terminal className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
-                <span>Read-Only SQL Query View</span>
-              </h3>
+          <CollapsibleSectionCard
+            id="panel-session-sql"
+            title="Read-Only SQL Query View"
+            icon={<Terminal className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+            explanation="Runs single read-only SELECT or WITH queries against shared session history, DBOS workflow status, workspace heads, and tracked tool upgrades inside a 3-second read-only transaction. Selecting a preset loads SQL into the editor without executing automatically; execution happens via Run SQL Query, and returned columns drive the filter bar below."
+            collapsed={Boolean(collapsedPanels['sessionSql'])}
+            helpOpen={Boolean(openHelpPanels['sessionSql'])}
+            onToggleCollapse={() => togglePanelCollapsed('sessionSql')}
+            onToggleHelp={() => togglePanelHelp('sessionSql')}
+            className="lg:col-span-7"
+          >
+            <div className="p-3.5 flex-1 flex flex-col gap-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
                 {sessionPresets.map((preset) => (
                   <button
@@ -4018,7 +4643,7 @@ export function MemoryToolingPanel({
                     title={preset.description}
                     onClick={() => {
                       setSqlInput(preset.sql);
-                      void handleRunSessionSqlQuery(undefined, preset.sql);
+                      setSqlError(null);
                     }}
                     className="px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
                   >
@@ -4026,142 +4651,291 @@ export function MemoryToolingPanel({
                   </button>
                 ))}
               </div>
-            </div>
 
-            <form onSubmit={(e) => void handleRunSessionSqlQuery(e)} className="space-y-2">
-              <textarea
-                rows={4}
-                spellCheck={false}
-                value={sqlInput}
-                onChange={(e) => setSqlInput(e.target.value)}
-                aria-label="Read-only SQL query editor"
-                placeholder="SELECT ... FROM sync_console.session_events_view ORDER BY created_at DESC LIMIT 50;"
-                className="w-full px-2.5 py-2 text-xs font-mono leading-relaxed rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:border-[#1D4ED8]"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                  SELECT / WITH statements execute inside BEGIN READ ONLY (3s timeout, max 200 rows).
-                </span>
-                <button
-                  type="submit"
-                  disabled={sqlRunning || !sqlInput.trim()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <Search className="w-3 h-3" />
-                  <span>{sqlRunning ? 'Executing...' : 'Run SQL Query'}</span>
-                </button>
-              </div>
-            </form>
+              <form onSubmit={(e) => void handleRunSessionSqlQuery(e)} className="space-y-2.5">
+                <textarea
+                  rows={4}
+                  spellCheck={false}
+                  value={sqlInput}
+                  onChange={(e) => setSqlInput(e.target.value)}
+                  aria-label="Read-only SQL query editor"
+                  placeholder="SELECT ... FROM sync_console.session_events_view ORDER BY created_at DESC LIMIT 50;"
+                  className="w-full px-2.5 py-2 text-xs font-mono leading-relaxed rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:border-[#1D4ED8]"
+                />
 
-            {sqlError && (
-              <div
-                role="alert"
-                className="px-3 py-2 rounded border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300"
-              >
-                {sqlError}
-              </div>
-            )}
+                {/* Run Bar + Inline Row/Latency Metrics + Persistently Collapsible Resultset Header */}
+                <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]">
+                  <div className="relative z-10 flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="submit"
+                      disabled={sqlRunning || !sqlInput.trim()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <Search className="w-3 h-3" />
+                      <span>{sqlRunning ? 'Executing...' : 'Run SQL Query'}</span>
+                    </button>
+                    {sqlResult && (
+                      <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                        {sqlHasActiveFilters
+                          ? `${filteredSqlRows.length}/${sqlResult.rowCount}`
+                          : sqlResult.rowCount}{' '}
+                        {(sqlHasActiveFilters ? filteredSqlRows.length : sqlResult.rowCount) === 1
+                          ? 'row'
+                          : 'rows'}{' '}
+                        · {sqlResult.durationMs}ms
+                      </span>
+                    )}
+                  </div>
 
-            {sqlResult && (
-              <div className="space-y-1.5">
-                <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                  {sqlResult.rowCount} row(s) · {sqlResult.durationMs}ms
+                  <button
+                    type="button"
+                    onClick={() => togglePanelCollapsed('sessionSqlResults')}
+                    aria-expanded={!collapsedPanels['sessionSqlResults']}
+                    aria-controls="session-sql-results-body"
+                    aria-label={
+                      collapsedPanels['sessionSqlResults']
+                        ? 'Expand SQL result set'
+                        : 'Collapse SQL result set'
+                    }
+                    className="ml-auto inline-flex items-center gap-1.5 text-[11px] font-mono text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] focus:outline-none after:content-[''] after:absolute after:inset-0"
+                  >
+                    <span className="hidden sm:inline">BEGIN READ ONLY · max 200 rows</span>
+                    {collapsedPanels['sessionSqlResults'] ? (
+                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                  </button>
                 </div>
-                {sqlResult.rows.length === 0 ? (
-                  <div className="py-4 text-center text-xs text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36] rounded">
-                    Query returned 0 rows.
-                  </div>
-                ) : (
-                  <div className="max-h-72 overflow-auto rounded border border-[#E5E0D5] dark:border-[#262B36]">
-                    <table className="w-full text-left border-collapse font-mono tabular-nums text-[11px]">
-                      <thead className="sticky top-0 bg-[#FAF8F4] dark:bg-[#111317] border-b border-[#E5E0D5] dark:border-[#262B36]">
-                        <tr>
-                          {sqlResult.columns.map((col) => (
-                            <th
-                              key={col}
-                              className="px-2.5 py-1.5 font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap"
-                            >
-                              {col}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
-                        {sqlResult.rows.map((row, rIdx) => (
-                          <tr
-                            key={rIdx}
-                            className="hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60"
-                          >
-                            {sqlResult.columns.map((col) => {
-                              const raw = row[col];
-                              const display =
-                                raw === null || raw === undefined
-                                  ? 'NULL'
-                                  : typeof raw === 'object'
-                                    ? JSON.stringify(raw)
-                                    : String(raw);
-                              return (
-                                <td
-                                  key={col}
-                                  className="px-2.5 py-1.5 text-[#57534E] dark:text-[#9CA3AF] max-w-[260px] truncate"
-                                  title={display}
-                                >
-                                  {display}
-                                </td>
-                              );
-                            })}
-                          </tr>
+              </form>
+
+              {sqlError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2 rounded border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300"
+                >
+                  {sqlError}
+                </div>
+              )}
+
+              {sqlResult && !collapsedPanels['sessionSqlResults'] && (
+                <div id="session-sql-results-body" className="space-y-2">
+                  {/* Dynamic Column-Aware Filter Bar */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {sqlCategoricalColumns.map(({ column, values }) => (
+                      <select
+                        key={column}
+                        value={sqlColumnFilters[column] || ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSqlColumnFilters((prev) => ({ ...prev, [column]: val }));
+                        }}
+                        aria-label={`Filter result by ${column}`}
+                        className="px-2 py-1 text-[11px] font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] max-w-[180px]"
+                      >
+                        <option value="">{column}: all</option>
+                        {values.map((val) => (
+                          <option key={val} value={val}>
+                            {val}
+                          </option>
                         ))}
-                      </tbody>
-                    </table>
+                      </select>
+                    ))}
+                    {sqlResult.columns.length > 0 && (
+                      <>
+                        <select
+                          value={sqlTargetColumn}
+                          onChange={(e) => setSqlTargetColumn(e.target.value)}
+                          aria-label="Select SQL result search column"
+                          className="px-2 py-1 text-[11px] font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                        >
+                          <option value="__all__">All columns</option>
+                          {sqlResult.columns.map((col) => (
+                            <option key={col} value={col}>
+                              {col}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={sqlTextFilter}
+                          onChange={(e) => setSqlTextFilter(e.target.value)}
+                          placeholder="Filter returned rows..."
+                          aria-label="Filter returned SQL rows"
+                          className="flex-1 min-w-[140px] px-2.5 py-1 text-[11px] font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                        />
+                      </>
+                    )}
+                    {sqlHasActiveFilters && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSqlColumnFilters({});
+                          setSqlTargetColumn('__all__');
+                          setSqlTextFilter('');
+                        }}
+                        className="px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317]"
+                      >
+                        Clear
+                      </button>
+                    )}
                   </div>
-                )}
-              </div>
-            )}
-          </section>
+
+                  {sqlResult.rows.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36] rounded">
+                      Query returned 0 rows.
+                    </div>
+                  ) : filteredSqlRows.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36] rounded">
+                      No rows match the active column filters.
+                    </div>
+                  ) : (
+                    <div className="max-h-72 overflow-auto rounded border border-[#E5E0D5] dark:border-[#262B36]">
+                      <table className="w-full text-left border-collapse font-mono tabular-nums text-[11px]">
+                        <thead className="sticky top-0 bg-[#FAF8F4] dark:bg-[#111317] border-b border-[#E5E0D5] dark:border-[#262B36]">
+                          <tr>
+                            {sqlResult.columns.map((col) => (
+                              <th
+                                key={col}
+                                className="px-2.5 py-1.5 font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap"
+                              >
+                                {col}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
+                          {filteredSqlRows.map((row, rIdx) => (
+                            <tr
+                              key={rIdx}
+                              className="hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60"
+                            >
+                              {sqlResult.columns.map((col) => {
+                                const raw = row[col];
+                                const display =
+                                  raw === null || raw === undefined
+                                    ? 'NULL'
+                                    : typeof raw === 'object'
+                                      ? JSON.stringify(raw)
+                                      : String(raw);
+                                return (
+                                  <td
+                                    key={col}
+                                    className="px-2.5 py-1.5 text-[#57534E] dark:text-[#9CA3AF] max-w-[260px] truncate"
+                                    title={display}
+                                  >
+                                    {display}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </CollapsibleSectionCard>
         </div>
 
         {/* Full-Width Chronological Session Event Stream */}
-        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-3 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              Shared Session Events ({sessionEvents.length})
-            </h3>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void loadSessionEvents();
-              }}
+        <CollapsibleSectionCard
+          id="panel-session-events"
+          title={`Shared Session Events (${sessionEvents.length})`}
+          rightMeta={
+            <div
               className="flex flex-wrap items-center gap-2"
+              onClick={(e) => e.stopPropagation()}
             >
-              <input
-                type="text"
-                value={sessionAuthorFilter}
-                onChange={(e) => setSessionAuthorFilter(e.target.value)}
-                placeholder="Filter author email..."
-                aria-label="Filter by author email"
-                className="px-2.5 py-1 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              />
               <select
-                value={sessionActionFilter}
+                value={sessionAuthorFilter}
                 onChange={(e) => {
                   const val = e.target.value;
-                  setSessionActionFilter(val);
-                  void loadSessionEvents({ actionType: val });
+                  setSessionAuthorFilter(val);
+                  void loadSessionEvents({ silent: true, authorEmail: val });
                 }}
-                aria-label="Filter by action type"
-                className="px-2 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                aria-label="Filter by author email"
+                className="px-2 py-1 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
               >
-                <option value="all">All actions</option>
-                <option value="work">work</option>
-                <option value="schema">schema</option>
-                <option value="doc-edit">doc-edit</option>
-                <option value="sync-push">sync-push</option>
-                <option value="sync-pull">sync-pull</option>
-                <option value="merge">merge</option>
-                <option value="lesson">lesson</option>
-                <option value="note">note</option>
+                <option value="">
+                  All authors ({availableAuthors.length})
+                </option>
+                {availableAuthors.map((email) => (
+                  <option key={email} value={email}>
+                    {email}
+                  </option>
+                ))}
               </select>
+
+              <div ref={actionDropdownRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setActionDropdownOpen((prev) => !prev)}
+                  aria-haspopup="listbox"
+                  aria-expanded={actionDropdownOpen}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap"
+                >
+                  <span>
+                    {sessionSelectedActions.length === 0
+                      ? 'Actions (all)'
+                      : `Actions (${sessionSelectedActions.length})`}
+                  </span>
+                  <ChevronDown
+                    className={`w-3 h-3 text-[#57534E] dark:text-[#9CA3AF] transition-transform duration-150 ${
+                      actionDropdownOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {actionDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Filter by action types"
+                    aria-multiselectable="true"
+                    className="absolute right-0 top-full mt-1 w-56 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] shadow-lg z-30 py-1.5 text-xs"
+                  >
+                    <div className="px-2.5 pb-1.5 mb-1 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between text-[11px]">
+                      <span className="font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                        Filter actions
+                      </span>
+                      {sessionSelectedActions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSessionSelectedActions([]);
+                            void loadSessionEvents({ silent: true, actionTypes: [] });
+                          }}
+                          className="text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-56 overflow-y-auto px-1">
+                      {sessionActionOptions.map((action) => {
+                        const checked = sessionSelectedActions.includes(action);
+                        return (
+                          <label
+                            key={action}
+                            className="flex items-center gap-2 px-2 py-1 rounded hover:bg-[#FAF8F4] dark:hover:bg-[#111317] cursor-pointer font-mono text-[11px] text-[#1C1917] dark:text-[#ECEEF2]"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSessionActionChoice(action)}
+                              className="rounded border-[#D6D3D1] dark:border-[#374151] text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                            />
+                            <span className="truncate">{action}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <input
                 type="text"
                 value={sessionSearchQuery}
@@ -4170,16 +4944,52 @@ export function MemoryToolingPanel({
                 aria-label="Search session events"
                 className="px-2.5 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
               />
-              <button
-                type="submit"
-                className="px-2.5 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
-              >
-                Apply Filter
-              </button>
-            </form>
-          </div>
+            </div>
+          }
+          explanation="Chronological shared event feed recording durable milestones, discussions, decisions, CI audits, and workspace sync mutations across collaborator accounts. Author choices reflect only emails present in the stored data, action types filter via multi-select checkboxes and removable chips, and text searches update automatically as keywords are typed."
+          collapsed={Boolean(collapsedPanels['sessionEvents'])}
+          helpOpen={Boolean(openHelpPanels['sessionEvents'])}
+          onToggleCollapse={() => togglePanelCollapsed('sessionEvents')}
+          onToggleHelp={() => togglePanelHelp('sessionEvents')}
+        >
+          <div className="p-3.5 space-y-2.5 text-xs">
+            {sessionSelectedActions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-[#E5E0D5] dark:border-[#262B36]">
+                <span className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                  Actions:
+                </span>
+                {sessionSelectedActions.map((action) => (
+                  <span
+                    key={action}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#1D4ED8]/30 dark:border-[#60A5FA]/30 bg-[#EFF6FF] dark:bg-[#1E293B] font-mono text-[11px] text-[#1D4ED8] dark:text-[#93C5FD]"
+                  >
+                    <span>{action}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleSessionActionChoice(action)}
+                      aria-label={`Remove action filter ${action}`}
+                      className="hover:text-[#1E3A8A] dark:hover:text-white"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+                {sessionSelectedActions.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSessionSelectedActions([]);
+                      void loadSessionEvents({ silent: true, actionTypes: [] });
+                    }}
+                    className="ml-1 text-[11px] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] underline"
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+            )}
 
-          <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
+            <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
             {sessionEvents.map((ev) => (
               <div key={ev.eventId} className="py-2.5 space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4215,7 +5025,32 @@ export function MemoryToolingPanel({
                     <span>{ev.createdAt.replace('T', ' ').slice(0, 19)} UTC</span>
                   </div>
                 </div>
-                <p className="text-[#57534E] dark:text-[#9CA3AF] leading-relaxed">{ev.summary}</p>
+                <p className="text-[#57534E] dark:text-[#9CA3AF] leading-relaxed whitespace-pre-wrap">
+                  {ev.summary}
+                </p>
+                {typeof ev.metadata?.userPrompt === 'string' && ev.metadata.userPrompt.trim() && (
+                  <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                    <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      Prompt:
+                    </span>{' '}
+                    {ev.metadata.userPrompt}
+                  </div>
+                )}
+                {typeof ev.metadata?.decisions === 'string' && ev.metadata.decisions.trim() && (
+                  <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                    <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      Decisions:
+                    </span>{' '}
+                    {ev.metadata.decisions}
+                  </div>
+                )}
+                {typeof ev.metadata?.openQuestions === 'string' &&
+                  ev.metadata.openQuestions.trim() && (
+                    <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                      <span className="font-semibold">Open Questions:</span>{' '}
+                      {ev.metadata.openQuestions}
+                    </div>
+                  )}
                 {ev.filesChanged.length > 0 && (
                   <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
                     Files: {ev.filesChanged.join(', ')}
@@ -4228,8 +5063,9 @@ export function MemoryToolingPanel({
                 No shared session events recorded for this filter.
               </div>
             )}
+            </div>
           </div>
-        </section>
+        </CollapsibleSectionCard>
       </div>
 
     </div>
