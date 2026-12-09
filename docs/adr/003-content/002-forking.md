@@ -3,6 +3,7 @@
 Date: 2026-11-19
 Status: Proposed (open for interview)
 Parent: [003-content](../003-content.md)
+Related: [015-source-snapshots](../015-source-snapshots.md), [016-character-agents](../016-character-agents.md), [017-consensus-publishing](../017-consensus-publishing.md)
 
 ## Context
 

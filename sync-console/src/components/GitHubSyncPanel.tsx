@@ -31,6 +31,11 @@ import {
   LineDiffViewer,
   type WorkspaceFileDiffDetail,
 } from './LineDiffViewer';
+import {
+  OperationalBrandLabel,
+  type MemoryToolVersions,
+} from './MemoryToolingPanel';
+import { readJsonSafe, tryReadJsonSafe } from '../lib/safeJson';
 
 function ThemedCheckbox({
   checked,
@@ -155,9 +160,11 @@ interface MemoryStatusSnapshot {
   ladybugHealthy: boolean;
   codebaseMemoryInstalled: boolean;
   opencodeInstalled: boolean;
+  opencodeVersion?: string | null;
   modelTiers: Record<string, string>;
   upstreamModelTiers: Record<string, string>;
   modelTiersRepaired: Record<string, MemoryModelRepair>;
+  toolVersions?: MemoryToolVersions;
 }
 
 type SyncFileCategory = 'app' | 'console' | 'superseded';
@@ -477,7 +484,7 @@ export function GitHubSyncPanel({
       ]);
 
       if (memoryRes && memoryRes.ok) {
-        const memData = (await memoryRes.json().catch(() => null)) as MemoryStatusSnapshot | null;
+        const memData = await tryReadJsonSafe<MemoryStatusSnapshot>(memoryRes);
         if (memData) {
           setMemoryStatus(memData);
           if (memData.progress) {
@@ -487,9 +494,7 @@ export function GitHubSyncPanel({
       }
 
       if (prefsRes && prefsRes.ok) {
-        const prefsData = (await prefsRes.json().catch(() => null)) as {
-          statusPanelExpanded?: boolean;
-        } | null;
+        const prefsData = await tryReadJsonSafe<{ statusPanelExpanded?: boolean }>(prefsRes);
         if (prefsData && typeof prefsData.statusPanelExpanded === 'boolean') {
           prefsLoadedRef.current = true;
           setStatusPanelExpanded(prefsData.statusPanelExpanded);
@@ -497,7 +502,7 @@ export function GitHubSyncPanel({
       }
 
       if (statusRes.ok) {
-        const statusData = (await statusRes.json()) as GitHubSyncStatus;
+        const statusData = await readJsonSafe<GitHubSyncStatus>(statusRes, 'GitHub status');
         setGithubStatus(statusData);
         const failedRun = statusData.checkRuns.find(
           (r) =>
@@ -508,17 +513,17 @@ export function GitHubSyncPanel({
           setExpandedCheckId((cur) => cur ?? failedRun.id);
         }
       } else {
-        const errData = await statusRes.json().catch(() => ({}));
+        const errData = (await tryReadJsonSafe<{ error?: string }>(statusRes)) || {};
         setError(errData.error || 'Unable to check GitHub status.');
       }
 
       if (probeRes && probeRes.ok) {
-        const probeData = (await probeRes.json()) as ProductionProbeResult;
-        setProdProbe(probeData);
+        const probeData = await tryReadJsonSafe<ProductionProbeResult>(probeRes);
+        if (probeData) setProdProbe(probeData);
       }
 
       if (diffRes.ok) {
-        const diffData = (await diffRes.json()) as {
+        const diffData = await readJsonSafe<{
           headSha: string;
           files: WorkspaceDiffEntry[];
           gitignore?: {
@@ -526,7 +531,7 @@ export function GitHubSyncPanel({
             ignoredFiles: IgnoredFileEntry[];
           };
           commitSuggestion?: PreparedCommitSuggestion;
-        };
+        }>(diffRes, 'Workspace diff');
         setDiffHeadSha(diffData.headSha || null);
         setGithubDiff(diffData.files);
         setGitignoreRules(diffData.gitignore?.rules || []);
@@ -657,7 +662,7 @@ export function GitHubSyncPanel({
                   setMemoryProgress({ ...parsed, active: isRunning });
                   if (!isRunning && memoryWasActiveRef.current) {
                     void authFetch('/api/admin/memory/status')
-                      .then((r) => (r.ok ? r.json() : null))
+                      .then((r) => (r.ok ? tryReadJsonSafe<MemoryStatusSnapshot>(r) : null))
                       .then((memData: MemoryStatusSnapshot | null) => {
                         if (memData) setMemoryStatus(memData);
                       })
@@ -1602,14 +1607,24 @@ export function GitHubSyncPanel({
                   await authFetch('/api/admin/memory/sync', { method: 'POST' });
                   const memRes = await authFetch('/api/admin/memory/status');
                   if (memRes.ok) {
-                    const memData = (await memRes.json()) as MemoryStatusSnapshot;
-                    setMemoryStatus(memData);
-                    if (memData.progress) setMemoryProgress(memData.progress);
+                    const memData = await tryReadJsonSafe<MemoryStatusSnapshot>(memRes);
+                    if (memData) {
+                      setMemoryStatus(memData);
+                      if (memData.progress) setMemoryProgress(memData.progress);
+                    }
                   }
                 } finally {
                   setMemorySyncing(false);
                 }
               };
+
+              const tv = memoryStatus?.toolVersions;
+              const cliBrand = tv?.codingCli.brand || 'OpenCode';
+              const cliVer = tv?.codingCli.version || memoryStatus?.opencodeVersion || null;
+              const decBrand = tv?.decisionClassifier.brand || 'SupersonicLabs/Julia-1-ONNX';
+              const decVer = tv?.decisionClassifier.version
+                ? `ONNX Runtime ${tv.decisionClassifier.version}`
+                : null;
 
               return (
                 <div
@@ -1620,10 +1635,10 @@ export function GitHubSyncPanel({
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0 flex-1">
                       <span className="font-medium text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap">
                         {active
-                          ? 'Memory & Model Sync'
+                          ? 'Knowledge & Classifier Sync'
                           : hasError
-                            ? 'Memory Sync Issue'
-                            : 'Memory & OpenCode Free'}
+                            ? 'Knowledge Sync Issue'
+                            : 'Knowledge & Assistant Tiers'}
                       </span>
                       <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
                       {active || hasError ? (
@@ -1634,12 +1649,22 @@ export function GitHubSyncPanel({
                               : 'text-[#57534E] dark:text-[#9CA3AF]'
                           }`}
                         >
-                          {memoryProgress?.description || 'Updating memory & models...'}
+                          {memoryProgress?.description || 'Updating indexes & tiers...'}
                         </span>
                       ) : (
-                        <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate min-w-0">
-                          L:{shortModel(tiers.L)} · M:{shortModel(tiers.M)} · S:
-                          {shortModel(tiers.S)} · D:{shortModel(tiers.D)}
+                        <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] min-w-0">
+                          <OperationalBrandLabel
+                            label={`L:${shortModel(tiers.L)} · M:${shortModel(tiers.M)} · S:${shortModel(tiers.S)}`}
+                            brand={cliBrand}
+                            version={cliVer}
+                            align="left"
+                          />{' '}
+                          ·{' '}
+                          <OperationalBrandLabel
+                            label={`D:${tiers.D ? 'local-classifier' : '—'}`}
+                            brand={decBrand}
+                            version={decVer}
+                          />
                           {repairedCount > 0 ? ` (${repairedCount} auto-repaired)` : ''}
                         </span>
                       )}

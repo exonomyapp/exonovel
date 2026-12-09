@@ -408,7 +408,7 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to run Julia-1-ONNX evaluation.',
+        error: err instanceof Error ? err.message : 'Unable to run local decision evaluation.',
       });
     }
   });
@@ -660,6 +660,11 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Unable to merge pull request.',
       });
     }
+  });
+
+  app.use('/api', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
   });
 
   if (process.env.NODE_ENV === 'production') {

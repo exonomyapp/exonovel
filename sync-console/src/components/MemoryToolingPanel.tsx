@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -21,10 +22,12 @@ import {
   FileCode,
   FileText,
   GitBranch,
+  Image as ImageIcon,
   Layers,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -35,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import { MarkdownViewer } from './MarkdownViewer';
+import { readJsonSafe, tryReadJsonSafe } from '../lib/safeJson';
 
 export interface MemoryProgressPayload {
   active: boolean;
@@ -65,6 +69,20 @@ export interface DecisionModelState {
   error?: string | null;
 }
 
+export interface MemoryToolBrandInfo {
+  brand: string;
+  version: string | null;
+  detail?: string;
+}
+
+export interface MemoryToolVersions {
+  docsGraph: MemoryToolBrandInfo;
+  symbolGraph: MemoryToolBrandInfo;
+  decisionClassifier: MemoryToolBrandInfo;
+  codingCli: MemoryToolBrandInfo;
+  lessonsDb: MemoryToolBrandInfo;
+}
+
 export interface MemoryStatusSnapshot {
   bootstrapping: boolean;
   progress: MemoryProgressPayload;
@@ -80,6 +98,7 @@ export interface MemoryStatusSnapshot {
   modelTiers: Record<string, string>;
   upstreamModelTiers: Record<string, string>;
   modelTiersRepaired: Record<string, MemoryModelRepair>;
+  toolVersions?: MemoryToolVersions;
 }
 
 export interface MemoryCrateNode {
@@ -100,6 +119,8 @@ export interface MemoryDocNode {
   title: string;
   status: string;
   excerpt: string;
+  hasImages?: boolean;
+  imageCount?: number;
 }
 
 export interface MemoryLessonRecord {
@@ -142,6 +163,11 @@ export interface McpActivityEvent {
 
 export interface McpServerActivity {
   name: string;
+  operationalLabel?: string;
+  shortLabel?: string;
+  brandName?: string;
+  brandVersion?: string | null;
+  hoverTooltip?: string;
   status: string;
   stateLabel: string;
   role: string;
@@ -193,6 +219,7 @@ export interface MemoryActivityPayload {
   moduleCoverage: ModuleCoverageItem[];
   retrievalMetrics: RetrievalMetrics;
   decisionHealth: DecisionModelState | null;
+  toolVersions?: MemoryToolVersions;
 }
 
 export interface DecisionEvalResult {
@@ -209,12 +236,26 @@ export interface DecisionEvalResult {
 
 type MemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons';
 
+export interface IndexedDocPrefs {
+  indexedDocPath: string | null;
+  indexedDocSearch: string;
+  indexedDocKind: string;
+  indexedDocPaneOpen: boolean;
+  memQueryOpen?: boolean;
+  memQueryEngine?: 'code' | 'docs';
+  memQueryInput?: string;
+  memQueryResultText?: string | null;
+}
+
 interface MemoryToolingPanelProps {
   visible: boolean;
   darkMode: boolean;
   refreshTrigger: number;
   getToken: () => Promise<string | null>;
   onUnauthorized: () => void;
+  uiPrefsLoaded: boolean;
+  indexedDocPrefs: IndexedDocPrefs;
+  onPatchIndexedDocPrefs: (patch: Partial<IndexedDocPrefs>) => void;
 }
 
 function formatClock(ts?: string | null): string {
@@ -231,6 +272,118 @@ function formatClock(ts?: string | null): string {
 function shortModelName(model?: string): string {
   if (!model) return '—';
   return model.replace(/^opencode\//, '');
+}
+
+function resolveEngineDisplay(
+  serverKey: string,
+  toolVersions?: MemoryToolVersions,
+  servers?: McpServerActivity[]
+): {
+  operationalLabel: string;
+  shortLabel: string;
+  brand: string;
+  version: string | null;
+  tooltip: string;
+} {
+  const matched = servers?.find((s) => s.name === serverKey);
+  if (serverKey === 'ladybug-memory') {
+    const brand = matched?.brandName || toolVersions?.docsGraph.brand || 'LadybugDB';
+    const version = matched?.brandVersion ?? toolVersions?.docsGraph.version ?? null;
+    return {
+      operationalLabel: matched?.operationalLabel || 'Architecture & Docs Graph',
+      shortLabel: matched?.shortLabel || 'docs-graph',
+      brand,
+      version,
+      tooltip: `${brand}${version ? ` ${version}` : ''}`,
+    };
+  }
+  if (serverKey === 'decision-model') {
+    const brand =
+      matched?.brandName ||
+      toolVersions?.decisionClassifier.brand ||
+      'SupersonicLabs/Julia-1-ONNX';
+    const version = matched?.brandVersion ?? toolVersions?.decisionClassifier.version ?? null;
+    const runtimeLabel = version ? `ONNX Runtime ${version}` : 'ONNX Runtime';
+    return {
+      operationalLabel: matched?.operationalLabel || 'Decision Classifier',
+      shortLabel: matched?.shortLabel || 'decision',
+      brand,
+      version: runtimeLabel,
+      tooltip: `${brand} · ${runtimeLabel}`,
+    };
+  }
+  const brand = matched?.brandName || toolVersions?.symbolGraph.brand || 'codebase-memory-mcp';
+  const version = matched?.brandVersion ?? toolVersions?.symbolGraph.version ?? null;
+  return {
+    operationalLabel: matched?.operationalLabel || 'Source Symbol Graph',
+    shortLabel: matched?.shortLabel || 'symbol-graph',
+    brand,
+    version,
+    tooltip: `${brand}${version ? ` ${version}` : ''}`,
+  };
+}
+
+export function OperationalBrandLabel({
+  label,
+  brand,
+  version,
+  detail,
+  align = 'center',
+  placement = 'top',
+  className = '',
+}: {
+  label: string;
+  brand: string;
+  version?: string | null;
+  detail?: string;
+  align?: 'left' | 'center' | 'right';
+  placement?: 'top' | 'bottom';
+  className?: string;
+}) {
+  const tooltipId = useId();
+  const [dismissed, setDismissed] = useState(false);
+  const badgeText = [brand, version || null, detail || null].filter(Boolean).join(' · ');
+  const posClass =
+    align === 'right'
+      ? 'right-0'
+      : align === 'left'
+        ? 'left-0'
+        : 'left-1/2 -translate-x-1/2';
+  const vertClass = placement === 'bottom' ? 'top-full mt-1.5' : 'bottom-full mb-1.5';
+  const visibilityClass = dismissed
+    ? 'opacity-0 pointer-events-none'
+    : 'opacity-0 pointer-events-none group-hover/brand:opacity-100 group-hover/brand:pointer-events-auto group-focus-within/brand:opacity-100 group-focus-within/brand:pointer-events-auto';
+  return (
+    <span
+      className={`relative inline-block group/brand align-baseline cursor-help border-b border-dotted border-[#A8A29E]/80 dark:border-[#6B7280]/80 ${className}`}
+      tabIndex={0}
+      aria-describedby={tooltipId}
+      onMouseEnter={() => {
+        if (dismissed) setDismissed(false);
+      }}
+      onFocus={() => {
+        if (dismissed) setDismissed(false);
+      }}
+      onBlur={() => setDismissed(false)}
+      onMouseLeave={() => setDismissed(false)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setDismissed(true);
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <span>{label}</span>
+      <span
+        id={tooltipId}
+        role="tooltip"
+        className={`${visibilityClass} transition-opacity duration-100 absolute ${posClass} ${vertClass} z-50 whitespace-nowrap px-2 py-1 rounded text-[11px] font-mono shadow-md bg-[#1C1917] text-[#FAF8F4] dark:bg-[#0B0D12] dark:text-[#ECEEF2] border border-[#374151]`}
+      >
+        {badgeText}
+      </span>
+    </span>
+  );
 }
 
 function ServerStatusDot({
@@ -306,13 +459,13 @@ function CollapsibleSectionCard({
   const showDivider = helpOpen || !collapsed;
   return (
     <section
-      className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-hidden ${
+      className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-visible ${
         collapsed ? 'lg:self-start' : 'lg:h-full lg:flex lg:flex-col'
       }`}
     >
       <div
-        className={`relative px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60 transition-colors ${
-          showDivider ? 'border-b border-[#E5E0D5] dark:border-[#262B36]' : ''
+        className={`relative px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 rounded-t-lg hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60 transition-colors ${
+          showDivider ? 'border-b border-[#E5E0D5] dark:border-[#262B36]' : 'rounded-b-lg'
         }`}
       >
         <div className="flex items-center gap-1.5 min-w-0">
@@ -347,7 +500,7 @@ function CollapsibleSectionCard({
           </button>
         </div>
 
-        {rightMeta && <div className="pointer-events-none shrink-0">{rightMeta}</div>}
+        {rightMeta && <div className="relative z-10 shrink-0">{rightMeta}</div>}
       </div>
 
       {helpOpen && (
@@ -378,6 +531,9 @@ export function MemoryToolingPanel({
   refreshTrigger,
   getToken,
   onUnauthorized,
+  uiPrefsLoaded,
+  indexedDocPrefs,
+  onPatchIndexedDocPrefs,
 }: MemoryToolingPanelProps) {
   const [subTab, setSubTab] = useState<MemorySubTab>('activity');
   const [status, setStatus] = useState<MemoryStatusSnapshot | null>(null);
@@ -395,9 +551,17 @@ export function MemoryToolingPanel({
   });
   const [selectedCrate, setSelectedCrate] = useState<string>('exonovel-app');
 
-  // Docs & Search state
-  const [docSearch, setDocSearch] = useState('');
-  const [docKindFilter, setDocKindFilter] = useState<string>('all');
+  // Docs & Search state (persisted via Neon sync_console.settings)
+  const [docSearch, setDocSearch] = useState(indexedDocPrefs.indexedDocSearch);
+  const [docKindFilter, setDocKindFilter] = useState<string>(
+    indexedDocPrefs.indexedDocKind || 'all'
+  );
+  const [selectedDocPath, setSelectedDocPath] = useState<string | null>(
+    indexedDocPrefs.indexedDocPath
+  );
+  const [docPaneOpen, setDocPaneOpen] = useState<boolean>(
+    indexedDocPrefs.indexedDocPaneOpen
+  );
   const [docListCollapsed, setDocListCollapsed] = useState(false);
   const [openDoc, setOpenDoc] = useState<{
     path: string;
@@ -411,8 +575,11 @@ export function MemoryToolingPanel({
   const [docSaveNotice, setDocSaveNotice] = useState<string | null>(null);
   const [docSaveError, setDocSaveError] = useState<string | null>(null);
   const [pendingDocAction, setPendingDocAction] = useState<
-    { type: 'switch'; path: string } | { type: 'close' } | null
+    { type: 'switch'; path: string; openPane?: boolean } | { type: 'close' } | null
   >(null);
+  const hydratedPrefsRef = useRef(false);
+  const docSearchTimerRef = useRef<number | null>(null);
+  const inFlightDocPathRef = useRef<string | null>(null);
 
   // Collapsible card bodies & per-label explanation toggles
   const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>({});
@@ -438,10 +605,23 @@ export function MemoryToolingPanel({
   const [evalLoading, setEvalLoading] = useState(false);
   const [evalResult, setEvalResult] = useState<DecisionEvalResult | null>(null);
 
-  const [memQueryEngine, setMemQueryEngine] = useState<'code' | 'docs'>('code');
-  const [memQueryInput, setMemQueryInput] = useState('.*Sync.*');
+  const [memQueryEngine, setMemQueryEngine] = useState<'code' | 'docs'>(
+    indexedDocPrefs.memQueryEngine || 'code'
+  );
+  const [memQueryInput, setMemQueryInput] = useState(
+    indexedDocPrefs.memQueryInput ?? '.*Sync.*'
+  );
   const [memQueryLoading, setMemQueryLoading] = useState(false);
-  const [memQueryOutput, setMemQueryOutput] = useState<unknown>(null);
+  const [memQueryOpen, setMemQueryOpen] = useState<boolean>(
+    Boolean(indexedDocPrefs.memQueryOpen)
+  );
+  const [memQueryOutput, setMemQueryOutput] = useState<unknown>(
+    indexedDocPrefs.memQueryResultText ? { text: indexedDocPrefs.memQueryResultText } : null
+  );
+
+  // Architecture diagram adaptive container height (expands vertically into available parent space on lg+)
+  const archWrapRef = useRef<HTMLDivElement | null>(null);
+  const [archMapHeight, setArchMapHeight] = useState<number>(260);
 
   // Lessons form & filter state
   const [lessonFilter, setLessonFilter] = useState('');
@@ -460,6 +640,22 @@ export function MemoryToolingPanel({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!visible || subTab !== 'architecture') return;
+    const el = archWrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const h = Math.round(el.clientHeight);
+      if (h >= 240) {
+        setArchMapHeight(Math.max(260, Math.min(540, h)));
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visible, subTab, selectedCrate]);
 
   const authFetch = useCallback(
     async (input: string, init: RequestInit = {}) => {
@@ -497,19 +693,41 @@ export function MemoryToolingPanel({
         if (!mountedRef.current) return;
 
         if (statusRes.ok) {
-          setStatus((await statusRes.json()) as MemoryStatusSnapshot);
+          setStatus(await readJsonSafe<MemoryStatusSnapshot>(statusRes, 'Memory status'));
         }
         if (graphRes.ok || graphRes.status === 503) {
-          const g = (await graphRes.json()) as MemoryGraphPayload;
-          setGraph(g);
-          if (g.crates.length > 0) {
-            setSelectedCrate((prev) =>
-              g.crates.some((c) => c.name === prev) ? prev : g.crates[0].name
+          const g = await tryReadJsonSafe<MemoryGraphPayload>(graphRes);
+          if (g) {
+            const exoCrates = (g.crates || []).filter(
+              (c) => c.name !== 'sync-console' && c.name !== 'exonovel-sync-console'
             );
+            const filteredGraph: MemoryGraphPayload = {
+              ...g,
+              crates: exoCrates,
+              dependsOn: (g.dependsOn || []).filter(
+                (d) =>
+                  d.from !== 'sync-console' &&
+                  d.from !== 'exonovel-sync-console' &&
+                  d.to !== 'sync-console' &&
+                  d.to !== 'exonovel-sync-console'
+              ),
+              mapsFrom: (g.mapsFrom || []).filter(
+                (m) => m.crate !== 'sync-console' && m.crate !== 'exonovel-sync-console'
+              ),
+              governs: (g.governs || []).filter(
+                (gov) => gov.crate !== 'sync-console' && gov.crate !== 'exonovel-sync-console'
+              ),
+            };
+            setGraph(filteredGraph);
+            if (exoCrates.length > 0) {
+              setSelectedCrate((prev) =>
+                exoCrates.some((c) => c.name === prev) ? prev : exoCrates[0].name
+              );
+            }
           }
         }
         if (actRes.ok) {
-          setActivity((await actRes.json()) as MemoryActivityPayload);
+          setActivity(await readJsonSafe<MemoryActivityPayload>(actRes, 'Memory activity'));
         }
         setError(null);
       } catch (err) {
@@ -604,16 +822,22 @@ export function MemoryToolingPanel({
     setError(null);
     try {
       const res = await authFetch('/api/admin/memory/sync', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
+      const data =
+        (await tryReadJsonSafe<{
+          error?: string;
+          ladybugSynced?: boolean;
+          codeIndexed?: boolean;
+          lessonsSynced?: number;
+        }>(res)) || {};
       if (!res.ok) {
         throw new Error(data.error || 'Memory refresh failed.');
       }
       await loadAll(false);
       setNotice(
-        `Refreshed LadybugDB (${data.ladybugSynced ? 'synced' : 'pending'}), Codebase AST (${data.codeIndexed ? 'indexed' : 'skipped'}), and ${data.lessonsSynced ?? 0} cross-account lessons.`
+        `Refreshed Architecture & Docs Graph (${data.ladybugSynced ? 'synced' : 'pending'}), Source Symbol Graph (${data.codeIndexed ? 'indexed' : 'skipped'}), and ${data.lessonsSynced ?? 0} cross-account lessons.`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sync memory tooling.');
+      setError(err instanceof Error ? err.message : 'Unable to refresh indexing and decision engines.');
     } finally {
       setSyncing(false);
     }
@@ -625,15 +849,22 @@ export function MemoryToolingPanel({
     setError(null);
     try {
       const res = await authFetch('/api/admin/memory/lessons');
-      const data = await res.json().catch(() => ({}));
+      const data =
+        (await tryReadJsonSafe<{
+          error?: string;
+          neonAvailable?: boolean;
+          totalCount?: number;
+          pushedToDb?: number;
+          pulledFromDb?: number;
+        }>(res)) || {};
       if (!res.ok) {
         throw new Error(data.error || 'Unable to synchronize cross-account lessons.');
       }
       await loadAll(true);
       setNotice(
         data.neonAvailable
-          ? `Neon <-> Git <-> LadybugDB synchronized (${data.totalCount} total lessons · +${data.pushedToDb} to Neon · +${data.pulledFromDb} pulled to workspace).`
-          : `Synchronized ${data.totalCount} lessons from Git workspace JSON (Neon database unavailable).`
+          ? `Shared DB <-> Git <-> Docs Graph synchronized (${data.totalCount} total lessons · +${data.pushedToDb} to Shared DB · +${data.pulledFromDb} pulled to workspace).`
+          : `Synchronized ${data.totalCount} lessons from Git workspace JSON (Shared DB unavailable).`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lesson synchronization failed.');
@@ -659,7 +890,13 @@ export function MemoryToolingPanel({
           status: newLessonStatus,
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data =
+        (await tryReadJsonSafe<{
+          error?: string;
+          neonAvailable?: boolean;
+          ladybugSynced?: boolean;
+          lesson?: { id?: string };
+        }>(res)) || {};
       if (!res.ok) {
         throw new Error(data.error || 'Unable to record lesson.');
       }
@@ -667,7 +904,7 @@ export function MemoryToolingPanel({
       setNewLessonSummary('');
       await loadAll(true);
       setNotice(
-        `Saved lesson "${data.lesson?.id}" to ${data.neonAvailable ? 'Neon PostgreSQL + ' : ''}docs/memory-lessons.json${data.ladybugSynced ? ' + LadybugDB' : ''}.`
+        `Saved lesson "${data.lesson?.id}" to ${data.neonAvailable ? 'Shared DB + ' : ''}docs/memory-lessons.json${data.ladybugSynced ? ' + Docs Graph' : ''}.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save lesson.');
@@ -678,32 +915,109 @@ export function MemoryToolingPanel({
 
   const isDocDirty = Boolean(openDoc && docMode === 'edit' && docDraft !== openDoc.content);
 
-  const loadDocImmediate = async (docPath: string, preserveCollapsed = false) => {
-    setLoadingDoc(true);
-    setError(null);
-    setDocSaveNotice(null);
-    setDocSaveError(null);
-    setPendingDocAction(null);
-    if (!preserveCollapsed) {
-      setDocListCollapsed(false);
+  // One-time hydration from Neon UI prefs once App has loaded them
+  useEffect(() => {
+    if (!uiPrefsLoaded || hydratedPrefsRef.current) return;
+    hydratedPrefsRef.current = true;
+    setDocSearch(indexedDocPrefs.indexedDocSearch);
+    setDocKindFilter(indexedDocPrefs.indexedDocKind || 'all');
+    setSelectedDocPath(indexedDocPrefs.indexedDocPath);
+    setDocPaneOpen(indexedDocPrefs.indexedDocPaneOpen);
+    setMemQueryOpen(Boolean(indexedDocPrefs.memQueryOpen));
+    if (indexedDocPrefs.memQueryEngine) {
+      setMemQueryEngine(indexedDocPrefs.memQueryEngine);
     }
-    try {
-      const res = await authFetch(
-        `/api/admin/memory/doc?path=${encodeURIComponent(docPath)}`
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to load indexed document.');
+    if (typeof indexedDocPrefs.memQueryInput === 'string' && indexedDocPrefs.memQueryInput) {
+      setMemQueryInput(indexedDocPrefs.memQueryInput);
+    }
+    if (typeof indexedDocPrefs.memQueryResultText === 'string' && indexedDocPrefs.memQueryResultText) {
+      setMemQueryOutput({ text: indexedDocPrefs.memQueryResultText });
+    }
+  }, [uiPrefsLoaded, indexedDocPrefs]);
+
+  useEffect(() => {
+    return () => {
+      if (docSearchTimerRef.current !== null) {
+        window.clearTimeout(docSearchTimerRef.current);
       }
-      const loaded = data as { path: string; content: string; sizeBytes: number };
-      setOpenDoc(loaded);
-      setDocDraft(loaded.content);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to open document.');
-    } finally {
-      setLoadingDoc(false);
+    };
+  }, []);
+
+  const handleDocSearchChange = (value: string) => {
+    setDocSearch(value);
+    if (docSearchTimerRef.current !== null) {
+      window.clearTimeout(docSearchTimerRef.current);
     }
+    docSearchTimerRef.current = window.setTimeout(() => {
+      docSearchTimerRef.current = null;
+      onPatchIndexedDocPrefs({ indexedDocSearch: value });
+    }, 250);
   };
+
+  const handleDocKindChange = (kind: string) => {
+    const nextKind = kind || 'all';
+    setDocKindFilter(nextKind);
+    onPatchIndexedDocPrefs({ indexedDocKind: nextKind });
+  };
+
+  const loadDocImmediate = useCallback(
+    async (
+      docPath: string,
+      opts?: { preserveCollapsed?: boolean; openPane?: boolean; persistSelection?: boolean }
+    ) => {
+      if (inFlightDocPathRef.current === docPath) return;
+      inFlightDocPathRef.current = docPath;
+      setLoadingDoc(true);
+      setError(null);
+      setDocSaveNotice(null);
+      setDocSaveError(null);
+      setPendingDocAction(null);
+      setSelectedDocPath(docPath);
+      if (opts?.openPane) {
+        setDocPaneOpen(true);
+      }
+      if (!opts?.preserveCollapsed) {
+        setDocListCollapsed(false);
+      }
+      if (opts?.persistSelection !== false) {
+        onPatchIndexedDocPrefs({
+          indexedDocPath: docPath,
+          ...(opts?.openPane ? { indexedDocPaneOpen: true } : {}),
+        });
+      }
+      try {
+        const res = await authFetch(
+          `/api/admin/memory/doc?path=${encodeURIComponent(docPath)}`
+        );
+        const data = await readJsonSafe<{
+          path?: string;
+          content?: string;
+          sizeBytes?: number;
+          error?: string;
+        }>(res, 'Indexed doc reader');
+        if (!res.ok) {
+          throw new Error(data.error || 'Unable to load indexed document.');
+        }
+        if (typeof data.path !== 'string' || typeof data.content !== 'string') {
+          throw new Error('Indexed document payload is incomplete.');
+        }
+        setOpenDoc({
+          path: data.path,
+          content: data.content,
+          sizeBytes: typeof data.sizeBytes === 'number' ? data.sizeBytes : data.content.length,
+        });
+        setDocDraft(data.content);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to open document.');
+      } finally {
+        if (inFlightDocPathRef.current === docPath) {
+          inFlightDocPathRef.current = null;
+        }
+        setLoadingDoc(false);
+      }
+    },
+    [authFetch, onPatchIndexedDocPrefs]
+  );
 
   const handleRequestCloseDoc = () => {
     if (isDocDirty) {
@@ -714,7 +1028,25 @@ export function MemoryToolingPanel({
     setDocSaveNotice(null);
     setDocSaveError(null);
     setDocListCollapsed(false);
-    setOpenDoc(null);
+    setDocPaneOpen(false);
+    onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
+  };
+
+  const handleOpenSelectedPane = async (targetMode?: 'rendered' | 'raw' | 'edit') => {
+    const targetPath =
+      selectedDocPath || openDoc?.path || filteredDocs[0]?.path || graph?.docs[0]?.path || null;
+    if (!targetPath) return;
+    if (targetMode) {
+      setDocMode(targetMode);
+    }
+    setDocPaneOpen(true);
+    setDocListCollapsed(false);
+    onPatchIndexedDocPrefs({ indexedDocPath: targetPath, indexedDocPaneOpen: true });
+    if (!openDoc || openDoc.path !== targetPath) {
+      await loadDocImmediate(targetPath, { openPane: true });
+    } else if (targetMode === 'edit' && !isDocDirty) {
+      setDocDraft(openDoc.content);
+    }
   };
 
   const handleOpenDoc = async (
@@ -724,22 +1056,27 @@ export function MemoryToolingPanel({
     if (opts?.fromArchMap) {
       setSubTab('docs');
       setDocListCollapsed(false);
-      if (openDoc && docPath === openDoc.path) return;
-    } else if (openDoc && docPath === openDoc.path) {
-      if (!opts?.fromViewer) {
-        handleRequestCloseDoc();
+    }
+    if (selectedDocPath === docPath && openDoc?.path === docPath) {
+      if (!docPaneOpen) {
+        setDocPaneOpen(true);
+        setDocListCollapsed(false);
+        onPatchIndexedDocPrefs({ indexedDocPath: docPath, indexedDocPaneOpen: true });
       }
       return;
     }
     if (isDocDirty) {
-      setPendingDocAction({ type: 'switch', path: docPath });
+      setPendingDocAction({ type: 'switch', path: docPath, openPane: true });
       return;
     }
-    await loadDocImmediate(docPath, Boolean(opts?.fromViewer && docListCollapsed));
+    await loadDocImmediate(docPath, {
+      preserveCollapsed: Boolean(opts?.fromViewer && docListCollapsed),
+      openPane: true,
+    });
   };
 
   const handleSaveDoc = async (
-    afterAction?: { type: 'switch'; path: string } | { type: 'close' } | null
+    afterAction?: { type: 'switch'; path: string; openPane?: boolean } | { type: 'close' } | null
   ) => {
     if (!openDoc || savingDoc) return;
     setSavingDoc(true);
@@ -751,14 +1088,15 @@ export function MemoryToolingPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: openDoc.path, content: docDraft }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        sizeBytes?: number;
-        ladybugSynced?: boolean;
-        docsIndexed?: number | null;
-        codeIndexed?: boolean;
-        error?: string;
-      };
+      const data =
+        (await tryReadJsonSafe<{
+          ok?: boolean;
+          sizeBytes?: number;
+          ladybugSynced?: boolean;
+          docsIndexed?: number | null;
+          codeIndexed?: boolean;
+          error?: string;
+        }>(res)) || {};
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Failed to save document.');
       }
@@ -769,19 +1107,20 @@ export function MemoryToolingPanel({
       });
       setDocSaveNotice(
         data.ladybugSynced
-          ? `Saved & synced to LadybugDB (${data.docsIndexed ?? graph?.docs.length ?? 0} docs${
-              data.codeIndexed ? ' + AST' : ''
+          ? `Saved & synced to Docs Graph (${data.docsIndexed ?? graph?.docs.length ?? 0} docs${
+              data.codeIndexed ? ' + Symbol Graph' : ''
             })`
-          : 'Saved to workspace; memory watcher syncing shortly'
+          : 'Saved to workspace; index watcher syncing shortly'
       );
       void loadAll(true);
       if (afterAction?.type === 'close') {
         setPendingDocAction(null);
         setDocListCollapsed(false);
-        setOpenDoc(null);
+        setDocPaneOpen(false);
+        onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
       } else if (afterAction?.type === 'switch') {
         setPendingDocAction(null);
-        await loadDocImmediate(afterAction.path);
+        await loadDocImmediate(afterAction.path, { openPane: true });
       }
     } catch (err) {
       setDocSaveError(err instanceof Error ? err.message : 'Unable to save document.');
@@ -817,7 +1156,10 @@ export function MemoryToolingPanel({
           options,
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await readJsonSafe<DecisionEvalResult & { ok?: boolean; error?: string }>(
+        res,
+        'Decision evaluator'
+      )) || { ok: false };
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Decision evaluation failed.');
       }
@@ -841,17 +1183,39 @@ export function MemoryToolingPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ engine: memQueryEngine, query: memQueryInput }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = await readJsonSafe<{ ok?: boolean; error?: string; result?: unknown }>(
+        res,
+        'Memory search'
+      );
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Memory query failed.');
       }
+      const formattedText =
+        typeof data.result === 'object' &&
+        data.result !== null &&
+        'text' in data.result &&
+        typeof (data.result as { text?: unknown }).text === 'string'
+          ? (data.result as { text: string }).text
+          : JSON.stringify(data.result, null, 2);
       setMemQueryOutput(data.result);
+      setMemQueryOpen(true);
+      onPatchIndexedDocPrefs({
+        memQueryOpen: true,
+        memQueryEngine,
+        memQueryInput,
+        memQueryResultText: formattedText.slice(0, 12_000),
+      });
       void loadAll(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Memory query failed.');
     } finally {
       setMemQueryLoading(false);
     }
+  };
+
+  const handleCloseMemoryQueryResults = () => {
+    setMemQueryOpen(false);
+    onPatchIndexedDocPrefs({ memQueryOpen: false });
   };
 
   // Derived data for charts and views
@@ -896,6 +1260,49 @@ export function MemoryToolingPanel({
       );
     });
   }, [graph?.docs, docKindFilter, docSearch]);
+
+  // Always maintain a valid selected document (even when the right viewer/editor pane is collapsed)
+  // and keep openDoc + docDraft hydrated for the active selection.
+  useEffect(() => {
+    if (!uiPrefsLoaded) return;
+    const allDocs = graph?.docs || [];
+    if (allDocs.length === 0) return;
+
+    const poolForSelection =
+      !docPaneOpen && !isDocDirty && filteredDocs.length > 0 ? filteredDocs : allDocs;
+    const existingSelection =
+      selectedDocPath && poolForSelection.some((d) => d.path === selectedDocPath)
+        ? selectedDocPath
+        : null;
+    const fallbackPath = filteredDocs[0]?.path || allDocs[0]?.path || null;
+    const targetPath = existingSelection || fallbackPath;
+    if (!targetPath) return;
+
+    const selectionChanged = targetPath !== selectedDocPath;
+    if (selectionChanged) {
+      setSelectedDocPath(targetPath);
+    }
+
+    if (!isDocDirty && (!openDoc || openDoc.path !== targetPath)) {
+      void loadDocImmediate(targetPath, {
+        preserveCollapsed: true,
+        openPane: false,
+        persistSelection: selectionChanged,
+      });
+    } else if (selectionChanged) {
+      onPatchIndexedDocPrefs({ indexedDocPath: targetPath });
+    }
+  }, [
+    uiPrefsLoaded,
+    docPaneOpen,
+    graph?.docs,
+    filteredDocs,
+    selectedDocPath,
+    openDoc,
+    isDocDirty,
+    loadDocImmediate,
+    onPatchIndexedDocPrefs,
+  ]);
 
   const filteredLessons = useMemo(() => {
     const q = lessonFilter.trim().toLowerCase();
@@ -1017,11 +1424,17 @@ export function MemoryToolingPanel({
         arrowActive: '#1D4ED8',
       };
 
+  const svgH = Math.max(260, archMapHeight);
+  const layer1H = Math.floor((svgH - 42) / 2);
+  const layer2Y = 16 + layer1H + 10;
+  const crateH = Math.max(68, layer1H - 40);
+  const layer1CrateY = 16 + 26 + Math.max(0, Math.floor((layer1H - 34 - crateH) / 2));
+  const layer2CrateY = layer2Y + 26 + Math.max(0, Math.floor((layer1H - 34 - crateH) / 2));
+
   const crateCoords: Record<string, { x: number; y: number; w: number; h: number }> = {
-    'exonovel-frontend': { x: 48, y: 42, w: 230, h: 68 },
-    'exonovel-server': { x: 342, y: 42, w: 230, h: 68 },
-    'exonovel-app': { x: 195, y: 158, w: 230, h: 68 },
-    'sync-console': { x: 195, y: 274, w: 230, h: 68 },
+    'exonovel-frontend': { x: 48, y: layer1CrateY, w: 230, h: crateH },
+    'exonovel-server': { x: 342, y: layer1CrateY, w: 230, h: crateH },
+    'exonovel-app': { x: 195, y: layer2CrateY, w: 230, h: crateH },
   };
 
   return (
@@ -1064,137 +1477,225 @@ export function MemoryToolingPanel({
       )}
 
       {/* Summary Band */}
-      <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 sm:p-4 space-y-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
-              Dual-Memory &amp; Decision Engine
-            </h2>
-            <p className="mt-0.5 text-xs text-[#57534E] dark:text-[#9CA3AF]">
-              Architectural graph, source symbol index, active MCP services, and cross-account
-              lesson sync.
-            </p>
-          </div>
+      {(() => {
+        const tv = status?.toolVersions || activity?.toolVersions;
+        const docsBrand = tv?.docsGraph.brand || 'LadybugDB';
+        const docsVer = tv?.docsGraph.version || null;
+        const symBrand = tv?.symbolGraph.brand || 'codebase-memory-mcp';
+        const symVer =
+          tv?.symbolGraph.version ||
+          (status?.codebaseMemoryVersion
+            ? status.codebaseMemoryVersion.replace(/^codebase-memory-mcp\s*/i, 'v')
+            : null);
+        const decBrand = tv?.decisionClassifier.brand || 'SupersonicLabs/Julia-1-ONNX';
+        const decVer = tv?.decisionClassifier.version ? `ONNX Runtime ${tv.decisionClassifier.version}` : null;
+        const cliBrand = tv?.codingCli.brand || 'OpenCode';
+        const cliVer = tv?.codingCli.version || status?.opencodeVersion || null;
+        const dbBrand = tv?.lessonsDb.brand || 'Neon PostgreSQL';
+        const dbVer = tv?.lessonsDb.version || null;
+        return (
+          <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 sm:p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
+                  Dual-Index &amp; Decision Engine
+                </h2>
+                <p className="mt-0.5 text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                  Architectural docs graph, source symbol index, active engine services, and
+                  cross-account lesson sync.
+                </p>
+              </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void loadAll(false)}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>{loading ? 'Refreshing...' : 'Refresh Telemetry'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleManualSync()}
-              disabled={syncing || bootstrapActive}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <Database className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Re-Indexing...' : 'Re-Index & Sync'}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* KPI Grid (flat elevation, tabular-nums, zero pills) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
-          <div>
-            <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-              LadybugDB Knowledge
-            </div>
-            <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              {graph?.docs.length ?? 0}{' '}
-              <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                docs · {graph?.crates.length ?? 0} modules
-              </span>
-            </div>
-          </div>
-
-          <div>
-            <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-              Codebase AST Graph
-            </div>
-            <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              {codebaseSummary.totalNodes.toLocaleString()}{' '}
-              <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                nodes · {codebaseSummary.totalEdges.toLocaleString()} edges
-              </span>
-            </div>
-          </div>
-
-          <div>
-            <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-              Active MCP Services
-            </div>
-            <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              {(activity?.servers || []).filter((s) => s.status === 'connected').length} /{' '}
-              {(activity?.servers || []).length || 3}{' '}
-              <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                connected
-              </span>
-            </div>
-          </div>
-
-          <div>
-            <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-              Cross-Account Lessons
-            </div>
-            <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              {graph?.lessons.length ?? 0}{' '}
-              <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                {graph?.neonLessonSync?.neonAvailable ? 'Neon + Git synced' : 'Git synced'}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Uniform Model Tiers & Binary Versions */}
-        <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-            Models: L:{shortModelName(tiers.L)} · M:{shortModelName(tiers.M)} · S:
-            {shortModelName(tiers.S)} · D:{shortModelName(tiers.D)}
-          </div>
-          <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-            OpenCode {status?.opencodeVersion || '—'} · codebase-memory{' '}
-            {status?.codebaseMemoryVersion || '—'}
-          </div>
-        </div>
-
-        {bootstrapActive && progress && (
-          <div
-            aria-live="polite"
-            className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1"
-          >
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                {progress.description}
-              </span>
-              <span className="font-mono tabular-nums font-medium text-[#1D4ED8] dark:text-[#60A5FA]">
-                {progress.percent}%
-              </span>
-            </div>
-            <div
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={progress.percent}
-              className="h-1.5 w-full rounded-[3px] overflow-hidden bg-[#E5E0D5] dark:bg-[#262B36]"
-            >
-              <div
-                style={{ width: `${Math.max(4, progress.percent)}%` }}
-                className="relative h-full rounded-[3px] bg-[#1D4ED8] dark:bg-[#3B82F6] transition-[width] duration-500 ease-out overflow-hidden"
-              >
-                <span
-                  aria-hidden="true"
-                  className="exo-progress-shimmer absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/40 to-transparent"
-                />
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void loadAll(false)}
+                  disabled={loading}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  <span>{loading ? 'Refreshing...' : 'Refresh Telemetry'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleManualSync()}
+                  disabled={syncing || bootstrapActive}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Database className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                  <span>{syncing ? 'Re-Indexing...' : 'Re-Index & Sync'}</span>
+                </button>
               </div>
             </div>
-          </div>
-        )}
-      </section>
+
+            {/* KPI Grid (flat elevation, tabular-nums, zero pills) */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
+              <div>
+                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                  <OperationalBrandLabel
+                    label="Architecture & Docs"
+                    brand={docsBrand}
+                    version={docsVer}
+                    align="left"
+                  />
+                </div>
+                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  {graph?.docs.length ?? 0}{' '}
+                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                    docs · {graph?.crates.length ?? 0} modules
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                  <OperationalBrandLabel
+                    label="Source Symbol Graph"
+                    brand={symBrand}
+                    version={symVer}
+                  />
+                </div>
+                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  {codebaseSummary.totalNodes.toLocaleString()}{' '}
+                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                    nodes · {codebaseSummary.totalEdges.toLocaleString()} edges
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                  Active Engine Services
+                </div>
+                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  {(activity?.servers || []).filter((s) => s.status === 'connected').length} /{' '}
+                  {(activity?.servers || []).length || 3}{' '}
+                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                    connected
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                  Cross-Account Lessons
+                </div>
+                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                  {graph?.lessons.length ?? 0}{' '}
+                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                    {graph?.neonLessonSync?.neonAvailable ? (
+                      <>
+                        <OperationalBrandLabel
+                          label="Shared DB"
+                          brand={dbBrand}
+                          version={dbVer}
+                          align="right"
+                        />{' '}
+                        + Git synced
+                      </>
+                    ) : (
+                      'Git synced'
+                    )}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Uniform Tiers & Explicit Brand/Version Reference Strip */}
+            <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1 text-xs">
+              <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                Tiers:{' '}
+                <OperationalBrandLabel
+                  label={`L:${shortModelName(tiers.L)} · M:${shortModelName(tiers.M)} · S:${shortModelName(tiers.S)}`}
+                  brand={cliBrand}
+                  version={cliVer}
+                  align="left"
+                />{' '}
+                ·{' '}
+                <OperationalBrandLabel
+                  label={`D:${tiers.D ? 'local-classifier' : '—'}`}
+                  brand={decBrand}
+                  version={decVer}
+                />
+              </div>
+              <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span>
+                  Assistant CLI:{' '}
+                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    {cliBrand}
+                    {cliVer ? ` ${cliVer}` : ''}
+                  </span>
+                </span>
+                <span>·</span>
+                <span>
+                  Symbol Indexer:{' '}
+                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    {symBrand}
+                    {symVer ? ` ${symVer}` : ''}
+                  </span>
+                </span>
+                <span>·</span>
+                <span>
+                  Docs Graph:{' '}
+                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    {docsBrand}
+                    {docsVer ? ` ${docsVer}` : ''}
+                  </span>
+                </span>
+                <span>·</span>
+                <span>
+                  Classifier:{' '}
+                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    {decBrand}
+                    {decVer ? ` (${decVer})` : ''}
+                  </span>
+                </span>
+                <span>·</span>
+                <span>
+                  Shared DB:{' '}
+                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    {dbBrand}
+                    {dbVer ? ` (${dbVer})` : ''}
+                  </span>
+                </span>
+              </div>
+            </div>
+
+            {bootstrapActive && progress && (
+              <div
+                aria-live="polite"
+                className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1"
+              >
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#57534E] dark:text-[#9CA3AF]">
+                    {progress.description}
+                  </span>
+                  <span className="font-mono tabular-nums font-medium text-[#1D4ED8] dark:text-[#60A5FA]">
+                    {progress.percent}%
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={progress.percent}
+                  className="h-1.5 w-full rounded-[3px] overflow-hidden bg-[#E5E0D5] dark:bg-[#262B36]"
+                >
+                  <div
+                    style={{ width: `${Math.max(4, progress.percent)}%` }}
+                    className="relative h-full rounded-[3px] bg-[#1D4ED8] dark:bg-[#3B82F6] transition-[width] duration-500 ease-out overflow-hidden"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="exo-progress-shimmer absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/40 to-transparent"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Secondary Sub-Tabs */}
       <div
@@ -1240,17 +1741,17 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'activity'}
         className="space-y-4"
       >
-        {/* Panel 1: Active Memory, AST & Decision Engines */}
+        {/* Panel 1: Active Knowledge, Symbol & Decision Services */}
         <CollapsibleSectionCard
           id="panel-active-engines"
-          title="Active Memory, AST & Decision Engines"
+          title="Active Knowledge, Symbol & Decision Services"
           icon={<Activity className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
           rightMeta={
             <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
               Checked {formatClock(activity?.checkedAt)}
             </span>
           }
-          explanation="Shows the three local background services powering Sync Console memory: ladybug-memory (holds architecture relationships, indexed docs, and lessons), codebase-memory (tracks source files, functions, and calls), and decision-model (handles quick yes/no classification checks). A green light means the service ran a task in the last 90 seconds; blue means it is connected and standing by; amber means it is starting up. Click any row to view its connection and recent tasks."
+          explanation="Shows whether the three local background engines that understand this project are ready to help. The Architecture & Docs Graph connects modules to design decisions, user guides, and shared lessons; the Source Symbol Graph maps every file, struct, function, and call path in code; and the Decision Classifier handles fast local yes/no checks and option scoring without spending external AI tokens. Green dots mean the engine worked in the last 90 seconds, blue means ready and standing by, and amber means starting up. Click any row for connection details and recent work."
           collapsed={Boolean(collapsedPanels['engines'])}
           helpOpen={Boolean(openHelpPanels['engines'])}
           onToggleCollapse={() => togglePanelCollapsed('engines')}
@@ -1259,6 +1760,11 @@ export function MemoryToolingPanel({
           <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
             {(activity?.servers || []).map((srv) => {
               const isExpanded = Boolean(expandedServers[srv.name]);
+              const engineMeta = resolveEngineDisplay(
+                srv.name,
+                status?.toolVersions || activity?.toolVersions,
+                activity?.servers
+              );
               return (
                 <div key={srv.name} className="text-xs">
                   <button
@@ -1278,8 +1784,13 @@ export function MemoryToolingPanel({
                         <ChevronRight className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] shrink-0" />
                       )}
                       <ServerStatusDot server={srv} />
-                      <span className="font-mono font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap">
-                        {srv.name}
+                      <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap">
+                        <OperationalBrandLabel
+                          label={engineMeta.operationalLabel}
+                          brand={engineMeta.brand}
+                          version={engineMeta.version}
+                          align="left"
+                        />
                       </span>
                       <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
                       <span className="text-[#57534E] dark:text-[#9CA3AF] truncate">
@@ -1320,7 +1831,7 @@ export function MemoryToolingPanel({
                       {srv.recentEvents.length > 0 && (
                         <div className="pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 space-y-1">
                           <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-                            Recent {srv.name} operations
+                            Recent {engineMeta.operationalLabel} operations
                           </div>
                           {srv.recentEvents.slice(0, 5).map((ev) => (
                             <div
@@ -1358,11 +1869,30 @@ export function MemoryToolingPanel({
             id="panel-footprint"
             title="Dual-Memory Index Footprint"
             rightMeta={
-              <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                LadybugDB + Codebase AST
+              <span className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                <OperationalBrandLabel
+                  label="Design Intent"
+                  brand={
+                    (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
+                    'LadybugDB'
+                  }
+                  version={(status?.toolVersions || activity?.toolVersions)?.docsGraph.version}
+                  placement="bottom"
+                />{' '}
+                vs.{' '}
+                <OperationalBrandLabel
+                  label="Code Structure"
+                  brand={
+                    (status?.toolVersions || activity?.toolVersions)?.symbolGraph.brand ||
+                    'codebase-memory-mcp'
+                  }
+                  version={(status?.toolVersions || activity?.toolVersions)?.symbolGraph.version}
+                  align="right"
+                  placement="bottom"
+                />
               </span>
             }
-            explanation="Compares what is currently stored in both memory indexes side by side. The top section summarizes LadybugDB's architecture links and breaks down indexed documentation by category (such as ADRs, user guides, and skills). The bottom section counts indexed source files and code elements—like functions, structs, and methods—inside Codebase AST."
+            explanation="Compares what the team intended to build against the code actually indexed in the workspace. The top half tracks architectural intent—module dependencies, design decisions, guides, and skills held in the Architecture & Docs Graph—while the bottom half measures actual parsed files and code symbols (functions, structs, and types) in the Source Symbol Graph so you can verify both knowledge stores stay in sync."
             collapsed={Boolean(collapsedPanels['footprint'])}
             helpOpen={Boolean(openHelpPanels['footprint'])}
             onToggleCollapse={() => togglePanelCollapsed('footprint')}
@@ -1372,7 +1902,18 @@ export function MemoryToolingPanel({
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                    LadybugDB Relations (DEPENDS_ON / MAPS_FROM / GOVERNS)
+                    <OperationalBrandLabel
+                      label="Architecture & Governance Links"
+                      brand={
+                        (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
+                        'LadybugDB'
+                      }
+                      version={
+                        (status?.toolVersions || activity?.toolVersions)?.docsGraph.version
+                      }
+                      align="left"
+                    />{' '}
+                    (DEPENDS_ON / MAPS_FROM / GOVERNS)
                   </span>
                   <span className="font-mono tabular-nums font-medium">
                     {(graph?.dependsOn.length ?? 0) +
@@ -1422,8 +1963,18 @@ export function MemoryToolingPanel({
               <div className="pt-2.5 border-t border-[#E5E0D5] dark:border-[#262B36]">
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                    Codebase AST Symbols ({codebaseSummary.totalFiles} files ·{' '}
-                    {codebaseSummary.totalVectors} vectors)
+                    <OperationalBrandLabel
+                      label="Source Code Symbols"
+                      brand={
+                        (status?.toolVersions || activity?.toolVersions)?.symbolGraph.brand ||
+                        'codebase-memory-mcp'
+                      }
+                      version={
+                        (status?.toolVersions || activity?.toolVersions)?.symbolGraph.version
+                      }
+                      align="left"
+                    />{' '}
+                    ({codebaseSummary.totalFiles} files · {codebaseSummary.totalVectors} vectors)
                   </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 font-mono tabular-nums text-[11px]">
@@ -1454,7 +2005,7 @@ export function MemoryToolingPanel({
                 Last {Math.min(16, activity?.events.length ?? 0)} ops
               </span>
             }
-            explanation="Visualizes response time (Y-axis in milliseconds) across chronological operations (X-axis from oldest to latest). Each vertical bar is colored by service diode (ladybug-memory, codebase-memory, decision-model, or red on error). The horizontal bar below groups calls into Reads, Writes, Decisions, and Discovery."
+            explanation="Tracks how fast your local indexing and triage engines respond and what kind of work is happening across recent tasks. Tall bars highlight slow lookups, while colors identify the engine involved (docs-graph for architectural docs and rules, symbol-graph for code structure, decision for rapid yes/no or choice scoring, and red for failures). Beneath the chart, work is grouped by intent: Reads look up a known doc or code symbol; Writes update indexes or save newly learned rules; Decisions score fast local triage questions; and Discovery scans workspace layout, available tools, or module boundaries before opening files."
             collapsed={Boolean(collapsedPanels['latency'])}
             helpOpen={Boolean(openHelpPanels['latency'])}
             onToggleCollapse={() => togglePanelCollapsed('latency')}
@@ -1515,6 +2066,11 @@ export function MemoryToolingPanel({
                             );
                             const x = 4 + idx * slotW;
                             const y = 140 - normH;
+                            const engineMeta = resolveEngineDisplay(
+                              ev.server,
+                              status?.toolVersions || activity?.toolVersions,
+                              activity?.servers
+                            );
                             const fill =
                               ev.status !== 'ok'
                                 ? '#DC2626'
@@ -1534,7 +2090,7 @@ export function MemoryToolingPanel({
                                   fill={fill}
                                   opacity={0.88}
                                 >
-                                  <title>{`${ev.server}: ${ev.op} (${ev.durationMs}ms · ${ev.status} · ${formatClock(ev.ts)})`}</title>
+                                  <title>{`${engineMeta.shortLabel} (${engineMeta.tooltip}): ${ev.op} (${ev.durationMs}ms · ${ev.status} · ${formatClock(ev.ts)})`}</title>
                                 </rect>
                               </g>
                             );
@@ -1568,27 +2124,61 @@ export function MemoryToolingPanel({
 
                     <div className="mt-1.5 pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
                       <span className="shrink-0">Peak {maxLatencyMs}ms</span>
-                      <div className="flex items-center gap-3 min-w-0 overflow-x-auto whitespace-nowrap">
+                      <div className="flex items-center gap-3 min-w-0 whitespace-nowrap">
                         <span className="inline-flex items-center gap-1.5 shrink-0">
                           <span
                             className="inline-block w-2 h-2 rounded-full bg-[#059669]"
                             aria-hidden="true"
                           />
-                          <span>ladybug-memory</span>
+                          <OperationalBrandLabel
+                            label="docs-graph"
+                            brand={
+                              (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
+                              'LadybugDB'
+                            }
+                            version={
+                              (status?.toolVersions || activity?.toolVersions)?.docsGraph.version
+                            }
+                          />
                         </span>
                         <span className="inline-flex items-center gap-1.5 shrink-0">
                           <span
                             className="inline-block w-2 h-2 rounded-full bg-[#2563EB]"
                             aria-hidden="true"
                           />
-                          <span>codebase-memory</span>
+                          <OperationalBrandLabel
+                            label="symbol-graph"
+                            brand={
+                              (status?.toolVersions || activity?.toolVersions)?.symbolGraph.brand ||
+                              'codebase-memory-mcp'
+                            }
+                            version={
+                              (status?.toolVersions || activity?.toolVersions)?.symbolGraph.version
+                            }
+                          />
                         </span>
                         <span className="inline-flex items-center gap-1.5 shrink-0">
                           <span
                             className="inline-block w-2 h-2 rounded-full bg-[#7C3AED]"
                             aria-hidden="true"
                           />
-                          <span>decision-model</span>
+                          <OperationalBrandLabel
+                            label="decision"
+                            brand={
+                              (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
+                                .brand || 'SupersonicLabs/Julia-1-ONNX'
+                            }
+                            version={
+                              (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
+                                .version
+                                ? `ONNX Runtime ${
+                                    (status?.toolVersions || activity?.toolVersions)!
+                                      .decisionClassifier.version
+                                  }`
+                                : null
+                            }
+                            align="right"
+                          />
                         </span>
                       </div>
                     </div>
@@ -1679,18 +2269,22 @@ export function MemoryToolingPanel({
             id="panel-coverage"
             title="Per-Module Spec-to-Code Coverage"
             rightMeta={
-              <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                Docs &amp; Refs vs Indexed AST
+              <span className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                Written Specs vs. Indexed Code
               </span>
             }
-            explanation="Compares written documentation against indexed source code for each workspace crate or module. On each row, the green bar represents governing documents and upstream references tied to that module, while the blue bar represents its indexed source files and code symbols. Click any module name to jump straight to its connections on the Architecture Map."
+            explanation="Shows whether each workspace crate or module has balanced documentation and implementation coverage. For every row, the green bar tracks governing architectural docs and upstream design notes, while the blue bar tracks parsed source files and code symbols—helping spot modules that need clearer specs or further buildout. Click any module name to jump straight to its Architecture Map view."
             collapsed={Boolean(collapsedPanels['coverage'])}
             helpOpen={Boolean(openHelpPanels['coverage'])}
             onToggleCollapse={() => togglePanelCollapsed('coverage')}
             onToggleHelp={() => togglePanelHelp('coverage')}
           >
             <div className="p-3.5 space-y-2.5 lg:space-y-0 lg:flex-1 lg:flex lg:flex-col">
-              {(activity?.moduleCoverage || []).map((mod) => {
+              {(activity?.moduleCoverage || [])
+                .filter(
+                  (mod) => mod.name !== 'sync-console' && mod.name !== 'exonovel-sync-console'
+                )
+                .map((mod) => {
                 const docTotal = mod.governsDocs + mod.upstreamRefs;
                 const docPct = Math.round((docTotal / maxCoverageDocs) * 100);
                 const codePct = Math.round((mod.astFiles / maxCoverageFiles) * 100);
@@ -1712,7 +2306,7 @@ export function MemoryToolingPanel({
                       </button>
                       <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
                         {mod.status} · {mod.governsDocs} docs · {mod.upstreamRefs} upstream ·{' '}
-                        {mod.astFiles} files / {mod.astNodes.toLocaleString()} AST nodes
+                        {mod.astFiles} files / {mod.astNodes.toLocaleString()} symbols
                       </span>
                     </div>
 
@@ -1728,7 +2322,7 @@ export function MemoryToolingPanel({
                         <div
                           style={{ width: `${Math.max(4, codePct)}%` }}
                           className="h-full rounded-[2px] bg-blue-600 dark:bg-blue-500"
-                          title={`AST files: ${mod.astFiles}`}
+                          title={`Indexed source files: ${mod.astFiles}`}
                         />
                       </div>
                     </div>
@@ -1752,7 +2346,7 @@ export function MemoryToolingPanel({
                   : '—'}
               </span>
             }
-            explanation="Reports overall search reliability and average speed across the memory and decision services, and lets you test both interactively. Use the decision query form to score candidate choices or yes/no checks against a short context note, or pick Code AST / Docs & ADRs below to run a read-only search."
+            explanation="Reports how reliably and quickly your local knowledge and triage engines respond, and lets you test them directly without modifying any files. Use Decision Query to see how the local classifier chooses or scores candidate answers from a short context summary, or search Source Symbols and Architecture & Docs below."
             collapsed={Boolean(collapsedPanels['queryBench'])}
             helpOpen={Boolean(openHelpPanels['queryBench'])}
             onToggleCollapse={() => togglePanelCollapsed('queryBench')}
@@ -1762,7 +2356,7 @@ export function MemoryToolingPanel({
               <div className="grid grid-cols-3 gap-2 pb-2.5 border-b border-[#E5E0D5] dark:border-[#262B36]">
                 <div>
                   <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    Memory Lookups
+                    Index Lookups
                   </div>
                   <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                     {activity?.retrievalMetrics.totalMemoryCalls ?? 0}{' '}
@@ -1773,7 +2367,7 @@ export function MemoryToolingPanel({
                 </div>
                 <div>
                   <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    Avg Memory Speed
+                    Avg Lookup Speed
                   </div>
                   <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                     {activity?.retrievalMetrics.avgLookupMs !== null &&
@@ -1798,14 +2392,30 @@ export function MemoryToolingPanel({
                 </div>
               </div>
 
-              {/* Decision Model Query Form */}
+              {/* Decision Classifier Query Form */}
               <form onSubmit={handleEvaluateDecision} className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-[#1C1917] dark:text-[#ECEEF2]">
                     Decision Query
                   </span>
                   <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    {shortModelName(tiers.D || status?.decisionHealth?.model)}
+                    <OperationalBrandLabel
+                      label="local-classifier"
+                      brand={
+                        (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
+                          .brand || 'SupersonicLabs/Julia-1-ONNX'
+                      }
+                      version={
+                        (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
+                          .version
+                          ? `ONNX Runtime ${
+                              (status?.toolVersions || activity?.toolVersions)!
+                                .decisionClassifier.version
+                            }`
+                          : null
+                      }
+                      align="right"
+                    />
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1868,7 +2478,24 @@ export function MemoryToolingPanel({
                         Selected: {evalResult.answer}
                       </span>
                       <span className="font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
-                        {evalResult.model} · {evalResult.durationMs}ms
+                        <OperationalBrandLabel
+                          label="local-classifier"
+                          brand={
+                            (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
+                              .brand || 'SupersonicLabs/Julia-1-ONNX'
+                          }
+                          version={
+                            (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
+                              .version
+                              ? `ONNX Runtime ${
+                                  (status?.toolVersions || activity?.toolVersions)!
+                                    .decisionClassifier.version
+                                }`
+                              : null
+                          }
+                          align="right"
+                        />{' '}
+                        · {evalResult.durationMs}ms
                       </span>
                     </div>
                     <div className="space-y-1">
@@ -1910,17 +2537,57 @@ export function MemoryToolingPanel({
                 onSubmit={handleMemoryQuery}
                 className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2"
               >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[#1C1917] dark:text-[#ECEEF2]">
+                    Live Index Query
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={memQueryLoading || !memQueryInput.trim()}
+                      className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <Search className="w-3 h-3" />
+                      <span>{memQueryLoading ? 'Querying...' : 'Query'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCloseMemoryQueryResults}
+                      disabled={!memQueryOpen}
+                      aria-label="Close query results"
+                      title="Close query results"
+                      className="inline-flex items-center justify-center p-1 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] disabled:opacity-40 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <select
                     value={memQueryEngine}
-                    onChange={(e) =>
-                      setMemQueryEngine(e.target.value === 'docs' ? 'docs' : 'code')
+                    onChange={(e) => {
+                      const nextEngine = e.target.value === 'docs' ? 'docs' : 'code';
+                      setMemQueryEngine(nextEngine);
+                      onPatchIndexedDocPrefs({ memQueryEngine: nextEngine });
+                    }}
+                    aria-label="Index search engine"
+                    title={
+                      memQueryEngine === 'code'
+                        ? resolveEngineDisplay(
+                            'codebase-memory',
+                            status?.toolVersions || activity?.toolVersions,
+                            activity?.servers
+                          ).tooltip
+                        : resolveEngineDisplay(
+                            'ladybug-memory',
+                            status?.toolVersions || activity?.toolVersions,
+                            activity?.servers
+                          ).tooltip
                     }
-                    aria-label="Memory search engine"
                     className="px-2 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
                   >
-                    <option value="code">Code AST (codebase-memory)</option>
-                    <option value="docs">Docs &amp; ADRs (LadybugDB BM25)</option>
+                    <option value="code">Source Symbols (Code &amp; Call Graph)</option>
+                    <option value="docs">Architecture &amp; Docs (Full-Text Search)</option>
                   </select>
                   <input
                     type="text"
@@ -1933,16 +2600,8 @@ export function MemoryToolingPanel({
                     }
                     className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
                   />
-                  <button
-                    type="submit"
-                    disabled={memQueryLoading}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
-                  >
-                    <Search className="w-3 h-3" />
-                    <span>{memQueryLoading ? 'Querying...' : 'Query'}</span>
-                  </button>
                 </div>
-                {memQueryOutput !== null && (
+                {memQueryOpen && memQueryOutput !== null && (
                   <pre className="max-h-40 overflow-auto p-2 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] font-mono text-[11px] text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap">
                     {typeof memQueryOutput === 'object' &&
                     memQueryOutput !== null &&
@@ -1957,17 +2616,17 @@ export function MemoryToolingPanel({
           </CollapsibleSectionCard>
         </div>
 
-        {/* Panel 6: Recent Memory & Decision Operations */}
+        {/* Panel 6: Recent Index & Decision Operations */}
         <CollapsibleSectionCard
           id="panel-recent-ops"
-          title="Recent Memory & Decision Operations"
+          title="Recent Index & Decision Operations"
           icon={<Terminal className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] shrink-0" />}
           rightMeta={
             <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
               {activity?.events.length ?? 0} events
             </span>
           }
-          explanation="A live chronological activity feed of individual commands handled across all memory and decision services. Each row names the service, the action it ran, the item or workspace it checked, whether it succeeded, how fast it completed in milliseconds, and the timestamp."
+          explanation="A live chronological audit log of recent work completed by your local indexing and triage services. Each row shows which engine handled the job, the action and file or module involved, whether it succeeded, how fast it ran in milliseconds, and when it completed."
           collapsed={Boolean(collapsedPanels['recentOps'])}
           helpOpen={Boolean(openHelpPanels['recentOps'])}
           onToggleCollapse={() => togglePanelCollapsed('recentOps')}
@@ -1979,36 +2638,48 @@ export function MemoryToolingPanel({
             </div>
           ) : (
             <div className="max-h-60 overflow-y-auto divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
-              {(activity?.events || []).slice(0, 20).map((ev) => (
-                <div
-                  key={ev.id}
-                  className="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                      {ev.server}
-                    </span>
-                    <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
-                    <span className="text-[#1D4ED8] dark:text-[#60A5FA]">{ev.op}</span>
-                    <span className="text-[#57534E] dark:text-[#9CA3AF] truncate max-w-[260px]">
-                      {ev.target}
-                    </span>
+              {(activity?.events || []).slice(0, 20).map((ev) => {
+                const engineMeta = resolveEngineDisplay(
+                  ev.server,
+                  status?.toolVersions || activity?.toolVersions,
+                  activity?.servers
+                );
+                return (
+                  <div
+                    key={ev.id}
+                    className="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                        <OperationalBrandLabel
+                          label={engineMeta.shortLabel}
+                          brand={engineMeta.brand}
+                          version={engineMeta.version}
+                          align="left"
+                        />
+                      </span>
+                      <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
+                      <span className="text-[#1D4ED8] dark:text-[#60A5FA]">{ev.op}</span>
+                      <span className="text-[#57534E] dark:text-[#9CA3AF] truncate max-w-[260px]">
+                        {ev.target}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 text-[#57534E] dark:text-[#9CA3AF]">
+                      <span
+                        className={
+                          ev.status === 'ok'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-700 dark:text-red-400'
+                        }
+                      >
+                        {ev.status}
+                      </span>
+                      <span>{ev.durationMs}ms</span>
+                      <span>{formatClock(ev.ts)}</span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0 text-[#57534E] dark:text-[#9CA3AF]">
-                    <span
-                      className={
-                        ev.status === 'ok'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-red-700 dark:text-red-400'
-                      }
-                    >
-                      {ev.status}
-                    </span>
-                    <span>{ev.durationMs}ms</span>
-                    <span>{formatClock(ev.ts)}</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </CollapsibleSectionCard>
@@ -2020,10 +2691,10 @@ export function MemoryToolingPanel({
         role="tabpanel"
         aria-labelledby="mem-subtab-architecture"
         hidden={subTab !== 'architecture'}
-        className="grid grid-cols-1 lg:grid-cols-12 gap-4"
+        className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-stretch"
       >
-        <section className="lg:col-span-7 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+        <section className="lg:col-span-7 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 shrink-0">
             <h3 className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
               <Layers className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
               <span>Architecture &amp; Dependency Map</span>
@@ -2033,10 +2704,14 @@ export function MemoryToolingPanel({
             </span>
           </div>
 
-          <div className="rounded-md border border-[#E5E0D5] dark:border-[#262B36] overflow-hidden">
+          <div
+            ref={archWrapRef}
+            className="rounded-md border border-[#E5E0D5] dark:border-[#262B36] overflow-hidden lg:relative lg:flex-1 min-h-[260px]"
+          >
             <svg
-              viewBox="0 0 620 365"
-              className="w-full h-auto block"
+              viewBox={`0 0 620 ${svgH}`}
+              preserveAspectRatio="xMidYMid meet"
+              className="w-full h-auto lg:absolute lg:inset-0 lg:h-full block"
               role="img"
               aria-label="ExoNovel crate architecture diagram"
             >
@@ -2063,14 +2738,14 @@ export function MemoryToolingPanel({
                 </marker>
               </defs>
 
-              <rect x="0" y="0" width="620" height="365" fill={svgPalette.panelBg} />
+              <rect x="0" y="0" width="620" height={svgH} fill={svgPalette.panelBg} />
 
               {/* Layer backdrops */}
               <rect
                 x="18"
                 y="16"
                 width="584"
-                height="108"
+                height={layer1H}
                 rx="8"
                 fill={svgPalette.layerBg}
                 stroke={svgPalette.layerStroke}
@@ -2087,40 +2762,21 @@ export function MemoryToolingPanel({
 
               <rect
                 x="18"
-                y="134"
+                y={layer2Y}
                 width="584"
-                height="106"
+                height={layer1H}
                 rx="8"
                 fill={svgPalette.layerBg}
                 stroke={svgPalette.layerStroke}
               />
               <text
                 x="28"
-                y="150"
+                y={layer2Y + 16}
                 fontSize="10"
                 fontWeight="600"
                 fill={svgPalette.textMuted}
               >
                 LAYER 2 · SHARED ISOMORPHIC LEPTOS UI &amp; CRDT CORE
-              </text>
-
-              <rect
-                x="18"
-                y="250"
-                width="584"
-                height="102"
-                rx="8"
-                fill={svgPalette.layerBg}
-                stroke={svgPalette.layerStroke}
-              />
-              <text
-                x="28"
-                y="266"
-                fontSize="10"
-                fontWeight="600"
-                fill={svgPalette.textMuted}
-              >
-                LAYER 3 · AI STUDIO SYNC &amp; MEMORY CONSOLE (ISOLATED FROM PROD BUILD)
               </text>
 
               {/* Dependency edges */}
@@ -2153,6 +2809,7 @@ export function MemoryToolingPanel({
                 const box = crateCoords[c.name];
                 if (!box) return null;
                 const selected = c.name === selectedCrate;
+                const cy = box.y + box.h / 2;
                 return (
                   <g
                     key={c.name}
@@ -2181,7 +2838,7 @@ export function MemoryToolingPanel({
                     />
                     <text
                       x={box.x + 12}
-                      y={box.y + 22}
+                      y={cy - 12}
                       fontSize="12"
                       fontWeight="700"
                       fontFamily="monospace"
@@ -2191,7 +2848,7 @@ export function MemoryToolingPanel({
                     </text>
                     <text
                       x={box.x + 12}
-                      y={box.y + 39}
+                      y={cy + 5}
                       fontSize="10"
                       fill={svgPalette.textMuted}
                     >
@@ -2199,7 +2856,7 @@ export function MemoryToolingPanel({
                     </text>
                     <text
                       x={box.x + 12}
-                      y={box.y + 55}
+                      y={cy + 21}
                       fontSize="10"
                       fontFamily="monospace"
                       fill={svgPalette.textMuted}
@@ -2353,16 +3010,16 @@ export function MemoryToolingPanel({
       >
         <div
           className={`grid gap-4 items-stretch ${
-            openDoc && !docListCollapsed
+            docPaneOpen && openDoc && !docListCollapsed
               ? 'grid-cols-1 lg:grid-cols-2'
               : 'grid-cols-1'
           }`}
         >
-          {(!openDoc || !docListCollapsed) && (
+          {(!docPaneOpen || !openDoc || !docListCollapsed) && (
             <section
               aria-label="Indexed documentation list"
               className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden ${
-                openDoc ? 'lg:h-[72vh] min-h-[26rem]' : ''
+                docPaneOpen && openDoc ? 'lg:h-[72vh] min-h-[26rem]' : ''
               }`}
             >
               <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between gap-2">
@@ -2375,17 +3032,31 @@ export function MemoryToolingPanel({
                     {filteredDocs.length} / {graph?.docs.length ?? 0}
                   </span>
                 </div>
-                {openDoc && (
-                  <button
-                    type="button"
-                    onClick={() => setDocListCollapsed(true)}
-                    aria-label="Collapse indexed docs list"
-                    title="Collapse docs list for full-width reading & editing"
-                    className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
-                  >
-                    <PanelLeftClose className="w-3.5 h-3.5" />
-                  </button>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!docPaneOpen && selectedDocPath && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenSelectedPane()}
+                      aria-label="Open document viewer and editor"
+                      title={`Open viewer/editor for ${selectedDocPath}`}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[11px] font-medium text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] whitespace-nowrap shrink-0"
+                    >
+                      <PanelRightOpen className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                      <span>Open Editor</span>
+                    </button>
+                  )}
+                  {docPaneOpen && openDoc && (
+                    <button
+                      type="button"
+                      onClick={() => setDocListCollapsed(true)}
+                      aria-label="Collapse indexed docs list"
+                      title="Collapse docs list for full-width reading & editing"
+                      className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                    >
+                      <PanelLeftClose className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="p-3.5 pb-2.5 space-y-2.5 border-b border-[#E5E0D5] dark:border-[#262B36]">
@@ -2395,7 +3066,7 @@ export function MemoryToolingPanel({
                     <input
                       type="text"
                       value={docSearch}
-                      onChange={(e) => setDocSearch(e.target.value)}
+                      onChange={(e) => handleDocSearchChange(e.target.value)}
                       placeholder="Filter indexed ADRs, guides, and skills..."
                       aria-label="Filter indexed documentation"
                       className="w-full pl-8 pr-3 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]"
@@ -2405,7 +3076,7 @@ export function MemoryToolingPanel({
                   <div className="flex flex-wrap items-center gap-1 text-xs">
                     <button
                       type="button"
-                      onClick={() => setDocKindFilter('all')}
+                      onClick={() => handleDocKindChange('all')}
                       className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
                         docKindFilter === 'all'
                           ? 'bg-[#1D4ED8] text-white'
@@ -2418,7 +3089,7 @@ export function MemoryToolingPanel({
                       <button
                         key={k.kind}
                         type="button"
-                        onClick={() => setDocKindFilter(k.kind)}
+                        onClick={() => handleDocKindChange(k.kind)}
                         className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
                           docKindFilter === k.kind
                             ? 'bg-[#1D4ED8] text-white'
@@ -2434,33 +3105,50 @@ export function MemoryToolingPanel({
 
               <div
                 className={`divide-y divide-[#E5E0D5] dark:divide-[#262B36] px-2 ${
-                  openDoc ? 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden' : ''
+                  docPaneOpen && openDoc
+                    ? 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden'
+                    : ''
                 }`}
               >
                 {filteredDocs.map((doc) => {
-                  const isOpen = openDoc?.path === doc.path;
+                  const isSelected = selectedDocPath === doc.path;
                   return (
                     <button
                       key={doc.path}
                       type="button"
-                      aria-current={isOpen ? 'true' : undefined}
+                      aria-current={isSelected ? 'true' : undefined}
                       onClick={() => void handleOpenDoc(doc.path)}
                       className={`w-full py-2.5 px-2 rounded text-left transition-colors flex flex-wrap items-start justify-between gap-2 ${
-                        isOpen
+                        isSelected
                           ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
                           : 'hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]'
                       }`}
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
-                          <FileText
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              isOpen
-                                ? 'text-[#1D4ED8] dark:text-[#93C5FD]'
-                                : 'text-[#57534E] dark:text-[#9CA3AF]'
-                            }`}
-                          />
-                          <span className="truncate">{doc.title}</span>
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <div className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5 min-w-0">
+                            <FileText
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isSelected
+                                  ? 'text-[#1D4ED8] dark:text-[#93C5FD]'
+                                  : 'text-[#57534E] dark:text-[#9CA3AF]'
+                              }`}
+                            />
+                            <span className="truncate">{doc.title}</span>
+                          </div>
+                          {doc.hasImages && (
+                            <span
+                              title={`Contains ${doc.imageCount ?? 1} embedded ${
+                                (doc.imageCount ?? 1) === 1 ? 'image' : 'images'
+                              }`}
+                              aria-label={`Contains ${doc.imageCount ?? 1} embedded ${
+                                (doc.imageCount ?? 1) === 1 ? 'image' : 'images'
+                              }`}
+                              className="inline-flex items-center justify-center shrink-0 text-[#1D4ED8] dark:text-[#60A5FA]"
+                            >
+                              <ImageIcon className="w-3.5 h-3.5" />
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate">
                           {doc.path} · {doc.kind} · {doc.status}
@@ -2483,7 +3171,7 @@ export function MemoryToolingPanel({
             </section>
           )}
 
-          {openDoc && (
+          {docPaneOpen && openDoc && (
             <section
               aria-label={`Document viewer: ${openDoc.path}`}
               className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden lg:h-[72vh] min-h-[28rem]"
@@ -2535,7 +3223,12 @@ export function MemoryToolingPanel({
                           key={item.id}
                           type="button"
                           aria-pressed={active}
-                          onClick={() => setDocMode(item.id)}
+                          onClick={() => {
+                            if (item.id === 'edit' && !isDocDirty) {
+                              setDocDraft(openDoc.content);
+                            }
+                            setDocMode(item.id);
+                          }}
                           className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
                             active
                               ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] shadow-xs'
@@ -2605,10 +3298,12 @@ export function MemoryToolingPanel({
                         const act = pendingDocAction;
                         setPendingDocAction(null);
                         if (act.type === 'close') {
+                          setDocDraft(openDoc.content);
                           setDocListCollapsed(false);
-                          setOpenDoc(null);
+                          setDocPaneOpen(false);
+                          onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
                         } else {
-                          void loadDocImmediate(act.path);
+                          void loadDocImmediate(act.path, { openPane: true });
                         }
                       }}
                       className="px-2.5 py-1 rounded border border-amber-400/60 hover:bg-amber-100 dark:hover:bg-amber-900/40 whitespace-nowrap"
@@ -2664,7 +3359,8 @@ export function MemoryToolingPanel({
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#9CA3AF] tabular-nums shrink-0">
                       <span>
-                        Saving updates workspace file, LadybugDB graph, Codebase AST, and Sync Console changes.
+                        Saving updates workspace file, Architecture &amp; Docs Graph, Source Symbol
+                        Graph, and Sync Console changes.
                       </span>
                       <span>{docDraft.split('\n').length} lines · Ctrl/Cmd+S to save</span>
                     </div>
@@ -2702,14 +3398,31 @@ export function MemoryToolingPanel({
             <div>
               <h2 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                <span>Cross-Account LadybugDB Lesson Persistence</span>
+                <span>Cross-Account Lesson Persistence</span>
               </h2>
               <p className="mt-0.5 text-[#57534E] dark:text-[#9CA3AF]">
                 Lessons synchronize automatically between{' '}
-                <code className="font-mono">Neon sync_console.memory_lessons</code>,{' '}
-                <code className="font-mono">docs/memory-lessons.json</code>, and local{' '}
-                <code className="font-mono">LadybugDB :3177</code> so every AI Studio account
-                inherits verified guardrails without relying only on manual Git pushes.
+                <OperationalBrandLabel
+                  label="Shared DB"
+                  brand={
+                    (status?.toolVersions || activity?.toolVersions)?.lessonsDb.brand ||
+                    'Neon PostgreSQL'
+                  }
+                  version={(status?.toolVersions || activity?.toolVersions)?.lessonsDb.version}
+                  detail="sync_console.memory_lessons"
+                  align="left"
+                />
+                , <code className="font-mono">docs/memory-lessons.json</code>, and the local{' '}
+                <OperationalBrandLabel
+                  label="Architecture & Docs Graph"
+                  brand={
+                    (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
+                    'LadybugDB'
+                  }
+                  version={(status?.toolVersions || activity?.toolVersions)?.docsGraph.version}
+                />{' '}
+                so every AI Studio account inherits verified guardrails without relying only on
+                manual Git pushes.
               </p>
             </div>
             <button
@@ -2722,7 +3435,7 @@ export function MemoryToolingPanel({
                 className={`w-3.5 h-3.5 ${lessonSyncing ? 'animate-spin' : ''}`}
               />
               <span>
-                {lessonSyncing ? 'Syncing...' : 'Sync Neon <-> Git <-> LadybugDB'}
+                {lessonSyncing ? 'Syncing...' : 'Sync Shared DB <-> Git <-> Docs Graph'}
               </span>
             </button>
           </div>

@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 APPLET_ROOT = Path(os.environ.get("APPLET_ROOT", "/app/applet"))
@@ -83,6 +84,14 @@ def _now_iso() -> str:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def _log(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[{_now_iso()}] {msg}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def _write_progress(
@@ -839,6 +848,161 @@ def _ensure_decision_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> bo
     return changed
 
 
+def _head_hf_file(url: str, timeout: float = 15.0) -> tuple[int, str]:
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": "curl/8.5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw_len = resp.headers.get("Content-Length") or resp.headers.get("X-Linked-Size") or "0"
+        size = int(raw_len) if str(raw_len).isdigit() else 0
+        etag = str(resp.headers.get("ETag") or "").strip().strip('"')
+        return size, etag
+
+
+def _download_file_range_resumable(
+    url: str,
+    dest: Path,
+    remote_size: int,
+    fname: str,
+    reason: str,
+    pct_start: int,
+    pct_end: int,
+) -> None:
+    """Download file reliably using 16MB HTTP Range chunks (fast CDN path) + .part resume."""
+    part = dest.with_name(f"{fname}.part")
+    legacy_tmp = dest.with_name(f"{fname}.tmp")
+    legacy_tmp.unlink(missing_ok=True)
+
+    downloaded = part.stat().st_size if part.is_file() else 0
+    if remote_size > 0 and downloaded > remote_size:
+        part.unlink(missing_ok=True)
+        downloaded = 0
+
+    chunk_span = 4 * 1024 * 1024
+    max_workers = 4
+    last_progress_at = 0.0
+
+    def _emit(cur_bytes: int, force_emit: bool = False) -> None:
+        nonlocal last_progress_at
+        now = time.monotonic()
+        if not force_emit and now - last_progress_at < 1.2 and cur_bytes < (remote_size or cur_bytes + 1):
+            return
+        last_progress_at = now
+        if remote_size > 0:
+            ratio = min(1.0, max(0.0, cur_bytes / remote_size))
+            pct = pct_start + int(round((pct_end - pct_start) * ratio))
+            done_mb = max(0, int(round(cur_bytes / (1024 * 1024))))
+            total_mb = max(1, int(round(remote_size / (1024 * 1024))))
+            desc = (
+                f"Downloading decision classifier weights ({fname} · {done_mb} / {total_mb} MB)..."
+                if remote_size >= 4 * 1024 * 1024
+                else f"Downloading decision classifier asset ({fname})..."
+            )
+        else:
+            pct = pct_start
+            desc = f"Downloading decision classifier asset ({fname})..."
+        _write_progress(True, pct, "decision-weights", desc, reason)
+
+    def _fetch_single_range(start_off: int, end_off: int) -> bytes:
+        expected_len = (end_off - start_off) + 1
+        attempts = 0
+        last_exc: Exception | None = None
+        while attempts < 5:
+            attempts += 1
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "Range": f"bytes={start_off}-{end_off}",
+                        "User-Agent": "curl/8.5.0",
+                    },
+                )
+                t_start = time.monotonic()
+                with urllib.request.urlopen(req, timeout=18.0) as resp:
+                    status = getattr(resp, "status", 200)
+                    if status == 200 and start_off == 0 and remote_size <= chunk_span:
+                        data = resp.read()
+                    elif status == 206 or status == 200:
+                        bufs: list[bytes] = []
+                        total_read = 0
+                        while total_read < expected_len:
+                            piece = resp.read(min(512 * 1024, expected_len - total_read))
+                            if not piece:
+                                break
+                            bufs.append(piece)
+                            total_read += len(piece)
+                            if time.monotonic() - t_start > 22.0 and total_read < expected_len:
+                                raise TimeoutError(
+                                    f"Slow chunk stream ({total_read}/{expected_len} bytes in >22s)"
+                                )
+                        data = b"".join(bufs)
+                    else:
+                        raise RuntimeError(f"Unexpected HTTP {status}")
+                if len(data) != expected_len:
+                    raise RuntimeError(
+                        f"Short range read ({len(data)} != {expected_len}) for bytes={start_off}-{end_off}"
+                    )
+                return data
+            except Exception as exc:
+                last_exc = exc
+                _log(
+                    f"Retry {attempts}/5 for {fname} [{start_off}-{end_off}]: {exc}"
+                )
+                time.sleep(min(5.0, 1.0 * attempts))
+        raise RuntimeError(
+            f"Failed downloading {fname} range {start_off}-{end_off}: {last_exc}"
+        )
+
+    if remote_size <= 0:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
+        with urllib.request.urlopen(req, timeout=45.0) as resp, open(part, "wb") as fh:
+            while True:
+                buf = resp.read(512 * 1024)
+                if not buf:
+                    break
+                fh.write(buf)
+                downloaded += len(buf)
+                _emit(downloaded)
+    else:
+        _emit(downloaded, force_emit=True)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while downloaded < remote_size:
+                batch_ranges: list[tuple[int, int]] = []
+                cursor = downloaded
+                for _ in range(max_workers):
+                    if cursor >= remote_size:
+                        break
+                    r_end = min(remote_size - 1, cursor + chunk_span - 1)
+                    batch_ranges.append((cursor, r_end))
+                    cursor = r_end + 1
+                batch_t0 = time.monotonic()
+                futures = [
+                    pool.submit(_fetch_single_range, r_start, r_end)
+                    for r_start, r_end in batch_ranges
+                ]
+                chunks = [fut.result() for fut in futures]
+                mode = "ab" if downloaded > 0 else "wb"
+                with open(part, mode) as fh:
+                    for chunk in chunks:
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                dt = max(0.01, time.monotonic() - batch_t0)
+                batch_mb = sum(len(c) for c in chunks) / (1024 * 1024)
+                _log(
+                    f"Downloaded {fname}: {downloaded // (1024 * 1024)}/{remote_size // (1024 * 1024)} MB ({batch_mb / dt:.2f} MB/s)"
+                )
+                _emit(downloaded, force_emit=True)
+
+    actual_size = part.stat().st_size if part.is_file() else 0
+    if actual_size == 0 or (remote_size > 0 and actual_size != remote_size):
+        raise RuntimeError(
+            f"Size verification failed for {fname} ({actual_size} != {remote_size})"
+        )
+    part.replace(dest)
+
+
 def _ensure_julia_model(specs: dict, reason: str, force: bool = False) -> tuple[bool, str]:
     repo = str(specs.get("julia_model_repo") or "SupersonicLabs/Julia-1-ONNX")
     files = list(
@@ -848,44 +1012,88 @@ def _ensure_julia_model(specs: dict, reason: str, force: bool = False) -> tuple[
     target_sha = str(specs.get("julia_model_sha") or "").strip()
     DECISION_MODEL_DIR.mkdir(parents=True, exist_ok=True)
     sha_file = DECISION_MODEL_DIR / ".upstream-sha"
+    meta_file = DECISION_MODEL_DIR / ".file-meta.json"
     local_sha = sha_file.read_text(encoding="utf-8").strip() if sha_file.is_file() else ""
-    files_ready = all((DECISION_MODEL_DIR / f).is_file() and (DECISION_MODEL_DIR / f).stat().st_size > 0 for f in files)
+    try:
+        file_meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
+    except Exception:
+        file_meta = {}
 
+    # Clean stale legacy .tmp partials safely
+    for stale in DECISION_MODEL_DIR.glob("*.tmp"):
+        stale.unlink(missing_ok=True)
+
+    files_ready = all(
+        (DECISION_MODEL_DIR / f).is_file() and (DECISION_MODEL_DIR / f).stat().st_size > 0
+        for f in files
+    )
     if files_ready and not force and (not target_sha or target_sha == local_sha):
         return False, local_sha or target_sha
 
     updated = False
-    all_ok = True
+    n_files = max(1, len(files))
     for idx, fname in enumerate(files):
         dest = DECISION_MODEL_DIR / fname
-        need_file = force or (target_sha and target_sha != local_sha) or not dest.is_file() or dest.stat().st_size == 0
-        if not need_file:
-            continue
         url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
-        tmp = DECISION_MODEL_DIR / f"{fname}.tmp"
-        _write_progress(
-            True,
-            76 + min(6, idx * 2),
-            "decision-model",
-            f"Downloading D: Julia-1-ONNX ({fname})...",
-            reason,
-        )
+        remote_size = 0
+        remote_etag = ""
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ExoNovel-Memory-Sync"})
-            with urllib.request.urlopen(req, timeout=180.0) as resp, open(tmp, "wb") as fh:
-                while True:
-                    chunk = resp.read(1024 * 512)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-            if tmp.stat().st_size == 0:
-                raise RuntimeError(f"Empty download for {fname}")
-            tmp.replace(dest)
-            updated = True
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            all_ok = False
-    if all_ok and target_sha:
+            remote_size, remote_etag = _head_hf_file(url, timeout=15.0)
+        except Exception as exc:
+            _log(f"HEAD failed for {fname}: {exc}")
+
+        cur_meta = file_meta.get(fname) if isinstance(file_meta, dict) else None
+        disk_size = dest.stat().st_size if dest.is_file() else 0
+        size_matches = bool(
+            dest.is_file()
+            and disk_size > 0
+            and (remote_size == 0 or disk_size == remote_size)
+        )
+        etag_matches = bool(
+            isinstance(cur_meta, dict)
+            and remote_etag
+            and cur_meta.get("etag") == remote_etag
+        )
+        sha_matches = bool(
+            (not target_sha)
+            or (target_sha == local_sha)
+            or (isinstance(cur_meta, dict) and cur_meta.get("sha") == target_sha)
+        )
+
+        # If file on disk already matches exact remote byte length (e.g., tokenizer.json saved earlier)
+        # and remote ETag wasn't invalidated for a different recorded file, verify & keep it without re-fetching.
+        if not force and size_matches and (sha_matches or etag_matches or (remote_size > 0 and cur_meta is None)):
+            if isinstance(file_meta, dict):
+                file_meta[fname] = {
+                    "sha": target_sha or local_sha,
+                    "size": disk_size,
+                    "etag": remote_etag,
+                }
+                meta_file.write_text(json.dumps(file_meta, indent=2) + "\n", encoding="utf-8")
+            continue
+
+        pct_start = 75 + int(round((idx / n_files) * 13))
+        pct_end = 75 + int(round(((idx + 1) / n_files) * 13))
+        _log(f"Downloading classifier asset {fname} (remote_size={remote_size})...")
+        _download_file_range_resumable(
+            url=url,
+            dest=dest,
+            remote_size=remote_size,
+            fname=fname,
+            reason=reason,
+            pct_start=pct_start,
+            pct_end=pct_end,
+        )
+        if isinstance(file_meta, dict):
+            file_meta[fname] = {
+                "sha": target_sha or local_sha,
+                "size": dest.stat().st_size,
+                "etag": remote_etag,
+            }
+            meta_file.write_text(json.dumps(file_meta, indent=2) + "\n", encoding="utf-8")
+        updated = True
+
+    if target_sha:
         sha_file.write_text(target_sha + "\n", encoding="utf-8")
     return updated, target_sha or local_sha
 
@@ -929,13 +1137,13 @@ def _ensure_decision_daemon(force_restart: bool) -> dict:
                 stderr=lf,
                 start_new_session=True,
             )
-        for _ in range(45):
+        for _ in range(100):
             if _http_ok(health_url, timeout=1.0):
                 break
             time.sleep(0.25)
 
     try:
-        with urllib.request.urlopen(health_url, timeout=3.0) as r:
+        with urllib.request.urlopen(health_url, timeout=5.0) as r:
             return json.loads(r.read().decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "ready": False, "error": str(exc)}
@@ -1044,14 +1252,26 @@ def _index_codebase(force: bool) -> dict:
         return {"ok": True, "output": r.stdout.strip()[:400]}
 
 
+def _has_indexed_codebase_db() -> bool:
+    cache_dir = Path("/root/.cache/codebase-memory-mcp")
+    if not cache_dir.is_dir():
+        return False
+    for p in cache_dir.iterdir():
+        if p.is_file() and p.suffix == ".db" and p.name not in ("_config.db", "activity.db") and p.stat().st_size > 0:
+            return True
+    return False
+
+
 def _everything_installed_and_healthy() -> bool:
     return (
         Path("/usr/local/bin/codebase-memory-mcp").is_file()
         and Path("/usr/local/bin/opencode").is_file()
         and (VENV_DIR / "bin" / "python").is_file()
         and (DECISION_VENV_DIR / "bin" / "python").is_file()
+        and (DECISION_MODEL_DIR / "tokenizer.json").is_file()
         and (DECISION_MODEL_DIR / "model.onnx").is_file()
         and (DECISION_MODEL_DIR / "model.onnx.data").is_file()
+        and _has_indexed_codebase_db()
         and OPENCODE_CFG_FILE.is_file()
         and _http_ok(f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/health", timeout=1.0)
         and _http_ok(f"http://{LADYBUG_HOST}:{DECISION_PORT}/health", timeout=1.0)
@@ -1060,9 +1280,9 @@ def _everything_installed_and_healthy() -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Event-driven bootstrapper/hot-swapper for ExoNovel memory tooling and OpenCode v2"
+        description="Event-driven bootstrapper/hot-swapper for ExoNovel indexing, docs graph, and decision runtimes"
     )
-    parser.add_argument("--offline", action="store_true", help="Skip GitHub ETag/raw check")
+    parser.add_argument("--offline", action="store_true", help="Skip upstream ETag/raw check")
     parser.add_argument("--if-changed", action="store_true", help="Exit immediately doing zero work unless code/versions differ")
     parser.add_argument("--force", action="store_true", help="Bypass ETag & re-sync/re-index cleanly")
     parser.add_argument("--no-block-errors", action="store_true", help="Return 0 cleanly after logging error JSON")
@@ -1123,70 +1343,78 @@ def main() -> int:
                         "ladybug_health": ladybug_health,
                     }
                     _save_state(updated_state)
-                    print(json.dumps({"ok": True, "changed": True, "docs_synced_only": True}))
+                    print(json.dumps({"ok": True, "changed": True, "docs_synced_only": True}), flush=True)
                     return 0
 
-                if not PROGRESS_FILE.is_file():
+                should_reset_progress = not PROGRESS_FILE.is_file()
+                if not should_reset_progress:
+                    try:
+                        prev_prog = json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+                        should_reset_progress = bool(prev_prog.get("active")) or int(prev_prog.get("percent", 0)) < 100
+                    except Exception:
+                        should_reset_progress = True
+                if should_reset_progress:
                     _write_progress(
                         False,
                         100,
                         "ready",
-                        "Memory indexes, L/M/S models & D: Julia-1-ONNX ready",
+                        "Docs Graph, Symbol Graph, Assistant Tiers & Decision Classifier ready",
                         args.reason,
                     )
-                print(json.dumps({"ok": True, "changed": False, "noop": True}))
+                print(json.dumps({"ok": True, "changed": False, "noop": True}), flush=True)
                 return 0
 
+            _log(f"Bootstrap started (reason={args.reason}, force={args.force})")
             _write_progress(
                 True,
                 8,
                 "checking",
-                "Detected changes; preparing memory & model hot-swap...",
+                "Detected changes; preparing knowledge, symbol & decision runtimes...",
                 args.reason,
             )
 
             specs = bundle["specs"]
             _write_progress(
                 True,
-                18,
+                16,
                 "uv",
-                "Verifying uv environment tool...",
+                "Verifying Python package runner...",
                 args.reason,
             )
             uv_bin = _ensure_uv(specs["uv_installer_url"])
 
             _write_progress(
                 True,
-                30,
-                "codebase-memory",
-                f"Checking codebase-memory-mcp ({specs['codebase_memory_version']})...",
+                26,
+                "symbol-graph",
+                f"Checking source symbol indexer ({specs['codebase_memory_version']})...",
                 args.reason,
             )
             cbm_updated, cbm_actual_ver = _ensure_codebase_memory(specs, state)
 
             _write_progress(
                 True,
-                42,
-                "opencode",
-                f"Checking OpenCode CLI (v{specs.get('opencode_version', '2.4.4')})...",
+                36,
+                "coding-cli",
+                f"Checking assistant CLI (v{specs.get('opencode_version', '2.4.4')})...",
                 args.reason,
             )
             oc_updated, oc_actual_ver = _ensure_opencode(specs)
 
             _write_progress(
                 True,
-                54,
-                "ladybug-venv",
-                "Checking LadybugDB Python environment...",
+                46,
+                "docs-graph-venv",
+                "Checking docs & architecture graph environment...",
                 args.reason,
             )
             venv_updated = _ensure_ladybug_venv(uv_bin, specs["ladybug_pip_specs"], state)
 
             _write_progress(
                 True,
-                64,
+                55,
                 "decision-venv",
-                "Checking D: Julia-1-ONNX runtime dependencies...",
+                "Checking local decision classifier runtime dependencies...",
                 args.reason,
             )
             decision_specs = specs.get("decision_pip_specs") or [
@@ -1200,62 +1428,43 @@ def main() -> int:
             dec_venv_updated = _ensure_decision_venv(uv_bin, decision_specs, state)
             scripts_updated = _sync_runtime_scripts(bundle)
 
-            if venv_updated or scripts_updated:
-                _write_progress(
-                    True,
-                    70,
-                    "hot-swap",
-                    "Hot-swapping LadybugDB service & syncing docs...",
-                    args.reason,
-                )
-            else:
-                _write_progress(
-                    True,
-                    70,
-                    "ladybug-sync",
-                    "Syncing LadybugDB ADR, skill & lesson memory...",
-                    args.reason,
-                )
+            _write_progress(
+                True,
+                62,
+                "docs-graph-sync",
+                "Hot-swapping Docs Graph service & syncing architecture/lessons..."
+                if (venv_updated or scripts_updated)
+                else "Syncing ADRs, skills & lesson graph...",
+                args.reason,
+            )
             ladybug_health = _ensure_ladybug_daemon(
                 force_restart=(venv_updated or scripts_updated),
                 do_sync=(scripts_updated or code_changed or upstream_changed or args.force),
             )
 
-            julia_updated, julia_sha = _ensure_julia_model(
-                specs,
-                args.reason,
-                force=False,
-            )
             _write_progress(
                 True,
-                82,
-                "decision-daemon",
-                "Warming D: local/julia-1-onnx decision server on :3178...",
-                args.reason,
-            )
-            decision_health = _ensure_decision_daemon(
-                force_restart=(dec_venv_updated or scripts_updated or julia_updated)
-            )
-
-            _write_progress(
-                True,
-                89,
-                "opencode-models",
-                "Verifying L/M/S OpenCode Free models & D: local/julia-1-onnx...",
+                67,
+                "assistant-tiers",
+                "Verifying L/M/S assistant tiers & decision classifier routing...",
                 args.reason,
             )
             oc_cfg_changed, free_models, resolved_tiers, repaired_tiers = _sync_opencode_config(bundle)
 
             _write_progress(
                 True,
-                95,
+                71,
                 "code-index",
-                "Indexing codebase AST & call graph...",
+                "Indexing source symbols & call graph...",
                 args.reason,
             )
-            code_index = _index_codebase(force=(cbm_updated or source_code_changed or args.force))
+            code_index = _index_codebase(
+                force=(cbm_updated or source_code_changed or args.force or not _has_indexed_codebase_db())
+            )
 
-            next_state = {
+            # Persist partial state right away so L/M/S/D tiers & AST counts appear immediately while weights download
+            interim_state = {
+                **state,
                 "updated_at": _now_iso(),
                 "upstream_repo": up.UPSTREAM_REPO,
                 "upstream_etag": bundle["upstream_etag"],
@@ -1271,14 +1480,36 @@ def main() -> int:
                 "model_tiers_repaired": repaired_tiers,
                 "ladybug_pip_specs": specs["ladybug_pip_specs"],
                 "decision_pip_specs": decision_specs,
+                "ladybug_health": ladybug_health,
+                "code_index": code_index,
+            }
+            _save_state(interim_state)
+
+            julia_updated, julia_sha = _ensure_julia_model(
+                specs,
+                args.reason,
+                force=False,
+            )
+            _write_progress(
+                True,
+                92,
+                "decision-daemon",
+                "Warming local decision classifier on :3178...",
+                args.reason,
+            )
+            decision_health = _ensure_decision_daemon(
+                force_restart=(dec_venv_updated or scripts_updated or julia_updated)
+            )
+
+            next_state = {
+                **interim_state,
+                "updated_at": _now_iso(),
                 "julia_model_sha": julia_sha,
                 "decision_health": decision_health,
                 "local_tooling_digest": local_tooling_sha,
                 "source_code_digest": source_sha,
                 "docs_digest": docs_sha,
                 "codebase_digest": code_sha,
-                "ladybug_health": ladybug_health,
-                "code_index": code_index,
                 "reloaded": {
                     "cbm_updated": cbm_updated,
                     "opencode_updated": oc_updated,
@@ -1294,22 +1525,24 @@ def main() -> int:
                 False,
                 100,
                 "ready",
-                "Memory indexes, L/M/S models & D: Julia-1-ONNX ready",
+                "Docs Graph, Symbol Graph, Assistant Tiers & Decision Classifier ready",
                 args.reason,
             )
-            print(json.dumps({"ok": True, "changed": True, **next_state}, indent=2))
+            _log("Bootstrap finished successfully (ready)")
+            print(json.dumps({"ok": True, "changed": True, **next_state}, indent=2), flush=True)
             return 0
         except Exception as exc:
+            _log(f"Bootstrap error: {exc}")
             _write_progress(
                 False,
                 0,
                 "error",
-                f"Memory sync error: {str(exc)[:180]}",
+                f"Engine sync error: {str(exc)[:180]}",
                 args.reason,
                 error=str(exc),
             )
             err_payload = {"ok": False, "error": str(exc), "at": _now_iso()}
-            print(json.dumps(err_payload, indent=2), file=sys.stderr)
+            print(json.dumps(err_payload, indent=2), file=sys.stderr, flush=True)
             return 0 if args.no_block_errors else 1
 
 

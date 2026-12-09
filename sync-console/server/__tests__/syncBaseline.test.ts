@@ -490,11 +490,122 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.equal(recovered.totalCount, 2);
   });
 
+  it('persists Indexed Docs selection, filters, and editor pane state in sync_console.settings', async () => {
+    const neonDb = await import('../neonDb.js');
+    let storedRow: {
+      status_panel_expanded: boolean;
+      theme: string;
+      settings_json: Record<string, unknown>;
+    } = {
+      status_panel_expanded: false,
+      theme: 'dark',
+      settings_json: {
+        activeTab: 'memory',
+      },
+    };
+    const mockPool = {
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('SELECT status_panel_expanded')) {
+          return { rows: [storedRow] };
+        }
+        if (sql.includes('INSERT INTO sync_console.settings') && sql.includes('DO UPDATE')) {
+          const statusPanelExpanded = Boolean(params[1]);
+          const theme = String(params[2] || 'light');
+          const patch = JSON.parse(String(params[3] || '{}')) as Record<string, unknown>;
+          storedRow = {
+            status_panel_expanded: statusPanelExpanded,
+            theme,
+            settings_json: { ...storedRow.settings_json, ...patch },
+          };
+          return { rows: [storedRow] };
+        }
+        return { rows: [] };
+      },
+    };
+    (neonDb.__setSyncNeonPoolForTests as (pool: unknown) => void)(mockPool);
+
+    const updated = await neonDb.updateSyncConsoleUiPrefsInDb({
+      indexedDocPath: 'docs/architecture/tenancy-architecture.md',
+      indexedDocSearch: 'tenancy',
+      indexedDocKind: 'architecture',
+      indexedDocPaneOpen: false,
+      memQueryOpen: true,
+      memQueryEngine: 'docs',
+      memQueryInput: 'RLS tenancy',
+      memQueryResultText: 'Matched 2 docs.',
+    });
+
+    assert.equal(updated.theme, 'dark');
+    assert.equal(updated.activeTab, 'memory');
+    assert.equal(updated.indexedDocPath, 'docs/architecture/tenancy-architecture.md');
+    assert.equal(updated.indexedDocSearch, 'tenancy');
+    assert.equal(updated.indexedDocKind, 'architecture');
+    assert.equal(updated.indexedDocPaneOpen, false);
+    assert.equal(updated.memQueryOpen, true);
+    assert.equal(updated.memQueryEngine, 'docs');
+    assert.equal(updated.memQueryInput, 'RLS tenancy');
+    assert.equal(updated.memQueryResultText, 'Matched 2 docs.');
+
+    const loaded = await neonDb.getSyncConsoleUiPrefsFromDb();
+    assert.equal(loaded.indexedDocPath, 'docs/architecture/tenancy-architecture.md');
+    assert.equal(loaded.indexedDocSearch, 'tenancy');
+    assert.equal(loaded.indexedDocKind, 'architecture');
+    assert.equal(loaded.indexedDocPaneOpen, false);
+    assert.equal(loaded.memQueryOpen, true);
+    assert.equal(loaded.memQueryEngine, 'docs');
+    assert.equal(loaded.memQueryInput, 'RLS tenancy');
+    assert.equal(loaded.memQueryResultText, 'Matched 2 docs.');
+
+    const closed = await neonDb.updateSyncConsoleUiPrefsInDb({ memQueryOpen: false });
+    assert.equal(closed.memQueryOpen, false);
+    assert.equal(closed.memQueryResultText, 'Matched 2 docs.');
+  });
+
+  it('detects embedded doc images outside code blocks and excludes sync-console from ExoNovel crates', async () => {
+    const memoryBridge = await import('../memoryBridge.js');
+
+    writeWorkspaceFile(
+      'docs/sample-with-images.md',
+      [
+        '# Doc With Diagrams',
+        '',
+        '![Overview](/diagrams/tenancy-overview.svg)',
+        '<img src="/diagrams/session-fsm-lifecycle.svg" alt="FSM" />',
+        '',
+        '```markdown',
+        '![Example Only](/diagrams/ignored.svg)',
+        '```',
+        'Inline example `![Inline](/diagrams/ignored2.svg)` should not count.',
+      ].join('\n')
+    );
+    writeWorkspaceFile(
+      'docs/sample-text-only.md',
+      '# Text Only\n\nNo diagrams outside code: `<img src="/x.svg" />`.'
+    );
+
+    const withImages = memoryBridge.detectDocEmbeddedImages('docs/sample-with-images.md', TEMP_ROOT);
+    assert.deepEqual(withImages, { hasImages: true, imageCount: 2 });
+
+    const textOnly = memoryBridge.detectDocEmbeddedImages('docs/sample-text-only.md', TEMP_ROOT);
+    assert.deepEqual(textOnly, { hasImages: false, imageCount: 0 });
+
+    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-app'), true);
+    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-frontend'), true);
+    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-server'), true);
+    assert.equal(memoryBridge.isExoNovelCrateName('sync-console'), false);
+    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-sync-console'), false);
+  });
+
   it('captures deployed gitSha and buildTime from ExoNovel /api/health during production probe', async () => {
     const deployedSha = 'f'.repeat(40);
     const builtAt = '2026-12-05T15:00:00Z';
     globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
       if (url.endsWith('/api/health')) {
         return new Response(
           JSON.stringify({

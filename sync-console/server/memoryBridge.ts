@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  getNeonPostgresVersion,
   syncMemoryLessonsWithDb,
   upsertMemoryLessonInDb,
   type MemoryLessonRecord,
@@ -68,6 +69,20 @@ export interface DecisionModelState {
   error?: string | null;
 }
 
+export interface MemoryToolBrandInfo {
+  brand: string;
+  version: string | null;
+  detail?: string;
+}
+
+export interface MemoryToolVersions {
+  docsGraph: MemoryToolBrandInfo;
+  symbolGraph: MemoryToolBrandInfo;
+  decisionClassifier: MemoryToolBrandInfo;
+  codingCli: MemoryToolBrandInfo;
+  lessonsDb: MemoryToolBrandInfo;
+}
+
 export interface MemoryBridgeStatus {
   bootstrapping: boolean;
   progress: MemoryProgressPayload;
@@ -83,6 +98,7 @@ export interface MemoryBridgeStatus {
   modelTiers: Record<string, string>;
   upstreamModelTiers: Record<string, string>;
   modelTiersRepaired: Record<string, MemoryModelRepair>;
+  toolVersions: MemoryToolVersions;
   lastState: Record<string, unknown> | null;
 }
 
@@ -104,6 +120,8 @@ export interface MemoryDocNode {
   title: string;
   status: string;
   excerpt: string;
+  hasImages?: boolean;
+  imageCount?: number;
 }
 
 export interface MemoryGraphPayload {
@@ -137,6 +155,11 @@ export interface McpActivityEvent {
 
 export interface McpServerActivity {
   name: string;
+  operationalLabel: string;
+  shortLabel: string;
+  brandName: string;
+  brandVersion: string | null;
+  hoverTooltip: string;
   status: string;
   stateLabel: string;
   role: string;
@@ -188,6 +211,7 @@ export interface MemoryActivityPayload {
   moduleCoverage: ModuleCoverageItem[];
   retrievalMetrics: RetrievalMetrics;
   decisionHealth: DecisionModelState | null;
+  toolVersions: MemoryToolVersions;
 }
 
 let activeBootstrap: Promise<void> | null = null;
@@ -225,7 +249,7 @@ function readRawProgress(): MemoryProgressPayload {
         description:
           typeof parsed.description === 'string'
             ? parsed.description
-            : 'Memory indexes, L/M/S models & D: Julia-1-ONNX ready',
+            : 'Docs Graph, Symbol Graph, Assistant Tiers & Decision Classifier ready',
         reason: typeof parsed.reason === 'string' ? parsed.reason : 'startup',
         updatedAt: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
         error: typeof parsed.error === 'string' ? parsed.error : null,
@@ -245,8 +269,8 @@ function readRawProgress(): MemoryProgressPayload {
     percent: ready ? 100 : 0,
     phase: ready ? 'ready' : 'idle',
     description: ready
-      ? 'Memory indexes, L/M/S models & D: Julia-1-ONNX ready'
-      : 'Waiting for memory check',
+      ? 'Docs Graph, Symbol Graph, Assistant Tiers & Decision Classifier ready'
+      : 'Waiting for runtime verification',
     reason: 'startup',
     updatedAt: null,
     error: null,
@@ -647,6 +671,43 @@ async function fetchDecisionHealth(): Promise<DecisionModelState | null> {
   };
 }
 
+function readInstalledVenvPackageVersion(venvDir: string, packageName: string): string | null {
+  try {
+    const libDir = path.join(venvDir, 'lib');
+    if (!fs.existsSync(libDir)) return null;
+    const pyDirs = fs.readdirSync(libDir).filter((d) => d.startsWith('python'));
+    const normalizedPkg = packageName.toLowerCase().replace(/-/g, '_');
+    for (const pyDir of pyDirs) {
+      const siteDir = path.join(libDir, pyDir, 'site-packages');
+      if (!fs.existsSync(siteDir)) continue;
+      for (const entry of fs.readdirSync(siteDir)) {
+        const lower = entry.toLowerCase();
+        if (lower.startsWith(`${normalizedPkg}-`) && lower.endsWith('.dist-info')) {
+          const metaPath = path.join(siteDir, entry, 'METADATA');
+          if (fs.existsSync(metaPath)) {
+            const raw = fs.readFileSync(metaPath, 'utf8');
+            const m = raw.match(/^Version:\s*([^\r\n]+)/m);
+            if (m?.[1]) return m[1].trim();
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return null;
+}
+
+function normalizeSemverLabel(raw: string | null | undefined, binaryPrefix?: string): string | null {
+  if (!raw) return null;
+  let cleaned = raw.trim();
+  if (binaryPrefix) {
+    cleaned = cleaned.replace(new RegExp(`^${binaryPrefix}\\s*`, 'i'), '').trim();
+  }
+  if (!cleaned) return null;
+  return cleaned.startsWith('v') ? cleaned : `v${cleaned}`;
+}
+
 export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
   let ladybugHealthy = false;
   let ladybugHealth: Record<string, unknown> | null = null;
@@ -694,6 +755,56 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
       opencodeVersion = null;
     }
   }
+
+  const ladybugPkgVersion = readInstalledVenvPackageVersion(path.join(MEM_ROOT, 'ladybug-venv'), 'ladybug');
+  const onnxRuntimeVersion = readInstalledVenvPackageVersion(path.join(MEM_ROOT, 'decision-venv'), 'onnxruntime');
+  const pgPkgVersion = (() => {
+    try {
+      const pkgPath = path.join(ROOT_DIR, 'node_modules', 'pg', 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        return parsed.version ? `v${parsed.version}` : null;
+      }
+    } catch {
+      // Ignore
+    }
+    return null;
+  })();
+
+  const pgServerInfo = await getNeonPostgresVersion();
+  const pgServerVersionShort = pgServerInfo?.serverVersion
+    ? `v${pgServerInfo.serverVersion.trim().split(/\s+/)[0]}`
+    : null;
+
+  const toolVersions: MemoryToolVersions = {
+    docsGraph: {
+      brand: 'LadybugDB',
+      version: normalizeSemverLabel(ladybugPkgVersion),
+      detail: 'Embedded Cypher & BM25 graph database',
+    },
+    symbolGraph: {
+      brand: 'codebase-memory-mcp',
+      version: normalizeSemverLabel(codebaseMemoryVersion, 'codebase-memory-mcp'),
+      detail: 'AST & call-graph index binary',
+    },
+    decisionClassifier: {
+      brand: decisionHealth?.upstream || 'SupersonicLabs/Julia-1-ONNX',
+      version: normalizeSemverLabel(onnxRuntimeVersion),
+      detail: `${decisionHealth?.params || '144.3M'} ONNX Runtime${onnxRuntimeVersion ? ` v${onnxRuntimeVersion}` : ''}`,
+    },
+    codingCli: {
+      brand: 'OpenCode',
+      version: normalizeSemverLabel(opencodeVersion, 'opencode'),
+      detail: 'Free-tier coding assistant runner',
+    },
+    lessonsDb: {
+      brand: 'Neon PostgreSQL',
+      version: pgServerVersionShort || pgPkgVersion,
+      detail: pgPkgVersion
+        ? `sync_console.memory_lessons · pg driver ${pgPkgVersion}`
+        : 'sync_console.memory_lessons',
+    },
+  };
 
   let lastState: Record<string, unknown> | null = null;
   let opencodeFreeModels: string[] = [];
@@ -746,6 +857,7 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
     modelTiers,
     upstreamModelTiers,
     modelTiersRepaired,
+    toolVersions,
     lastState,
   };
 }
@@ -903,18 +1015,61 @@ print(json.dumps({"repos": repos, "perCrate": per}))
   }
 }
 
+export function detectDocEmbeddedImages(
+  relPath: string,
+  baseDir: string = ROOT_DIR
+): {
+  hasImages: boolean;
+  imageCount: number;
+} {
+  try {
+    const clean = relPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean || clean.includes('..') || clean.includes('\0')) {
+      return { hasImages: false, imageCount: 0 };
+    }
+    if (!clean.endsWith('.md') && !clean.endsWith('.mdx')) {
+      return { hasImages: false, imageCount: 0 };
+    }
+    const resolvedRoot = path.resolve(baseDir);
+    const resolvedTarget = path.resolve(resolvedRoot, clean);
+    if (
+      resolvedTarget !== resolvedRoot &&
+      !resolvedTarget.startsWith(resolvedRoot + path.sep)
+    ) {
+      return { hasImages: false, imageCount: 0 };
+    }
+    if (!fs.existsSync(resolvedTarget) || !fs.statSync(resolvedTarget).isFile()) {
+      return { hasImages: false, imageCount: 0 };
+    }
+    const raw = fs.readFileSync(resolvedTarget, 'utf8');
+    // Ignore fenced code blocks and inline backticks so syntax examples do not count as images
+    const withoutCode = raw
+      .replace(/```[\s\S]*?```/g, '')
+      .replace(/~~~[\s\S]*?~~~/g, '')
+      .replace(/`[^`\n]+`/g, '');
+    const mdImages = withoutCode.match(/!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)/g) || [];
+    const htmlImages = withoutCode.match(/<img\b[^>]*\bsrc\s*=\s*['"][^'"]+['"][^>]*>/gi) || [];
+    const imageCount = mdImages.length + htmlImages.length;
+    return { hasImages: imageCount > 0, imageCount };
+  } catch {
+    return { hasImages: false, imageCount: 0 };
+  }
+}
+
+export function isExoNovelCrateName(crateName: string): boolean {
+  return crateName !== 'sync-console' && crateName !== 'exonovel-sync-console';
+}
+
 function resolveExoCrateStatus(
-  crateName: string,
+  _crateName: string,
   cratePath: string,
   mainCiGreen?: boolean
 ): 'planned' | 'written' | 'verified' {
   const absDir = path.join(ROOT_DIR, cratePath);
   const srcDir = path.join(absDir, 'src');
-  const hasCode =
-    fs.existsSync(srcDir) ||
-    (crateName === 'sync-console' && fs.existsSync(path.join(absDir, 'server')));
+  const hasCode = fs.existsSync(srcDir);
   if (!hasCode) return 'planned';
-  if (mainCiGreen || crateName === 'sync-console') return 'verified';
+  if (mainCiGreen) return 'verified';
   return 'written';
 }
 
@@ -954,26 +1109,39 @@ export async function getMemoryGraphPayload(mainCiGreen?: boolean): Promise<Memo
       docs?: MemoryDocNode[];
     };
 
-    const crates: MemoryCrateNode[] = (raw.crates || []).map((c) => {
-      const ast = astStats.perCrate[c.name] || { files: 0, nodes: 0, edges: 0 };
+    const crates: MemoryCrateNode[] = (raw.crates || [])
+      .filter((c) => isExoNovelCrateName(c.name))
+      .map((c) => {
+        const ast = astStats.perCrate[c.name] || { files: 0, nodes: 0, edges: 0 };
+        return {
+          ...c,
+          status: resolveExoCrateStatus(c.name, c.path, mainCiGreen),
+          astFiles: ast.files,
+          astNodes: ast.nodes,
+          astEdges: ast.edges,
+        };
+      });
+
+    const docsWithImages: MemoryDocNode[] = (raw.docs || []).map((doc) => {
+      const imgInfo = detectDocEmbeddedImages(doc.path);
       return {
-        ...c,
-        status: resolveExoCrateStatus(c.name, c.path, mainCiGreen),
-        astFiles: ast.files,
-        astNodes: ast.nodes,
-        astEdges: ast.edges,
+        ...doc,
+        hasImages: imgInfo.hasImages,
+        imageCount: imgInfo.imageCount,
       };
     });
 
     return {
       ok: true,
       crates,
-      dependsOn: raw.dependsOn || [],
-      mapsFrom: raw.mapsFrom || [],
-      governs: raw.governs || [],
+      dependsOn: (raw.dependsOn || []).filter(
+        (d) => isExoNovelCrateName(d.from) && isExoNovelCrateName(d.to)
+      ),
+      mapsFrom: (raw.mapsFrom || []).filter((m) => isExoNovelCrateName(m.crate)),
+      governs: (raw.governs || []).filter((g) => isExoNovelCrateName(g.crate)),
       referencesDoc: raw.referencesDoc || [],
       lessons: neonSync.lessons.length > 0 ? neonSync.lessons : raw.lessons || [],
-      docs: raw.docs || [],
+      docs: docsWithImages,
       neonLessonSync: {
         neonAvailable: neonSync.neonAvailable,
         totalCount: neonSync.totalCount || (raw.lessons?.length ?? 0),
@@ -1037,19 +1205,29 @@ export async function getMemoryActivityPayload(
   const lbHealthy = Boolean(bridgeStatus.ladybugHealthy);
   const cbmReady = bridgeStatus.codebaseMemoryInstalled && astStats.repos.length > 0;
   const decReady = Boolean(decisionState?.ready);
+  const tv = bridgeStatus.toolVersions;
+
+  const docsGraphTooltip = `${tv.docsGraph.brand}${tv.docsGraph.version ? ` ${tv.docsGraph.version}` : ''}`;
+  const symbolGraphTooltip = `${tv.symbolGraph.brand}${tv.symbolGraph.version ? ` ${tv.symbolGraph.version}` : ''}`;
+  const decisionTooltip = `${tv.decisionClassifier.brand}${tv.decisionClassifier.version ? ` · ONNX Runtime ${tv.decisionClassifier.version}` : ''}`;
 
   const servers: McpServerActivity[] = [
     {
       name: 'ladybug-memory',
+      operationalLabel: 'Architecture & Docs Graph',
+      shortLabel: 'docs-graph',
+      brandName: tv.docsGraph.brand,
+      brandVersion: tv.docsGraph.version,
+      hoverTooltip: docsGraphTooltip,
       status: lbHealthy ? 'connected' : 'starting',
       stateLabel: lbAct.activeOp
         ? `Running ${lbAct.activeOp.op} (${lbAct.activeOp.target})`
         : lbHealthy
           ? `Listening on :${LADYBUG_PORT} (/mcp & /sse)`
           : 'Starting daemon',
-      role: 'Embedded Cypher knowledge graph + BM25 full-text search tracking crates, ADRs, end-user guides, skills, and Neon-synchronized lessons.',
+      role: 'Embedded relationship graph and full-text search index tracking workspace crates, architecture decisions, end-user guides, skills, and cross-account lessons.',
       transport: `Streamable HTTP (/mcp/) & SSE (/sse) on 127.0.0.1:${LADYBUG_PORT}`,
-      scopeLabel: 'Persisted Knowledge Footprint',
+      scopeLabel: 'Indexed Knowledge Scope',
       scopeValue: `${graphPayload.crates.length} modules · ${graphPayload.docs.length} docs · ${graphPayload.lessons.length} cross-account lessons`,
       activeOp: lbAct.activeOp,
       lastEvent: lbAct.events[0] ?? null,
@@ -1057,13 +1235,18 @@ export async function getMemoryActivityPayload(
     },
     {
       name: 'codebase-memory',
+      operationalLabel: 'Source Symbol Graph',
+      shortLabel: 'symbol-graph',
+      brandName: tv.symbolGraph.brand,
+      brandVersion: tv.symbolGraph.version,
+      hoverTooltip: symbolGraphTooltip,
       status: cbmReady ? 'connected' : bridgeStatus.codebaseMemoryInstalled ? 'warming' : 'starting',
       stateLabel: cbmReady
         ? `Indexed ${astStats.repos[0].nodes.toLocaleString()} AST nodes & ${astStats.repos[0].edges.toLocaleString()} call edges`
-        : 'Indexing repository AST',
-      role: 'Portable structural AST, call-graph, and symbol indexer giving fast navigation across Rust workspace crates and Sync Console TypeScript.',
-      transport: 'Local stdio MCP binary (codebase-memory-mcp)',
-      scopeLabel: 'Indexed Workspace',
+        : 'Indexing repository symbols',
+      role: 'Structural syntax-tree and call-graph indexer providing fast symbol lookup, dependency impact tracing, and navigation across Rust crates and Sync Console.',
+      transport: 'Local stdio tool bridge',
+      scopeLabel: 'Indexed Source Workspace',
       scopeValue: astStats.repos.length
         ? `${astStats.repos[0].name} (${astStats.repos[0].files} files)`
         : 'Awaiting initial index',
@@ -1074,18 +1257,23 @@ export async function getMemoryActivityPayload(
     },
     {
       name: 'decision-model',
+      operationalLabel: 'Decision Classifier',
+      shortLabel: 'decision',
+      brandName: tv.decisionClassifier.brand,
+      brandVersion: tv.decisionClassifier.version,
+      hoverTooltip: decisionTooltip,
       status: decReady ? 'connected' : decAct.ok ? 'warming' : 'starting',
       stateLabel: decAct.activeOp
         ? `Running ${decAct.activeOp.op} (${decAct.activeOp.target})`
         : decReady
-          ? `D: local/julia-1-onnx ready on :${DECISION_PORT}`
+          ? `Classifier ready on :${DECISION_PORT}`
           : decisionState?.filesPresent
-            ? `Warming ONNX session on :${DECISION_PORT}`
-            : 'Preparing Julia-1-ONNX runtime',
-      role: 'Local System-1 non-generative decision classifier handling triage, rubric scoring, and boolean checks at sub-100ms CPU latency.',
+            ? `Warming classifier session on :${DECISION_PORT}`
+            : 'Downloading classifier weights',
+      role: 'Local non-generative System-1 classifier evaluating yes/no checks, candidate choices, and rubric scores on CPU at sub-100ms latency.',
       transport: `Streamable HTTP (/mcp/), SSE (/sse) & REST (/decide) on 127.0.0.1:${DECISION_PORT}`,
-      scopeLabel: 'ONNX Runtime Profile',
-      scopeValue: `${decisionState?.upstream || 'SupersonicLabs/Julia-1-ONNX'} · ${decisionState?.params || '144.3M'} · ${decisionState?.backend || 'onnxruntime-cpu'}${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
+      scopeLabel: 'Classifier Runtime Profile',
+      scopeValue: `${decisionState?.params || '144.3M'} local classifier · CPU inference${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
       activeOp: decAct.activeOp,
       lastEvent: decAct.events[0] ?? null,
       recentEvents: decAct.events.slice(0, 10),
@@ -1162,6 +1350,7 @@ export async function getMemoryActivityPayload(
     moduleCoverage,
     retrievalMetrics,
     decisionHealth: decisionState,
+    toolVersions: tv,
   };
 }
 
@@ -1340,27 +1529,42 @@ export function readIndexedDocAsset(relPathRaw: string): {
   if (!clean || clean.includes('..') || clean.includes('\0')) {
     throw new Error('Invalid asset path.');
   }
-  if (!clean.startsWith('docs/') && !clean.startsWith('assets/')) {
-    throw new Error('Asset path outside docs/ or assets/.');
-  }
   const ext = path.extname(clean).toLowerCase();
   const contentType = DOC_ASSET_MIME[ext];
   if (!contentType) {
     throw new Error('Unsupported document image type.');
   }
   const resolvedRoot = path.resolve(ROOT_DIR);
-  const resolvedTarget = path.resolve(resolvedRoot, clean);
-  if (
-    !resolvedTarget.startsWith(resolvedRoot + path.sep) ||
-    !fs.existsSync(resolvedTarget) ||
-    !fs.statSync(resolvedTarget).isFile()
-  ) {
-    throw new Error('Document asset not found.');
+  const candidates: string[] = [];
+  if (clean.startsWith('docs/') || clean.startsWith('assets/') || clean.startsWith('public/')) {
+    candidates.push(clean);
+  } else {
+    candidates.push(path.posix.join('assets', clean));
+    candidates.push(path.posix.join('docs', clean));
+    candidates.push(path.posix.join('public', clean));
   }
-  return {
-    data: fs.readFileSync(resolvedTarget),
-    contentType,
-  };
+  // If relative resolution produced docs/diagrams/*.svg while SVGs live in assets/diagrams/*.svg
+  if (clean.startsWith('docs/')) {
+    candidates.push(path.posix.join('assets', clean.slice('docs/'.length)));
+  }
+
+  for (const candidate of candidates) {
+    const resolvedTarget = path.resolve(resolvedRoot, candidate);
+    if (
+      resolvedTarget.startsWith(resolvedRoot + path.sep) &&
+      (candidate.startsWith('docs/') ||
+        candidate.startsWith('assets/') ||
+        candidate.startsWith('public/')) &&
+      fs.existsSync(resolvedTarget) &&
+      fs.statSync(resolvedTarget).isFile()
+    ) {
+      return {
+        data: fs.readFileSync(resolvedTarget),
+        contentType,
+      };
+    }
+  }
+  throw new Error('Document asset not found.');
 }
 
 export async function runReadOnlyMemoryQuery(

@@ -45,8 +45,16 @@ While all live state updates synchronize silently over SSE across open views, vi
   - **State 2 — Connected & Idle (`live.connected && !live.content_arriving`)**: Render a **calm, non-blinking steady indicator** rather than continuously pulsing green simply because PostgreSQL/SSE is connected.
   - **State 3 — Community Content Arriving (`live.connected && live.content_arriving`)**: Illuminate **bright green with a modest pulse** (`exo-live-dot-pulse`) **strictly when eligible community/collaborative content is actively flowing in** (new notifications, collaborative works, shared scratchpad updates, or live ADR updates), decaying automatically back to steady idle after a brief window (~1.8s) and collapsing motion to a steady highlight under `prefers-reduced-motion: reduce`.
 
+### 5. Cross-Browser Web Fullscreen Mode (Ubuntu, Android & Desktop Browsers)
+- **Unified Fullscreen Control (`crates/app/src/{models,lib}.rs`, `style/main.css`, `sync-console/src/App.tsx`)**:
+  - Both **ExoNovel** (unauthenticated and authenticated header `.gadget-row` bars, localized across all 6 Fluent packs `en`, `pl`, `de`, `ru`, `uk`, `fa`) and the **Sync Console** sticky header render a clean Fullscreen toggle directly adjacent to the Light/Dark theme switch.
+  - Uses the standard browser Fullscreen API (`Element.requestFullscreen` / `Document.exitFullscreen`) with `webkit*` prefix fallbacks so Ubuntu desktop browsers, Android Chrome/WebView, and macOS/iOS browsers hide chrome cleanly without extra Chrome PWA wrappers or desktop app forks.
+  - Subscribes to `fullscreenchange`, `webkitfullscreenchange`, and `fullscreenerror` events registered under explicit `OwnerScope` teardown so listener lifecycles never leak across account switches or unmounts.
+  - If an embedded preview iframe disallows fullscreen via sandbox/Permissions Policy, surfaces a clear localized message advising the direct preview window rather than silently ignoring user clicks.
+
 ## Consequences
 
 - Zero manual page refreshes across Web and native UIs, even across sleeping tabs or multi-account switches.
 - The navbar `"Live"` dot communicates true user-facing signal value: calm at rest, orange on backend disconnect, and pulsing bright green strictly when collaborative community content lands.
 - Background UI noise stays eliminated because status and preference changes sync silently while content and notification arrivals retain clear visual feedback.
+- Cross-browser fullscreen gives mobile and desktop web writers distraction-free screen real estate immediately alongside dark/light controls.

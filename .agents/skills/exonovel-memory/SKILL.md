@@ -11,8 +11,8 @@ Query **codebase-memory-mcp** (code AST/call graph) and **LadybugDB** (crates, A
 ## Automatic Freshness & Change Detection
 
 Every `mem.py` command automatically checks (`bootstrap_memory.py --if-changed`) whether upstream `adamosophy/Excalidraw-rs` `scripts/factory` (via `If-None-Match` ETag) or local ExoNovel source/docs/memory scripts have changed:
-- If unchanged -> exits immediately with zero redundant work.
-- If changed -> stops stale `:3177` (`ladybug-memory`) and `:3178` (`decision-model`) daemons, upgrades binaries/configs/scripts cleanly, restarts `:3177` and `:3178`, and reloads indexes before running your query.
+- If unchanged -> exits immediately with zero redundant work (cleaning up any stale active flags).
+- If changed -> starts `:3177` (`docs-graph`), refreshes `L/M/S/D` tiers, rebuilds `codebase-memory-mcp` source symbol indexes ahead of classifier weights, downloads large Hugging Face weight assets via resumable `4 × 4 MB` concurrent HTTP `Range` batches, and brings `:3178` (`decision-model`) online cleanly.
 
 Manual status / force sync:
 ```bash

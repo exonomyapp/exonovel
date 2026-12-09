@@ -21,7 +21,11 @@ import {
   type SyncConsoleReportControls,
   type SyncConsoleReportData,
 } from './components/GitHubSyncPanel';
-import { MemoryToolingPanel } from './components/MemoryToolingPanel';
+import {
+  MemoryToolingPanel,
+  type IndexedDocPrefs,
+} from './components/MemoryToolingPanel';
+import { readJsonSafe, tryReadJsonSafe } from './lib/safeJson';
 
 type SyncConsoleTopTab = 'sync' | 'memory';
 
@@ -45,6 +49,17 @@ export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<SyncConsoleTopTab>('sync');
+  const [uiPrefsLoaded, setUiPrefsLoaded] = useState<boolean>(false);
+  const [indexedDocPrefs, setIndexedDocPrefs] = useState<IndexedDocPrefs>({
+    indexedDocPath: null,
+    indexedDocSearch: '',
+    indexedDocKind: 'all',
+    indexedDocPaneOpen: true,
+    memQueryOpen: false,
+    memQueryEngine: 'code',
+    memQueryInput: '.*Sync.*',
+    memQueryResultText: null,
+  });
   const syncTabRef = useRef<HTMLButtonElement | null>(null);
   const memoryTabRef = useRef<HTMLButtonElement | null>(null);
 
@@ -63,18 +78,77 @@ export default function App() {
       credentials: 'include',
       cache: 'no-store',
     })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { theme?: string; activeTab?: string } | null) => {
-        if (!active || !data) return;
-        setDarkMode(data.theme === 'dark');
-        if (data.activeTab === 'memory' || data.activeTab === 'sync') {
-          setActiveTab(data.activeTab);
+      .then((res) =>
+        res.ok
+          ? tryReadJsonSafe<{
+              theme?: string;
+              activeTab?: string;
+              indexedDocPath?: string | null;
+              indexedDocSearch?: string;
+              indexedDocKind?: string;
+              indexedDocPaneOpen?: boolean;
+              memQueryOpen?: boolean;
+              memQueryEngine?: 'code' | 'docs';
+              memQueryInput?: string;
+              memQueryResultText?: string | null;
+            }>(res)
+          : null
+      )
+      .then((data) => {
+          if (!active) return;
+          if (data) {
+            setDarkMode(data.theme === 'dark');
+            if (data.activeTab === 'memory' || data.activeTab === 'sync') {
+              setActiveTab(data.activeTab);
+            }
+            setIndexedDocPrefs({
+              indexedDocPath:
+                typeof data.indexedDocPath === 'string' && data.indexedDocPath.trim()
+                  ? data.indexedDocPath.trim()
+                  : null,
+              indexedDocSearch:
+                typeof data.indexedDocSearch === 'string' ? data.indexedDocSearch : '',
+              indexedDocKind:
+                typeof data.indexedDocKind === 'string' && data.indexedDocKind.trim()
+                  ? data.indexedDocKind.trim()
+                  : 'all',
+              indexedDocPaneOpen:
+                typeof data.indexedDocPaneOpen === 'boolean'
+                  ? data.indexedDocPaneOpen
+                  : true,
+              memQueryOpen:
+                typeof data.memQueryOpen === 'boolean' ? data.memQueryOpen : false,
+              memQueryEngine: data.memQueryEngine === 'docs' ? 'docs' : 'code',
+              memQueryInput:
+                typeof data.memQueryInput === 'string' ? data.memQueryInput : '.*Sync.*',
+              memQueryResultText:
+                typeof data.memQueryResultText === 'string'
+                  ? data.memQueryResultText
+                  : null,
+            });
+          }
+          setUiPrefsLoaded(true);
         }
-      })
-      .catch(() => {});
+      )
+      .catch(() => {
+        if (active) setUiPrefsLoaded(true);
+      });
     return () => {
       active = false;
     };
+  }, []);
+
+  const patchIndexedDocPrefs = useCallback((patch: Partial<IndexedDocPrefs>) => {
+    setIndexedDocPrefs((prev) => ({ ...prev, ...patch }));
+    void fetch('/api/workspace/ui-prefs', {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'exonovel-sync',
+      },
+      body: JSON.stringify(patch),
+    }).catch(() => {});
   }, []);
 
   const selectTopTab = useCallback((nextTab: SyncConsoleTopTab) => {
@@ -197,7 +271,7 @@ export default function App() {
           : undefined,
       });
       if (res.status === 403) {
-        const body = await res.json().catch(() => ({}));
+        const body = (await tryReadJsonSafe<{ error?: string }>(res)) || {};
         setAuthStatus({
           claimed: true,
           source: 'env',
@@ -212,7 +286,7 @@ export default function App() {
       if (!res.ok) {
         throw new Error('Unable to verify workspace session.');
       }
-      const data = (await res.json()) as WorkspaceAuthStatus;
+      const data = await readJsonSafe<WorkspaceAuthStatus>(res, 'Workspace status');
       setAuthStatus(data);
       setError(null);
     } catch (err) {
@@ -252,7 +326,7 @@ export default function App() {
         },
         body: JSON.stringify({ passcode }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await tryReadJsonSafe<{ error?: string; token?: string }>(res)) || {};
       if (!res.ok) {
         throw new Error(data.error || 'Unable to unlock workspace.');
       }
@@ -542,7 +616,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]">
-      <header className="sticky top-0 z-30 h-14 px-2 sm:px-4 border-b border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/95 dark:bg-[#111317]/95 backdrop-blur-sm flex items-center justify-between gap-4 sm:gap-8">
+      <header className="sticky top-0 z-30 h-14 px-3 sm:px-6 border-b border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/95 dark:bg-[#111317]/95 backdrop-blur-sm flex items-center justify-between gap-4 sm:gap-8">
         <span className="font-display text-base sm:text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap truncate">
           Update{' '}
           <span className="font-mono text-xs sm:text-sm font-medium">
@@ -640,7 +714,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-5xl mx-auto px-2.5 sm:px-4 py-4 sm:py-5">
+      <main className="flex-1 w-full px-3 sm:px-6 py-4 sm:py-5">
         {!authStatus ? (
           <div className="py-16 text-sm text-[#57534E] dark:text-[#9CA3AF]">
             Loading workspace session...
@@ -742,6 +816,9 @@ export default function App() {
                 refreshTrigger={refreshTrigger}
                 getToken={getToken}
                 onUnauthorized={handleUnauthorized}
+                uiPrefsLoaded={uiPrefsLoaded}
+                indexedDocPrefs={indexedDocPrefs}
+                onPatchIndexedDocPrefs={patchIndexedDocPrefs}
               />
             </div>
           </div>

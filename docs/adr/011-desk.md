@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Status: Proposed (interactive demo scaffold in `crates/app/src/lib.rs` :: `WorkspaceHomeView`; awaiting owner review & interview)
-Related: [003-content](003-content.md), [003-001](003-content/001-formats.md), [003-002](003-content/002-forking.md), [007-i18n](007-i18n.md), [010-dear-world](010-dear-world.md)
+Related: [003-content](003-content.md), [003-001](003-content/001-formats.md), [003-002](003-content/002-forking.md), [007-i18n](007-i18n.md), [010-dear-world](010-dear-world.md), [012-scratchpad](012-scratchpad.md), [015-source-snapshots](015-source-snapshots.md), [016-character-agents](016-character-agents.md), [017-consensus-publishing](017-consensus-publishing.md)
 
 ## Context
 
@@ -16,6 +16,8 @@ When signed in, ExoNovel replaces the generic `"Home"` label with **`Desk`** (`A
 Research on collaborative fiction workspaces (Scrivener's Binder/Corkboard/Scratchpad paired with real-time CRDT co-authoring) highlights three core needs on a writer's home surface: starting a structured draft quickly, accessing modular story pieces (characters, plots, timelines, themes), and capturing unformed ideas in a low-friction scratchpad before deciding where they belong.
 
 ## Proposed Architecture & Current Demo Implementation
+
+![Writer's Desk to Reusable Story Blocks and Published Works](/diagrams/writers-desk-publishing.svg)
 
 The current demo scaffold is implemented in `WorkspaceHomeView` (`crates/app/src/lib.rs`, lines 1125–1322) and styled via `.exo-desk-*` (`style/main.css`, lines 1286–1376). Today it runs purely in client memory (no PostgreSQL project/note tables yet) so the owner can see and test the proposed layout:
 

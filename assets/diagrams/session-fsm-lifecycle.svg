@@ -1,93 +1,122 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 440" role="img" aria-label="Client SessionPhase Finite State Machine and Add Account Lifecycle">
-  <defs>
-    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#1e293b"/>
-    </marker>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#2563eb"/>
-    </marker>
-    <marker id="arr-amb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#b45309"/>
-    </marker>
-    <style>
-      .t { font: 700 20px "Virgil", ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
-      .h { font: 700 13.5px ui-sans-serif, system-ui, sans-serif; fill: #0f172a; }
-      .m { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e293b; }
-      .c { font: 400 12px ui-sans-serif, system-ui, sans-serif; fill: #334155; }
-      .lbl { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #334155; }
-    </style>
-  </defs>
-
-  <rect x="0" y="0" width="1160" height="440" rx="16" fill="#fafaf8" stroke="#cbd5e1" stroke-width="2"/>
-  <text x="30" y="38" class="t">Drill-Down 1 · SessionPhase FSM, identity_epoch &amp; Sequential Add Account Hydration</text>
-
-  <!-- Bootstrapping -->
-  <rect x="30" y="72" width="230" height="122" rx="10" fill="#f1f5f9" stroke="#475569" stroke-width="2"/>
-  <text x="46" y="96" class="h">Bootstrapping</text>
-  <text x="46" y="118" class="m">GET /api/auth-config</text>
-  <text x="46" y="138" class="m">GET /api/auth/me</text>
-  <text x="46" y="158" class="m">POST remember-device</text>
-  <text x="46" y="178" class="c">(Waits dual cookies first)</text>
-
-  <!-- Authenticated -->
-  <rect x="350" y="64" width="350" height="146" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
-  <text x="366" y="88" class="h">Authenticated { owner_did, active_persona_did, slot }</text>
-  <text x="366" y="110" class="m">identity_epoch = N (monotonic u64)</text>
-  <text x="366" y="130" class="m">session_view_key = did:peer | SSE on did:peer</text>
-  <text x="366" y="150" class="c">• Persona switch mutates active_persona_did only</text>
-  <text x="366" y="170" class="c">• SSE stream stays open &amp; identity_epoch stays N</text>
-  <text x="366" y="190" class="c">• DearWorldCache in HomeView preserves prose &amp; nav</text>
-
-  <!-- SwitchingAccount -->
-  <rect x="780" y="64" width="350" height="146" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
-  <text x="796" y="88" class="h">SwitchingAccount { from_did, slot, epoch: N+1 }</text>
-  <text x="796" y="110" class="m">1. Epoch N -&gt; N+1 drops stale async replies</text>
-  <text x="796" y="130" class="m">2. AliveGuard cancels outgoing Scratchpad</text>
-  <text x="796" y="150" class="m">3. POST /api/auth/switch-account</text>
-  <text x="796" y="170" class="c">4. Atomic commit before UI locale patch</text>
-  <text x="796" y="190" class="c">5. Failure rolls back cleanly (non-sticky)</text>
-
-  <!-- AddingAccount -->
-  <rect x="350" y="274" width="380" height="134" rx="10" fill="#fef3c7" stroke="#b45309" stroke-width="2"/>
-  <text x="366" y="298" class="h">AddingAccount { return_did }</text>
-  <text x="366" y="320" class="m">1. SignInView clears exo_active_account</text>
-  <text x="366" y="340" class="m">2. await POST /api/auth/remember-device</text>
-  <text x="366" y="360" class="m">3. Sets BOTH cookies + returns accounts[]</text>
-  <text x="366" y="380" class="c">4. Navbar &lt;img&gt; keys on (did, persona, url)</text>
-  <text x="366" y="396" class="c">   -&gt; New account avatar renders in 1 pass</text>
-
-  <!-- Anonymous -->
-  <rect x="30" y="274" width="230" height="122" rx="10" fill="#e2e8f0" stroke="#64748b" stroke-width="2"/>
-  <text x="46" y="298" class="h">Anonymous</text>
-  <text x="46" y="320" class="c">Public Landing / SignInView /</text>
-  <text x="46" y="338" class="c">Dear World public guides.</text>
-  <text x="46" y="360" class="m">Sign out bumps epoch, clears</text>
-  <text x="46" y="378" class="m">exo_active_account, stops SSE.</text>
-
-  <!-- Guardrails Box -->
-  <rect x="780" y="274" width="350" height="134" rx="10" fill="#fee2e2" stroke="#dc2626" stroke-width="2"/>
-  <text x="796" y="298" class="h">Leptos 0.8 Unmount Safety (audit.py)</text>
-  <text x="796" y="320" class="m">use_alive_guard() + on_cleanup(alive = false)</text>
-  <text x="796" y="340" class="m">Inside spawn_local: .try_get / .try_set only</text>
-  <text x="796" y="360" class="c">Prevents WASM disposed-signal panics when</text>
-  <text x="796" y="378" class="c">switching accounts right after Scratchpad edits.</text>
-
-  <!-- Arrows -->
-  <path d="M 260 132 L 350 132" fill="none" stroke="#1e293b" stroke-width="2" marker-end="url(#arr-b)"/>
-  <text x="272" y="122" class="lbl">valid JWT</text>
-
-  <path d="M 145 194 L 145 274" fill="none" stroke="#1e293b" stroke-width="2" marker-end="url(#arr-b)"/>
-  <text x="154" y="238" class="lbl">no session</text>
-
-  <path d="M 700 116 L 780 116" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
-  <text x="712" y="106" class="lbl">switch</text>
-
-  <path d="M 780 164 L 700 164" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
-  <text x="710" y="182" class="lbl">commit/err</text>
-
-  <path d="M 480 210 L 480 274" fill="none" stroke="#b45309" stroke-width="2" marker-end="url(#arr-amb)"/>
-  <text x="410" y="246" class="lbl">Add Account</text>
-
-  <path d="M 590 274 L 590 210" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arr-b)"/>
-  <text x="598" y="246" class="lbl">remembered</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 620" width="100%" height="100%" role="img" aria-label="How Switching Accounts Stays Fast and Leak-Free">
+<defs>
+<marker id="arr-blue" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-purple" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#8B5CF6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-emerald" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#E08200" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-red" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-cyan" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#0EA5E9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-muted" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#71717A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-subtext" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#64748B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-pill_text" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-badge_bg" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-badge_stroke" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#F59E0B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<text x="580" y="44" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="25" font-weight="700" fill="#3B82F6">How Switching Accounts Stays Fast and Leak-Free</text>
+<text x="580" y="72" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#71717A">Old feeds, timers, and drafts shut down cleanly before another author's workspace hydrates.</text>
+<rect x="265" y="195" width="640" height="270" rx="18" fill="#8B5CF6" fill-opacity="0.035" stroke="#8B5CF6" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="9 6"/>
+<g transform="translate(287, 219) scale(0.78)" fill="none" stroke="#8B5CF6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 -10 L8.5 -6.5 V1 C8.5 6 4.5 9.5 0 11 C-4.5 9.5 -8.5 6 -8.5 1 V-6.5 Z" />
+      <path d="M-3.5 0.5 L-1 3 L4 -2.5" />
+    </g>
+<text x="305" y="223" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#8B5CF6">Leak-Free Account Switch Pipeline</text>
+<text x="305" y="241" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Stops old user background traffic before loading new data</text>
+<path d="M 205 292 L 306 326" fill="none" stroke="#0EA5E9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-cyan)"/>
+<path d="M 205 338 L 306 335" fill="none" stroke="#3B82F6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+<path d="M 205 384 L 306 346" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
+<path d="M 384 335 L 480 335" fill="none" stroke="#E08200" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-amber)"/>
+<path d="M 558 335 L 656 335" fill="none" stroke="#8B5CF6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>
+<rect x="572.8" y="301" width="68.4" height="22" rx="6" fill="#8B5CF6" fill-opacity="0.16" stroke="#8B5CF6" stroke-width="1.4"/>
+<text x="607" y="315.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#8B5CF6">Session</text>
+<path d="M 734 335 L 806 335" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
+<path d="M 884 335 L 996 335" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
+<rect x="909.0" y="301" width="62.0" height="22" rx="6" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-width="1.4"/>
+<text x="940" y="315.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#10B981">Saves</text>
+<path d="M 754 195 L 754 166" fill="none" stroke="#E08200" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-amber)"/>
+<text x="742" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E08200">Confirms</text>
+<path d="M 776 163 L 776 195" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
+<text x="788" y="182" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#10B981">Starts switch</text>
+<path d="M 695 442 L 695 508 L 345 508 L 345 445" fill="none" stroke="#0EA5E9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-cyan)"/>
+<text x="520" y="528" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#0EA5E9">Cancelled Add Account returns cleanly to your active workspace</text>
+<circle cx="52" cy="292" r="16" fill="#0EA5E9" fill-opacity="0.14" stroke="#0EA5E9" stroke-width="1.8"/>
+<g transform="translate(52, 292) scale(0.68)" fill="none" stroke="#0EA5E9" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="0" cy="-4.5" r="4" />
+      <path d="M-8 8.5 C-8 3.5 -4.5 1.5 0 1.5 C4.5 1.5 8 3.5 8 8.5" />
+    </g>
+<text x="76" y="296" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Sign In</text>
+<circle cx="52" cy="338" r="16" fill="#3B82F6" fill-opacity="0.14" stroke="#3B82F6" stroke-width="1.8"/>
+<g transform="translate(52, 338) scale(0.68)" fill="none" stroke="#3B82F6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-8 -4 L7 -4 M3 -8 L7 -4 L3 0" />
+      <path d="M8 4 L-7 4 M-3 0 L-7 4 L-3 8" />
+    </g>
+<text x="76" y="342" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Switch Profile</text>
+<circle cx="52" cy="384" r="16" fill="#10B981" fill-opacity="0.14" stroke="#10B981" stroke-width="1.8"/>
+<g transform="translate(52, 384) scale(0.68)" fill="none" stroke="#10B981" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="-3" cy="-4" r="3.2" />
+      <path d="M-9.5 7.5 C-9.5 3.5 -6.5 1.5 -3 1.5 C0.5 1.5 3.5 3.5 3.5 7.5" />
+      <circle cx="5" cy="-3" r="2.5" />
+      <path d="M5.5 2 C7.8 2.5 9.8 4.2 9.8 7.5" />
+    </g>
+<text x="76" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Add Account</text>
+<text x="36" y="252" text-anchor="start" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#0EA5E9">User Actions</text>
+<circle cx="765" cy="130" r="30" fill="#10B981" fill-opacity="0.15" stroke="#10B981" stroke-width="2.6"/>
+<g transform="translate(765, 130) scale(1.12)" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="0" cy="-4.5" r="4" />
+      <path d="M-8 8.5 C-8 3.5 -4.5 1.5 0 1.5 C4.5 1.5 8 3.5 8 8.5" />
+    </g>
+<text x="809" y="126" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#10B981">Writer</text>
+<text x="809" y="143" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Picks or cancels account</text>
+<circle cx="737" cy="106" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
+<text x="737" y="110.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">3</text>
+<circle cx="345" cy="335" r="34" fill="#E08200" fill-opacity="0.15" stroke="#E08200" stroke-width="2.6"/>
+<g transform="translate(345, 335) scale(1.12)" fill="none" stroke="#E08200" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-8 0 H8" />
+      <path d="M-6 0 L-8 8 H8 L6 0" />
+      <path d="M0 -9 V0" />
+    </g>
+<text x="345" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#E08200">Pause &amp; Clear</text>
+<text x="345" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Aborts stale fetches</text>
+<text x="345" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">&amp; closes old streams</text>
+<circle cx="311" cy="305" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
+<text x="311" y="309.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">1</text>
+<circle cx="520" cy="335" r="34" fill="#8B5CF6" fill-opacity="0.15" stroke="#8B5CF6" stroke-width="2.6"/>
+<g transform="translate(520, 335) scale(1.12)" fill="none" stroke="#8B5CF6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="-4" cy="2" r="4.5" />
+      <path d="M0.5 0.5 L9 -8 L11 -6 L8 -3 L10 -1" />
+    </g>
+<text x="520" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#8B5CF6">Verify Slot</text>
+<text x="520" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Updates signed cookie</text>
+<text x="520" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">for chosen user</text>
+<circle cx="486" cy="305" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
+<text x="486" y="309.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">2</text>
+<circle cx="695" cy="335" r="34" fill="#3B82F6" fill-opacity="0.15" stroke="#3B82F6" stroke-width="2.6"/>
+<g transform="translate(695, 335) scale(1.12)" fill="none" stroke="#3B82F6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 -9 L9 -4 L0 1 L-9 -4 Z" />
+      <path d="M-9 1 L0 6 L9 1" />
+      <path d="M-9 5.5 L0 10.5 L9 5.5" />
+    </g>
+<text x="695" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#3B82F6">Hydrate View</text>
+<text x="695" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Loads fresh Desk,</text>
+<text x="695" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Invites &amp; Profile</text>
+<circle cx="845" cy="335" r="34" fill="#10B981" fill-opacity="0.15" stroke="#10B981" stroke-width="2.6"/>
+<g transform="translate(845, 335) scale(1.12)" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="0" cy="0" r="8.5" />
+      <path d="M-3.8 0.5 L-1 3.3 L4.2 -2.8" />
+    </g>
+<text x="845" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#10B981">Ready</text>
+<text x="845" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Live on screen</text>
+<text x="845" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">in place</text>
+<circle cx="1035" cy="335" r="34" fill="#EF4444" fill-opacity="0.15" stroke="#EF4444" stroke-width="2.6"/>
+<g transform="translate(1035, 335) scale(1.12)" fill="none" stroke="#EF4444" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 -10 L8.5 -6.5 V1 C8.5 6 4.5 9.5 0 11 C-4.5 9.5 -8.5 6 -8.5 1 V-6.5 Z" />
+      <path d="M-3.5 0.5 L-1 3 L4 -2.5" />
+    </g>
+<text x="1035" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#EF4444">Pinned Sync</text>
+<text x="1035" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Blocks stale tabs</text>
+<text x="1035" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">automatically</text>
+<circle cx="1065" cy="309" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
+<text x="1065" y="313.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">4</text>
+<circle cx="370" cy="592" r="10.5" fill="#D97706" fill-opacity="0.22" stroke="#F59E0B" stroke-width="1.6"/>
+<text x="370" y="596" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#F59E0B">#</text>
+<text x="388" y="596" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Each step guarantees zero mixed drafts or wrong-account notifications.</text>
 </svg>

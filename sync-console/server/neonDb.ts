@@ -25,6 +25,14 @@ export interface SyncConsoleUiPrefs {
   statusPanelExpanded: boolean;
   theme: SyncConsoleTheme;
   activeTab: SyncConsoleTopTab;
+  indexedDocPath: string | null;
+  indexedDocSearch: string;
+  indexedDocKind: string;
+  indexedDocPaneOpen: boolean;
+  memQueryOpen: boolean;
+  memQueryEngine: 'code' | 'docs';
+  memQueryInput: string;
+  memQueryResultText: string | null;
 }
 
 export interface MemoryLessonRecord {
@@ -40,6 +48,14 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   statusPanelExpanded: false,
   theme: 'light',
   activeTab: 'sync',
+  indexedDocPath: null,
+  indexedDocSearch: '',
+  indexedDocKind: 'all',
+  indexedDocPaneOpen: true,
+  memQueryOpen: false,
+  memQueryEngine: 'code',
+  memQueryInput: '.*Sync.*',
+  memQueryResultText: null,
 };
 
 let resolvedPoolPromise: Promise<Pool | null> | null = null;
@@ -238,6 +254,16 @@ async function ensureSyncSettingsTable(pool: Pool): Promise<void> {
   settingsSchemaReady = true;
 }
 
+function sanitizeIndexedDocPath(raw: unknown): string | null {
+  if (raw === null) return null;
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean || clean.length > 512 || clean.includes('..') || clean.includes('\0')) {
+    return null;
+  }
+  return clean;
+}
+
 function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   const input =
     raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -252,6 +278,35 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   }
   if (input.activeTab === 'sync' || input.activeTab === 'memory') {
     out.activeTab = input.activeTab;
+  }
+  if ('indexedDocPath' in input) {
+    out.indexedDocPath = sanitizeIndexedDocPath(input.indexedDocPath);
+  }
+  if (typeof input.indexedDocSearch === 'string') {
+    out.indexedDocSearch = input.indexedDocSearch.slice(0, 256);
+  }
+  if (typeof input.indexedDocKind === 'string') {
+    const cleanKind = input.indexedDocKind.trim().slice(0, 64);
+    out.indexedDocKind = cleanKind || 'all';
+  }
+  if (typeof input.indexedDocPaneOpen === 'boolean') {
+    out.indexedDocPaneOpen = input.indexedDocPaneOpen;
+  }
+  if (typeof input.memQueryOpen === 'boolean') {
+    out.memQueryOpen = input.memQueryOpen;
+  }
+  if (input.memQueryEngine === 'code' || input.memQueryEngine === 'docs') {
+    out.memQueryEngine = input.memQueryEngine;
+  }
+  if (typeof input.memQueryInput === 'string') {
+    out.memQueryInput = input.memQueryInput.slice(0, 512);
+  }
+  if ('memQueryResultText' in input) {
+    if (input.memQueryResultText === null) {
+      out.memQueryResultText = null;
+    } else if (typeof input.memQueryResultText === 'string') {
+      out.memQueryResultText = input.memQueryResultText.slice(0, 12_000);
+    }
   }
   return out;
 }
@@ -278,11 +333,37 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
     if (!row) {
       return { ...DEFAULT_UI_PREFS };
     }
-    const rawTab = row.settings_json?.activeTab;
+    const sj = row.settings_json || {};
+    const rawTab = sj.activeTab;
+    const rawDocPath = sanitizeIndexedDocPath(sj.indexedDocPath);
+    const rawDocSearch = typeof sj.indexedDocSearch === 'string' ? sj.indexedDocSearch.slice(0, 256) : '';
+    const rawDocKind =
+      typeof sj.indexedDocKind === 'string' && sj.indexedDocKind.trim()
+        ? sj.indexedDocKind.trim().slice(0, 64)
+        : 'all';
+    const rawDocPaneOpen =
+      typeof sj.indexedDocPaneOpen === 'boolean' ? sj.indexedDocPaneOpen : true;
+    const rawMemQueryOpen = typeof sj.memQueryOpen === 'boolean' ? sj.memQueryOpen : false;
+    const rawMemQueryEngine = sj.memQueryEngine === 'docs' ? 'docs' : 'code';
+    const rawMemQueryInput =
+      typeof sj.memQueryInput === 'string' ? sj.memQueryInput.slice(0, 512) : '.*Sync.*';
+    const rawMemQueryResultText =
+      typeof sj.memQueryResultText === 'string'
+        ? sj.memQueryResultText.slice(0, 12_000)
+        : null;
+
     return {
       statusPanelExpanded: Boolean(row.status_panel_expanded),
       theme: row.theme === 'dark' ? 'dark' : 'light',
       activeTab: rawTab === 'memory' ? 'memory' : 'sync',
+      indexedDocPath: rawDocPath,
+      indexedDocSearch: rawDocSearch,
+      indexedDocKind: rawDocKind,
+      indexedDocPaneOpen: rawDocPaneOpen,
+      memQueryOpen: rawMemQueryOpen,
+      memQueryEngine: rawMemQueryEngine,
+      memQueryInput: rawMemQueryInput,
+      memQueryResultText: rawMemQueryResultText,
     };
   } catch (err) {
     console.error('Failed to read Sync Console UI prefs from Neon:', err);
@@ -302,7 +383,40 @@ export async function updateSyncConsoleUiPrefsInDb(
         : current.statusPanelExpanded,
     theme: patch.theme ?? current.theme,
     activeTab: patch.activeTab ?? current.activeTab,
+    indexedDocPath:
+      'indexedDocPath' in patch ? (patch.indexedDocPath ?? null) : current.indexedDocPath,
+    indexedDocSearch:
+      typeof patch.indexedDocSearch === 'string'
+        ? patch.indexedDocSearch
+        : current.indexedDocSearch,
+    indexedDocKind:
+      typeof patch.indexedDocKind === 'string' ? patch.indexedDocKind : current.indexedDocKind,
+    indexedDocPaneOpen:
+      typeof patch.indexedDocPaneOpen === 'boolean'
+        ? patch.indexedDocPaneOpen
+        : current.indexedDocPaneOpen,
+    memQueryOpen:
+      typeof patch.memQueryOpen === 'boolean' ? patch.memQueryOpen : current.memQueryOpen,
+    memQueryEngine: patch.memQueryEngine ?? current.memQueryEngine,
+    memQueryInput:
+      typeof patch.memQueryInput === 'string' ? patch.memQueryInput : current.memQueryInput,
+    memQueryResultText:
+      'memQueryResultText' in patch
+        ? (patch.memQueryResultText ?? null)
+        : current.memQueryResultText,
   };
+
+  const settingsPatchJson = JSON.stringify({
+    activeTab: next.activeTab,
+    indexedDocPath: next.indexedDocPath,
+    indexedDocSearch: next.indexedDocSearch,
+    indexedDocKind: next.indexedDocKind,
+    indexedDocPaneOpen: next.indexedDocPaneOpen,
+    memQueryOpen: next.memQueryOpen,
+    memQueryEngine: next.memQueryEngine,
+    memQueryInput: next.memQueryInput,
+    memQueryResultText: next.memQueryResultText,
+  });
 
   const pool = await getSyncNeonPool();
   if (!pool) {
@@ -311,13 +425,13 @@ export async function updateSyncConsoleUiPrefsInDb(
   await ensureSyncSettingsTable(pool);
   await pool.query(
     `INSERT INTO sync_console.settings (scope_key, status_panel_expanded, theme, settings_json, updated_at)
-     VALUES ($1, $2, $3, jsonb_build_object('activeTab', $4::text), NOW())
+     VALUES ($1, $2, $3, $4::jsonb, NOW())
      ON CONFLICT (scope_key) DO UPDATE
      SET status_panel_expanded = EXCLUDED.status_panel_expanded,
          theme = EXCLUDED.theme,
-         settings_json = COALESCE(sync_console.settings.settings_json, '{}'::jsonb) || jsonb_build_object('activeTab', $4::text),
+         settings_json = COALESCE(sync_console.settings.settings_json, '{}'::jsonb) || EXCLUDED.settings_json,
          updated_at = NOW()`,
-    [DEFAULT_SETTINGS_SCOPE, next.statusPanelExpanded, next.theme, next.activeTab]
+    [DEFAULT_SETTINGS_SCOPE, next.statusPanelExpanded, next.theme, settingsPatchJson]
   );
 
   return next;

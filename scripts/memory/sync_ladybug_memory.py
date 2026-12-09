@@ -41,40 +41,9 @@ CRATE_DESCRIPTIONS: dict[str, tuple[str, bool, str]] = {
         True,
         "Axum native SSR server, Neon PostgreSQL/PgListener, RLS multi-tenancy, Better Auth, Brevo, and WebSocket presence",
     ),
-    "sync-console": (
-        "workspace-tool",
-        True,
-        "AI-Studio-only GitHub Sync Console (sync-console/) isolated from the production Rust build",
-    ),
 }
 
-UPSTREAM_TOOLING_MAPPINGS: list[tuple[str, str, str]] = [
-    (
-        "sync-console",
-        "adamosophy/Excalidraw-rs:scripts/factory/ladybug_memory_mcp.py",
-        "Live LadybugDB MCP + HTTP + file-watcher server auto-synced from Excalidraw-rs",
-    ),
-    (
-        "sync-console",
-        "adamosophy/Excalidraw-rs:scripts/factory/decision_mcp.py",
-        "Local System-1 Julia-1-ONNX classifier daemon (:3178) auto-synced from Excalidraw-rs",
-    ),
-    (
-        "sync-console",
-        "adamosophy/Excalidraw-rs:scripts/factory/rehydrate.sh",
-        "Automated version pinning for codebase-memory-mcp, opencode, uv, ladybug, and Julia-1-ONNX",
-    ),
-    (
-        "sync-console",
-        "adamosophy/Excalidraw-rs:scripts/factory/sync_ladybug_memory.py",
-        "Reference LadybugDB graph schema (Crate, Doc, UpstreamPkg, Lesson, doc_fts)",
-    ),
-    (
-        "sync-console",
-        "adamosophy/Excalidraw-rs:scripts/factory/opencode.jsonc",
-        "OpenCode v2 free-model whitelist and MCP server integration",
-    ),
-]
+UPSTREAM_TOOLING_MAPPINGS: list[tuple[str, str, str]] = []
 
 
 def load_persistent_lessons() -> list[tuple[str, str, str, str, str]]:
@@ -144,10 +113,6 @@ def discover_crates() -> tuple[list[tuple[str, str, str, bool, str]], list[tuple
             for dep_name in raw_deps.keys():
                 if dep_name in discovered_names and dep_name != pkg_name:
                     deps.append((pkg_name, dep_name))
-
-    if (REPO_DIR / "sync-console").is_dir():
-        layer, browser_free, desc = CRATE_DESCRIPTIONS["sync-console"]
-        crates.append(("sync-console", "sync-console", layer, browser_free, desc))
 
     return crates, deps
 
@@ -289,7 +254,12 @@ def sync_connection(conn: lb.Connection) -> dict[str, int]:
     ensure_schema(conn)
     crates, crate_deps = discover_crates()
     try:
-        conn.execute("MATCH (c:Crate {name: 'exonovel-sync-console'}) DETACH DELETE c")
+        conn.execute(
+            "MATCH (c:Crate) WHERE c.name IN ['exonovel-sync-console', 'sync-console'] DETACH DELETE c"
+        )
+        conn.execute(
+            "MATCH (u:UpstreamPkg) WHERE NOT (:Crate)-[:MAPS_FROM]->(u) DETACH DELETE u"
+        )
     except Exception:
         pass
 
