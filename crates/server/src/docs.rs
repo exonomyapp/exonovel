@@ -194,17 +194,11 @@ pub fn normalize_doc_locale(raw: &str) -> &'static str {
 }
 
 fn localized_title_override(root_dir: &Path, rel_path: &str, locale: &str, fallback_name: &str) -> Option<String> {
-    if locale == "en" {
+    if locale == "en" || !rel_path.starts_with("docs/guides/") {
         return None;
     }
-    let sub = if rel_path == "AGENTS.md" {
-        "AGENTS.md"
-    } else if let Some(rest) = rel_path.strip_prefix("docs/") {
-        rest
-    } else {
-        return None;
-    };
-    let loc_path = root_dir.join("docs").join("i18n").join(locale).join(sub);
+    let rest = rel_path.strip_prefix("docs/")?;
+    let loc_path = root_dir.join("docs").join("i18n").join(locale).join(rest);
     if !loc_path.is_file() {
         return None;
     }
@@ -337,13 +331,8 @@ pub fn resolve_safe_doc_path_for_locale(
         .replace('\\', "/");
 
     let norm_locale = normalize_doc_locale(locale);
-    if norm_locale != "en" {
-        let sub = if canonical_rel == "AGENTS.md" {
-            Some("AGENTS.md")
-        } else {
-            canonical_rel.strip_prefix("docs/")
-        };
-        if let Some(rel_sub) = sub {
+    if norm_locale != "en" && canonical_rel.starts_with("docs/guides/") {
+        if let Some(rel_sub) = canonical_rel.strip_prefix("docs/") {
             let localized_rel = format!("docs/i18n/{norm_locale}/{rel_sub}");
             if let Some(localized_abs) = resolve_safe_doc_path(root_dir, &localized_rel) {
                 return Some((localized_abs, canonical_rel));

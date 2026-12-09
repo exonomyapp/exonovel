@@ -7,7 +7,7 @@ Status: Accepted
 
 ExoNovel spans three Rust workspace crates (`crates/app`, `crates/frontend`, `crates/server`), Fluent locale packs, Neon SQL migrations, architectural decision records (`docs/adr/`), end-user guides (`docs/guides/`), and the isolated **Sync Console** (`sync-console/`). Without persistent structural and documentation indexes inside the workspace container, coding sessions repeatedly scan raw files to reconstruct cross-crate call paths, dependency boundaries, ADR rules, and past defect lessons.
 
-The owner maintains a proven memory + coding-CLI stack inside `https://github.com/adamosophy/Excalidraw-rs` (`main`):
+ExoNovel integrates a dual-memory and coding-CLI toolchain sourced from `https://github.com/adamosophy/Excalidraw-rs` (`main`):
 1. **`codebase-memory-mcp`**: A static portable C binary indexing source code into a persistent AST/call/symbol graph queryable via CLI and MCP (`search_graph`, `trace_call_path`, `query_graph`).
 2. **`LadybugDB` Operational Memory (`ladybug_memory_mcp.py`)**: An embedded Cypher graph + BM25 full-text search engine tracking workspace crates, architectural docs, ADRs, engineering lessons, and workspace changes synchronized on logical events on `127.0.0.1:3177`.
 3. **`OpenCode` (`v2.4.x`)**: A lightweight standalone AI coding CLI configured strictly with live-verified **Free** OpenCode Zen/Console models (`opencode/*`) and connected to `ladybug-memory`, `codebase-memory`, and `decision-model` MCP servers so agents can delegate focused sub-tasks at zero API cost.
@@ -26,7 +26,7 @@ ExoNovel maintains a **selective automated upstream relationship** to `https://g
   - Free-tier provider structure and dual/decision MCP wiring from `scripts/factory/opencode.jsonc`, plus **`L` (Large), `M` (Medium), `S` (Small)** generative Free OpenCode model tiers parsed from `scripts/factory/archon-config.yaml` and **`D` (Decision)** locked strictly to `local/julia-1-onnx` (`SupersonicLabs/Julia-1-ONNX`, `144.3M` CPU ONNX classifier — never replaced with generative `assistants.opencode.model` defaults). All `L/M/S` slots are verified against live `opencode models --standalone` and zero-cost `models.dev` metadata, and any retired or paid upstream model automatically self-heals to the highest-priority active Free model.
   - Additive schema definitions (`CREATE NODE TABLE` / `CREATE REL TABLE`) detected in `scripts/factory/sync_ladybug_memory.py`.
 - **Excluded artifacts (Archon & AI Factory)**:
-  - **Archon (`coleam00/Archon`)** adds a heavy Bun/TypeScript monorepo, web UI server, and unattended workflow database meant for autonomous loop execution rather than interactive AI Studio engineering, risking RAM pressure inside the 4 GB (`0` swap) container (`AGENTS.md` Rule 12).
+  - **Archon (`coleam00/Archon`)** adds a heavy Bun/TypeScript monorepo, web UI server, and unattended workflow database meant for autonomous loop execution rather than interactive engineering, risking RAM pressure inside the 4 GB (`0` swap) container.
   - **AI Factory (`factory/`)** encodes Excalidraw-specific JS-to-Rust migration fences (`excalidraw-upstream`) and local Docker host runners irrelevant to ExoNovel's Leptos + Neon architecture.
 
 ### 2. Zero-Schedule Pure Event-Triggered Hot-Swap (`If-None-Match` ETag + Local Digests)
@@ -48,7 +48,7 @@ Fixed daily scheduled workflows and idle polling timers are both eliminated. Ins
 
 ### 3. Decoupled ExoNovel Adapter, Cross-Account Neon Lesson Persistence & Agent CLI (`scripts/memory/`, `sync-console/server/neonDb.ts`)
 
-![ExoNovel Dual-Index, Decision Classifier and Cross-Account Memory Pipeline](/diagrams/agent-memory-pipeline.svg)
+![Dual-Index Knowledge and Decision Pipeline](/diagrams/agent-memory-pipeline.svg)
 
 - **`scripts/memory/sync_ladybug_memory.py`**: Implements the `sync_ladybug_memory` contract dynamically from ExoNovel's Rust `Cargo.toml` workspace crates (`exonovel-app`, `exonovel-frontend`, `exonovel-server`), strictly excluding workspace tooling (`sync-console/`) from ExoNovel's Crate architecture graph (`MATCH (c:Crate) WHERE c.name IN ['exonovel-sync-console', 'sync-console'] DETACH DELETE c`), while ingesting `AGENTS.md`, `workspace.md`, `README.md`, `docs/session.md`, `docs/adr/**/*.md`, `docs/architecture/**/*.md`, `docs/guides/**/*.md`, `docs/testing/**/*.md`, `.agents/skills/**/SKILL.md`, and `docs/memory-lessons.json`, and linking `GOVERNS` / `REFERENCES_DOC` graph edges.
 - **Bi-Directional Cross-Account Lesson Persistence (`Neon sync_console.memory_lessons` <-> `docs/memory-lessons.json` <-> `LadybugDB :3177`)**: Verified engineering lessons sync cleanly by `lesson_id` with newest `updated_at` timestamp precedence between Neon PostgreSQL (`sync_console.memory_lessons`), Git-tracked `docs/memory-lessons.json`, and local `LadybugDB :3177` on Sync Console boot, manual sync, `docs/memory-lessons.json` file edits, and UI form submissions. Sibling AI Studio accounts sharing Neon inherit recorded lessons immediately without losing lessons across unpushed sessions or container resets.
@@ -74,11 +74,21 @@ Fixed daily scheduled workflows and idle polling timers are both eliminated. Ins
 - All binaries (`uv`, `codebase-memory-mcp`, `opencode`), Python virtualenvs (`/root/.exonovel-memory/ladybug-venv`, `/root/.exonovel-memory/decision-venv`), ONNX model weights (`/root/.exonovel-memory/decision-model/julia-1-onnx`), generated `/root/.config/opencode` symlinks, logs, and databases (`.lbug` and `/root/.cache/codebase-memory-mcp`) live outside `/app/applet` so Git diffs stay clean and zero Rust `target/` folders are created.
 - Once pushed to `exonomyapp/exonovel@main`, any fresh AI Studio session or brand-new AI Studio project importing the repository automatically receives `scripts/memory/`, `sync-console/`, `docs/memory-lessons.json`, `docs/adr/014-agent-memory.md`, and `.agents/skills/exonovel-memory/SKILL.md`; Sync Console startup (`server.ts`) installs runtimes into `/root/.exonovel-memory/`, starts `:3177` and `:3178`, hydrates Neon lessons, and indexes the container automatically.
 
+### 6. Shared Multi-Session Event Log (`@dbos-inc/dbos-sdk` + Unpooled Neon PostgreSQL)
+
+- **`sync-console/server/neonDb.ts` & `sync-console/server/sessionDbos.ts`**:
+  - Unpooled Neon PostgreSQL resolution prioritizes `DBOS_SYSTEM_DATABASE_URL`, `DATABASE_URL_UNPOOLED`, Neon API `connection_uri` with `pooled=false`, and direct hostname derivation (stripping `-pooler.` from `DATABASE_URL`) so `@dbos-inc/dbos-sdk` (`v5.7.0`) system schema migrations (`dbos.*`) and workflow checkpoints run outside PgBouncer transaction pooling.
+  - `recordSessionEventWorkflow` checkpoints `validateSessionEvent` and idempotent PostgreSQL persistence (`sync_console.session_events`, storing normalized event metadata, `workflow_id`, indexed `files_text`, and a GIN-indexed `search_tsv` generated column) linked with `dbos.workflow_status` through `sync_console.session_events_view`.
+  - Sync Console mutations (`sync`, `pull`, `resolve-merge`, `merge`, `doc PUT`, and `lessons POST`) and direct operator submissions record events asynchronously into `sync_console.session_events`.
+- **Read-Only SQL Query View (`Session History` Sub-Tab)**:
+  - `GET /api/admin/memory/session-events`, `POST /api/admin/memory/session-events`, and `POST /api/admin/memory/session-events/query` are authenticated via `requireWorkspaceSession` with CSRF validation.
+  - SQL queries are verified structurally (allowing strictly single-statement `SELECT` or `WITH ... SELECT` queries and rejecting DDL/DML/privilege tokens or file-access functions) and execute inside an explicit `BEGIN READ ONLY` transaction with a `3000ms` local statement timeout and a `250`-row cap.
+
 ## Consequences
 
 - Zero idle background churn: nothing runs on fixed cron schedules when upstream and local code match.
 - Upstream fixes in `adamosophy/Excalidraw-rs` take effect immediately in the active workspace without manual upgrades, `D:` deterministically routes System-1 classification to CPU `Julia-1-ONNX` (`:3178`), and agents gain zero-cost OpenCode sub-delegation wired across all three MCP servers.
-- Ephemeral `/root/.exonovel-memory/` caches rebuild automatically after container resets while Neon `sync_console.memory_lessons` and Git `docs/memory-lessons.json` keep recorded lessons shared across all accounts and sessions.
+- Ephemeral `/root/.exonovel-memory/` caches rebuild automatically after container resets while Neon `sync_console.memory_lessons`, Neon `sync_console.session_events`, and Git `docs/memory-lessons.json` keep lessons and multi-session activity shared across all accounts and containers.
 
 ## Sub-ADRs
 

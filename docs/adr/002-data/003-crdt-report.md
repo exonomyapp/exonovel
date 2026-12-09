@@ -1,12 +1,12 @@
 # 002-003. Decision Report: Global Real-Time Co-Editing Engines (CRDT vs. OT)
 
 Date: 2026-11-21
-Status: Accepted (Option A — `loro 1.18.0` selected by owner; see [005-loro](005-loro.md))
+Status: Accepted (Option A — `loro 1.18.0` adopted; see [005-loro](005-loro.md))
 Parent: [002-data](../002-data.md)
 
-## Purpose of This Report
+## Scope
 
-ExoNovel needs Google Docs-style simultaneous multi-author editing across Web (WASM/Leptos), Desktop (Linux, macOS, Windows), and Mobile (Android, iOS), **plus** offline mobile editing that merges cleanly later and aligns with Rust + **Willow Protocol (`willow25`)**. This report surveys the leading open-source real-time collaboration engines from around the world so you can choose a foundation with clear visibility into performance, features, maturity, and risks.
+ExoNovel requires simultaneous multi-author editing across Web (WASM/Leptos), Desktop (Linux, macOS, Windows), and Mobile (Android, iOS), paired with offline mobile editing that merges cleanly later and aligns with Rust + **Willow Protocol (`willow25`)**. Comparison of open-source real-time collaboration engines across performance, structural capabilities, maturity, and integration trade-offs:
 
 ---
 
@@ -57,13 +57,13 @@ ExoNovel needs Google Docs-style simultaneous multi-author editing across Web (W
 
 ## Comparison Summary Against ExoNovel Requirements
 
-- **Can compile natively in our Rust server + WASM Leptos frontend?**: Loro, Yrs, Automerge, Diamond Types, and Cola are all Rust-native.
-- **Handles Novels (movable Parts/Chapters/Scenes tree + rich text + Story Bible objects)?**: **Loro** stands out with native movable trees + rich text + time travel; **Yrs** relies on external app logic for tree moves but dominates rich-text editor plugins; **Automerge** models nested JSON objects with Git history cleanly.
-- **Fits `willow25` / `iroh` offline sync?**: All Rust CRDTs produce binary snapshot/delta payloads that can be addressed by SHA-256 digest in Willow paths and exchanged over `iroh`.
+- **Native compilation in Rust server + WASM Leptos frontend**: Loro, Yrs, Automerge, Diamond Types, and Cola are all Rust-native.
+- **Handles Novels (movable Parts/Chapters/Scenes tree + rich text + Story Bible objects)**: **Loro** stands out with native movable trees + rich text + time travel; **Yrs** relies on external app logic for tree moves but dominates rich-text editor plugins; **Automerge** models nested JSON objects with Git history cleanly.
+- **Fits `willow25` / `iroh` offline sync**: All Rust CRDTs produce binary snapshot/delta payloads that can be addressed by SHA-256 digest in Willow paths and exchanged over `iroh`.
 
-## Proposed Decision Options (Pending Your Selection)
+## Evaluated Architecture Options
 
-- **Option A — Loro (`1.18.0`)**: Recommended if **chapter/scene tree reordering, rich-text writing, built-in draft time travel, and compact Rust+WASM execution** matter most (matches ExoNovel's complex `Parts -> Chapters -> Scenes` and Story Bible hierarchy directly).
-- **Option B — Yrs (`0.28.1`)**: Recommended if **fastest web bundle size and off-the-shelf web rich-text editor plugins (ProseMirror / TipTap / CodeMirror)** matter most, with ExoNovel implementing chapter-order moves explicitly.
-- **Option C — Automerge (`0.12.0`)**: Recommended if **full immutable Git-like commit history per keystroke for provenance/forking** outweighs raw large-document throughput.
+- **Option A — Loro (`1.18.0`)**: Fits **chapter/scene tree reordering, rich-text writing, built-in draft time travel, and compact Rust+WASM execution** (matches ExoNovel's `Parts -> Chapters -> Scenes` and Story Bible hierarchy directly).
+- **Option B — Yrs (`0.28.1`)**: Fits **minimal web bundle size and existing web rich-text editor plugins (ProseMirror / TipTap / CodeMirror)** when chapter-order moves are implemented at the application layer.
+- **Option C — Automerge (`0.12.0`)**: Fits workloads prioritizing **full immutable Git-like commit history per keystroke for provenance/forking** over large-document throughput.
 - **Option D — Hybrid (`Loro` or `Yrs` for Manuscripts + `Fountain` plain-text for Screenplays)**: Keep manuscript trees/rich prose on `Loro` or `Yrs`, while plain-text formats remain portable Markdown/Fountain exports.

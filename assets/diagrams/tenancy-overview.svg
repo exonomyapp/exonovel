@@ -1,124 +1,101 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 620" width="100%" height="100%" role="img" aria-label="One Account, Multiple Pen Names — Never Crossed">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="100%" height="100%" role="img" aria-label="Account Root, Tenant Isolation &amp; Persona Attribution">
 <defs>
-<marker id="arr-blue" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-purple" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#8B5CF6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-emerald" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#E08200" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-red" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-cyan" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#0EA5E9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-muted" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#71717A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-subtext" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#64748B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-pill_text" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-badge_bg" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-badge_stroke" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#F59E0B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-0ea5e9" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#0EA5E9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-10b981" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-3b82f6" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-8b5cf6" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#8B5CF6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-ef4444" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
 </defs>
-<text x="580" y="44" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="25" font-weight="700" fill="#3B82F6">One Account, Multiple Pen Names — Never Crossed</text>
-<text x="580" y="72" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#71717A">Your main account owns every private key, draft, and wallet; personas only change your creative face inside it.</text>
-<rect x="265" y="195" width="665" height="270" rx="18" fill="#3B82F6" fill-opacity="0.035" stroke="#3B82F6" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="9 6"/>
-<g transform="translate(287, 219) scale(0.78)" fill="none" stroke="#3B82F6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M0 -10 L8.5 -6.5 V1 C8.5 6 4.5 9.5 0 11 C-4.5 9.5 -8.5 6 -8.5 1 V-6.5 Z" />
-      <path d="M-3.5 0.5 L-1 3 L4 -2.5" />
-    </g>
-<text x="305" y="223" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#3B82F6">Your Isolated Account Boundary</text>
-<text x="305" y="241" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Every record, draft, and payout stays locked to one account</text>
-<path d="M 205 286 L 306 325" fill="none" stroke="#0EA5E9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-cyan)"/>
-<path d="M 205 334 L 306 335" fill="none" stroke="#0EA5E9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-cyan)"/>
-<path d="M 205 382 L 306 346" fill="none" stroke="#8B5CF6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>
-<path d="M 384 335 L 480 335" fill="none" stroke="#3B82F6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
-<rect x="401.0" y="301" width="62.0" height="22" rx="6" fill="#3B82F6" fill-opacity="0.16" stroke="#3B82F6" stroke-width="1.4"/>
-<text x="432" y="315.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#3B82F6">Signed</text>
-<path d="M 558 335 L 656 335" fill="none" stroke="#8B5CF6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>
-<rect x="572.8" y="301" width="68.4" height="22" rx="6" fill="#8B5CF6" fill-opacity="0.16" stroke="#8B5CF6" stroke-width="1.4"/>
-<text x="607" y="315.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#8B5CF6">Bylines</text>
-<path d="M 734 335 L 816 335" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
-<path d="M 754 195 L 754 168" fill="none" stroke="#E08200" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-amber)"/>
-<text x="742" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E08200">Switch user</text>
-<path d="M 776 165 L 776 195" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
-<text x="788" y="182" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#10B981">Fresh vault opens</text>
-<path d="M 855 445 L 855 512 L 345 512 L 345 448" fill="none" stroke="#E08200" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-amber)"/>
-<text x="600" y="532" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E08200">Switching @Persona changes your face without ever leaving your vault</text>
-<path d="M 930 335 L 995 335" fill="none" stroke="#EF4444" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-red)"/>
-<text x="962" y="315" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#EF4444">Sealed</text>
-<circle cx="52" cy="286" r="16" fill="#0EA5E9" fill-opacity="0.14" stroke="#0EA5E9" stroke-width="1.8"/>
-<g transform="translate(52, 286) scale(0.68)" fill="none" stroke="#0EA5E9" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <circle cx="-4" cy="2" r="4.5" />
-      <path d="M0.5 0.5 L9 -8 L11 -6 L8 -3 L10 -1" />
-    </g>
-<text x="76" y="290" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Primary Key</text>
-<circle cx="52" cy="334" r="16" fill="#0EA5E9" fill-opacity="0.14" stroke="#0EA5E9" stroke-width="1.8"/>
-<g transform="translate(52, 334) scale(0.68)" fill="none" stroke="#0EA5E9" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <circle cx="0" cy="-4.5" r="4" />
-      <path d="M-8 8.5 C-8 3.5 -4.5 1.5 0 1.5 C4.5 1.5 8 3.5 8 8.5" />
-    </g>
-<text x="76" y="338" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Saved Profile</text>
-<circle cx="52" cy="382" r="16" fill="#8B5CF6" fill-opacity="0.14" stroke="#8B5CF6" stroke-width="1.8"/>
-<g transform="translate(52, 382) scale(0.68)" fill="none" stroke="#8B5CF6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-9 -5 C-4 -8 4 -8 9 -5 L9 1 C9 6 4.5 9.5 0 9.5 C-4.5 9.5 -9 6 -9 1 Z" />
-      <circle cx="-3.8" cy="-1.2" r="1.4" />
-      <circle cx="3.8" cy="-1.2" r="1.4" />
-      <path d="M-3.2 4 Q0 6 3.2 4" />
-    </g>
-<text x="76" y="386" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Active Mask</text>
-<text x="36" y="248" text-anchor="start" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#0EA5E9">Signs in as</text>
-<text x="965" y="248" text-anchor="start" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#EF4444">Never crosses into</text>
-<circle cx="765" cy="132" r="30" fill="#10B981" fill-opacity="0.15" stroke="#10B981" stroke-width="2.6"/>
-<g transform="translate(765, 132) scale(1.12)" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-8 -4 L7 -4 M3 -8 L7 -4 L3 0" />
-      <path d="M8 4 L-7 4 M-3 0 L-7 4 L-3 8" />
-    </g>
-<text x="809" y="128" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#10B981">Account Switcher</text>
-<text x="809" y="145" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Pick another user</text>
-<circle cx="737" cy="108" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="737" y="112.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">2</text>
-<circle cx="345" cy="335" r="34" fill="#3B82F6" fill-opacity="0.15" stroke="#3B82F6" stroke-width="2.6"/>
-<g transform="translate(345, 335) scale(1.12)" fill="none" stroke="#3B82F6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <circle cx="-4" cy="2" r="4.5" />
-      <path d="M0.5 0.5 L9 -8 L11 -6 L8 -3 L10 -1" />
-    </g>
-<text x="345" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#3B82F6">Account Root</text>
-<text x="345" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Owns all data</text>
-<text x="345" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">&amp; billing keys</text>
-<circle cx="311" cy="305" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="311" y="309.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">1</text>
-<circle cx="520" cy="335" r="34" fill="#8B5CF6" fill-opacity="0.15" stroke="#8B5CF6" stroke-width="2.6"/>
-<g transform="translate(520, 335) scale(1.12)" fill="none" stroke="#8B5CF6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-9 -5 C-4 -8 4 -8 9 -5 L9 1 C9 6 4.5 9.5 0 9.5 C-4.5 9.5 -9 6 -9 1 Z" />
-      <circle cx="-3.8" cy="-1.2" r="1.4" />
-      <circle cx="3.8" cy="-1.2" r="1.4" />
-      <path d="M-3.2 4 Q0 6 3.2 4" />
-    </g>
-<text x="520" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#8B5CF6">@Persona</text>
-<text x="520" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Public pen name</text>
-<text x="520" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">only, zero vault</text>
-<circle cx="695" cy="335" r="34" fill="#0EA5E9" fill-opacity="0.15" stroke="#0EA5E9" stroke-width="2.6"/>
-<g transform="translate(695, 335) scale(1.12)" fill="none" stroke="#0EA5E9" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-9 -7 L-1 -7 C0 -7 0 -5 0 -5 L0 8 C0 8 -1 6.5 -9 6.5 Z" />
-      <path d="M9 -7 L1 -7 C0 -7 0 -5 0 -5 L0 8 C0 8 1 6.5 9 6.5 Z" />
-    </g>
-<text x="695" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#0EA5E9">Drafts &amp; Works</text>
-<text x="695" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Stories, co-diaries</text>
-<text x="695" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">&amp; group rights</text>
-<circle cx="855" cy="335" r="34" fill="#10B981" fill-opacity="0.15" stroke="#10B981" stroke-width="2.6"/>
-<g transform="translate(855, 335) scale(1.12)" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="-9.5" y="-6.5" width="19" height="13" rx="2.5" />
-      <path d="M2 -2.5 L9.5 -2.5 L9.5 2.5 L2 2.5 A2.5 2.5 0 0 1 2 -2.5 Z" />
-      <circle cx="4.8" cy="0" r="0.9" />
-    </g>
-<text x="855" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#10B981">Wallet</text>
-<text x="855" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Royalties &amp;</text>
-<text x="855" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">payout settings</text>
-<circle cx="1035" cy="335" r="34" fill="#EF4444" fill-opacity="0.15" stroke="#EF4444" stroke-width="2.6"/>
-<g transform="translate(1035, 335) scale(1.12)" fill="none" stroke="#EF4444" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="-7.5" y="-1" width="15" height="10" rx="2" />
-      <path d="M-4.5 -1 V-4.5 A4.5 4.5 0 0 1 4.5 -4.5 V-1" />
-      <circle cx="0" cy="4" r="1.3" />
-    </g>
-<text x="1035" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#EF4444">Account B Vault</text>
-<text x="1035" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Completely sealed</text>
-<text x="1035" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">sibling space</text>
-<circle cx="1065" cy="309" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="1065" y="313.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">3</text>
-<circle cx="370" cy="592" r="10.5" fill="#D97706" fill-opacity="0.22" stroke="#F59E0B" stroke-width="1.6"/>
-<text x="370" y="596" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#F59E0B">#</text>
-<text x="388" y="596" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Each number marks a core privacy guarantee explained below.</text>
+<rect x="30" y="18" width="1140" height="74" rx="12" fill="#3B82F6" fill-opacity="0.10" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1.6"/>
+<text x="600.0" y="47" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" fill="#3B82F6">Account Root, Tenant Isolation &amp; Persona Attribution</text>
+<text x="600.0" y="73" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Signing keys, drafts, and billing wallets bind strictly to did:peer; @Personas swap public display attribution within a single tenant.</text>
+<g>
+<rect x="340" y="112" width="520" height="62" rx="10" fill="#10B981" fill-opacity="0.07" stroke="#10B981" stroke-width="1.8"/>
+<rect x="340" y="112" width="520" height="30" rx="10" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-width="1.2"/>
+<text x="352" y="133" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#10B981">Multi-Account Session Switcher &amp; Device Cookie Spine</text>
+<text x="352" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Resolves active tenant slot via signed exo_active_account cookie</text>
+</g>
+<path d="M 440 174 L 440 198 L 315 198 L 315 224" fill="none" stroke="#3B82F6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-3b82f6)"/>
+<text x="375" y="193" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#3B82F6">Mount Tenant A</text>
+<path d="M 760 174 L 760 198 L 945 198 L 945 224" fill="none" stroke="#EF4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-ef4444)"/>
+<text x="855" y="193" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#EF4444">Standby Slot B</text>
+<rect x="30" y="224" width="650" height="420" rx="14" fill="#3B82F6" fill-opacity="0.04" stroke="#3B82F6" stroke-opacity="0.72" stroke-width="1.8" stroke-dasharray="8 6"/>
+<text x="44" y="248" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#3B82F6">Tenant Account A (did:peer:4...a9f)</text>
+<text x="44" y="266" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Owner-Scoped Custody Container (Active)</text>
+<g>
+<rect x="50" y="282" width="610" height="66" rx="10" fill="#3B82F6" fill-opacity="0.07" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="50" y="282" width="610" height="30" rx="10" fill="#3B82F6" fill-opacity="0.16" stroke="#3B82F6" stroke-width="1.2"/>
+<rect x="592" y="289" width="58" height="18" rx="5" fill="#3B82F6" fill-opacity="0.18" stroke="#3B82F6" stroke-width="1.1"/>
+<text x="621" y="301" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#3B82F6">ROOT</text>
+<text x="62" y="303" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#3B82F6">Primary Identity &amp; Key Root</text>
+<text x="62" y="326" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Ed25519 master keys · Better Auth session · owner_did = tenant_a</text>
+</g>
+<path d="M 155 348 L 155 384" fill="none" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-8b5cf6)"/>
+<path d="M 355 348 L 355 384" fill="none" stroke="#0EA5E9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-0ea5e9)"/>
+<path d="M 555 348 L 555 384" fill="none" stroke="#10B981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-10b981)"/>
+<g>
+<rect x="50" y="384" width="195" height="172" rx="10" fill="#8B5CF6" fill-opacity="0.07" stroke="#8B5CF6" stroke-width="1.8"/>
+<text x="62" y="405" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#8B5CF6">@Persona Masks</text>
+<text x="62" y="423" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• @elena_prose [Active]</text>
+<text x="62" y="439" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• @arch_notes</text>
+<text x="62" y="455" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A"></text>
+<text x="62" y="471" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Display attribution only.</text>
+<text x="62" y="487" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Zero private custody.</text>
+</g>
+<g>
+<rect x="258" y="384" width="195" height="172" rx="10" fill="#0EA5E9" fill-opacity="0.07" stroke="#0EA5E9" stroke-width="1.8"/>
+<text x="270" y="405" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#0EA5E9">Workspace &amp; Drafts</text>
+<text x="270" y="423" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Story manuscripts</text>
+<text x="270" y="439" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Collaborative scratchpads</text>
+<text x="270" y="455" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Group role memberships</text>
+<text x="270" y="471" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Citation snapshots</text>
+</g>
+<path d="M 470 395 L 470 545 A 95.0 11 0 0 0 660 545 L 660 395" fill="#10B981" fill-opacity="0.09" stroke="#10B981" stroke-width="1.9"/>
+<ellipse cx="565.0" cy="395" rx="95.0" ry="11" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-width="1.9"/>
+<text x="565.0" y="419" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#10B981">Billing &amp; Wallet</text>
+<text x="565.0" y="437" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Payout ledger</text>
+<text x="565.0" y="452" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Currency balances</text>
+<text x="565.0" y="467" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Active subscriptions</text>
+<text x="565.0" y="482" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Author paywall rules</text>
+<text x="52" y="580" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#3B82F6">Persona switch changes only @Persona attribution on outbound saves;</text>
+<text x="52" y="595" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">underlying owner_did, wallet custody, and stored drafts stay unchanged.</text>
+<path d="M 245 445 L 258 445" fill="none" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-8b5cf6)"/>
+<line x1="706" y1="212" x2="706" y2="368" stroke="#EF4444" stroke-width="2.2" stroke-dasharray="6 5"/>
+<line x1="714" y1="212" x2="714" y2="368" stroke="#EF4444" stroke-width="2.2" stroke-dasharray="6 5"/>
+<line x1="706" y1="526" x2="706" y2="650" stroke="#EF4444" stroke-width="2.2" stroke-dasharray="6 5"/>
+<line x1="714" y1="526" x2="714" y2="650" stroke="#EF4444" stroke-width="2.2" stroke-dasharray="6 5"/>
+<polygon points="710,376 772,422 710,468 648,422" fill="#EF4444" fill-opacity="0.11" stroke="#EF4444" stroke-width="2"/>
+<text x="710" y="419" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#EF4444">ZERO</text>
+<text x="710" y="434" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#EF4444">CROSS-READ</text>
+<text x="710" y="488" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#EF4444">PgBouncer RLS</text>
+<text x="710" y="503" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">HTTP 409 Fence</text>
+<rect x="760" y="224" width="410" height="420" rx="14" fill="#EF4444" fill-opacity="0.03" stroke="#EF4444" stroke-opacity="0.72" stroke-width="1.8" stroke-dasharray="8 6"/>
+<text x="774" y="248" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#EF4444">Tenant Account B (did:peer:4...7c2)</text>
+<text x="774" y="266" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Separate Sovereign Database Scope</text>
+<g opacity="0.82">
+<rect x="782" y="282" width="366" height="64" rx="10" fill="#EF4444" fill-opacity="0.07" stroke="#EF4444" stroke-width="1.8"/>
+<rect x="1080" y="289" width="58" height="18" rx="5" fill="#EF4444" fill-opacity="0.18" stroke="#EF4444" stroke-width="1.1"/>
+<text x="1109" y="301" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#EF4444">LOCKED</text>
+<text x="794" y="303" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#EF4444">Sibling Key Root (Sealed)</text>
+<text x="794" y="321" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Distinct Ed25519 keys · Distinct owner_did</text>
+</g>
+<g opacity="0.8">
+<rect x="782" y="372" width="175" height="128" rx="10" fill="#64748B" fill-opacity="0.07" stroke="#64748B" stroke-width="1.8"/>
+<text x="794" y="393" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#64748B">Tenant B Personas</text>
+<text x="794" y="411" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• @tariq_news</text>
+<text x="794" y="427" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Scoped exclusively</text>
+<text x="794" y="443" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">to Tenant B root</text>
+</g>
+<path d="M 973 383 L 973 489 A 87.5 11 0 0 0 1148 489 L 1148 383" fill="#64748B" fill-opacity="0.09" stroke="#64748B" stroke-width="1.9"/>
+<ellipse cx="1060.5" cy="383" rx="87.5" ry="11" fill="#64748B" fill-opacity="0.16" stroke="#64748B" stroke-width="1.9"/>
+<text x="1060.5" y="407" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#64748B">Tenant B Store</text>
+<text x="1060.5" y="425" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Drafts &amp; Wallets</text>
+<text x="1060.5" y="440" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Invisible to</text>
+<text x="1060.5" y="455" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Tenant A queries</text>
+<g>
+<rect x="782" y="524" width="366" height="94" rx="10" fill="#D97706" fill-opacity="0.07" stroke="#D97706" stroke-width="1.8"/>
+<text x="794" y="545" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#D97706">Multi-Tab Mismatch Guard</text>
+<text x="794" y="563" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Background flush carrying Tenant B token while</text>
+<text x="794" y="579" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">cookie points to Tenant A fails with HTTP 409.</text>
+</g>
 </svg>

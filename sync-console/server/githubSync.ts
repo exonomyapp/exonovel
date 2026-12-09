@@ -1444,7 +1444,7 @@ export async function pullFilesFromGitHub(
   const { headSha, remoteBlobs } = await fetchMainTreeSnapshot(token);
   if (params.expectedHeadSha && params.expectedHeadSha !== headSha) {
     throw new GitHubSyncConflictError(
-      `main moved to ${headSha.slice(0, 8)} since your last refresh. Click Refresh Diff before pulling.`,
+      `main moved to ${headSha.slice(0, 8)} since the last refresh. Refresh Diff before pulling.`,
       { headSha }
     );
   }
@@ -1819,7 +1819,7 @@ export async function syncWorkspaceToGitHub(
   const { headSha, baseTreeSha, remoteBlobs } = await fetchMainTreeSnapshot(token);
   if (params.expectedHeadSha && params.expectedHeadSha !== headSha) {
     throw new GitHubSyncConflictError(
-      `main moved to ${headSha.slice(0, 8)} since your last refresh. Refresh Diff and merge any remote updates before pushing.`,
+      `main moved to ${headSha.slice(0, 8)} since the last refresh. Refresh Diff and merge any remote updates before pushing.`,
       { headSha }
     );
   }

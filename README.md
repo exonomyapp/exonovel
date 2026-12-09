@@ -40,7 +40,7 @@ sync-console/   Segregated AI Studio development workspace synchronization & Dua
 
 ## Build, Verification & Deployment
 
-- **Container Boundary (`AGENTS.md` Rule 12)**: In constrained 4 GB development containers, Rust compilation is performed exclusively via GitHub Actions rather than running `rustc` or `cargo` locally. Run the static pre-push audit before syncing:
+- **Container Boundary**: In constrained 4 GB development containers, Rust compilation is performed exclusively via GitHub Actions rather than running `rustc` or `cargo` locally. Run the static pre-push audit before syncing:
   ```bash
   python3 .agents/skills/exonovel-rust-audit/scripts/audit.py
   ```

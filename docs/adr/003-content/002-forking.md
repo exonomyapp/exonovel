@@ -1,7 +1,7 @@
 # 003-002. Story Architecture Parts & Permissioned Forking
 
 Date: 2026-11-19
-Status: Proposed (open for interview)
+Status: Proposed
 Parent: [003-content](../003-content.md)
 Related: [015-source-snapshots](../015-source-snapshots.md), [016-character-agents](../016-character-agents.md), [017-consensus-publishing](../017-consensus-publishing.md)
 
@@ -23,9 +23,3 @@ Sharing in ExoNovel centers on discrete dimensions of a story's architecture so 
    - When permitted, another author may **fork** the part into their own project:
      - A new independent copy is created with `owner_did` set to the forking author's `did:peer`.
      - `forked_from_id` and `origin_owner_did` remain recorded for provenance/attribution.
-
-## Open Interview Questions
-
-- What exact permission tiers should exist (Viewer, Commenter, Editor, Fork-Allowed)?
-- Should forked parts stay decoupled from upstream edits, or support optional "pull upstream updates" notifications?
-- How should attribution / royalties (if paywalled) flow when a forked character appears in a commercial novel?

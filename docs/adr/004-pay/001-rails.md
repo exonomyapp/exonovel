@@ -15,7 +15,3 @@ Parent: [004-pay](../004-pay.md)
 ## Decision (AOTA)
 
 Support **all three rails side-by-side**—**Stripe**, **Reown AppKit (MetaMask + 500+ wallets)**, and **Privy/Dynamic embedded wallets**—normalized into a single `did:peer` entitlement ledger so neither authors nor readers are forced onto one payment mechanism.
-
-## Open Interview Question
-
-- How should collaborative revenue splits work when multiple `did:peer` authors co-write a paywalled work or fork a character?

@@ -6,16 +6,13 @@ Parent: [001-auth](../001-auth.md)
 
 ## Context
 
-You asked:
-1. Which wallet technology NextGraph uses.
-2. Whether **MetaMask** should be used as our wallet / convenience sign-in, or if there are better/more popular alternatives—especially given upcoming author paywalls and payments.
-3. Under ExoNovel's **AOTA ("All of the Above")** rule, ExoNovel must never force users into a single wallet or sign-in choice when supporting multiple options is reasonably possible.
+Evaluates NextGraph's native identity wallet alongside **MetaMask** and modern multi-chain wallet alternatives for authentication, author paywalls, and payments. Under ExoNovel's **AOTA ("All of the Above")** rule, ExoNovel supports multiple interoperable wallet and sign-in mechanisms rather than mandating a single provider.
 
 ## Research Findings
 
 ### 1. What NextGraph Uses (`ng-wallet`)
 - NextGraph builds its own **Rust** identity wallet (`ng-wallet` in `nextgraph-rs`), NOT an Ethereum/Web3 browser-extension wallet.
-- It manages **Ed25519** keys for `did:peer` identities, stored via OS storage on native apps and encrypted storage on Web (**WebCrypto + IndexedDB** recommended over `localStorage`).
+- It manages **Ed25519** keys for `did:peer` identities, stored via OS storage on native apps and encrypted storage on Web (**WebCrypto + IndexedDB** rather than unencrypted `localStorage`).
 - **Strength**: Zero blockchain/gas friction, true `did:peer` native keys, works offline on all 5 desktop/mobile platforms.
 - **Limitation**: Cannot directly hold or spend EVM/Solana money (USDC, ETH) for paywalls out of the box without bridging to a payment rail.
 

@@ -6,7 +6,7 @@ Parent: [001-auth](../001-auth.md)
 
 ## Context
 
-This sub-ADR breaks down every step and technology in **NextGraph's** authentication and wallet story (`nextgraph-rs` / `ng-wallet`). Per your decision, we **keep all 14 steps/technologies** in scope for now while complementing them under our AOTA principle (`iroh` relays + Neon Better Auth + Passkeys/Web3 adapters).
+All 14 steps and technologies in **NextGraph's** authentication and wallet architecture (`nextgraph-rs` / `ng-wallet`) remain in scope and are complemented under ExoNovel's AOTA principle (`iroh` relays + Neon Better Auth + Passkeys/Web3 adapters).
 
 ## Itemized Flow & Technology Breakdown
 

@@ -9,7 +9,7 @@ Status: Accepted
 
 The ExoNovel production application—including its built-in private **Docs Reader**—must run **100% in Rust and Leptos** without Node.js.
 
-During documentation interviews inside the **preview container**, the preview sandbox provides only a Node.js runtime (`rustc` and `cargo` are not installed in the sandbox). Under `AGENTS.md` Rule 19, implementation effort focuses exclusively on the deployable Rust/Leptos application verified statically locally and compiled/deployed via GitHub Actions.
+Container sandboxes lacking local Rust toolchains rely on static pre-push verification locally, while all deployable Rust/Leptos crates in `crates/` compile, test, and package via GitHub Actions.
 
 ## Decision
 
@@ -31,7 +31,7 @@ During documentation interviews inside the **preview container**, the preview sa
 
 ### 2. Preview Container vs. Production Deployment Scope
 
-- Production deployment at `https://exonovel.exosystems.net` runs the compiled **Rust + Leptos** ExoNovel application—not Node.js. All active development, UI/API features, and CI/CD packaging target `crates/` exclusively (`AGENTS.md` Rule 19).
+- Production deployment at `https://exonovel.exosystems.net` runs the compiled **Rust + Leptos** ExoNovel application—not Node.js. All active development, UI/API features, and CI/CD packaging target `crates/` exclusively.
 
 ## Consequences
 

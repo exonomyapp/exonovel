@@ -61,25 +61,55 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
 let resolvedPoolPromise: Promise<Pool | null> | null = null;
 let cachedPool: Pool | null = null;
 let testPoolOverride: Pool | null = null;
+let resolvedUnpooledUrlPromise: Promise<string | null> | null = null;
+let cachedUnpooledUrl: string | null = null;
+let resolvedUnpooledPoolPromise: Promise<Pool | null> | null = null;
+let cachedUnpooledPool: Pool | null = null;
+let testUnpooledPoolOverride: Pool | null = null;
 let settingsSchemaReady = false;
 let baselinesSchemaReady = false;
 let memoryLessonsSchemaReady = false;
 
 export function __setSyncNeonPoolForTests(pool: Pool | null): void {
   testPoolOverride = pool;
+  if (!pool) {
+    testUnpooledPoolOverride = null;
+  }
   baselinesSchemaReady = false;
   settingsSchemaReady = false;
   memoryLessonsSchemaReady = false;
+}
+
+export function __setSyncNeonUnpooledPoolForTests(pool: Pool | null): void {
+  testUnpooledPoolOverride = pool;
 }
 
 export function __resetSyncBaselineTestState(): void {
   testPoolOverride = null;
+  testUnpooledPoolOverride = null;
+  cachedUnpooledUrl = null;
+  resolvedUnpooledUrlPromise = null;
   baselinesSchemaReady = false;
   settingsSchemaReady = false;
   memoryLessonsSchemaReady = false;
 }
 
-async function resolveConnectionStringFromNeonApi(): Promise<string | null> {
+export function deriveUnpooledConnectionString(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.hostname.includes('-pooler.')) {
+      parsed.hostname = parsed.hostname.replace('-pooler.', '.');
+    }
+    parsed.searchParams.delete('pgbouncer');
+    return parsed.toString();
+  } catch {
+    return trimmed.includes('-pooler.') ? trimmed.replace('-pooler.', '.') : trimmed;
+  }
+}
+
+async function resolveConnectionStringFromNeonApi(pooled = true): Promise<string | null> {
   const neonKey = process.env.NEON_API_KEY?.trim();
   if (!neonKey) return null;
 
@@ -117,7 +147,7 @@ async function resolveConnectionStringFromNeonApi(): Promise<string | null> {
       branch_id: targetBranch.id,
       database_name: dbName,
       role_name: roleName,
-      pooled: 'true',
+      pooled: pooled ? 'true' : 'false',
     });
     const uriRes = await fetch(
       `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/connection_uri?${params.toString()}`,
@@ -134,6 +164,80 @@ async function resolveConnectionStringFromNeonApi(): Promise<string | null> {
   }
 }
 
+export async function getSyncNeonUnpooledConnectionString(): Promise<string | null> {
+  const dbosEnv = process.env.DBOS_SYSTEM_DATABASE_URL?.trim();
+  if (dbosEnv) return dbosEnv;
+
+  const unpooledEnv = process.env.DATABASE_URL_UNPOOLED?.trim();
+  if (unpooledEnv) return unpooledEnv;
+
+  if (cachedUnpooledUrl) return cachedUnpooledUrl;
+
+  if (!resolvedUnpooledUrlPromise) {
+    resolvedUnpooledUrlPromise = (async () => {
+      const fromApi = await resolveConnectionStringFromNeonApi(false);
+      if (fromApi) {
+        cachedUnpooledUrl = fromApi;
+        return fromApi;
+      }
+      const pooledEnv = process.env.DATABASE_URL?.trim();
+      if (pooledEnv) {
+        const derived = deriveUnpooledConnectionString(pooledEnv);
+        if (derived) {
+          cachedUnpooledUrl = derived;
+          return derived;
+        }
+      }
+      resolvedUnpooledUrlPromise = null;
+      return null;
+    })();
+  }
+  return resolvedUnpooledUrlPromise;
+}
+
+export interface NeonConnectionDiagnostics {
+  pooledConfigured: boolean;
+  unpooledConfigured: boolean;
+  source: 'dbos_env' | 'unpooled_env' | 'neon_api' | 'derived_from_database_url' | 'none';
+  host: string | null;
+  database: string | null;
+}
+
+export async function getNeonConnectionDiagnostics(): Promise<NeonConnectionDiagnostics> {
+  const dbosEnv = process.env.DBOS_SYSTEM_DATABASE_URL?.trim();
+  const unpooledEnv = process.env.DATABASE_URL_UNPOOLED?.trim();
+  const neonKey = process.env.NEON_API_KEY?.trim();
+  const dbEnv = process.env.DATABASE_URL?.trim();
+
+  const resolvedUnpooled = await getSyncNeonUnpooledConnectionString();
+  let source: NeonConnectionDiagnostics['source'] = 'none';
+  if (dbosEnv) source = 'dbos_env';
+  else if (unpooledEnv) source = 'unpooled_env';
+  else if (resolvedUnpooled && neonKey) source = 'neon_api';
+  else if (resolvedUnpooled && dbEnv) source = 'derived_from_database_url';
+
+  let host: string | null = null;
+  let database: string | null = null;
+  if (resolvedUnpooled) {
+    try {
+      const parsed = new URL(resolvedUnpooled);
+      host = parsed.hostname || null;
+      database = parsed.pathname ? parsed.pathname.replace(/^\/+/, '') || null : null;
+    } catch {
+      host = null;
+      database = null;
+    }
+  }
+
+  return {
+    pooledConfigured: Boolean(dbEnv || neonKey),
+    unpooledConfigured: Boolean(resolvedUnpooled),
+    source,
+    host,
+    database,
+  };
+}
+
 export async function getSyncNeonPool(): Promise<Pool | null> {
   if (testPoolOverride) {
     return testPoolOverride;
@@ -144,20 +248,56 @@ export async function getSyncNeonPool(): Promise<Pool | null> {
   if (!resolvedPoolPromise) {
     resolvedPoolPromise = (async () => {
       const directUrl = process.env.DATABASE_URL?.trim();
-      const connectionString = directUrl || (await resolveConnectionStringFromNeonApi());
+      const connectionString = directUrl || (await resolveConnectionStringFromNeonApi(true));
       if (!connectionString) {
         resolvedPoolPromise = null;
         return null;
       }
-      cachedPool = new Pool({
+      const pool = new Pool({
         connectionString,
         max: 5,
         idleTimeoutMillis: 30_000,
       });
+      pool.on('error', (err) => {
+        console.warn('Neon pooled connection warning:', err instanceof Error ? err.message : err);
+      });
+      cachedPool = pool;
       return cachedPool;
     })();
   }
   return resolvedPoolPromise;
+}
+
+export async function getSyncNeonUnpooledPool(): Promise<Pool | null> {
+  if (testUnpooledPoolOverride) {
+    return testUnpooledPoolOverride;
+  }
+  if (testPoolOverride) {
+    return testPoolOverride;
+  }
+  if (cachedUnpooledPool) {
+    return cachedUnpooledPool;
+  }
+  if (!resolvedUnpooledPoolPromise) {
+    resolvedUnpooledPoolPromise = (async () => {
+      const connectionString = await getSyncNeonUnpooledConnectionString();
+      if (!connectionString) {
+        resolvedUnpooledPoolPromise = null;
+        return null;
+      }
+      const pool = new Pool({
+        connectionString,
+        max: 5,
+        idleTimeoutMillis: 30_000,
+      });
+      pool.on('error', (err) => {
+        console.warn('Neon unpooled connection warning:', err instanceof Error ? err.message : err);
+      });
+      cachedUnpooledPool = pool;
+      return cachedUnpooledPool;
+    })();
+  }
+  return resolvedUnpooledPoolPromise;
 }
 
 export interface NeonPostgresVersionInfo {

@@ -223,6 +223,7 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
         for sub_rel, kind in (
             ("docs/adr", "adr"),
             ("docs/architecture", "architecture"),
+            ("docs/diagrams", "diagrams"),
             ("docs/guides", "guide"),
             ("docs/testing", "testing"),
             (".agents/skills", "skill"),

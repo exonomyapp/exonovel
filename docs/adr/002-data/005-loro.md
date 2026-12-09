@@ -1,12 +1,12 @@
 # 002-005. Loro CRDT Real-Time Co-Editing & History Architecture
 
 Date: 2026-11-21
-Status: Accepted (Selected by owner; implementation staged alongside `003-content`)
+Status: Accepted (Implementation staged alongside `003-content`)
 Parent: [002-data](../002-data.md)
 
 ## Context
 
-Following [002-003](003-crdt-report.md), the owner selected **Loro (`loro` `1.18.0`)** as ExoNovel's real-time simultaneous collaboration and offline-merging CRDT engine across Web (Rust → WASM in Leptos), Desktop (Linux, macOS, Windows), and Mobile (Android, iOS).
+Per [002-003](003-crdt-report.md), **Loro (`loro` `1.18.0`)** serves as ExoNovel's real-time simultaneous collaboration and offline-merging CRDT engine across Web (Rust → WASM in Leptos), Desktop (Linux, macOS, Windows), and Mobile (Android, iOS).
 
 ## Decision: Loro Features Used & Stack Integration
 

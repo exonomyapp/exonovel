@@ -6,7 +6,7 @@ Related: [002-005](002-data/005-loro.md), [007-i18n](007-i18n.md), [008-notify](
 
 ## Context
 
-The initial Desk scaffold (`011-desk`) exposed a non-collaborative client form for drafting quick ideas that lacked CRDT synchronization, editorial serenity for High School and University writers, and viewport-safe mobile controls. User groups also lacked canonical system categories separating active co-writers from readership audiences, and notification alerts could not accept collaboration invitations directly in place.
+The initial Desk workspace (`011-desk`) exposed a non-collaborative client form for drafting quick ideas that lacked CRDT synchronization, editorial serenity for High School and University writers, and viewport-safe mobile controls. User groups also lacked canonical system categories separating active co-writers from readership audiences, and notification alerts could not accept collaboration invitations directly in place.
 
 HCI and CSCW standards for real-time collaborative writing mandate:
 1. Writing surfaces must present clean editorial paper framing (`Craft` / distraction-free prose patterns) with structural labels positioned outside the sheet frame rather than inside dense header toolbars.

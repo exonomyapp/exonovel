@@ -632,6 +632,185 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.ok(healthItem?.note.includes('rust-leptos'));
     assert.ok(healthItem?.note.includes('fffffff'));
   });
+
+  it('resolves unpooled Neon URIs cleanly from DBOS, UNPOOLED, or -pooler fallback URLs', async () => {
+    const neonDb = await import('../neonDb.js');
+    const sessionDbos = await import('../sessionDbos.js');
+    const origDbos = process.env.DBOS_SYSTEM_DATABASE_URL;
+    const origUnpooled = process.env.DATABASE_URL_UNPOOLED;
+    const origDbUrl = process.env.DATABASE_URL;
+    const origNeonKey = process.env.NEON_API_KEY;
+
+    try {
+      neonDb.__resetSyncBaselineTestState();
+      sessionDbos.__resetSessionEventsSchemaCacheForTests();
+
+      assert.equal(
+        neonDb.deriveUnpooledConnectionString(
+          'postgres://user:pass@ep-cool-pine-pooler.us-east-2.aws.neon.tech/exonovel?sslmode=require&pgbouncer=true'
+        ),
+        'postgres://user:pass@ep-cool-pine.us-east-2.aws.neon.tech/exonovel?sslmode=require'
+      );
+
+      delete process.env.DBOS_SYSTEM_DATABASE_URL;
+      delete process.env.DATABASE_URL_UNPOOLED;
+      delete process.env.NEON_API_KEY;
+      process.env.DATABASE_URL =
+        'postgres://exonovel:secret@ep-pine-pooler.eu-central-1.aws.neon.tech/exonovel?sslmode=require';
+      const derived = await neonDb.getSyncNeonUnpooledConnectionString();
+      assert.equal(
+        derived,
+        'postgres://exonovel:secret@ep-pine.eu-central-1.aws.neon.tech/exonovel?sslmode=require'
+      );
+
+      process.env.DATABASE_URL_UNPOOLED =
+        'postgres://exonovel:secret@ep-direct.eu-central-1.aws.neon.tech/exonovel?sslmode=require';
+      assert.equal(
+        await neonDb.getSyncNeonUnpooledConnectionString(),
+        process.env.DATABASE_URL_UNPOOLED
+      );
+
+      process.env.DBOS_SYSTEM_DATABASE_URL =
+        'postgres://exonovel:secret@ep-dbos.eu-central-1.aws.neon.tech/exonovel?sslmode=require';
+      assert.equal(
+        await neonDb.getSyncNeonUnpooledConnectionString(),
+        process.env.DBOS_SYSTEM_DATABASE_URL
+      );
+    } finally {
+      if (origDbos === undefined) delete process.env.DBOS_SYSTEM_DATABASE_URL;
+      else process.env.DBOS_SYSTEM_DATABASE_URL = origDbos;
+      if (origUnpooled === undefined) delete process.env.DATABASE_URL_UNPOOLED;
+      else process.env.DATABASE_URL_UNPOOLED = origUnpooled;
+      if (origDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = origDbUrl;
+      if (origNeonKey === undefined) delete process.env.NEON_API_KEY;
+      else process.env.NEON_API_KEY = origNeonKey;
+      neonDb.__resetSyncBaselineTestState();
+      sessionDbos.__resetSessionEventsSchemaCacheForTests();
+    }
+  });
+
+  it('persists and queries session_events cleanly and enforces strict read-only SQL validation', async () => {
+    const neonDb = await import('../neonDb.js');
+    const sessionDbos = await import('../sessionDbos.js');
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+
+    const storedRows: Array<{
+      id: number;
+      event_id: string;
+      workflow_id: string | null;
+      author_email: string;
+      session_id: string;
+      action_type: string;
+      title: string;
+      summary: string;
+      files_changed: string[];
+      files_text: string;
+      status: string;
+      metadata: Record<string, unknown>;
+      created_at: string;
+    }> = [];
+    const executedTxLog: string[] = [];
+
+    const mockPool = {
+      async query(sql: string, params: unknown[] = []) {
+        const trimmed = sql.trim();
+        if (
+          trimmed === 'BEGIN READ ONLY' ||
+          trimmed.startsWith('SET LOCAL statement_timeout') ||
+          trimmed === 'COMMIT' ||
+          trimmed === 'ROLLBACK'
+        ) {
+          executedTxLog.push(trimmed);
+          return { rows: [], fields: [] };
+        }
+        if (trimmed.includes('to_regclass')) {
+          return { rows: [{ reg: null }] };
+        }
+        if (trimmed.includes('CREATE TABLE IF NOT EXISTS sync_console.session_events') || trimmed.includes('CREATE OR REPLACE VIEW sync_console.session_events_view')) {
+          return { rows: [] };
+        }
+        if (trimmed.includes('INSERT INTO sync_console.session_events')) {
+          const row = {
+            id: storedRows.length + 1,
+            event_id: String(params[0]),
+            workflow_id: params[1] ? String(params[1]) : null,
+            author_email: String(params[2]),
+            session_id: String(params[3]),
+            action_type: String(params[4]),
+            title: String(params[5]),
+            summary: String(params[6]),
+            files_changed: Array.isArray(params[7]) ? (params[7] as string[]) : [],
+            files_text: String(params[8] || ''),
+            status: String(params[9] || 'completed'),
+            metadata: JSON.parse(String(params[10] || '{}')) as Record<string, unknown>,
+            created_at: '2026-12-09T15:00:00.000Z',
+          };
+          storedRows.push(row);
+          return { rows: [row] };
+        }
+        if (trimmed.includes('FROM sync_console.session_events e')) {
+          return { rows: [...storedRows].reverse() };
+        }
+        if (trimmed.includes('AS _session_query_view')) {
+          executedTxLog.push(trimmed);
+          return {
+            rows: storedRows.map((r) => ({
+              id: r.id,
+              author_email: r.author_email,
+              title: r.title,
+            })),
+            fields: [{ name: 'id' }, { name: 'author_email' }, { name: 'title' }],
+          };
+        }
+        return { rows: [] };
+      },
+    };
+
+    (neonDb.__setSyncNeonUnpooledPoolForTests as (pool: unknown) => void)(mockPool);
+
+    const saved = await sessionDbos.recordSessionEvent({
+      authorEmail: 'tamiroslaw@gmail.com',
+      actionType: 'schema',
+      title: 'Wired DBOS session_events workflow',
+      summary: 'Created shared Neon table and read-only SQL query view.',
+      filesChanged: ['sync-console/server/sessionDbos.ts', 'sync-console/server/neonDb.ts'],
+    });
+    assert.equal(saved.event.authorEmail, 'tamiroslaw@gmail.com');
+    assert.equal(saved.event.actionType, 'schema');
+    assert.equal(saved.event.filesChanged.length, 2);
+
+    const list = await sessionDbos.listSessionEvents({ authorEmail: 'tamiroslaw@gmail.com' });
+    assert.equal(list.length, 1);
+    assert.equal(list[0]?.title, 'Wired DBOS session_events workflow');
+
+    // Read-only SQL checks
+    assert.throws(() => sessionDbos.validateReadOnlySessionSql('DROP TABLE sync_console.session_events'));
+    assert.throws(() => sessionDbos.validateReadOnlySessionSql('INSERT INTO sync_console.session_events VALUES (1)'));
+    assert.throws(() => sessionDbos.validateReadOnlySessionSql('SELECT * FROM sync_console.session_events_view; DELETE FROM sync_console.session_events_view'));
+    assert.throws(() => sessionDbos.validateReadOnlySessionSql('SELECT * INTO tmp_table FROM sync_console.session_events_view'));
+    assert.throws(() => sessionDbos.validateReadOnlySessionSql("SELECT pg_read_file('/etc/passwd')"));
+
+    const safeWithLiteral = sessionDbos.validateReadOnlySessionSql(
+      "/* comment */ WITH recent AS (SELECT id, author_email, title FROM sync_console.session_events_view WHERE title NOT LIKE '%drop%') SELECT * FROM recent;"
+    );
+    assert.ok(safeWithLiteral.startsWith('/* comment */ WITH recent'));
+
+    const queryResult = await sessionDbos.executeReadOnlySessionSql(
+      'SELECT id, author_email, title FROM sync_console.session_events_view;'
+    );
+    assert.equal(queryResult.ok, true);
+    assert.equal(queryResult.rowCount, 1);
+    assert.deepEqual(queryResult.columns, ['id', 'author_email', 'title']);
+    assert.ok(executedTxLog.includes('BEGIN READ ONLY'));
+    assert.ok(executedTxLog.some((q) => q.includes('statement_timeout')));
+    assert.ok(executedTxLog.includes('COMMIT'));
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+  });
 });
 
 process.on('exit', () => {

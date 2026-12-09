@@ -8,11 +8,11 @@ Related: [002-002](002-data/002-iroh.md), [002-006](002-data/006-rls-tenancy.md)
 
 Real-world collaborative reporting, anthology editing, and hybrid Co-diary collectives face two recurring failure modes: (1) publishing unverified rumor/propaganda mixed with primary reporting, and (2) editorial paralysis when every dissenting participant holds an individual veto over consensus copy.
 
-In ExoNovel's `"The Indelibles"` scenario (`docs/testing/world-cast.md`), two co-architects (**Olena** and **Tariq**) each run **two parallel all-member groups (`2+2 = 4` groups)**: a **Research & Fact Verification** desk and a paired **Consensus Content Creation** desk feeding into **`journal8.online`**, with **active Collaborators (`6`)** balanced by **read-only Readers (`2`)** per group and deterministic `willow_*` coordinates so groups survive network outages. ExoNovel needs this reusable workflow captured as a first-class, domain-agnostic system capability.
+In ExoNovel's `"The Indelibles"` scenario (`docs/testing/world-cast.md`), two co-architects (**Olena** and **Tariq**) each run **two parallel all-member groups (`2+2 = 4` groups)**: a **Research & Fact Verification** desk and a paired **Consensus Content Creation** desk feeding into **`journal8.online`**, with **active Collaborators (`6`)** balanced by **read-only Readers (`2`)** per group and deterministic `willow_*` coordinates so groups survive network outages. This verification and publishing pattern operates as a reusable, domain-agnostic system workflow.
 
 ## Proposed Architecture
 
-![Research-to-Consensus 2+2 Workflow and journal8.online Publishing](/diagrams/consensus-publishing-flow.svg)
+![Paired Research and Consensus Publishing Workflow](/diagrams/consensus-publishing-flow.svg)
 
 ### 1. Paired Two-Stage Group Topology (`Research Desk` -> `Consensus Desk`)
 - **Stage 1 — Fact Verification Group (`group_role = 'research'`)**:
@@ -30,8 +30,3 @@ In ExoNovel's `"The Indelibles"` scenario (`docs/testing/world-cast.md`), two co
 ### 3. Willow-Detached P2P Continuity & `Create Work` Multi-Byline Graduation
 - Every `groups`, verification note, and consensus Co-diary entry persists deterministic `willow_namespace`, `willow_subspace`, `willow_path`, and `willow_timestamp_us` coordinates ([002-002](002-data/002-iroh.md)) so all research chats, cited snapshots, and consensus drafts detach cleanly into `willow25` + `iroh` offline sync rooms during blackouts.
 - Once consensus quorum clears, an authorized Collaborator graduates the verified draft via Desk's **`Create ▾`** flow ([011-desk](011-desk.md)) into a multi-byline `Work` (`works` + `work_collaborators` retaining `source_scratchpad_id` and linked Research `source_snapshot_ids`), ready for serialized periodical publishing (`journal8.online`) and optional group revenue/paywall splits ([004-pay](004-pay.md)).
-
-## Open Interview Questions
-1. What default consensus quorum threshold should apply to Consensus groups (e.g., strict majority >50% vs. 2/3 supermajority of active `Collaborators`) and should owners customize it per group?
-2. Should `Readers` in a Consensus group retain the ability to post structured margin review comments without holding edit rights on body text?
-3. When a single member disagrees with a passed consensus dispatch, should their `@Persona` appear on the publication byline, automatically opt out into an optional signed dissent note, or follow per-issue opt-in?

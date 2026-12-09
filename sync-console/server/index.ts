@@ -54,6 +54,17 @@ import {
   writeIndexedDocContent,
 } from './memoryBridge.ts';
 
+import {
+  executeReadOnlySessionSql,
+  getSessionEventsRuntimeStatus,
+  initDbosSessionRuntime,
+  listSessionEvents,
+  recordSessionEvent,
+  resolveDefaultAuthorEmail,
+  SESSION_SQL_PRESETS,
+  shutdownDbosSessionRuntime,
+} from './sessionDbos.ts';
+
 const ROOT_DIR = process.cwd();
 const envLocalPath = path.join(ROOT_DIR, '.env.local');
 const envPath = path.join(ROOT_DIR, '.env');
@@ -67,7 +78,7 @@ if (fs.existsSync(envPath)) {
 const PORT = Number(process.env.PORT || 3000);
 
 async function startServer() {
-  await Promise.all([
+  const [, , dbosStartup] = await Promise.all([
     hydrateSyncBaselinesFromDb().catch((err) => {
       console.warn('Skipped initial Neon baseline hydration:', err);
       return 0;
@@ -76,13 +87,20 @@ async function startServer() {
       console.warn('Skipped initial Neon lesson sync:', err);
       return null;
     }),
+    initDbosSessionRuntime().catch((err) => {
+      console.warn('Skipped initial DBOS session runtime startup:', err);
+      return null;
+    }),
   ]);
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', async (_req, res) => {
-    const pgInfo = await getNeonPostgresVersion().catch(() => null);
+    const [pgInfo, dbosRuntime] = await Promise.all([
+      getNeonPostgresVersion().catch(() => null),
+      getSessionEventsRuntimeStatus().catch(() => dbosStartup),
+    ]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
@@ -91,6 +109,8 @@ async function startServer() {
       passcodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
       pgVersion: pgInfo?.serverVersion || null,
       pgMajorVersion: pgInfo?.majorVersion || null,
+      dbosInitialized: Boolean(dbosRuntime?.dbosInitialized),
+      dbosSdkVersion: dbosRuntime?.dbosSdkVersion || null,
     });
   });
 
@@ -339,11 +359,100 @@ async function startServer() {
     try {
       const result = await addOrUpdateMemoryLesson({ id, category, summary, status });
       notifyWorkspaceChange('memory-lesson');
+      void recordSessionEvent({
+        actionType: 'lesson',
+        title: `Recorded lesson ${id || 'entry'}`,
+        summary: `[${category}] ${summary}`,
+        filesChanged: ['docs/memory-lessons.json'],
+        metadata: { category, status },
+      }).catch(() => {});
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Unable to persist lesson.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/session-events', requireWorkspaceSession, async (req, res) => {
+    const authorEmail =
+      typeof req.query?.authorEmail === 'string' ? req.query.authorEmail : undefined;
+    const actionType =
+      typeof req.query?.actionType === 'string' ? req.query.actionType : undefined;
+    const q = typeof req.query?.q === 'string' ? req.query.q : undefined;
+    const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
+    try {
+      const [runtime, events] = await Promise.all([
+        getSessionEventsRuntimeStatus(),
+        listSessionEvents({ authorEmail, actionType, q, limit }),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        runtime,
+        defaultAuthorEmail: resolveDefaultAuthorEmail(),
+        presets: SESSION_SQL_PRESETS,
+        events,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load shared session events.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/session-events', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const filesChanged = Array.isArray(body.filesChanged)
+      ? body.filesChanged.filter((f: unknown): f is string => typeof f === 'string')
+      : typeof body.filesChanged === 'string'
+        ? body.filesChanged
+            .split(',')
+            .map((s: string) => s.trim())
+            .filter(Boolean)
+        : [];
+    try {
+      const result = await recordSessionEvent({
+        eventId: typeof body.eventId === 'string' ? body.eventId : undefined,
+        authorEmail: typeof body.authorEmail === 'string' ? body.authorEmail : undefined,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        actionType: typeof body.actionType === 'string' ? body.actionType : undefined,
+        title: typeof body.title === 'string' ? body.title : '',
+        summary: typeof body.summary === 'string' ? body.summary : '',
+        filesChanged,
+        status:
+          body.status === 'in_progress' || body.status === 'blocked' || body.status === 'failed'
+            ? body.status
+            : 'completed',
+        metadata:
+          body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : undefined,
+      });
+      notifyWorkspaceChange('session-event');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to record session event.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/session-events/query', requireWorkspaceSession, async (req, res) => {
+    const sql = typeof req.body?.sql === 'string' ? req.body.sql : '';
+    const maxRows = typeof req.body?.maxRows === 'number' ? req.body.maxRows : 200;
+    try {
+      const result = await executeReadOnlySessionSql(sql, maxRows);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Read-only SQL query failed.',
       });
     }
   });
@@ -371,6 +480,12 @@ async function startServer() {
     try {
       const result = await writeIndexedDocContent(rawPath, content);
       notifyWorkspaceChange('doc-edit');
+      void recordSessionEvent({
+        actionType: 'doc-edit',
+        title: `Edited ${rawPath}`,
+        summary: `Updated workspace document ${rawPath} (${Buffer.byteLength(content, 'utf8')} bytes).`,
+        filesChanged: [rawPath],
+      }).catch(() => {});
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -521,6 +636,12 @@ async function startServer() {
       });
       notifyWorkspaceChange('pull');
       void triggerMemoryRefresh('github-pull');
+      void recordSessionEvent({
+        actionType: 'sync-pull',
+        title: `Pulled ${paths.length} workspace file(s) from GitHub`,
+        summary: `Synchronized ${paths.slice(0, 8).join(', ')}${paths.length > 8 ? ` (+${paths.length - 8} more)` : ''} from GitHub.`,
+        filesChanged: paths,
+      }).catch(() => {});
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -578,6 +699,13 @@ async function startServer() {
         });
         notifyWorkspaceChange('resolve-merge');
         void triggerMemoryRefresh('resolve-merge');
+        void recordSessionEvent({
+          actionType: 'merge',
+          title: `Resolved merge (${action}): ${filePath}`,
+          summary: `Completed workspace merge conflict resolution for ${filePath} via action "${action}".`,
+          filesChanged: [filePath],
+          metadata: { action },
+        }).catch(() => {});
         res.setHeader('Cache-Control', 'no-store');
         res.json({ ok: true, ...result });
       } catch (err) {
@@ -629,6 +757,15 @@ async function startServer() {
         knownRemoteShas,
       });
       notifyWorkspaceChange('sync');
+      void recordSessionEvent({
+        actionType: 'sync-push',
+        title: commitMessage.split('\n')[0]?.trim().slice(0, 140) || `GitHub ${mode} sync`,
+        summary:
+          commitMessage.trim() ||
+          `Synchronized ${paths.length} updated and ${deletePaths.length} deleted path(s) via ${mode}.`,
+        filesChanged: [...paths, ...deletePaths],
+        metadata: { mode },
+      }).catch(() => {});
       res.json(result);
     } catch (err) {
       if (err instanceof GitHubSyncConflictError) {
@@ -654,6 +791,12 @@ async function startServer() {
         mergeMethod: 'merge',
       });
       notifyWorkspaceChange('merge');
+      void recordSessionEvent({
+        actionType: 'merge',
+        title: `Merged GitHub PR #${pullNumber}`,
+        summary: `Merged pull request #${pullNumber} on GitHub repository.`,
+        metadata: { pullNumber },
+      }).catch(() => {});
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -686,10 +829,20 @@ async function startServer() {
     broadcastMemoryEvent({ ...progress });
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`ExoNovel Sync Console listening on http://0.0.0.0:${PORT}`);
     void startMemoryBridge();
   });
+
+  const handleShutdown = () => {
+    void shutdownDbosSessionRuntime().finally(() => {
+      server.close(() => {
+        process.exit(0);
+      });
+    });
+  };
+  process.once('SIGINT', handleShutdown);
+  process.once('SIGTERM', handleShutdown);
 }
 
 startServer();

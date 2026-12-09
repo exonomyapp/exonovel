@@ -2099,7 +2099,7 @@ export function GitHubSyncPanel({
                     {visibleIgnoredFiles.some((f) => f.existsRemote) && (
                       <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
                         Check any <span className="font-mono">tracked on main</span> file
-                        above to remove its copy from GitHub on your next push while
+                        above to remove its copy from GitHub on push while
                         keeping it locally.
                       </div>
                     )}
@@ -2198,9 +2198,9 @@ export function GitHubSyncPanel({
                         Merge Review Required ({mergeQueue.length} file(s))
                       </div>
                       <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                        Both GitHub <code className="font-mono">main</code> and your local
-                        workspace edited these files. Apply or save a merged version below
-                        so neither side&apos;s changes are overwritten.
+                        Both GitHub <code className="font-mono">main</code> and the local
+                        workspace modified these files. Apply or save a merged copy
+                        before syncing.
                       </div>
                     </div>
                     <button
@@ -2506,23 +2506,16 @@ export function GitHubSyncPanel({
                 {selectedUntrackPaths.length > 0 && (
                   <div className="rounded-md border border-amber-300/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 p-3 text-xs">
                     {selectedUntrackPaths.length} gitignored file(s) selected to untrack
-                    from <code className="font-mono">main</code> on your next push
+                    from <code className="font-mono">main</code> on push
                     (local copies stay intact).
                   </div>
                 )}
 
                 <div className="grid gap-3 sm:grid-cols-2 text-xs">
                   <div className="sm:col-span-2">
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <label className="block text-[#57534E] dark:text-[#9CA3AF]">
-                        Commit Message
-                      </label>
-                      {commitSuggestion?.source === 'authored' && (
-                        <span className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                          Prepared intent note
-                        </span>
-                      )}
-                    </div>
+                    <label className="block text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                      Commit Message
+                    </label>
                     <textarea
                       rows={4}
                       value={commitMessage}
@@ -2532,7 +2525,7 @@ export function GitHubSyncPanel({
                       }}
                       placeholder={
                         suggestedCommitPlaceholder ||
-                        'Explain what changed and why these edits were made...'
+                        'Commit summary and change details...'
                       }
                       className="w-full px-3 py-2 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/40 focus:border-[#1D4ED8]"
                     />
@@ -2586,7 +2579,7 @@ export function GitHubSyncPanel({
                         prBodyEditedRef.current = e.target.value.trim().length > 0;
                         setPrBody(e.target.value);
                       }}
-                      placeholder="Optional extra context for reviewers; defaults to commit details and file list."
+                      placeholder="Pull request description (defaults to commit details and file list)."
                       className="w-full px-3 py-2 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/40 focus:border-[#1D4ED8]"
                     />
                   </div>

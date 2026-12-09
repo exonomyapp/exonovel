@@ -1,7 +1,7 @@
 # 003-001. Top 5 Publication Formats & Natural Structures
 
 Date: 2026-11-19
-Status: Proposed (grounded in research; open for interview refinement)
+Status: Proposed
 Parent: [003-content](../003-content.md)
 
 ## Decision Summary

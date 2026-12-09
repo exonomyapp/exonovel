@@ -1,7 +1,7 @@
 # 002-002. `iroh` Relay & Native Offline P2P Sync
 
 Date: 2026-11-19
-Status: Proposed (accepted direction; details open for interview)
+Status: Proposed
 Parent: [002-data](../002-data.md)
 
 ## Context
@@ -29,7 +29,7 @@ ExoNovel deploys across Web plus five native platforms (Linux, macOS, Windows, A
    - Native builds (**Linux, macOS, Windows, Android, iOS**) start and operate cleanly **without Neon**. At onboarding/sign-up, native users choose between **Local-Only Device Mode (`willow25`)** and **Cloud + Local Sync (`Neon + willow25`)**.
    - Users who "flip the local switch" to pure Willow can later **import their local `willow25` store back into Neon** via idempotent coordinate/frontier reconciliation if they resume using the web app.
 
-## Resolved & Remaining Decisions
+## Relay Topology & CRDT Scope
 
-- **CRDT Selection (Resolved)**: **`loro` (`1.18.0`)** selected (see [005-loro](005-loro.md)).
-- **Relay Hosting (Open)**: Should ExoNovel host dedicated regional `iroh` relays, allow authors to point to custom/self-hosted relays, or both (AOTA)?
+- **CRDT Engine**: **`loro` (`1.18.0`)** (see [005-loro](005-loro.md)).
+- **Relay Hosting (`AOTA`)**: Supports both ExoNovel-operated regional `iroh` relays and author-configured self-hosted or custom relays.

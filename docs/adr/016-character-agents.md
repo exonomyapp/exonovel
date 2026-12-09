@@ -27,8 +27,3 @@ This pattern is exercised directly by ExoNovel's reference narrative world (**"T
 ### 3. Tenant-Isolated Recall & Provider Independence (`AOTA`)
 - **Strict `FORCE RLS` & Tenant Boundary ([002-006](002-data/006-rls-tenancy.md))**: Inference context assembly runs inside `with_tenant_tx` / workspace permission checks so an AI character acting for Tenant A never retrieves private character sheets, drafts, or cited snapshots belonging to an unshared Tenant B.
 - **Provider Agnosticism ([005-004](005-docs-ui/004-inference.md))**: Character state and retrieval prompts stay plain provider-neutral Markdown/JSON assembled from PostgreSQL/`willow25`, supporting configured AOTA providers without vendor lock-in.
-
-## Open Interview Questions
-1. Should AI character agent turns require explicit human trigger (`@Character` mention / Desk button) or support scheduled/event-triggered Co-diary responses within permitted groups?
-2. When a human forks a shared Character under [003-002](003-content/002-forking.md), should episodic memories copy up to the fork point (`timeline_cutoff`) while leaving private post-fork memories behind?
-3. How prominently should published reader views distinguish purely human prose from hybrid AI-assisted character contributions?

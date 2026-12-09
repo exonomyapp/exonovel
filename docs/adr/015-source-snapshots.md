@@ -25,8 +25,3 @@ ExoNovel therefore requires an explicit system capability—independent of any s
 - **Zero Active Script Execution**: Snapshots strip `<script>`, tracking beacons, inline event handlers, and remote font/iframe exfiltration vectors on capture; the UI renders sanitized text/markdown extracts cleanly or serves sandboxed static previews (`Content-Security-Policy: sandbox`) without trusting external DOM scripts.
 - **Citation Linking Inside Co-Diaries & Research Desks**: `scratchpads` and `works` link to `source_snapshot_id` + `snapshot_sha256` instead of bare unverified URLs, allowing `Collaborators` and read-only `Readers` in verification groups ([017-consensus-publishing](017-consensus-publishing.md)) to inspect the exact state of a referenced source at the moment it was cited.
 - **Access Control Matching Host Work**: A snapshot remains private to its capturing writer (`owner_did`) until attached to a shared Scratchpad, Group, or published Work, inheriting that workspace's `Collaborators`/`Readers` and paywall entitlements without creating an unrestricted public mirror of third-party outlets.
-
-## Open Interview Questions
-1. Should snapshots store stripped semantic Markdown + preserved static images by default, full single-file sanitized HTML archives, or both?
-2. What storage quota per free vs. synced account should apply to media-heavy cited social posts and video thumbnails?
-3. When multiple writers cite the same URL at different times, should each writer retain their own timestamped `did:peer:4` snapshot lineage rather than deduplicating silently across writers?

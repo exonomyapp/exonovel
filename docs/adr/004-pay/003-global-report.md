@@ -4,11 +4,11 @@ Date: 2026-11-21
 Status: Accepted (AOTA Tier 1 → Tier 2 → Tier 3 rollout approved; all author wallet/commercial controls live in Profile)
 Parent: [004-pay](../004-pay.md)
 
-## Purpose of This Report
+## Scope
 
 ExoNovel's **AOTA ("All of the Above")** policy and global creative mission assume **USD and Euro are NOT the primary currencies** for most readers and authors worldwide. Large creative populations across India, Latin America, Southeast Asia, Mainland China, Africa, Eastern/Central Europe, and the Middle East transact daily using domestic instant bank rails, mobile money, QR super-apps, and borderless digital wallets—often without international Visa/Mastercard credit cards or USD bank accounts.
 
-This report breaks down the global payment landscape by layer so you can select which regional processors, settlement hubs, and wallets ExoNovel should integrate first and next.
+Categorization of global payment infrastructure by settlement layer, regional processor coverage, currency support, and non-custodial wallet capabilities:
 
 ---
 
@@ -73,13 +73,13 @@ When banking corridors are expensive or unavailable—or for tiny per-chapter/ti
 
 ---
 
-## 4. Core Economic Architecture Recommendation (Currency-Neutral)
+## 4. Core Currency-Neutral Ledger Architecture
 
-Regardless of which payment gateways we activate in Phase 1 vs. Phase 2:
+Independent of payment gateway activation order across rollout phases:
 1. **Multi-Currency Native Pricing Ledger**: Store every price, balance, and payout split with exact `(minor_units BIGINT, currency_code TEXT)` (e.g., `INR`, `BRL`, `PLN`, `CNY`, `KES`, `NGN`, `EUR`, `SAT`, `USDC`) rather than assuming `USD` everywhere.
 2. **Decouple Author Ownership (`did:peer`) from Payment Rail**: A collaborator in Warsaw can earn and cash out via **BLIK / EUR**, a co-author in Bangalore via **UPI / INR**, a reader in Nairobi can unlock chapters via **M-Pesa / KES**, and a reader on Telegram can tip via **TON / Lightning**—all writing unified entitlements to the buyer's `did:peer`.
 
-## Proposed Decision Rollout (For Your Approval)
+## Phased Gateway Integration Order
 
 - **Tier 1 (Broadest Global Reach Fastest)**: Pair **dLocal** (instant coverage of Pix, UPI, M-Pesa, SPEI, emerging markets without local entities) + **Stripe** (cards, Apple/Google Pay, BLIK/SEPA/Connect) + **Reown AppKit (USDC/USDT on Base/Solana/Polygon)**.
 - **Tier 2 (Deep Regional & Micro-Payments)**: Add **Razorpay** (full INR UPI AutoPay), **Flutterwave / Paystack** (Pan-African mobile money), **Alipay+ / WeChat Pay** (via Adyen/Airwallex), and **TON Wallet + Bitcoin Lightning** for sub-dollar chapter micro-unlocks and sanctioned-corridor self-custody.

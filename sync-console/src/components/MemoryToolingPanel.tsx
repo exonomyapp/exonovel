@@ -234,7 +234,52 @@ export interface DecisionEvalResult {
   durationMs: number;
 }
 
-type MemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons';
+export interface SessionEventRecord {
+  id: number;
+  eventId: string;
+  workflowId: string | null;
+  authorEmail: string;
+  sessionId: string;
+  actionType: string;
+  title: string;
+  summary: string;
+  filesChanged: string[];
+  status: 'completed' | 'in_progress' | 'blocked' | 'failed';
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  dbosWorkflowStatus?: string | null;
+  dbosExecutorId?: string | null;
+}
+
+export interface SessionSqlPreset {
+  id: string;
+  label: string;
+  description: string;
+  sql: string;
+}
+
+export interface SessionSqlQueryResult {
+  ok: boolean;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  rowCount: number;
+  durationMs: number;
+  sql: string;
+}
+
+export interface SessionEventsRuntimeStatus {
+  dbosInitialized: boolean;
+  dbosSdkVersion: string;
+  unpooledConfigured: boolean;
+  connectionSource: string;
+  dbHost: string | null;
+  dbName: string | null;
+  schemaReady: boolean;
+  dbosWorkflowTableReady: boolean;
+  lastError: string | null;
+}
+
+type MemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons' | 'sessions';
 
 export interface IndexedDocPrefs {
   indexedDocPath: string | null;
@@ -489,7 +534,7 @@ function CollapsibleSectionCard({
             aria-label={
               helpOpen ? `Hide explanation for ${title}` : `Show explanation for ${title}`
             }
-            title={helpOpen ? 'Hide explanation' : 'What does this show?'}
+            title={helpOpen ? 'Hide details' : 'Section details'}
             className="relative z-10 inline-flex items-center justify-center w-5 h-5 rounded border border-transparent hover:border-[#E5E0D5] dark:hover:border-[#262B36] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] transition-colors shrink-0"
           >
             <ChevronDown
@@ -594,13 +639,13 @@ export function MemoryToolingPanel({
   // Decision & read-only memory query bench state
   const [evalType, setEvalType] = useState<'choice' | 'score' | 'noul'>('choice');
   const [evalQuestion, setEvalQuestion] = useState(
-    'Is this workspace change safe to sync without manual intervention?'
+    'Does this change require a SQL schema migration?'
   );
   const [evalOptionsText, setEvalOptionsText] = useState(
-    'Safe to apply, Needs manual review'
+    'Migration required, No migration needed'
   );
   const [evalState, setEvalState] = useState(
-    'Edited sync-console/src/components/MemoryToolingPanel.tsx; baseline matches HEAD; zero target/ directories.'
+    'Modified Leptos UI state in crates/app; no changes to crates/server/src/db.rs.'
   );
   const [evalLoading, setEvalLoading] = useState(false);
   const [evalResult, setEvalResult] = useState<DecisionEvalResult | null>(null);
@@ -631,6 +676,31 @@ export function MemoryToolingPanel({
   const [newLessonSummary, setNewLessonSummary] = useState('');
   const [newLessonStatus, setNewLessonStatus] = useState('verified');
   const [savingLesson, setSavingLesson] = useState(false);
+
+  // DBOS Session History & SQL Query View state
+  const [sessionRuntime, setSessionRuntime] = useState<SessionEventsRuntimeStatus | null>(null);
+  const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
+  const [sessionPresets, setSessionPresets] = useState<SessionSqlPreset[]>([]);
+  const [sessionLoading, setSessionLoading] = useState(false);
+  const [sessionAuthorFilter, setSessionAuthorFilter] = useState('');
+  const [sessionActionFilter, setSessionActionFilter] = useState('all');
+  const [sessionSearchQuery, setSessionSearchQuery] = useState('');
+  const [newEventAuthor, setNewEventAuthor] = useState('');
+  const [newEventAction, setNewEventAction] = useState('work');
+  const [newEventStatus, setNewEventStatus] = useState<
+    'completed' | 'in_progress' | 'blocked' | 'failed'
+  >('completed');
+  const [newEventTitle, setNewEventTitle] = useState('');
+  const [newEventSummary, setNewEventSummary] = useState('');
+  const [newEventFiles, setNewEventFiles] = useState('');
+  const [savingSessionEvent, setSavingSessionEvent] = useState(false);
+  const [sqlInput, setSqlInput] = useState(
+    `SELECT id, author_email, action_type, title, status, workflow_id, dbos_workflow_status, created_at\nFROM sync_console.session_events_view\nORDER BY created_at DESC\nLIMIT 50;`
+  );
+  const [sqlRunning, setSqlRunning] = useState(false);
+  const [sqlError, setSqlError] = useState<string | null>(null);
+  const [sqlResult, setSqlResult] = useState<SessionSqlQueryResult | null>(null);
+  const sqlInitializedRef = useRef(false);
 
   const mountedRef = useRef(true);
   const memoryWasActiveRef = useRef(false);
@@ -678,6 +748,58 @@ export function MemoryToolingPanel({
       return res;
     },
     [getToken, onUnauthorized]
+  );
+
+  const loadSessionEvents = useCallback(
+    async (opts?: {
+      silent?: boolean;
+      authorEmail?: string;
+      actionType?: string;
+      q?: string;
+    }) => {
+      if (!opts?.silent) setSessionLoading(true);
+      try {
+        const params = new URLSearchParams();
+        const author = opts?.authorEmail ?? sessionAuthorFilter;
+        const action = opts?.actionType ?? sessionActionFilter;
+        const q = opts?.q ?? sessionSearchQuery;
+        if (author.trim()) params.set('authorEmail', author.trim());
+        if (action && action !== 'all') params.set('actionType', action);
+        if (q.trim()) params.set('q', q.trim());
+        params.set('limit', '100');
+
+        const res = await authFetch(
+          `/api/admin/memory/session-events?${params.toString()}`,
+          { cache: 'no-store' }
+        );
+        if (!mountedRef.current || !res.ok) return;
+        const data = await tryReadJsonSafe<{
+          ok?: boolean;
+          runtime?: SessionEventsRuntimeStatus;
+          defaultAuthorEmail?: string;
+          presets?: SessionSqlPreset[];
+          events?: SessionEventRecord[];
+        }>(res);
+        if (!data || !mountedRef.current) return;
+        if (data.runtime) setSessionRuntime(data.runtime);
+        if (Array.isArray(data.events)) setSessionEvents(data.events);
+        if (Array.isArray(data.presets) && data.presets.length > 0) {
+          setSessionPresets(data.presets);
+          if (!sqlInitializedRef.current) {
+            sqlInitializedRef.current = true;
+            setSqlInput(data.presets[0].sql);
+          }
+        }
+        if (data.defaultAuthorEmail) {
+          setNewEventAuthor((prev) => prev || data.defaultAuthorEmail || '');
+        }
+      } catch {
+        // Handled cleanly in session panel
+      } finally {
+        if (mountedRef.current && !opts?.silent) setSessionLoading(false);
+      }
+    },
+    [authFetch, sessionActionFilter, sessionAuthorFilter, sessionSearchQuery]
   );
 
   const loadAll = useCallback(
@@ -743,7 +865,8 @@ export function MemoryToolingPanel({
   useEffect(() => {
     if (!visible) return;
     void loadAll(false);
-  }, [visible, refreshTrigger, loadAll]);
+    void loadSessionEvents({ silent: true });
+  }, [visible, refreshTrigger, loadAll, loadSessionEvents]);
 
   // Listen to SSE memory progress updates when this panel is visible
   useEffect(() => {
@@ -910,6 +1033,79 @@ export function MemoryToolingPanel({
       setError(err instanceof Error ? err.message : 'Failed to save lesson.');
     } finally {
       setSavingLesson(false);
+    }
+  };
+
+  const handleRecordSessionEvent = async (e: FormEvent) => {
+    e.preventDefault();
+    if (savingSessionEvent || !newEventTitle.trim() || !newEventSummary.trim()) return;
+    setSavingSessionEvent(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const filesChanged = newEventFiles
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await authFetch('/api/admin/memory/session-events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          authorEmail: newEventAuthor.trim() || undefined,
+          actionType: newEventAction,
+          status: newEventStatus,
+          title: newEventTitle.trim(),
+          summary: newEventSummary.trim(),
+          filesChanged,
+        }),
+      });
+      const data =
+        (await tryReadJsonSafe<{
+          ok?: boolean;
+          workflowId?: string | null;
+          durableViaDbos?: boolean;
+          error?: string;
+        }>(res)) || {};
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Unable to record session event.');
+      }
+      setNewEventTitle('');
+      setNewEventSummary('');
+      setNewEventFiles('');
+      setNotice(
+        data.workflowId
+          ? `Recorded session event via DBOS workflow ${data.workflowId}.`
+          : 'Recorded session event to Shared DB.'
+      );
+      await loadSessionEvents({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to record session event.');
+    } finally {
+      setSavingSessionEvent(false);
+    }
+  };
+
+  const handleRunSessionSqlQuery = async (e?: FormEvent, overrideSql?: string) => {
+    if (e) e.preventDefault();
+    const targetSql = (overrideSql ?? sqlInput).trim();
+    if (sqlRunning || !targetSql) return;
+    setSqlRunning(true);
+    setSqlError(null);
+    try {
+      const res = await authFetch('/api/admin/memory/session-events/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql: targetSql, maxRows: 200 }),
+      });
+      const data = await tryReadJsonSafe<SessionSqlQueryResult & { error?: string }>(res);
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(data?.error || 'SQL query execution failed.');
+      }
+      setSqlResult(data);
+    } catch (err) {
+      setSqlError(err instanceof Error ? err.message : 'SQL query failed.');
+    } finally {
+      setSqlRunning(false);
     }
   };
 
@@ -1358,6 +1554,7 @@ export function MemoryToolingPanel({
     { id: 'architecture', label: 'Architecture Map', count: graph?.crates.length },
     { id: 'docs', label: 'Indexed Docs', count: graph?.docs.length },
     { id: 'lessons', label: 'Lessons & Cross-Account', count: graph?.lessons.length },
+    { id: 'sessions', label: 'Session History', count: sessionEvents.length },
   ];
 
   const handleSubTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -1751,7 +1948,7 @@ export function MemoryToolingPanel({
               Checked {formatClock(activity?.checkedAt)}
             </span>
           }
-          explanation="Shows whether the three local background engines that understand this project are ready to help. The Architecture & Docs Graph connects modules to design decisions, user guides, and shared lessons; the Source Symbol Graph maps every file, struct, function, and call path in code; and the Decision Classifier handles fast local yes/no checks and option scoring without spending external AI tokens. Green dots mean the engine worked in the last 90 seconds, blue means ready and standing by, and amber means starting up. Click any row for connection details and recent work."
+          explanation="Live connection status, transport metadata, and recent events across the three indexing and inference services. Architecture & Docs Graph maps modules, design records, guides, and lessons; Source Symbol Graph indexes source files, types, functions, and call paths; Decision Classifier evaluates classification and rubric queries locally on CPU. Green indicates activity within the past 90 seconds, blue indicates standby, and amber indicates startup."
           collapsed={Boolean(collapsedPanels['engines'])}
           helpOpen={Boolean(openHelpPanels['engines'])}
           onToggleCollapse={() => togglePanelCollapsed('engines')}
@@ -1892,55 +2089,71 @@ export function MemoryToolingPanel({
                 />
               </span>
             }
-            explanation="Compares what the team intended to build against the code actually indexed in the workspace. The top half tracks architectural intent—module dependencies, design decisions, guides, and skills held in the Architecture & Docs Graph—while the bottom half measures actual parsed files and code symbols (functions, structs, and types) in the Source Symbol Graph so you can verify both knowledge stores stay in sync."
+            explanation="Contrasts specification linkage against indexed source code artifacts. The upper section summarizes architectural dependencies, governing specification links, and indexed markdown counts in Architecture & Docs Graph; the lower section reports indexed source files, vectors, and AST symbol counts in Source Symbol Graph."
             collapsed={Boolean(collapsedPanels['footprint'])}
             helpOpen={Boolean(openHelpPanels['footprint'])}
             onToggleCollapse={() => togglePanelCollapsed('footprint')}
             onToggleHelp={() => togglePanelHelp('footprint')}
           >
-            <div className="p-3.5 space-y-3 text-xs lg:flex-1 lg:flex lg:flex-col lg:justify-between">
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                    <OperationalBrandLabel
-                      label="Architecture & Governance Links"
-                      brand={
-                        (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
-                        'LadybugDB'
-                      }
-                      version={
-                        (status?.toolVersions || activity?.toolVersions)?.docsGraph.version
-                      }
-                      align="left"
-                    />{' '}
-                    (DEPENDS_ON / MAPS_FROM / GOVERNS)
-                  </span>
-                  <span className="font-mono tabular-nums font-medium">
+            <div className="p-3.5 space-y-2.5 text-xs lg:flex-1 lg:flex lg:flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <span className="font-medium text-[#1C1917] dark:text-[#ECEEF2] inline-flex items-center gap-1.5">
+                  <OperationalBrandLabel
+                    label="Architecture & Spec Links"
+                    brand={
+                      (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
+                      'LadybugDB'
+                    }
+                    version={
+                      (status?.toolVersions || activity?.toolVersions)?.docsGraph.version
+                    }
+                    align="left"
+                  />
+                  <span className="font-mono tabular-nums text-[11px] font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                    (
                     {(graph?.dependsOn.length ?? 0) +
                       (graph?.mapsFrom.length ?? 0) +
                       (graph?.governs.length ?? 0)}
+                    )
                   </span>
-                </div>
-                <div className="grid grid-cols-3 gap-2 font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                  <div>DEPENDS_ON: {graph?.dependsOn.length ?? 0}</div>
-                  <div>MAPS_FROM: {graph?.mapsFrom.length ?? 0}</div>
-                  <div>GOVERNS: {graph?.governs.length ?? 0}</div>
-                </div>
+                </span>
+                <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2">
+                  <span>
+                    Crate Deps{' '}
+                    <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      {graph?.dependsOn.length ?? 0}
+                    </strong>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Upstream{' '}
+                    <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      {graph?.mapsFrom.length ?? 0}
+                    </strong>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Spec Links{' '}
+                    <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      {graph?.governs.length ?? 0}
+                    </strong>
+                  </span>
+                </span>
               </div>
 
-              <div className="pt-2.5 border-t border-[#E5E0D5] dark:border-[#262B36] lg:flex-1 lg:flex lg:flex-col">
-                <div className="flex items-center justify-between mb-2">
+              <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] lg:flex-1 lg:flex lg:flex-col">
+                <div className="flex items-center justify-between mb-1.5">
                   <span className="text-[#57534E] dark:text-[#9CA3AF]">
                     Document Breakdown ({graph?.docs.length ?? 0} indexed files)
                   </span>
                 </div>
-                <div className="space-y-2 lg:space-y-0 lg:flex-1 lg:flex lg:flex-col lg:justify-between">
+                <div className="space-y-2 lg:space-y-1.5 lg:flex-1 lg:grid lg:auto-rows-fr">
                   {docKindStats.slice(0, 6).map((item) => {
                     const total = Math.max(1, graph?.docs.length ?? 1);
                     const pct = Math.round((item.count / total) * 100);
                     return (
-                      <div key={item.kind} className="space-y-1">
-                        <div className="flex justify-between text-[11px] font-mono tabular-nums">
+                      <div key={item.kind} className="flex flex-col justify-center gap-1">
+                        <div className="flex justify-between text-[11px] font-mono tabular-nums leading-none shrink-0">
                           <span className="text-[#1C1917] dark:text-[#ECEEF2]">
                             {item.kind}
                           </span>
@@ -1948,10 +2161,10 @@ export function MemoryToolingPanel({
                             {item.count} ({pct}%)
                           </span>
                         </div>
-                        <div className="h-2 w-full rounded-[2px] bg-[#E5E0D5]/70 dark:bg-[#262B36]">
+                        <div className="h-2.5 lg:flex-1 lg:min-h-[12px] lg:max-h-[26px] w-full rounded-[3px] overflow-hidden bg-[#E5E0D5]/70 dark:bg-[#262B36]">
                           <div
                             style={{ width: `${Math.max(4, pct)}%` }}
-                            className="h-full rounded-[2px] bg-emerald-600 dark:bg-emerald-500"
+                            className="h-full rounded-[3px] bg-emerald-600 dark:bg-emerald-500"
                           />
                         </div>
                       </div>
@@ -2005,7 +2218,7 @@ export function MemoryToolingPanel({
                 Last {Math.min(16, activity?.events.length ?? 0)} ops
               </span>
             }
-            explanation="Tracks how fast your local indexing and triage engines respond and what kind of work is happening across recent tasks. Tall bars highlight slow lookups, while colors identify the engine involved (docs-graph for architectural docs and rules, symbol-graph for code structure, decision for rapid yes/no or choice scoring, and red for failures). Beneath the chart, work is grouped by intent: Reads look up a known doc or code symbol; Writes update indexes or save newly learned rules; Decisions score fast local triage questions; and Discovery scans workspace layout, available tools, or module boundaries before opening files."
+            explanation="Latency in milliseconds and operation distribution across recent indexing and classification events. Bar color indicates service engine (emerald: docs-graph, blue: symbol-graph, violet: decision, red: error). Operation Intent groups calls by function: Reads (targeted lookups), Writes (index updates and lesson persistence), Decisions (local classification), and Discovery (workspace scans and tool inspection)."
             collapsed={Boolean(collapsedPanels['latency'])}
             helpOpen={Boolean(openHelpPanels['latency'])}
             onToggleCollapse={() => togglePanelCollapsed('latency')}
@@ -2264,22 +2477,22 @@ export function MemoryToolingPanel({
             </div>
           </CollapsibleSectionCard>
 
-          {/* Panel 4: Per-Module Spec-to-Code Coverage */}
+          {/* Panel 4: Crate Coverage */}
           <CollapsibleSectionCard
             id="panel-coverage"
-            title="Per-Module Spec-to-Code Coverage"
+            title="Crate Coverage"
             rightMeta={
               <span className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                Written Specs vs. Indexed Code
+                Specs vs. Source Code
               </span>
             }
-            explanation="Shows whether each workspace crate or module has balanced documentation and implementation coverage. For every row, the green bar tracks governing architectural docs and upstream design notes, while the blue bar tracks parsed source files and code symbols—helping spot modules that need clearer specs or further buildout. Click any module name to jump straight to its Architecture Map view."
+            explanation="Compares specification linkage and indexed source inventory per Rust crate. Green bars measure governing architectural docs plus upstream references; blue bars measure indexed source files."
             collapsed={Boolean(collapsedPanels['coverage'])}
             helpOpen={Boolean(openHelpPanels['coverage'])}
             onToggleCollapse={() => togglePanelCollapsed('coverage')}
             onToggleHelp={() => togglePanelHelp('coverage')}
           >
-            <div className="p-3.5 space-y-2.5 lg:space-y-0 lg:flex-1 lg:flex lg:flex-col">
+            <div className="px-3.5 py-1.5 divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70 lg:flex-1 lg:grid lg:auto-rows-fr">
               {(activity?.moduleCoverage || [])
                 .filter(
                   (mod) => mod.name !== 'sync-console' && mod.name !== 'exonovel-sync-console'
@@ -2291,37 +2504,40 @@ export function MemoryToolingPanel({
                 return (
                   <div
                     key={mod.name}
-                    className="space-y-1 pt-2 first:pt-0 lg:flex-1 lg:flex lg:flex-col lg:justify-center lg:py-2.5 lg:first:pt-0 lg:last:pb-0 border-t first:border-t-0 border-[#E5E0D5]/70 dark:border-[#262B36]/70"
+                    className="py-2.5 flex flex-col justify-start gap-2 min-w-0"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 text-xs shrink-0 min-w-0">
                       <button
                         type="button"
                         onClick={() => {
                           setSelectedCrate(mod.name);
                           setSubTab('architecture');
                         }}
-                        className="font-mono font-medium text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
+                        className="font-mono font-medium text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
                       >
                         {mod.name}
                       </button>
-                      <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                      <span
+                        className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate"
+                        title={`${mod.status} · ${mod.governsDocs} docs · ${mod.upstreamRefs} upstream · ${mod.astFiles} files / ${mod.astNodes.toLocaleString()} symbols`}
+                      >
                         {mod.status} · {mod.governsDocs} docs · {mod.upstreamRefs} upstream ·{' '}
-                        {mod.astFiles} files / {mod.astNodes.toLocaleString()} symbols
+                        {mod.astFiles} files / {mod.astNodes.toLocaleString()} syms
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="h-1.5 rounded-[2px] bg-[#E5E0D5]/70 dark:bg-[#262B36]">
+                    <div className="grid grid-cols-2 gap-3 lg:flex-1 lg:min-h-[16px] lg:max-h-[40px] lg:items-stretch">
+                      <div className="h-3 lg:h-full lg:min-h-[16px] rounded-[3px] overflow-hidden bg-[#E5E0D5]/70 dark:bg-[#262B36]">
                         <div
                           style={{ width: `${Math.max(4, docPct)}%` }}
-                          className="h-full rounded-[2px] bg-emerald-600 dark:bg-emerald-500"
+                          className="h-full rounded-[3px] bg-emerald-600 dark:bg-emerald-500"
                           title={`Governing docs + upstream refs: ${docTotal}`}
                         />
                       </div>
-                      <div className="h-1.5 rounded-[2px] bg-[#E5E0D5]/70 dark:bg-[#262B36]">
+                      <div className="h-3 lg:h-full lg:min-h-[16px] rounded-[3px] overflow-hidden bg-[#E5E0D5]/70 dark:bg-[#262B36]">
                         <div
                           style={{ width: `${Math.max(4, codePct)}%` }}
-                          className="h-full rounded-[2px] bg-blue-600 dark:bg-blue-500"
+                          className="h-full rounded-[3px] bg-blue-600 dark:bg-blue-500"
                           title={`Indexed source files: ${mod.astFiles}`}
                         />
                       </div>
@@ -2346,7 +2562,7 @@ export function MemoryToolingPanel({
                   : '—'}
               </span>
             }
-            explanation="Reports how reliably and quickly your local knowledge and triage engines respond, and lets you test them directly without modifying any files. Use Decision Query to see how the local classifier chooses or scores candidate answers from a short context summary, or search Source Symbols and Architecture & Docs below."
+            explanation="Aggregate lookup reliability, latency metrics, local Decision Query classification, and read-only regex or full-text search against Source Symbols and Architecture & Docs."
             collapsed={Boolean(collapsedPanels['queryBench'])}
             helpOpen={Boolean(openHelpPanels['queryBench'])}
             onToggleCollapse={() => togglePanelCollapsed('queryBench')}
@@ -2626,7 +2842,7 @@ export function MemoryToolingPanel({
               {activity?.events.length ?? 0} events
             </span>
           }
-          explanation="A live chronological audit log of recent work completed by your local indexing and triage services. Each row shows which engine handled the job, the action and file or module involved, whether it succeeded, how fast it ran in milliseconds, and when it completed."
+          explanation="Chronological log of recent indexing, symbol-lookup, and classification calls showing engine, operation, target, status, duration, and completion time."
           collapsed={Boolean(collapsedPanels['recentOps'])}
           helpOpen={Boolean(openHelpPanels['recentOps'])}
           onToggleCollapse={() => togglePanelCollapsed('recentOps')}
@@ -2810,6 +3026,28 @@ export function MemoryToolingPanel({
                 if (!box) return null;
                 const selected = c.name === selectedCrate;
                 const cy = box.y + box.h / 2;
+                const isExpandedNode = box.h >= 92;
+                const govCount = (graph?.governs || []).filter((g) => g.crate === c.name).length;
+                const respLines: string[] = [];
+                if (box.h >= 114 && c.responsibility) {
+                  const words = c.responsibility.trim().split(/\s+/);
+                  let cur = '';
+                  for (const w of words) {
+                    const next = cur ? `${cur} ${w}` : w;
+                    if (next.length <= 34) {
+                      cur = next;
+                    } else {
+                      respLines.push(cur);
+                      cur = w;
+                      if (respLines.length >= 2) break;
+                    }
+                  }
+                  if (cur && respLines.length < 2) {
+                    respLines.push(cur);
+                  } else if (cur && respLines.length === 2) {
+                    respLines[1] = respLines[1].replace(/\s+\S*$/, '') + '…';
+                  }
+                }
                 return (
                   <g
                     key={c.name}
@@ -2836,33 +3074,115 @@ export function MemoryToolingPanel({
                       }
                       strokeWidth={selected ? 2 : 1.2}
                     />
-                    <text
-                      x={box.x + 12}
-                      y={cy - 12}
-                      fontSize="12"
-                      fontWeight="700"
-                      fontFamily="monospace"
-                      fill={svgPalette.textPrimary}
-                    >
-                      {c.name}
-                    </text>
-                    <text
-                      x={box.x + 12}
-                      y={cy + 5}
-                      fontSize="10"
-                      fill={svgPalette.textMuted}
-                    >
-                      {c.path} · {c.layer}
-                    </text>
-                    <text
-                      x={box.x + 12}
-                      y={cy + 21}
-                      fontSize="10"
-                      fontFamily="monospace"
-                      fill={svgPalette.textMuted}
-                    >
-                      {c.astFiles ?? 0} files · {c.astNodes ?? 0} nodes · {c.status}
-                    </text>
+                    {!isExpandedNode ? (
+                      <>
+                        <text
+                          x={box.x + 12}
+                          y={cy - 12}
+                          fontSize="12"
+                          fontWeight="700"
+                          fontFamily="monospace"
+                          fill={svgPalette.textPrimary}
+                        >
+                          {c.name}
+                        </text>
+                        <text
+                          x={box.x + 12}
+                          y={cy + 5}
+                          fontSize="10"
+                          fill={svgPalette.textMuted}
+                        >
+                          {c.path} · {c.layer}
+                        </text>
+                        <text
+                          x={box.x + 12}
+                          y={cy + 21}
+                          fontSize="10"
+                          fontFamily="monospace"
+                          fill={svgPalette.textMuted}
+                        >
+                          {c.astFiles ?? 0} files · {c.astNodes ?? 0} nodes · {c.status}
+                        </text>
+                      </>
+                    ) : (
+                      <>
+                        <text
+                          x={box.x + 12}
+                          y={box.y + 22}
+                          fontSize="12.5"
+                          fontWeight="700"
+                          fontFamily="monospace"
+                          fill={svgPalette.textPrimary}
+                        >
+                          {c.name}
+                        </text>
+                        <text
+                          x={box.x + box.w - 12}
+                          y={box.y + 22}
+                          textAnchor="end"
+                          fontSize="10"
+                          fontFamily="monospace"
+                          fill={svgPalette.textMuted}
+                        >
+                          {c.status}
+                        </text>
+                        <line
+                          x1={box.x + 12}
+                          y1={box.y + 32}
+                          x2={box.x + box.w - 12}
+                          y2={box.y + 32}
+                          stroke={svgPalette.layerStroke}
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={box.x + 12}
+                          y={box.y + 49}
+                          fontSize="10.5"
+                          fontFamily="monospace"
+                          fill={svgPalette.textMuted}
+                        >
+                          {c.path} · {c.layer}
+                        </text>
+                        {respLines.map((line, idx) => (
+                          <text
+                            key={idx}
+                            x={box.x + 12}
+                            y={box.y + 67 + idx * 14}
+                            fontSize="10"
+                            fill={svgPalette.textMuted}
+                          >
+                            {line}
+                          </text>
+                        ))}
+                        <line
+                          x1={box.x + 12}
+                          y1={box.y + box.h - 28}
+                          x2={box.x + box.w - 12}
+                          y2={box.y + box.h - 28}
+                          stroke={svgPalette.layerStroke}
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={box.x + 12}
+                          y={box.y + box.h - 11}
+                          fontSize="10.5"
+                          fontFamily="monospace"
+                          fill={svgPalette.textPrimary}
+                        >
+                          {c.astFiles ?? 0} files · {(c.astNodes ?? 0).toLocaleString()} nodes
+                        </text>
+                        <text
+                          x={box.x + box.w - 12}
+                          y={box.y + box.h - 11}
+                          textAnchor="end"
+                          fontSize="10.5"
+                          fontFamily="monospace"
+                          fill={selected ? svgPalette.arrowActive : svgPalette.textMuted}
+                        >
+                          {govCount} docs
+                        </text>
+                      </>
+                    )}
                   </g>
                 );
               })}
@@ -2973,7 +3293,7 @@ export function MemoryToolingPanel({
                 </div>
                 {activeCrateData.governsDocs.length === 0 ? (
                   <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    No direct GOVERNS edges recorded.
+                    No linked specification docs.
                   </div>
                 ) : (
                   <div className="space-y-1 max-h-48 overflow-y-auto">
@@ -3019,7 +3339,7 @@ export function MemoryToolingPanel({
             <section
               aria-label="Indexed documentation list"
               className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden ${
-                docPaneOpen && openDoc ? 'lg:h-[72vh] min-h-[26rem]' : ''
+                docPaneOpen && openDoc ? 'lg:h-[144vh] min-h-[52rem]' : ''
               }`}
             >
               <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between gap-2">
@@ -3174,7 +3494,7 @@ export function MemoryToolingPanel({
           {docPaneOpen && openDoc && (
             <section
               aria-label={`Document viewer: ${openDoc.path}`}
-              className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden lg:h-[72vh] min-h-[28rem]"
+              className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] flex flex-col overflow-hidden lg:h-[144vh] min-h-[56rem]"
             >
               <div className="px-3.5 py-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 flex items-center gap-2 flex-1">
@@ -3355,7 +3675,7 @@ export function MemoryToolingPanel({
                       }}
                       spellCheck={false}
                       aria-label={`Edit ${openDoc.path}`}
-                      className="w-full flex-1 min-h-[20rem] p-3.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs font-mono text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed focus:outline-none focus:border-[#1D4ED8] resize-none"
+                      className="w-full flex-1 min-h-[40rem] p-3.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs font-mono text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed focus:outline-none focus:border-[#1D4ED8] resize-none"
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#9CA3AF] tabular-nums shrink-0">
                       <span>
@@ -3482,7 +3802,7 @@ export function MemoryToolingPanel({
                 required
                 value={newLessonSummary}
                 onChange={(e) => setNewLessonSummary(e.target.value)}
-                placeholder="Concise, actionable engineering lesson that prevents repeating this mistake..."
+                placeholder="Concise, actionable engineering lesson..."
                 className="flex-1 min-w-[240px] px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
               />
               <button
@@ -3530,6 +3850,382 @@ export function MemoryToolingPanel({
             {filteredLessons.length === 0 && (
               <div className="py-6 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
                 No lessons match that query.
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Sub-Tab 5: Shared Session History (DBOS + SQL Query View) */}
+      <div
+        id="mem-subpanel-sessions"
+        role="tabpanel"
+        aria-labelledby="mem-subtab-sessions"
+        hidden={subTab !== 'sessions'}
+        className="space-y-4"
+      >
+        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                <span>Shared Session Event Log &amp; DBOS Workflows</span>
+              </h2>
+              <div className="mt-1 font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>
+                  Workflow Runtime:{' '}
+                  <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    DBOS v{sessionRuntime?.dbosSdkVersion || '5.7.0'}
+                  </strong>{' '}
+                  ({sessionRuntime?.dbosInitialized ? 'initialized' : 'standby'})
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Direct Connection:{' '}
+                  <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    {sessionRuntime?.unpooledConfigured ? 'unpooled Neon' : 'unconfigured'}
+                  </strong>
+                  {sessionRuntime?.dbName ? ` (${sessionRuntime.dbName})` : ''}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  Relation:{' '}
+                  <code className="text-[#1C1917] dark:text-[#ECEEF2]">
+                    sync_console.session_events_view
+                  </code>
+                </span>
+              </div>
+              {sessionRuntime?.lastError && (
+                <div className="mt-1 text-[11px] text-red-700 dark:text-red-400">
+                  {sessionRuntime.lastError}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void loadSessionEvents()}
+              disabled={sessionLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${sessionLoading ? 'animate-spin' : ''}`} />
+              <span>{sessionLoading ? 'Loading...' : 'Refresh Log'}</span>
+            </button>
+          </div>
+        </section>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-start">
+          {/* Left: Record Session Event Form (DBOS Workflow) */}
+          <section className="lg:col-span-5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5 text-xs">
+            <h3 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
+              <Plus className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+              <span>Record Session Event</span>
+            </h3>
+            <form onSubmit={handleRecordSessionEvent} className="space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="email"
+                  value={newEventAuthor}
+                  onChange={(e) => setNewEventAuthor(e.target.value)}
+                  placeholder="Author account email"
+                  aria-label="Session event author email"
+                  className="px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={newEventAction}
+                    onChange={(e) => setNewEventAction(e.target.value)}
+                    aria-label="Session event action type"
+                    className="px-2 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                  >
+                    <option value="work">work</option>
+                    <option value="schema">schema</option>
+                    <option value="doc-edit">doc-edit</option>
+                    <option value="sync-push">sync-push</option>
+                    <option value="lesson">lesson</option>
+                    <option value="note">note</option>
+                  </select>
+                  <select
+                    value={newEventStatus}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setNewEventStatus(
+                        val === 'in_progress' || val === 'blocked' || val === 'failed'
+                          ? val
+                          : 'completed'
+                      );
+                    }}
+                    aria-label="Session event status"
+                    className="px-2 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                  >
+                    <option value="completed">completed</option>
+                    <option value="in_progress">in_progress</option>
+                    <option value="blocked">blocked</option>
+                    <option value="failed">failed</option>
+                  </select>
+                </div>
+              </div>
+              <input
+                type="text"
+                required
+                value={newEventTitle}
+                onChange={(e) => setNewEventTitle(e.target.value)}
+                placeholder="Concise action title..."
+                aria-label="Session event title"
+                className="w-full px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
+              <textarea
+                required
+                rows={3}
+                value={newEventSummary}
+                onChange={(e) => setNewEventSummary(e.target.value)}
+                placeholder="Engineering details and outcomes..."
+                aria-label="Session event summary"
+                className="w-full px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] resize-y"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={newEventFiles}
+                  onChange={(e) => setNewEventFiles(e.target.value)}
+                  placeholder="Files changed (comma-separated, optional)"
+                  aria-label="Files changed"
+                  className="flex-1 min-w-[180px] px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+                <button
+                  type="submit"
+                  disabled={savingSessionEvent || !newEventTitle.trim() || !newEventSummary.trim()}
+                  className="px-3 py-1.5 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  {savingSessionEvent ? 'Recording...' : 'Run DBOS Workflow'}
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {/* Right: Read-Only SQL Query View */}
+          <section className="lg:col-span-7 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
+                <Terminal className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                <span>Read-Only SQL Query View</span>
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {sessionPresets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    title={preset.description}
+                    onClick={() => {
+                      setSqlInput(preset.sql);
+                      void handleRunSessionSqlQuery(undefined, preset.sql);
+                    }}
+                    className="px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={(e) => void handleRunSessionSqlQuery(e)} className="space-y-2">
+              <textarea
+                rows={4}
+                spellCheck={false}
+                value={sqlInput}
+                onChange={(e) => setSqlInput(e.target.value)}
+                aria-label="Read-only SQL query editor"
+                placeholder="SELECT ... FROM sync_console.session_events_view ORDER BY created_at DESC LIMIT 50;"
+                className="w-full px-2.5 py-2 text-xs font-mono leading-relaxed rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:border-[#1D4ED8]"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                  SELECT / WITH statements execute inside BEGIN READ ONLY (3s timeout, max 200 rows).
+                </span>
+                <button
+                  type="submit"
+                  disabled={sqlRunning || !sqlInput.trim()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Search className="w-3 h-3" />
+                  <span>{sqlRunning ? 'Executing...' : 'Run SQL Query'}</span>
+                </button>
+              </div>
+            </form>
+
+            {sqlError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300"
+              >
+                {sqlError}
+              </div>
+            )}
+
+            {sqlResult && (
+              <div className="space-y-1.5">
+                <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                  {sqlResult.rowCount} row(s) · {sqlResult.durationMs}ms
+                </div>
+                {sqlResult.rows.length === 0 ? (
+                  <div className="py-4 text-center text-xs text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36] rounded">
+                    Query returned 0 rows.
+                  </div>
+                ) : (
+                  <div className="max-h-72 overflow-auto rounded border border-[#E5E0D5] dark:border-[#262B36]">
+                    <table className="w-full text-left border-collapse font-mono tabular-nums text-[11px]">
+                      <thead className="sticky top-0 bg-[#FAF8F4] dark:bg-[#111317] border-b border-[#E5E0D5] dark:border-[#262B36]">
+                        <tr>
+                          {sqlResult.columns.map((col) => (
+                            <th
+                              key={col}
+                              className="px-2.5 py-1.5 font-semibold text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap"
+                            >
+                              {col}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
+                        {sqlResult.rows.map((row, rIdx) => (
+                          <tr
+                            key={rIdx}
+                            className="hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60"
+                          >
+                            {sqlResult.columns.map((col) => {
+                              const raw = row[col];
+                              const display =
+                                raw === null || raw === undefined
+                                  ? 'NULL'
+                                  : typeof raw === 'object'
+                                    ? JSON.stringify(raw)
+                                    : String(raw);
+                              return (
+                                <td
+                                  key={col}
+                                  className="px-2.5 py-1.5 text-[#57534E] dark:text-[#9CA3AF] max-w-[260px] truncate"
+                                  title={display}
+                                >
+                                  {display}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Full-Width Chronological Session Event Stream */}
+        <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+              Shared Session Events ({sessionEvents.length})
+            </h3>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void loadSessionEvents();
+              }}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                value={sessionAuthorFilter}
+                onChange={(e) => setSessionAuthorFilter(e.target.value)}
+                placeholder="Filter author email..."
+                aria-label="Filter by author email"
+                className="px-2.5 py-1 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
+              <select
+                value={sessionActionFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSessionActionFilter(val);
+                  void loadSessionEvents({ actionType: val });
+                }}
+                aria-label="Filter by action type"
+                className="px-2 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              >
+                <option value="all">All actions</option>
+                <option value="work">work</option>
+                <option value="schema">schema</option>
+                <option value="doc-edit">doc-edit</option>
+                <option value="sync-push">sync-push</option>
+                <option value="sync-pull">sync-pull</option>
+                <option value="merge">merge</option>
+                <option value="lesson">lesson</option>
+                <option value="note">note</option>
+              </select>
+              <input
+                type="text"
+                value={sessionSearchQuery}
+                onChange={(e) => setSessionSearchQuery(e.target.value)}
+                placeholder="Search full-text or file..."
+                aria-label="Search session events"
+                className="px-2.5 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
+              <button
+                type="submit"
+                className="px-2.5 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
+              >
+                Apply Filter
+              </button>
+            </form>
+          </div>
+
+          <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
+            {sessionEvents.map((ev) => (
+              <div key={ev.eventId} className="py-2.5 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    {ev.title}
+                  </div>
+                  <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2">
+                    <span className="text-[#1D4ED8] dark:text-[#60A5FA]">{ev.authorEmail}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{ev.actionType}</span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        ev.status === 'failed'
+                          ? 'text-red-700 dark:text-red-400'
+                          : ev.status === 'blocked'
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                      }
+                    >
+                      {ev.status}
+                    </span>
+                    {ev.workflowId && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span title={ev.workflowId}>
+                          wf:{ev.workflowId.slice(0, 18)}
+                          {ev.dbosWorkflowStatus ? ` (${ev.dbosWorkflowStatus})` : ''}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{ev.createdAt.replace('T', ' ').slice(0, 19)} UTC</span>
+                  </div>
+                </div>
+                <p className="text-[#57534E] dark:text-[#9CA3AF] leading-relaxed">{ev.summary}</p>
+                {ev.filesChanged.length > 0 && (
+                  <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                    Files: {ev.filesChanged.join(', ')}
+                  </div>
+                )}
+              </div>
+            ))}
+            {sessionEvents.length === 0 && (
+              <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                No shared session events recorded for this filter.
               </div>
             )}
           </div>

@@ -4,18 +4,18 @@ Date: 2026-11-28
 Status: Accepted (PostgreSQL `user_profiles` + modular collapsible split nav + Sync Console `sync_console.settings`)
 Parent: [002-data](../002-data.md)
 
-## Context & Question Addressed
+## Context
 
-ExoNovel already authenticates users via Managed Better Auth and stores preferences in **PostgreSQL (`user_profiles`)** (`appearance_mode`, `preferred_format`, `locale`, `timezone`, `active_persona_did`, `last_active_tab`, `last_doc_path`, and notification flags). Writing UI state to browser `localStorage` causes cross-device drift and hides layout adjustments inside browser-local silos.
+ExoNovel authenticates users via Managed Better Auth and stores preferences in **PostgreSQL (`user_profiles`)** (`appearance_mode`, `preferred_format`, `locale`, `timezone`, `active_persona_did`, `last_active_tab`, `last_doc_path`, and notification flags). Writing UI state to browser `localStorage` causes cross-device drift and hides layout adjustments inside browser-local silos.
 
-> **Design decisions**:
-> 1. *"If we're already storing preferences in the PostgreSQL user profile, do we really need browser storage if it is so efficient to just make a DB call for them?"*
-> 2. *"Both Preferences and Profile share the same non-floating, persistently resizable left navigation format; instead of relying on browser storage, keep each page's distinct resize width (`profile_nav_width` for Profile, `preferences_nav_width` for Preferences) and similar 'invisible' UI settings in PostgreSQL user preferences without adding extra form controls beyond the resize handle/slider itself."*
-> 3. *"Dear World, Profile, and Preferences must all feature an icon that collapses the left nav bar to zero, another invisible 'preference', and the left nav size max is half the page width. Sync Console must persist its own settings in ExoNovel's Neon backend inside its own table space without `localStorage`."*
+> **Design requirements**:
+> 1. Store all durable user preferences exclusively in **PostgreSQL (`user_profiles`)** rather than duplicating state in browser `localStorage`.
+> 2. Persist each shared split-navigation view's independent rail width (`profile_nav_width` for Profile, `preferences_nav_width` for Preferences) and invisible UI settings in PostgreSQL without adding extra form controls beyond the resize separator.
+> 3. Provide a zero-width left-rail collapse toggle icon persisted as an invisible preference across **Dear World**, **Profile**, and **Preferences**, cap desktop left-rail width at half the page width (`50%`), and isolate Sync Console settings in dedicated PostgreSQL tables (`sync_console.settings`) without `localStorage`.
 
-## Answer & Architectural Decision
+## Architectural Decision
 
-**No — persistent user preferences, split-sidebar geometry, and Sync Console workspace UI settings must live in Neon PostgreSQL rather than browser `localStorage` or container-local preference files.**
+**Persistent user preferences, split-sidebar geometry, and Sync Console workspace UI settings reside in Neon PostgreSQL rather than browser `localStorage` or container-local preference files.**
 
 ### 1. Single Source of Truth: PostgreSQL (`user_profiles`)
 - Store **all durable user preferences and invisible UI state** exclusively in **PostgreSQL** (`user_profiles`), loaded in the initial `/api/me` session payload and updated via `PUT /api/profile`:

@@ -536,10 +536,10 @@ export default function App() {
         `- Selected Untrack Paths: ${data.selectedUntrackPaths.length > 0 ? data.selectedUntrackPaths.join(', ') : '(none)'}`,
         `- Blocked Push Summary: ${data.draft.blockedPushSummary || 'Ready'}`,
         `- Branch Name: \`${data.draft.branchName}\``,
-        `- PR Title: ${data.draft.prTitle || '(placeholder)'}`,
+        `- PR Title: ${data.draft.prTitle || '(unset)'}`,
         `- Commit Message:`,
         '```text',
-        data.draft.commitMessage || '(empty / using prepared note placeholder)',
+        data.draft.commitMessage || '(empty)',
         '```',
         `- PR Description:`,
         '```text',
@@ -681,11 +681,7 @@ export default function App() {
             onClick={toggleFullscreen}
             aria-pressed={isFullscreen}
             aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-            title={
-              isFullscreen
-                ? 'Exit fullscreen (Esc)'
-                : 'Fill the entire screen without showing browser bars'
-            }
+            title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Enter fullscreen'}
             className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
               isFullscreen
                 ? 'border-[#1D4ED8] dark:border-[#60A5FA] bg-[#DBEAFE]/70 dark:bg-[#1E3A8A]/40 text-[#1E3A8A] dark:text-[#93C5FD]'
@@ -829,8 +825,8 @@ export default function App() {
             </h1>
             <p className="mt-2 text-sm text-[#57534E] dark:text-[#9CA3AF]">
               {authStatus.claimed
-                ? 'Enter your workspace passcode to review diffs, pull main updates, and push changes to exonomyapp/exonovel.'
-                : 'Choose a workspace passcode to protect GitHub sync actions. Your browser stays unlocked for 7 days.'}
+                ? 'Enter workspace passcode to review diffs, pull main updates, and push changes to exonomyapp/exonovel.'
+                : 'Set a workspace passcode to protect GitHub sync actions (browser session stays unlocked for 7 days).'}
             </p>
 
             {error && (

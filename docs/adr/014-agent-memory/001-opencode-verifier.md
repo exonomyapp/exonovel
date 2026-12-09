@@ -14,7 +14,7 @@ A dedicated **independent-verifier workflow** isolates verification from active 
 ## Proposed Architecture
 
 ### 1. Isolated Verifier Checkout (Non-Mutating Mirror)
-- **Clean Mirror / Worktree Outside `/app/applet`**: Verification runs against a dedicated read-only staging snapshot (e.g., `/root/.exonovel-memory/verifier-checkout`) synchronized from the candidate workspace delta or target commit SHA—never mutating the primary working tree or polluting `/app/applet` with build artifacts (`target/` remains strictly banned under `AGENTS.md` Rule 12).
+- **Clean Mirror / Worktree Outside `/app/applet`**: Verification runs against a dedicated read-only staging snapshot (e.g., `/root/.exonovel-memory/verifier-checkout`) synchronized from the candidate workspace delta or target commit SHA—never mutating the primary working tree or polluting `/app/applet` with `target/` build artifacts.
 - **Zero-Schedule Event Trigger**: Invoked on demand before major pushes, multi-crate refactors, or PR merges—never via background polling timers.
 
 ### 2. Dual-Memory + Decision-Engine Verification Pass
@@ -26,12 +26,8 @@ A dedicated **independent-verifier workflow** isolates verification from active 
 - **Deterministic Local Gates**: Executes `.agents/skills/exonovel-rust-audit/scripts/audit.py`, `npm run test:sync`, Sync Console `tsc` / `vite build`, and checks public GitHub Actions Check Runs (`Build & Package ExoNovel (Leptos 0.8)` & `Deploy Finished ExoNovel Package to Production`).
 
 ### 3. Structured Verdicts & Escalation Ladder
-Every verifier run emits a structured, evidence-only verdict (`AGENTS.md` Rule 15 — zero speculative language):
+Every verifier run emits a structured, evidence-only verdict (without speculative language):
 - **`PASS`**: All deterministic checks and ADR traceability invariants verified; cited commit SHA / test counts attached.
 - **`ESCALATE_TIER`**: Small/Medium verifier detects ambiguous cross-crate ownership, RLS policy interaction, or Fluent mismatch -> escalates context bundle once to `L` (`tiers.large.model`) for deeper static reasoning.
-- **`BLOCK_AND_ESCALATE`**: Deterministic audit, build diagnostic, or ADR violation fails -> blocks push recommendation and returns exact file/line evidence plus failing invariant to the primary coding session (or records a verified defect lesson in `docs/memory-lessons.json` + Neon `sync_console.memory_lessons`).
+- **`BLOCK_AND_ESCALATE`**: Deterministic audit, build diagnostic, or ADR violation fails -> blocks release advancement and returns exact file/line evidence plus failing invariant to the primary coding session (or records a verified defect lesson in `docs/memory-lessons.json` + Neon `sync_console.memory_lessons`).
 - **Scope Boundary**: The independent verifier never auto-commits, pushes directly to `main`, or rewrites user code; it acts solely as an audited verification and escalation gate.
-
-## Open Design Questions
-1. Should the verifier run automatically via a manual **Verify Candidate** action in Sync Console alongside `Re-Index & Sync`, or strictly via `mem.py verify` CLI invocation?
-2. Should failing `BLOCK_AND_ESCALATE` reports create a temporary `.local/verifier-report.json` surfaced in Sync Console Tab 2?

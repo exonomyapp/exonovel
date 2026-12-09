@@ -20,4 +20,5 @@ ExoNovel's product documentation (`docs/` and `AGENTS.md`) is **private**—not 
 - [002-gate](005-docs-ui/002-gate.md) — Better Auth sign-in gate & Admin access preferences
 - [003-cms](005-docs-ui/003-cms.md) — Data-Driven ADR & Tooling Maturity CMS (MADR 4.0.0 + Neon PostgreSQL)
 - [004-inference](005-docs-ui/004-inference.md) — Headless `OpenCode` Inference Providers, Live `/v1/models` Discovery & Cross-Provider Failover
+- [005-admin-services](005-docs-ui/005-admin-services.md) — *(Proposed)* Unified **Admin Services** (`Docs & ADRs` Rename), Multi-Ecosystem Version Matrix & Single-Click GitHub Actions Upgrade Control Plane
 

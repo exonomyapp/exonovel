@@ -1,110 +1,105 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 620" width="100%" height="100%" role="img" aria-label="Offline-First Co-Writing and Live Room Presence">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="100%" height="100%" role="img" aria-label="Loro CRDT Co-Authoring &amp; Live Cursor Presence">
 <defs>
-<marker id="arr-blue" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-purple" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#8B5CF6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-emerald" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-amber" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#E08200" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-red" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-cyan" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#0EA5E9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-muted" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#71717A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-subtext" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#64748B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-pill_text" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-badge_bg" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
-<marker id="arr-badge_stroke" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#F59E0B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-0ea5e9" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#0EA5E9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-10b981" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-3b82f6" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#3B82F6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-8b5cf6" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#8B5CF6" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-d97706" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="arr-ef4444" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto-start-reverse"><path d="M1,1.5 L8,4.5 L1,7.5" fill="none" stroke="#EF4444" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
 </defs>
-<text x="580" y="44" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="25" font-weight="700" fill="#8B5CF6">Offline-First Co-Writing and Live Room Presence</text>
-<text x="580" y="72" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#71717A">Collaborators co-write smoothly even offline, while Readers see live progress cleanly without altering manuscript text.</text>
-<rect x="260" y="195" width="685" height="270" rx="18" fill="#8B5CF6" fill-opacity="0.035" stroke="#8B5CF6" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="9 6"/>
-<g transform="translate(282, 219) scale(0.78)" fill="none" stroke="#8B5CF6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <circle cx="-3" cy="-4" r="3.2" />
-      <path d="M-9.5 7.5 C-9.5 3.5 -6.5 1.5 -3 1.5 C0.5 1.5 3.5 3.5 3.5 7.5" />
-      <circle cx="5" cy="-3" r="2.5" />
-      <path d="M5.5 2 C7.8 2.5 9.8 4.2 9.8 7.5" />
-    </g>
-<text x="300" y="223" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#8B5CF6">Collaborative Scratchpad &amp; Document Room</text>
-<text x="300" y="241" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Conflict-free local edits with featherweight cursors</text>
-<path d="M 205 292 L 300 325" fill="none" stroke="#3B82F6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
-<path d="M 205 352 L 300 345" fill="none" stroke="#0EA5E9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-cyan)"/>
-<path d="M 378 335 L 480 335" fill="none" stroke="#3B82F6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
-<rect x="398.0" y="301" width="62.0" height="22" rx="6" fill="#3B82F6" fill-opacity="0.16" stroke="#3B82F6" stroke-width="1.4"/>
-<text x="429" y="315.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#3B82F6">Edits</text>
-<path d="M 558 335 L 660 335" fill="none" stroke="#8B5CF6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-purple)"/>
-<rect x="578.0" y="301" width="62.0" height="22" rx="6" fill="#8B5CF6" fill-opacity="0.16" stroke="#8B5CF6" stroke-width="1.4"/>
-<text x="609" y="315.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#8B5CF6">Deltas</text>
-<path d="M 740 335 L 826 335" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-emerald)"/>
-<path d="M 904 335 L 1006 335" fill="none" stroke="#0EA5E9" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-cyan)"/>
-<path d="M 520 295 C 520 272, 755 272, 755 166" fill="none" stroke="#10B981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-emerald)"/>
-<text x="740" y="182" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#10B981">Offline edits merge cleanly</text>
-<path d="M 700 445 L 700 512 L 340 512 L 340 448" fill="none" stroke="#EF4444" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-red)"/>
-<text x="520" y="532" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#EF4444">Readers see live updates &amp; cursors — write endpoints block edits safely</text>
-<circle cx="52" cy="292" r="16" fill="#3B82F6" fill-opacity="0.14" stroke="#3B82F6" stroke-width="1.8"/>
-<g transform="translate(52, 292) scale(0.68)" fill="none" stroke="#3B82F6" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-7 7 L-5 1 L4 -8 L8 -4 L-1 5 Z" />
-      <path d="M2 -6 L6 -2" />
-    </g>
-<text x="76" y="296" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Collaborators</text>
-<circle cx="52" cy="352" r="16" fill="#0EA5E9" fill-opacity="0.14" stroke="#0EA5E9" stroke-width="1.8"/>
-<g transform="translate(52, 352) scale(0.68)" fill="none" stroke="#0EA5E9" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-10 0 C-7 -5.5 -3 -7.5 0 -7.5 C3 -7.5 7 -5.5 10 0 C7 5.5 3 7.5 0 7.5 C-3 7.5 -7 5.5 -10 0 Z" />
-      <circle cx="0" cy="0" r="3" />
-    </g>
-<text x="76" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Readers (View)</text>
-<text x="36" y="248" text-anchor="start" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="700" fill="#3B82F6">Room Roles</text>
-<circle cx="755" cy="130" r="30" fill="#10B981" fill-opacity="0.15" stroke="#10B981" stroke-width="2.6"/>
-<g transform="translate(755, 130) scale(1.12)" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-8.5 -2 C-3.8 -6.5 3.8 -6.5 8.5 -2" />
-      <path d="M-5.5 1.5 C-2.4 -1.5 2.4 -1.5 5.5 1.5" />
-      <circle cx="0" cy="5.5" r="1.4" />
-    </g>
-<text x="799" y="126" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#10B981">Offline Sync</text>
-<text x="799" y="143" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Merges offline edits</text>
-<circle cx="727" cy="106" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="727" y="110.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">4</text>
-<circle cx="340" cy="335" r="34" fill="#3B82F6" fill-opacity="0.15" stroke="#3B82F6" stroke-width="2.6"/>
-<g transform="translate(340, 335) scale(1.12)" fill="none" stroke="#3B82F6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-7 7 L-5 1 L4 -8 L8 -4 L-1 5 Z" />
-      <path d="M2 -6 L6 -2" />
-    </g>
-<text x="340" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#3B82F6">Edit / View Gate</text>
-<text x="340" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Enforces write vs.</text>
-<text x="340" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">read-only role</text>
-<circle cx="306" cy="305" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="306" y="309.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">1</text>
-<circle cx="520" cy="335" r="34" fill="#8B5CF6" fill-opacity="0.15" stroke="#8B5CF6" stroke-width="2.6"/>
-<g transform="translate(520, 335) scale(1.12)" fill="none" stroke="#8B5CF6" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-9 -7 L-1 -7 C0 -7 0 -5 0 -5 L0 8 C0 8 -1 6.5 -9 6.5 Z" />
-      <path d="M9 -7 L1 -7 C0 -7 0 -5 0 -5 L0 8 C0 8 1 6.5 9 6.5 Z" />
-    </g>
-<text x="520" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#8B5CF6">Local Draft</text>
-<text x="520" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Instant conflict-free</text>
-<text x="520" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">CRDT memory</text>
-<circle cx="486" cy="305" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="486" y="309.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">2</text>
-<circle cx="700" cy="335" r="34" fill="#0EA5E9" fill-opacity="0.15" stroke="#0EA5E9" stroke-width="2.6"/>
-<g transform="translate(700, 335) scale(1.12)" fill="none" stroke="#0EA5E9" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-6 -8 L7 -1 L0 1 L-2 8 Z" />
-    </g>
-<text x="700" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#0EA5E9">Cursor Signals</text>
-<text x="700" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Tracks live positions</text>
-<text x="700" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">cleanly overhead</text>
-<circle cx="666" cy="305" r="12.5" fill="#D97706" stroke="#F59E0B" stroke-width="1.8"/>
-<text x="666" y="309.5" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">3</text>
-<circle cx="865" cy="335" r="34" fill="#10B981" fill-opacity="0.15" stroke="#10B981" stroke-width="2.6"/>
-<g transform="translate(865, 335) scale(1.12)" fill="none" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-10 0 H-5 L-2.5 -6.5 L1.5 7 L4.5 -2 L6.5 0 H10" />
-    </g>
-<text x="865" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#10B981">Status Light</text>
-<text x="865" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Amber offline · Quiet</text>
-<text x="865" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">idle · Green sync</text>
-<circle cx="1045" cy="335" r="34" fill="#0EA5E9" fill-opacity="0.15" stroke="#0EA5E9" stroke-width="2.6"/>
-<g transform="translate(1045, 335) scale(1.12)" fill="none" stroke="#0EA5E9" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M-10 0 C-7 -5.5 -3 -7.5 0 -7.5 C3 -7.5 7 -5.5 10 0 C7 5.5 3 7.5 0 7.5 C-3 7.5 -7 5.5 -10 0 Z" />
-      <circle cx="0" cy="0" r="3" />
-    </g>
-<text x="1045" y="390" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="700" fill="#0EA5E9">Clean History</text>
-<text x="1045" y="407" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">Saved versions stay</text>
-<text x="1045" y="422" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#71717A">clutter-free</text>
-<circle cx="370" cy="592" r="10.5" fill="#D97706" fill-opacity="0.22" stroke="#F59E0B" stroke-width="1.6"/>
-<text x="370" y="596" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#F59E0B">#</text>
-<text x="388" y="596" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Cursors travel separately so database save history never fills with noise.</text>
+<rect x="30" y="18" width="1140" height="74" rx="12" fill="#8B5CF6" fill-opacity="0.10" stroke="#8B5CF6" stroke-opacity="0.55" stroke-width="1.6"/>
+<text x="600.0" y="47" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" fill="#8B5CF6">Loro CRDT Co-Authoring &amp; Live Cursor Presence</text>
+<text x="600.0" y="73" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#71717A">Ephemeral caret telemetry travels independently of durable Loro document deltas so persisted history stays free of cursor noise.</text>
+<g>
+<rect x="35" y="154" width="210" height="162" rx="10" fill="#3B82F6" fill-opacity="0.07" stroke="#3B82F6" stroke-width="1.8"/>
+<rect x="35" y="154" width="210" height="30" rx="10" fill="#3B82F6" fill-opacity="0.16" stroke="#3B82F6" stroke-width="1.2"/>
+<rect x="177" y="161" width="58" height="18" rx="5" fill="#3B82F6" fill-opacity="0.18" stroke="#3B82F6" stroke-width="1.1"/>
+<text x="206" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#3B82F6">R/W</text>
+<text x="47" y="175" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#3B82F6">Collaborators</text>
+<text x="47" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Co-author edits prose</text>
+<text x="47" y="214" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Local LoroDoc (1.18.0)</text>
+<text x="47" y="230" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Broadcasts caret pos</text>
+<text x="47" y="246" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• @Persona attribution</text>
+</g>
+<g>
+<rect x="35" y="366" width="210" height="134" rx="10" fill="#0EA5E9" fill-opacity="0.07" stroke="#0EA5E9" stroke-width="1.8"/>
+<rect x="177" y="373" width="58" height="18" rx="5" fill="#0EA5E9" fill-opacity="0.18" stroke="#0EA5E9" stroke-width="1.1"/>
+<text x="206" y="385" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#0EA5E9">VIEW</text>
+<text x="47" y="387" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#0EA5E9">Readers</text>
+<text x="47" y="405" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Views live doc text</text>
+<text x="47" y="421" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Sees remote carets</text>
+<text x="47" y="437" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Write/sync routes -&gt;</text>
+<text x="47" y="453" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">  HTTP 403 Forbidden</text>
+</g>
+<rect x="306" y="114" width="864" height="226" rx="14" fill="#0EA5E9" fill-opacity="0.04" stroke="#0EA5E9" stroke-opacity="0.72" stroke-width="1.8" stroke-dasharray="8 6"/>
+<text x="320" y="138" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#0EA5E9">UPPER PLANE · Ephemeral Presence Channel (Zero PostgreSQL Writes)</text>
+<text x="320" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">LoroText::get_cursor offsets track moving text without modifying CRDT commit logs</text>
+<g>
+<rect x="324" y="174" width="232" height="116" rx="10" fill="#0EA5E9" fill-opacity="0.07" stroke="#0EA5E9" stroke-width="1.8"/>
+<text x="336" y="195" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#0EA5E9">Dual-Transport Relay</text>
+<text x="336" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Primary: WebSocket Room</text>
+<text x="336" y="229" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Fallback: POST /presence</text>
+<text x="336" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">  -&gt; SSE &#x27;presence_cursor&#x27;</text>
+<text x="336" y="261" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Leaves clean on unmount</text>
+</g>
+<g>
+<rect x="605" y="174" width="270" height="116" rx="10" fill="#3B82F6" fill-opacity="0.07" stroke="#3B82F6" stroke-width="1.8"/>
+<text x="617" y="195" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#3B82F6">Mirror-Div Caret Overlay</text>
+<text x="617" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Measures line/char box</text>
+<text x="617" y="229" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Owner caret: Fixed Green</text>
+<text x="617" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Peers: Distinct colors</text>
+<text x="617" y="261" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Typing tag decays in 2.4s</text>
+</g>
+<g>
+<rect x="920" y="174" width="230" height="116" rx="10" fill="#10B981" fill-opacity="0.07" stroke="#10B981" stroke-width="1.8"/>
+<text x="932" y="195" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#10B981">Three-State Live Signal</text>
+<text x="932" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Amber: Disconnected</text>
+<text x="932" y="229" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Calm Green: Idle online</text>
+<text x="932" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">• Pulse Green: Delta arrival</text>
+<text x="932" y="261" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">  (Never blinks on cursors)</text>
+</g>
+<rect x="306" y="360" width="864" height="226" rx="14" fill="#8B5CF6" fill-opacity="0.04" stroke="#8B5CF6" stroke-opacity="0.72" stroke-width="1.8" stroke-dasharray="8 6"/>
+<text x="320" y="384" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#8B5CF6">LOWER PLANE · Durable Loro CRDT Content Channel</text>
+<text x="320" y="402" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Offline edits queue locally and converge deterministically upon reconnect</text>
+<polygon points="408,420 478,474 408,528 338,474" fill="#EF4444" fill-opacity="0.11" stroke="#EF4444" stroke-width="2"/>
+<text x="408" y="471" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#EF4444">Role ==</text>
+<text x="408" y="486" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#EF4444">Collab?</text>
+<g>
+<rect x="518" y="422" width="224" height="118" rx="10" fill="#8B5CF6" fill-opacity="0.07" stroke="#8B5CF6" stroke-width="1.8"/>
+<rect x="518" y="422" width="224" height="30" rx="10" fill="#8B5CF6" fill-opacity="0.16" stroke="#8B5CF6" stroke-width="1.2"/>
+<text x="530" y="443" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#8B5CF6">LoroDoc Merge Engine</text>
+<text x="530" y="466" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">1. Apply binary updates</text>
+<text x="530" y="482" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">2. Offline ops queue</text>
+<text x="530" y="498" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">3. Merge without lock</text>
+<text x="530" y="514" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">4. Pin expectedDid</text>
+</g>
+<path d="M 785 423 L 785 541 A 92.5 11 0 0 0 970 541 L 970 423" fill="#10B981" fill-opacity="0.09" stroke="#10B981" stroke-width="1.9"/>
+<ellipse cx="877.5" cy="423" rx="92.5" ry="11" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-width="1.9"/>
+<text x="877.5" y="447" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#10B981">PostgreSQL Deltas</text>
+<text x="877.5" y="465" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Persists Loro bytes</text>
+<text x="877.5" y="480" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">Zero cursor clutter</text>
+<text x="877.5" y="495" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">author_persona_did</text>
+<text x="877.5" y="510" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#71717A">willow_* ready</text>
+<g>
+<rect x="1005" y="428" width="145" height="108" rx="10" fill="#D97706" fill-opacity="0.07" stroke="#D97706" stroke-width="1.8"/>
+<text x="1017" y="449" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#D97706">Create Work ▾</text>
+<text x="1017" y="467" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">Promotes finalized</text>
+<text x="1017" y="483" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">draft to published</text>
+<text x="1017" y="499" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">5-format Work</text>
+</g>
+<path d="M 245 210 L 324 210" fill="none" stroke="#0EA5E9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-0ea5e9)"/>
+<text x="276" y="198" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#0EA5E9">Carets</text>
+<path d="M 245 398 L 262 398 L 262 260 L 324 260" fill="none" stroke="#0EA5E9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-0ea5e9)"/>
+<path d="M 245 290 L 282 290 L 282 447 L 373 447" fill="none" stroke="#3B82F6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-3b82f6)"/>
+<text x="328" y="437" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#3B82F6">Deltas</text>
+<path d="M 245 474 L 338 474" fill="none" stroke="#EF4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#arr-ef4444)"/>
+<text x="276" y="464" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#EF4444">Blocked</text>
+<path d="M 556 232 L 605 232" fill="none" stroke="#0EA5E9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-0ea5e9)"/>
+<path d="M 875 232 L 920 232" fill="none" stroke="#10B981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-10b981)"/>
+<path d="M 478 474 L 518 474" fill="none" stroke="#10B981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-10b981)"/>
+<text x="498" y="464" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" fill="#10B981">200</text>
+<path d="M 742 474 L 785 474" fill="none" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-8b5cf6)"/>
+<path d="M 970 474 L 1005 474" fill="none" stroke="#D97706" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-d97706)"/>
+<text x="45" y="616" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#8B5CF6">Key Invariant: Ephemeral caret traffic and durable CRDT deltas share Loro anchor projection math (get_cursor_pos)</text>
+<text x="45" y="631" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#71717A">so remote cursors ride concurrent text edits cleanly without polluting saved PostgreSQL snapshots.</text>
 </svg>

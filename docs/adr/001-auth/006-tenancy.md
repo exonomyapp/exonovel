@@ -66,7 +66,7 @@ Every tenant-scoped asynchronous request captures the current `identity_epoch: u
 
 ### 5. Four-Layer Extensible Verification Architecture
 
-Because full Rust compilation runs in GitHub Actions while static auditing runs inside the preview container (`AGENTS.md` Rule 12), multi-tenancy and session switching enforce four automated verification layers covering every feature:
+Because full Rust compilation runs in GitHub Actions while static auditing runs inside the container environment, multi-tenancy and session switching enforce four automated verification layers covering every feature:
 1. **Tier 1 — Client State Machine & Identity Unit Tests (`crates/app`, `cargo test`)**:
    - Pure Rust tests covering `SessionPhase` transitions, `identity_epoch` rejection of out-of-order `A -> B -> A` responses, non-sticky recovery from failed switches, primary vs. secondary `"cookie-session"` JWT selection, synchronous `apply_persona_to_user` updates, and `Dear World` root-cache survival across switches.
 2. **Tier 2 — Server Boundary, HTTP Router & Isolation Tests (`crates/server`, `cargo test`)**:

@@ -490,76 +490,9 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         .execute(pool)
         .await;
 
-    for loc in ["de", "pl"] {
-        let loc_dir = root_dir.join("docs").join("i18n").join(loc);
-        if !loc_dir.is_dir() {
-            continue;
-        }
-        let mut loc_files: Vec<(String, String)> = Vec::new();
-        let loc_prefix = format!("docs/i18n/{loc}");
-        collect_md_files(&loc_dir, &loc_prefix, &mut loc_files);
-        for (i18n_rel, md) in loc_files {
-            let Some(rest) = i18n_rel.strip_prefix(&format!("{loc_prefix}/")) else {
-                continue;
-            };
-            let canonical_rel = if rest == "AGENTS.md" {
-                "AGENTS.md".to_string()
-            } else {
-                format!("docs/{rest}")
-            };
-            let Ok(Some(adr_id)) = sqlx::query_scalar::<_, i32>(
-                "SELECT id FROM adr_records WHERE rel_path = $1 LIMIT 1",
-            )
-            .bind(&canonical_rel)
-            .fetch_optional(pool)
-            .await
-            else {
-                continue;
-            };
-            let file_name = Path::new(&canonical_rel)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("doc.md");
-            let (title, _, _) = extract_title_and_headings(&md, file_name);
-            let ctx = extract_madr_section(&md, "kontext");
-            let ctx_fb = if ctx.is_empty() { extract_madr_section(&md, "kontekst") } else { ctx };
-            let ctx_final = if ctx_fb.is_empty() { extract_madr_section(&md, "context") } else { ctx_fb };
-            let drivers = extract_madr_section(&md, "decision drivers");
-            let outcome = extract_madr_section(&md, "decision outcome");
-            let consequences = extract_madr_section(&md, "consequences");
-            let confirmation = extract_madr_section(&md, "confirmation");
-
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO adr_translations (
-                    adr_id, locale, title, context_problem, decision_drivers,
-                    decision_outcome, consequences_pros_cons, confirmation_criteria, raw_markdown
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                ON CONFLICT (adr_id, locale) DO UPDATE
-                SET title = CASE WHEN adr_translations.cms_edited THEN adr_translations.title ELSE EXCLUDED.title END,
-                    context_problem = CASE WHEN adr_translations.cms_edited THEN adr_translations.context_problem ELSE EXCLUDED.context_problem END,
-                    decision_drivers = CASE WHEN adr_translations.cms_edited THEN adr_translations.decision_drivers ELSE EXCLUDED.decision_drivers END,
-                    decision_outcome = CASE WHEN adr_translations.cms_edited THEN adr_translations.decision_outcome ELSE EXCLUDED.decision_outcome END,
-                    consequences_pros_cons = CASE WHEN adr_translations.cms_edited THEN adr_translations.consequences_pros_cons ELSE EXCLUDED.consequences_pros_cons END,
-                    confirmation_criteria = CASE WHEN adr_translations.cms_edited THEN adr_translations.confirmation_criteria ELSE EXCLUDED.confirmation_criteria END,
-                    raw_markdown = CASE WHEN adr_translations.cms_edited THEN adr_translations.raw_markdown ELSE EXCLUDED.raw_markdown END,
-                    updated_at = NOW()
-                "#,
-            )
-            .bind(adr_id)
-            .bind(loc)
-            .bind(&title)
-            .bind(&ctx_final)
-            .bind(&drivers)
-            .bind(&outcome)
-            .bind(&consequences)
-            .bind(&confirmation)
-            .bind(&md)
-            .execute(pool)
-            .await;
-        }
-    }
+    let _ = sqlx::query("DELETE FROM adr_translations")
+        .execute(pool)
+        .await;
 
     // Seed essential Tooling Catalog from ADR 006 / 002
     let seed_tools = [
@@ -833,27 +766,16 @@ pub async fn api_cms_list_adrs(
     let rows = sqlx::query(
         r#"
         SELECT a.id, a.adr_number, a.parent_adr_id, a.doc_kind,
-               COALESCE(NULLIF(t.title, ''), a.title) AS title,
-               a.slug, a.rel_path, a.status, a.superseded_by_id,
-               COALESCE(NULLIF(t.context_problem, ''), a.context_problem) AS context_problem,
-               COALESCE(NULLIF(t.decision_drivers, ''), a.decision_drivers) AS decision_drivers,
-               a.considered_options_json,
-               COALESCE(NULLIF(t.decision_outcome, ''), a.decision_outcome) AS decision_outcome,
-               COALESCE(NULLIF(t.consequences_pros_cons, ''), a.consequences_pros_cons) AS consequences_pros_cons,
-               COALESCE(NULLIF(t.confirmation_criteria, ''), a.confirmation_criteria) AS confirmation_criteria,
-               a.decision_makers, a.consulted, a.informed,
-               COALESCE(NULLIF(t.raw_markdown, ''), a.raw_markdown) AS raw_markdown,
-               a.author_did,
-               (t.id IS NOT NULL AND NULLIF(t.raw_markdown, '') IS NOT NULL) AS has_translation,
-               to_char(COALESCE(t.updated_at, a.updated_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+               a.title, a.slug, a.rel_path, a.status, a.superseded_by_id,
+               a.context_problem, a.decision_drivers, a.considered_options_json,
+               a.decision_outcome, a.consequences_pros_cons, a.confirmation_criteria,
+               a.decision_makers, a.consulted, a.informed, a.raw_markdown, a.author_did,
+               to_char(a.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
         FROM adr_records a
-        LEFT JOIN adr_translations t
-          ON t.adr_id = a.id AND t.locale = $1
         WHERE a.rel_path NOT LIKE 'docs/i18n/%'
         ORDER BY a.rel_path ASC
         "#,
     )
-    .bind(req_locale)
     .fetch_all(pool)
     .await
     .map_err(|e| {
@@ -902,14 +824,6 @@ pub async fn api_cms_list_adrs(
             let raw_markdown: String = r.try_get("raw_markdown").unwrap_or_default();
             let (_, headings, word_count) = extract_title_and_headings(&raw_markdown, &rel_path);
             let html = render_safe_gfm_html(&raw_markdown);
-            let has_translation: bool = r.try_get("has_translation").unwrap_or(false);
-            let translation_status = if req_locale == "en" {
-                "canonical".to_string()
-            } else if has_translation {
-                "translated".to_string()
-            } else {
-                "fallback-en".to_string()
-            };
             AdrRecord {
                 id,
                 adr_number: r.try_get("adr_number").unwrap_or(None),
@@ -940,7 +854,7 @@ pub async fn api_cms_list_adrs(
                 dependencies: deps_by_adr.remove(&id).unwrap_or_default(),
                 updated_at: r.try_get("updated_at").unwrap_or_default(),
                 locale: req_locale.to_string(),
-                translation_status,
+                translation_status: "canonical".to_string(),
             }
         })
         .collect();
@@ -1010,11 +924,8 @@ pub async fn api_cms_upsert_adr(
         ));
     }
 
-    let target_locale = match body.locale.as_deref().map(str::trim) {
-        Some("de") => "de",
-        Some("pl") => "pl",
-        _ => "en",
-    };
+    let _ = &body.locale;
+    let target_locale = "en";
 
     let ctx_prob = body.context_problem.unwrap_or_default();
     let drivers = body.decision_drivers.unwrap_or_default();
@@ -1044,122 +955,58 @@ pub async fn api_cms_upsert_adr(
     let author_did = user.did_peer.unwrap_or_default();
     let doc_kind = body.doc_kind.unwrap_or_else(|| "adr".to_string());
 
-    let row_id: i32 = if target_locale != "en" {
-        let existing_id: Option<i32> = if let Some(eid) = body.id {
-            sqlx::query_scalar("SELECT id FROM adr_records WHERE id = $1 OR rel_path = $2 LIMIT 1")
-                .bind(eid)
-                .bind(&clean_path)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None)
-        } else {
-            sqlx::query_scalar("SELECT id FROM adr_records WHERE rel_path = $1 LIMIT 1")
-                .bind(&clean_path)
-                .fetch_optional(pool)
-                .await
-                .unwrap_or(None)
-        };
-
-        let Some(adr_id) = existing_id else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Canonical English document must exist before saving a localized translation." })),
-            ));
-        };
-
-        sqlx::query(
-            r#"
-            INSERT INTO adr_translations (
-                adr_id, locale, title, context_problem, decision_drivers,
-                decision_outcome, consequences_pros_cons, confirmation_criteria,
-                raw_markdown, cms_edited, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, NOW())
-            ON CONFLICT (adr_id, locale) DO UPDATE
-            SET title = EXCLUDED.title,
-                context_problem = EXCLUDED.context_problem,
-                decision_drivers = EXCLUDED.decision_drivers,
-                decision_outcome = EXCLUDED.decision_outcome,
-                consequences_pros_cons = EXCLUDED.consequences_pros_cons,
-                confirmation_criteria = EXCLUDED.confirmation_criteria,
-                raw_markdown = EXCLUDED.raw_markdown,
-                cms_edited = TRUE,
-                updated_at = NOW()
-            "#,
+    let row_id: i32 = sqlx::query_scalar(
+        r#"
+        INSERT INTO adr_records (
+            adr_number, parent_adr_id, doc_kind, title, slug, rel_path, status,
+            context_problem, decision_drivers, decision_outcome, consequences_pros_cons,
+            confirmation_criteria, decision_makers, raw_markdown, cms_edited, author_did,
+            willow_namespace, willow_subspace, willow_path, willow_timestamp_us
         )
-        .bind(adr_id)
-        .bind(target_locale)
-        .bind(clean_title)
-        .bind(&ctx_prob)
-        .bind(&drivers)
-        .bind(&outcome)
-        .bind(&consequences)
-        .bind(&confirm)
-        .bind(&composed_md)
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-
-        adr_id
-    } else {
-        sqlx::query_scalar(
-            r#"
-            INSERT INTO adr_records (
-                adr_number, parent_adr_id, doc_kind, title, slug, rel_path, status,
-                context_problem, decision_drivers, decision_outcome, consequences_pros_cons,
-                confirmation_criteria, decision_makers, raw_markdown, cms_edited, author_did,
-                willow_namespace, willow_subspace, willow_path, willow_timestamp_us
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, $15, 'exonovel', $15, $16, $17)
-            ON CONFLICT (rel_path) DO UPDATE
-            SET title = EXCLUDED.title,
-                status = EXCLUDED.status,
-                doc_kind = EXCLUDED.doc_kind,
-                parent_adr_id = EXCLUDED.parent_adr_id,
-                context_problem = EXCLUDED.context_problem,
-                decision_drivers = EXCLUDED.decision_drivers,
-                decision_outcome = EXCLUDED.decision_outcome,
-                consequences_pros_cons = EXCLUDED.consequences_pros_cons,
-                confirmation_criteria = EXCLUDED.confirmation_criteria,
-                decision_makers = EXCLUDED.decision_makers,
-                raw_markdown = EXCLUDED.raw_markdown,
-                cms_edited = TRUE,
-                willow_timestamp_us = EXCLUDED.willow_timestamp_us,
-                updated_at = NOW()
-            RETURNING id
-            "#,
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, $15, 'exonovel', $15, $16, $17)
+        ON CONFLICT (rel_path) DO UPDATE
+        SET title = EXCLUDED.title,
+            status = EXCLUDED.status,
+            doc_kind = EXCLUDED.doc_kind,
+            parent_adr_id = EXCLUDED.parent_adr_id,
+            context_problem = EXCLUDED.context_problem,
+            decision_drivers = EXCLUDED.decision_drivers,
+            decision_outcome = EXCLUDED.decision_outcome,
+            consequences_pros_cons = EXCLUDED.consequences_pros_cons,
+            confirmation_criteria = EXCLUDED.confirmation_criteria,
+            decision_makers = EXCLUDED.decision_makers,
+            raw_markdown = EXCLUDED.raw_markdown,
+            cms_edited = TRUE,
+            willow_timestamp_us = EXCLUDED.willow_timestamp_us,
+            updated_at = NOW()
+        RETURNING id
+        "#,
+    )
+    .bind(body.adr_number)
+    .bind(body.parent_adr_id)
+    .bind(&doc_kind)
+    .bind(clean_title)
+    .bind(&slug)
+    .bind(&clean_path)
+    .bind(&body.status)
+    .bind(&ctx_prob)
+    .bind(&drivers)
+    .bind(&outcome)
+    .bind(&consequences)
+    .bind(&confirm)
+    .bind(&makers)
+    .bind(&composed_md)
+    .bind(&author_did)
+    .bind(format!("/cms/{clean_path}"))
+    .bind(ts_us)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
         )
-        .bind(body.adr_number)
-        .bind(body.parent_adr_id)
-        .bind(&doc_kind)
-        .bind(clean_title)
-        .bind(&slug)
-        .bind(&clean_path)
-        .bind(&body.status)
-        .bind(&ctx_prob)
-        .bind(&drivers)
-        .bind(&outcome)
-        .bind(&consequences)
-        .bind(&confirm)
-        .bind(&makers)
-        .bind(&composed_md)
-        .bind(&author_did)
-        .bind(format!("/cms/{clean_path}"))
-        .bind(ts_us)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?
-    };
+    })?;
 
     emit_live_patch(
         Some(pool),

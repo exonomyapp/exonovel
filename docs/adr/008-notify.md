@@ -45,11 +45,11 @@ ExoNovel standardizes **Profile**, **Preferences**, **Dear World**, and upcoming
     - **`Paywalls`**: Author paywall pricing, collaborator attribution splits, and reader purchase receipts for unlocked works.
     - **`Plans`**: Free Web, Free Device, and Free Team Collaboration Sync overview plus optional **Personal Device Sync** subscription (`$9/month` or `$90/year` local-currency equivalent for keeping the user's own device drafts aligned with their own web profile).
     - **Profile Notification Checkboxes**:
-      - `notify_author_earnings` — **Author Paywall Earnings & Payouts** (when readers pay for your works or payouts settle)
-      - `notify_reader_purchases` — **Reader Purchases & Sync Plan Billing** (receipts when you unlock another author's work or renew ExoNovel Personal Sync)
+      - `notify_author_earnings` — **Author Paywall Earnings & Payouts** (when readers purchase an author's works or payouts settle)
+      - `notify_reader_purchases` — **Reader Purchases & Sync Plan Billing** (receipts when unlocking an author's work or renewing ExoNovel Personal Sync)
       - `notify_group_invites` — Invitations to join a creative group
-      - `notify_referral_signups` — New user signed up via your invite link
-      - `notify_moderator_comments` — Moderator feedback on your creative objects
+      - `notify_referral_signups` — New user signed up via a referral invite link
+      - `notify_moderator_comments` — Moderator feedback on an author's creative objects
       - `notify_collaborator_comments` — Collaborator & reader comments/replies
       - `notify_mentions_and_forks` — `@mentions`, persona messages, and story architecture forks
 - **Preferences Page (Strictly Technical Preferences, Languages, Web/Device Sync Overview & Admin Maturity)**:
@@ -57,8 +57,8 @@ ExoNovel standardizes **Profile**, **Preferences**, **Dear World**, and upcoming
   - **Preferences Notification Checkboxes**:
     - `notify_security_signins` — New device login, `did:peer` key linkage, or password/session events
     - `notify_group_invites` — Transactional email opt-in governing outgoing **Collaborator & Reader Alerts** (`email_enabled && email_digest_mode != "off" && notify_group_invites`) so inviting users control whether invited peers receive immediate Brevo email notices in addition to in-app live SSE alerts (`docs/adr/012-scratchpad.md`)
-    - `notify_maturity_releases` *(Admin / Owner)* — Watched dependency announces an upcoming feature or ships a new release
-    - `notify_maturity_unblocked` *(Admin / Owner)* — An `on-hold` ADR has its blocking tool requirement satisfied (`ready-to-build`) or a new capability proposal (`maturity_proposal_notes`) is ready for review
+    - `notify_maturity_releases` *(Admin)* — Watched dependency announces an upcoming feature or ships a new release
+    - `notify_maturity_unblocked` *(Admin)* — An `on-hold` ADR has its blocking tool requirement satisfied (`ready-to-build`) or a new capability proposal (`maturity_proposal_notes`) is ready for evaluation
 
 ### 3. Actionable In-App Collaboration Notifications, Immediate SSE & Neon/Willow Parity
 - `notifications` carries a structured `meta_json JSONB` payload (`NotificationItem::meta_json`) alongside `willow_*` coordinates so **Collaborator & Reader Alerts** (`kind = 'scratchpad_invite'` and `'reader_invite'`) render an embedded **`Accept`** button directly inside the notification item. Accepting activates the collaboration or readership membership, enforces `Collaborators`/`Readers` group assignment, updates unread counts, and marks the notification read in one server transaction (`docs/adr/012-scratchpad.md`).

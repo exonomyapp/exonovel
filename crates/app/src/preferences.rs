@@ -5,10 +5,10 @@ use crate::{
     i18n::use_i18n,
     live::use_live_sync,
     models::{
-        account_role_key, account_status_key, allowlist_status_key, authed_delete, authed_get,
-        authed_post, authed_put, detect_browser_timezone, display_name_for_user,
-        is_safe_avatar_url, locale_flag_emoji, resolve_fresh_jwt, save_profile_patch,
-        upload_avatar_file, use_alive_guard, use_owner_scope, ActiveTab, AliveGuard,
+        authed_delete, authed_get, authed_post, authed_put, detect_browser_timezone,
+        display_name_for_user, format_account_role, format_allowlist_status, is_safe_avatar_url,
+        locale_flag_emoji, resolve_fresh_jwt, save_profile_patch, upload_avatar_file,
+        use_alive_guard, use_owner_scope, ActiveTab, AliveGuard,
         AllowlistEntry, AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse,
         IdentityRecord, LocaleFlag, NotificationDevice, NotificationPreferences,
         NotificationPrefsResponse, OwnerScope, PreferencesSection, ProfilePatchResponse,
@@ -756,10 +756,7 @@ pub fn PreferencesView(
                         if resp.ok() {
                             let _ = set_grant_did.try_set(String::new());
                             let _ = set_new_note.try_set(String::new());
-                            let _ = set_admin_msg.try_set(Some(i18n.tr_untracked(
-                                "preferences_msg_allowlist_updated",
-                                "Allowlist updated.",
-                            )));
+                            let _ = set_admin_msg.try_set(Some("Allowlist updated.".to_string()));
                             reload_channels_and_admin();
                         }
                     }
@@ -796,10 +793,7 @@ pub fn PreferencesView(
                         }
                         if resp.ok() {
                             reload_channels_and_admin();
-                            on_toast(i18n.tr_untracked(
-                                "preferences_toast_tier_updated",
-                                "Allowlist tier updated",
-                            ));
+                            on_toast("Allowlist tier updated".to_string());
                         }
                     }
                 }
@@ -838,10 +832,7 @@ pub fn PreferencesView(
                     }
                     if resp.ok() {
                         reload_channels_and_admin();
-                        on_toast(i18n.tr_untracked(
-                            "preferences_toast_entry_removed",
-                            "Allowlist entry removed",
-                        ));
+                        on_toast("Allowlist entry removed".to_string());
                     }
                 }
             });
@@ -889,10 +880,7 @@ pub fn PreferencesView(
                             return;
                         }
                         if resp.ok() {
-                            let _ = set_edit_msg.try_set(Some(i18n.tr_untracked(
-                                "preferences_msg_account_updated",
-                                "Account updated.",
-                            )));
+                            let _ = set_edit_msg.try_set(Some("Account updated.".to_string()));
                             reload_channels_and_admin();
                         }
                     }
@@ -1034,26 +1022,26 @@ pub fn PreferencesView(
 
     let allowlist_status_options = Signal::derive(move || {
         vec![
-            select_opt("reader", i18n.tr("status_reader", "Reader")),
-            select_opt("moderator", i18n.tr("role_moderator", "Moderator")),
-            select_opt("pending", i18n.tr("status_pending", "Pending")),
-            select_opt("suspended", i18n.tr("status_suspended", "Suspended")),
+            select_opt("reader", "Reader"),
+            select_opt("moderator", "Moderator"),
+            select_opt("pending", "Pending"),
+            select_opt("suspended", "Suspended"),
         ]
     });
 
     let account_role_options = Signal::derive(move || {
         vec![
-            select_opt("user", i18n.tr("role_user", "User")),
-            select_opt("moderator", i18n.tr("role_moderator", "Moderator")),
-            select_opt("admin", i18n.tr("role_admin", "Admin")),
+            select_opt("user", "User"),
+            select_opt("moderator", "Moderator"),
+            select_opt("admin", "Admin"),
         ]
     });
 
     let account_status_options = Signal::derive(move || {
         vec![
-            select_opt("active", i18n.tr("active_badge", "Active")),
-            select_opt("restricted", i18n.tr("status_restricted", "Restricted")),
-            select_opt("suspended", i18n.tr("status_suspended", "Suspended")),
+            select_opt("active", "Active"),
+            select_opt("restricted", "Restricted"),
+            select_opt("suspended", "Suspended"),
         ]
     });
 
@@ -1125,10 +1113,10 @@ pub fn PreferencesView(
         if is_admin.get() {
             groups.push(DynamicNavGroup {
                 divider_before: true,
-                heading: Some(i18n.tr("nav_group_admin", "Administration")),
+                heading: Some("Administration".to_string()),
                 items: vec![DynamicNavItem {
                     icon: SplitNavIcon::Shield,
-                    label: i18n.tr("sec_admin_allowlist", "Docs Allowlist & Accounts"),
+                    label: "Docs Allowlist & Accounts".to_string(),
                     meta: String::new(),
                     is_active: sec == PreferencesSection::AdminDocsAndMaturity,
                     on_click: Callback::new(move |_| {
@@ -1763,11 +1751,11 @@ pub fn PreferencesView(
                         }.into_any(),
 
                         PreferencesSection::AdminDocsAndMaturity => view! {
-                            <div>
+                            <div lang="en" dir="ltr">
                                 <div class="exo-card">
-                                    <h2 class="exo-h2">{move || i18n.tr("admin_allowlist_title", "Documentation Access Allowlist")}</h2>
+                                    <h2 class="exo-h2">"Documentation Access Allowlist"</h2>
                                     <p class="exo-sub">
-                                        {move || i18n.tr("admin_allowlist_sub", "Controls who can view ExoNovel's MADR 4.0.0 CMS and at which tier. Click any did:peer below to populate.")}
+                                        "Controls who can view ExoNovel's MADR 4.0.0 CMS and at which tier. Click any did:peer below to populate."
                                     </p>
                                     <form on:submit=add_reader style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px;">
                                         <input
@@ -1775,7 +1763,7 @@ pub fn PreferencesView(
                                             class="exo-input"
                                             style="flex: 2; min-width: 240px;"
                                             required=true
-                                            placeholder=move || i18n.tr("admin_grant_ph", "did:peer:4z... or email")
+                                            placeholder="did:peer:4z... or email"
                                             prop:value=move || grant_did.get()
                                             on:input=move |ev| set_grant_did.set(event_target_value(&ev))
                                         />
@@ -1783,18 +1771,18 @@ pub fn PreferencesView(
                                             value=Signal::derive(move || grant_status.get())
                                             options=allowlist_status_options
                                             style_extra="flex: 1; min-width: 140px;"
-                                            aria_label=Signal::derive(move || i18n.tr("admin_th_status", "Status"))
+                                            aria_label=Signal::derive(|| "Status".to_string())
                                             on_change=Callback::new(move |val| set_grant_status.set(val))
                                         />
                                         <input
                                             type="text"
                                             class="exo-input"
                                             style="flex: 1; min-width: 160px;"
-                                            placeholder=move || i18n.tr("admin_note_ph", "Note")
+                                            placeholder="Note"
                                             prop:value=move || new_note.get()
                                             on:input=move |ev| set_new_note.set(event_target_value(&ev))
                                         />
-                                        <button type="submit" class="exo-btn exo-btn-primary">{move || i18n.tr("admin_save_access_btn", "Save Access")}</button>
+                                        <button type="submit" class="exo-btn exo-btn-primary">"Save Access"</button>
                                     </form>
                                     {move || admin_msg.get().map(|m| view! { <p class="exo-sub">{m}</p> })}
 
@@ -1802,10 +1790,10 @@ pub fn PreferencesView(
                                         <table class="exo-table">
                                             <thead>
                                                 <tr>
-                                                    <th>{move || i18n.tr("admin_th_user", "User")}</th>
-                                                    <th>{move || i18n.tr("admin_th_email", "Email")}</th>
-                                                    <th>{move || i18n.tr("admin_th_status", "Status")}</th>
-                                                    <th>{move || i18n.tr("admin_th_actions", "Actions")}</th>
+                                                    <th>"User"</th>
+                                                    <th>"Email"</th>
+                                                    <th>"Status"</th>
+                                                    <th>"Actions"</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -1842,7 +1830,7 @@ pub fn PreferencesView(
                                                                 <td>{entry.email}</td>
                                                                 <td>
                                                                     {if is_admin_row {
-                                                                        view! { <span class="exo-tag exo-tag-accent">{move || i18n.tr(allowlist_status_key(&cur_status_lbl), &cur_status_lbl)}</span> }.into_any()
+                                                                        view! { <span class="exo-tag exo-tag-accent">{format_allowlist_status(&cur_status_lbl)}</span> }.into_any()
                                                                     } else {
                                                                         let cur_status_sv = cur_status.clone();
                                                                         view! {
@@ -1850,7 +1838,7 @@ pub fn PreferencesView(
                                                                                 value=Signal::derive(move || cur_status_sv.clone())
                                                                                 options=allowlist_status_options
                                                                                 style_extra="min-width: 140px;"
-                                                                                aria_label=Signal::derive(move || i18n.tr("admin_th_status", "Status"))
+                                                                                aria_label=Signal::derive(|| "Status".to_string())
                                                                                 on_change=Callback::new(move |val| update_entry_status(did_toggle.clone(), email_toggle.clone(), val))
                                                                             />
                                                                         }.into_any()
@@ -1860,11 +1848,11 @@ pub fn PreferencesView(
                                                                     {if !is_admin_row {
                                                                         view! {
                                                                             <button type="button" class="exo-btn" on:click=move |_| remove_entry(did_del.clone(), email_del.clone())>
-                                                                                {move || i18n.tr("admin_remove_btn", "Remove")}
+                                                                                "Remove"
                                                                             </button>
                                                                         }.into_any()
                                                                     } else {
-                                                                        view! { <span class="exo-sub">{move || i18n.tr("admin_owner_badge", "Owner")}</span> }.into_any()
+                                                                        view! { <span class="exo-sub">"Owner"</span> }.into_any()
                                                                     }}
                                                                 </td>
                                                             </tr>
@@ -1877,15 +1865,15 @@ pub fn PreferencesView(
                                 </div>
 
                                 <div class="exo-card">
-                                    <h2 class="exo-h2">{move || i18n.tr("admin_accounts_title", "Registered Accounts & Roles")}</h2>
+                                    <h2 class="exo-h2">"Registered Accounts & Roles"</h2>
                                     <div style="overflow-x: auto; margin-top: 14px;">
                                         <table class="exo-table">
                                             <thead>
                                                 <tr>
-                                                    <th>{move || i18n.tr("admin_th_email", "Email")}</th>
-                                                    <th>{move || i18n.tr("admin_th_role", "Role")}</th>
-                                                    <th>{move || i18n.tr("admin_th_did_populate", "did:peer (click to populate)")}</th>
-                                                    <th>{move || i18n.tr("admin_th_provider", "Provider")}</th>
+                                                    <th>"Email"</th>
+                                                    <th>"Role"</th>
+                                                    <th>"did:peer (click to populate)"</th>
+                                                    <th>"Provider"</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
@@ -1904,8 +1892,17 @@ pub fn PreferencesView(
                                                         let prof_pop = id.profile.clone();
                                                         let role_pop = id.account_role.clone();
                                                         let st_pop = id.account_status.clone();
-                                                        let role_lbl = role_pop.clone();
-                                                        let st_lbl = st_pop.clone();
+                                                        let role_lbl = format_account_role(&role_pop);
+                                                        let status_lbl = match st_pop.as_str() {
+                                                            "restricted" => "Restricted",
+                                                            "suspended" => "Suspended",
+                                                            _ => "Active",
+                                                        };
+                                                        let role_badge_txt = if st_pop == "active" {
+                                                            role_lbl.to_string()
+                                                        } else {
+                                                            format!("{role_lbl} ({status_lbl})")
+                                                        };
                                                         let row_av = if !prof_pop.avatar_thumb_url.is_empty() {
                                                             prof_pop.avatar_thumb_url.clone()
                                                         } else {
@@ -1950,14 +1947,7 @@ pub fn PreferencesView(
                                                                             <span>{email_label}</span>
                                                                         </button>
                                                                     </td>
-                                                                    <td><span class="exo-tag">{move || {
-                                                                        let role_txt = i18n.tr(account_role_key(&role_lbl), &role_lbl);
-                                                                        if st_lbl == "active" {
-                                                                            role_txt
-                                                                        } else {
-                                                                            format!("{} ({})", role_txt, i18n.tr(account_status_key(&st_lbl), &st_lbl))
-                                                                        }
-                                                                    }}</span></td>
+                                                                    <td><span class="exo-tag">{role_badge_txt}</span></td>
                                                                     <td>
                                                                         <div class="exo-id-cell">
                                                                             <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(did_copy.clone())>
@@ -1981,17 +1971,17 @@ pub fn PreferencesView(
                                                                                 <ExoSelect
                                                                                     value=Signal::derive(move || edit_account_role.get())
                                                                                     options=account_role_options
-                                                                                    aria_label=Signal::derive(move || i18n.tr("admin_th_role", "Role"))
+                                                                                    aria_label=Signal::derive(|| "Role".to_string())
                                                                                     on_change=Callback::new(move |val| set_edit_account_role.set(val))
                                                                                 />
                                                                                 <ExoSelect
                                                                                     value=Signal::derive(move || edit_account_status.get())
                                                                                     options=account_status_options
-                                                                                    aria_label=Signal::derive(move || i18n.tr("admin_th_status", "Status"))
+                                                                                    aria_label=Signal::derive(|| "Status".to_string())
                                                                                     on_change=Callback::new(move |val| set_edit_account_status.set(val))
                                                                                 />
-                                                                                <input type="text" class="exo-input" placeholder=move || i18n.tr("admin_display_name_ph", "Display Name") prop:value=move || edit_display_name.get() on:input=move |ev| set_edit_display_name.set(event_target_value(&ev)) />
-                                                                                <input type="text" class="exo-input" placeholder=move || i18n.tr("admin_pen_name_ph", "Pen Name") prop:value=move || edit_pen_name.get() on:input=move |ev| set_edit_pen_name.set(event_target_value(&ev)) />
+                                                                                <input type="text" class="exo-input" placeholder="Display Name" prop:value=move || edit_display_name.get() on:input=move |ev| set_edit_display_name.set(event_target_value(&ev)) />
+                                                                                <input type="text" class="exo-input" placeholder="Pen Name" prop:value=move || edit_pen_name.get() on:input=move |ev| set_edit_pen_name.set(event_target_value(&ev)) />
                                                                             </div>
                                                                             <div style="margin-top: 12px; display: flex; gap: 10px; align-items: center;">
                                                                                 <button
@@ -2003,7 +1993,7 @@ pub fn PreferencesView(
                                                                                         }
                                                                                     }
                                                                                 >
-                                                                                    {move || i18n.tr("admin_save_account_btn", "Save Account Changes")}
+                                                                                    "Save Account Changes"
                                                                                 </button>
                                                                                 {move || edit_msg.get().map(|m| view! { <span class="exo-sub">{m}</span> })}
                                                                             </div>

@@ -1,6 +1,6 @@
 # ExoNovel — Product Scope
 
-> **Status**: Drafted from initial user brief and requested publication-format research. Open for interview refinement.
+> **Status**: Baseline product scope covering platform targets and publication formats.
 
 ---
 
@@ -156,10 +156,3 @@ Line- and stanza-driven verse spanning structured/formal poetry (sonnets, villan
 
 - **Single Poem**: Title, dedication/epigraph (optional), exact preserved lineation, indentation, and stanza spacing.
 - **Chapbook / Collection**: Title page, table of contents, optional numbered/titled sections, one poem per page start, and notes/acknowledgments.
-
----
-
-## 4. Open Interview Questions (Next Steps)
-
-- Do you want to adjust, replace, or reorder any of these **five** publication formats?
-- Which of the five formats would you like to interview on **in depth** first (e.g., mapping its exact planning dimensions, reusable components, and collaboration ownership rules)?
