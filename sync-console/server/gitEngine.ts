@@ -204,10 +204,7 @@ export async function ensureGitMirrorSynced(params: {
     }
 
     const refspec = `+refs/heads/${params.branch}:refs/remotes/origin/${params.branch}`;
-    const isShallow = fs.existsSync(path.join(gitDir, 'shallow'));
-    const filterArgs = isShallow
-      ? ['fetch', '--unshallow', '--filter=blob:none', 'origin', refspec]
-      : ['fetch', '--filter=blob:none', 'origin', refspec];
+    const filterArgs = ['fetch', '--filter=blob:none', 'origin', refspec];
 
     try {
       await execFileAsync('git', ['--git-dir', gitDir, ...filterArgs], {

@@ -38,6 +38,7 @@ const WATCHED_ROOT_FILES = new Set([
   'Cargo.toml',
   'AGENTS.md',
   'workspace.md',
+  'README.md',
   '.gitignore',
 ]);
 
@@ -327,7 +328,12 @@ export async function reconcileMemoryLessons(triggerLadybugSync = false): Promis
   }
   lessonSyncInFlight = (async () => {
     const result = await syncMemoryLessonsWithDb(ROOT_DIR);
-    if (result.writtenToDisk || triggerLadybugSync) {
+    if (
+      result.writtenToDisk ||
+      result.pulledFromDb > 0 ||
+      result.pushedToDb > 0 ||
+      triggerLadybugSync
+    ) {
       try {
         await fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/sync`, {
           method: 'POST',
@@ -590,9 +596,17 @@ export function checkMemoryIfChanged(reason = 'event'): Promise<void> {
   return runBootstrap(['--if-changed', '--no-block-errors'], reason);
 }
 
+let lessonSyncInterval: NodeJS.Timeout | null = null;
+
 export function startMemoryBridge(): Promise<void> {
   startLocalFsWatchers();
   void reconcileMemoryLessons(false).catch(() => {});
+  if (!lessonSyncInterval) {
+    lessonSyncInterval = setInterval(() => {
+      void reconcileMemoryLessons(false).catch(() => {});
+    }, 45_000);
+    lessonSyncInterval.unref();
+  }
   return checkMemoryIfChanged('startup');
 }
 
@@ -892,15 +906,54 @@ function findPrimaryCodebaseDb(): string | null {
   }
 }
 
-async function readCodebaseMemoryActivity(): Promise<McpActivityEvent[]> {
+export type MemoryTimeWindowKey = '1h' | '24h' | '7d' | '30d' | 'all';
+
+export function resolveTimeWindowSinceIso(
+  windowKey?: string | null,
+  nowMs: number = Date.now()
+): string | null {
+  switch (windowKey) {
+    case '1h':
+      return new Date(nowMs - 60 * 60 * 1000).toISOString();
+    case '24h':
+      return new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    case '7d':
+      return new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+    case '30d':
+      return new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    case 'all':
+    default:
+      return null;
+  }
+}
+
+function eventWithinSinceIso(ts: string | null | undefined, sinceIso: string | null): boolean {
+  if (!sinceIso) return true;
+  if (!ts) return false;
+  const evMs = Date.parse(ts);
+  const sinceMs = Date.parse(sinceIso);
+  if (Number.isNaN(evMs) || Number.isNaN(sinceMs)) {
+    return ts >= sinceIso;
+  }
+  return evMs >= sinceMs;
+}
+
+async function readCodebaseMemoryActivity(sinceIso?: string | null): Promise<McpActivityEvent[]> {
   if (!fs.existsSync(CBM_ACTIVITY_DB)) return [];
   const pyScript = `
 import json, re, sqlite3, sys
+since_iso = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else ""
 try:
     con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=1.0)
-    rows = con.execute(
-        "SELECT id, ts, source, message, project FROM daemon_logs ORDER BY id DESC LIMIT 40"
-    ).fetchall()
+    if since_iso:
+        rows = con.execute(
+            "SELECT id, ts, source, message, project FROM daemon_logs WHERE ts >= ? ORDER BY id DESC LIMIT 400",
+            (since_iso,),
+        ).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT id, ts, source, message, project FROM daemon_logs ORDER BY id DESC LIMIT 400"
+        ).fetchall()
     out = []
     for row_id, ts, source, msg, proj in rows:
         if source not in ("mcp.request", "daemon.start", "watcher.start", "index.repo", "cli.command"):
@@ -924,16 +977,18 @@ try:
             "durationMs": dur,
             "detail": source,
         })
-        if len(out) >= 18:
+        if len(out) >= 120:
             break
     print(json.dumps(out))
 except Exception:
     print("[]")
 `;
   try {
-    const { stdout } = await execFileAsync('python3', ['-c', pyScript, CBM_ACTIVITY_DB], {
-      timeout: 2500,
-    });
+    const { stdout } = await execFileAsync(
+      'python3',
+      ['-c', pyScript, CBM_ACTIVITY_DB, sinceIso || ''],
+      { timeout: 2500 }
+    );
     return JSON.parse(stdout || '[]') as McpActivityEvent[];
   } catch {
     return [];
@@ -949,10 +1004,11 @@ async function readCodebaseRepoAndModuleStats(): Promise<{
     return { repos: [], perCrate: {} };
   }
   const pyScript = `
-import json, sqlite3, sys
+import json, os, sqlite3, sys
 db_path = sys.argv[1]
 repos = []
 per = {}
+cargo_names = {}
 try:
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
     files = con.execute("SELECT COUNT(*) FROM file_hashes").fetchone()[0]
@@ -967,8 +1023,9 @@ try:
         {"type": r[0] or "OTHER", "count": int(r[1])}
         for r in con.execute("SELECT type, COUNT(*) c FROM edges GROUP BY type ORDER BY c DESC LIMIT 6").fetchall()
     ]
+    ws_name = os.path.basename(os.getcwd()) or "workspace"
     repos.append({
-        "name": "exonovel (/app/applet)",
+        "name": f"{ws_name} ({os.getcwd()})",
         "files": int(files),
         "nodes": int(nodes),
         "edges": int(edges),
@@ -981,7 +1038,26 @@ try:
         if rel_path.startswith("crates/"):
             parts = rel_path.split("/")
             if len(parts) >= 2:
-                return f"exonovel-{parts[1]}"
+                dir_name = parts[1]
+                if dir_name not in cargo_names:
+                    pkg_name = dir_name
+                    cargo_toml = os.path.join("crates", dir_name, "Cargo.toml")
+                    try:
+                        with open(cargo_toml, "r", encoding="utf-8") as f:
+                            in_pkg = False
+                            for raw_line in f:
+                                s = raw_line.strip()
+                                if s.startswith("["):
+                                    in_pkg = (s == "[package]")
+                                elif in_pkg and s.startswith("name"):
+                                    k, _, v = s.partition("=")
+                                    if k.strip() == "name":
+                                        pkg_name = v.strip().strip('"').strip("'")
+                                        break
+                    except Exception:
+                        pass
+                    cargo_names[dir_name] = pkg_name
+                return cargo_names[dir_name]
         elif rel_path.startswith("sync-console/"):
             return "sync-console"
         return None
@@ -1063,11 +1139,11 @@ export function detectDocEmbeddedImages(
   }
 }
 
-export function isExoNovelCrateName(crateName: string): boolean {
-  return crateName !== 'sync-console' && crateName !== 'exonovel-sync-console';
+export function isWorkspaceCrateName(crateName: string): boolean {
+  return crateName !== 'sync-console';
 }
 
-function resolveExoCrateStatus(
+function resolveWorkspaceCrateStatus(
   _crateName: string,
   cratePath: string,
   mainCiGreen?: boolean
@@ -1117,12 +1193,12 @@ export async function getMemoryGraphPayload(mainCiGreen?: boolean): Promise<Memo
     };
 
     const crates: MemoryCrateNode[] = (raw.crates || [])
-      .filter((c) => isExoNovelCrateName(c.name))
+      .filter((c) => isWorkspaceCrateName(c.name))
       .map((c) => {
         const ast = astStats.perCrate[c.name] || { files: 0, nodes: 0, edges: 0 };
         return {
           ...c,
-          status: resolveExoCrateStatus(c.name, c.path, mainCiGreen),
+          status: resolveWorkspaceCrateStatus(c.name, c.path, mainCiGreen),
           astFiles: ast.files,
           astNodes: ast.nodes,
           astEdges: ast.edges,
@@ -1142,10 +1218,10 @@ export async function getMemoryGraphPayload(mainCiGreen?: boolean): Promise<Memo
       ok: true,
       crates,
       dependsOn: (raw.dependsOn || []).filter(
-        (d) => isExoNovelCrateName(d.from) && isExoNovelCrateName(d.to)
+        (d) => isWorkspaceCrateName(d.from) && isWorkspaceCrateName(d.to)
       ),
-      mapsFrom: (raw.mapsFrom || []).filter((m) => isExoNovelCrateName(m.crate)),
-      governs: (raw.governs || []).filter((g) => isExoNovelCrateName(g.crate)),
+      mapsFrom: (raw.mapsFrom || []).filter((m) => isWorkspaceCrateName(m.crate)),
+      governs: (raw.governs || []).filter((g) => isWorkspaceCrateName(g.crate)),
       referencesDoc: raw.referencesDoc || [],
       lessons: neonSync.lessons.length > 0 ? neonSync.lessons : raw.lessons || [],
       docs: docsWithImages,
@@ -1172,8 +1248,15 @@ export async function getMemoryGraphPayload(mainCiGreen?: boolean): Promise<Memo
 }
 
 export async function getMemoryActivityPayload(
-  mainCiGreen?: boolean
-): Promise<MemoryActivityPayload> {
+  mainCiGreen?: boolean,
+  timeWindow: string = 'all'
+): Promise<MemoryActivityPayload & { timeWindow: MemoryTimeWindowKey; sinceIso: string | null }> {
+  const normalizedWindow: MemoryTimeWindowKey =
+    timeWindow === '1h' || timeWindow === '24h' || timeWindow === '7d' || timeWindow === '30d'
+      ? timeWindow
+      : 'all';
+  const sinceIso = resolveTimeWindowSinceIso(normalizedWindow);
+
   const [lbAct, cbmEvents, decAct, decisionState, astStats, graphPayload, bridgeStatus] =
     await Promise.all([
       fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/activity`, {
@@ -1189,7 +1272,7 @@ export async function getMemoryActivityPayload(
             : { ok: false, activeOp: null, events: [] }
         )
         .catch(() => ({ ok: false, activeOp: null, events: [] as McpActivityEvent[] })),
-      readCodebaseMemoryActivity(),
+      readCodebaseMemoryActivity(sinceIso),
       fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/activity`, {
         signal: AbortSignal.timeout(1800),
       })
@@ -1208,6 +1291,10 @@ export async function getMemoryActivityPayload(
       getMemoryGraphPayload(mainCiGreen),
       getMemoryBridgeStatus(),
     ]);
+
+  const lbWindowEvents = (lbAct.events || []).filter((e) => eventWithinSinceIso(e.ts, sinceIso));
+  const cbmWindowEvents = (cbmEvents || []).filter((e) => eventWithinSinceIso(e.ts, sinceIso));
+  const decWindowEvents = (decAct.events || []).filter((e) => eventWithinSinceIso(e.ts, sinceIso));
 
   const lbHealthy = Boolean(bridgeStatus.ladybugHealthy);
   const cbmReady = bridgeStatus.codebaseMemoryInstalled && astStats.repos.length > 0;
@@ -1237,8 +1324,8 @@ export async function getMemoryActivityPayload(
       scopeLabel: 'Indexed Knowledge Scope',
       scopeValue: `${graphPayload.crates.length} modules · ${graphPayload.docs.length} docs · ${graphPayload.lessons.length} cross-account lessons`,
       activeOp: lbAct.activeOp,
-      lastEvent: lbAct.events[0] ?? null,
-      recentEvents: lbAct.events.slice(0, 10),
+      lastEvent: lbWindowEvents[0] ?? lbAct.events[0] ?? null,
+      recentEvents: lbWindowEvents.slice(0, 12),
     },
     {
       name: 'codebase-memory',
@@ -1258,9 +1345,9 @@ export async function getMemoryActivityPayload(
         ? `${astStats.repos[0].name} (${astStats.repos[0].files} files)`
         : 'Awaiting initial index',
       activeOp: null,
-      lastEvent: cbmEvents[0] ?? null,
+      lastEvent: cbmWindowEvents[0] ?? cbmEvents[0] ?? null,
       indexedRepos: astStats.repos.map((r) => r.name),
-      recentEvents: cbmEvents.slice(0, 10),
+      recentEvents: cbmWindowEvents.slice(0, 12),
     },
     {
       name: 'decision-model',
@@ -1282,14 +1369,14 @@ export async function getMemoryActivityPayload(
       scopeLabel: 'Classifier Runtime Profile',
       scopeValue: `${decisionState?.params || '144.3M'} local classifier · CPU inference${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
       activeOp: decAct.activeOp,
-      lastEvent: decAct.events[0] ?? null,
-      recentEvents: decAct.events.slice(0, 10),
+      lastEvent: decWindowEvents[0] ?? decAct.events[0] ?? null,
+      recentEvents: decWindowEvents.slice(0, 12),
     },
   ];
 
-  const mergedEvents = [...lbAct.events, ...cbmEvents, ...decAct.events]
+  const mergedEvents = [...lbWindowEvents, ...cbmWindowEvents, ...decWindowEvents]
     .sort((a, b) => (b.ts || '').localeCompare(a.ts || ''))
-    .slice(0, 32);
+    .slice(0, 120);
 
   const governsCountByCrate = new Map<string, number>();
   for (const g of graphPayload.governs || []) {
@@ -1351,6 +1438,8 @@ export async function getMemoryActivityPayload(
   return {
     ok: true,
     checkedAt: new Date().toISOString(),
+    timeWindow: normalizedWindow,
+    sinceIso,
     servers,
     events: mergedEvents,
     codebaseStats: astStats.repos,

@@ -87,7 +87,7 @@ async function checkEndpoint(ep: WatchedEndpoint, token: string): Promise<boolea
     Authorization: `Bearer ${token}`,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'ExoNovel-Workspace-Sync',
+    'User-Agent': 'Workspace-Sync-Console',
   };
   if (ep.etag) {
     headers['If-None-Match'] = ep.etag;

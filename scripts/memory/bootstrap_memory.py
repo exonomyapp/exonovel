@@ -7,8 +7,10 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +39,8 @@ OPENCODE_CFG_FILE = OPENCODE_CFG_DIR / "opencode.jsonc"
 STATE_FILE = RUNTIME_DIR / "state.json"
 PROGRESS_FILE = RUNTIME_DIR / "progress.json"
 SCHEMA_EXT_FILE = RUNTIME_DIR / "upstream_schema.json"
+BRIDGE_FILE = RUNTIME_DIR / "dbos-bridge.json"
+APPROVED_UPGRADES_FILE = RUNTIME_DIR / "approved-upgrades.json"
 PID_FILE = Path("/tmp/exonovel-ladybug-mcp.pid")
 DECISION_PID_FILE = Path("/tmp/exonovel-decision-mcp.pid")
 LOCK_FILE = Path("/tmp/exonovel-memory-bootstrap.lock")
@@ -179,9 +183,9 @@ def _source_code_digest() -> str:
 
 
 def _docs_digest() -> str:
-    """Stat digest of ADRs, guides, session notes, and skills synced rapidly via LadybugDB /sync."""
+    """Stat digest of ADRs, guides, and skills synced rapidly via LadybugDB /sync."""
     h = hashlib.sha256()
-    for rel in ("AGENTS.md", "workspace.md", "README.md", "docs/session.md", "docs/memory-lessons.json"):
+    for rel in ("AGENTS.md", "workspace.md", "README.md", "docs/memory-lessons.json"):
         p = APPLET_ROOT / rel
         if p.is_file():
             st = p.stat()
@@ -198,7 +202,7 @@ def _docs_digest() -> str:
 
 
 def _codebase_digest() -> str:
-    """Combined digest of source AST files and Markdown docs for legacy state fields."""
+    """Combined digest of source AST files and Markdown docs."""
     return hashlib.sha256(f"{_source_code_digest()}:{_docs_digest()}".encode("utf-8")).hexdigest()
 
 
@@ -266,7 +270,138 @@ def _ensure_uv(uv_url: str) -> Path:
     return uv_bin
 
 
-def _ensure_codebase_memory(specs: dict, state: dict) -> tuple[bool, str]:
+def _normalize_ver(raw: str | None) -> str:
+    return str(raw or "").strip().lstrip("v")
+
+
+def _fetch_approved_upgrades_from_bridge() -> dict[str, dict[str, str]]:
+    """Read accepted owner upgrade proposals from Sync Console DBOS bridge (with atomic local cache fallback)."""
+    cached: dict[str, dict[str, str]] = {}
+    if APPROVED_UPGRADES_FILE.is_file():
+        try:
+            raw_cached = json.loads(APPROVED_UPGRADES_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw_cached, dict):
+                cached = {
+                    str(k): v
+                    for k, v in raw_cached.items()
+                    if isinstance(v, dict) and v.get("toVersion")
+                }
+        except Exception:
+            cached = {}
+
+    if not BRIDGE_FILE.is_file():
+        return cached
+
+    try:
+        bridge = json.loads(BRIDGE_FILE.read_text(encoding="utf-8"))
+        base_url = str(bridge.get("url") or "").rstrip("/")
+        token = str(bridge.get("token") or "").strip()
+        if not base_url or not token:
+            return cached
+        req = urllib.request.Request(
+            f"{base_url}/internal/mem-dbos/tool-upgrades",
+            headers={"X-Sync-Bridge-Token": token, "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        proposals = payload.get("proposals")
+        if not isinstance(proposals, list):
+            return cached
+        accepted: dict[str, dict[str, str]] = {}
+        for item in proposals:
+            if not isinstance(item, dict) or item.get("status") != "accepted":
+                continue
+            tool_key = str(item.get("toolKey") or "").strip()
+            to_ver = str(item.get("toVersion") or "").strip()
+            if not tool_key or not to_ver:
+                continue
+            stamp = str(item.get("updatedAt") or item.get("createdAt") or "")
+            prev = accepted.get(tool_key)
+            if not prev or stamp >= prev.get("updatedAt", ""):
+                accepted[tool_key] = {
+                    "proposalId": str(item.get("proposalId") or ""),
+                    "toVersion": to_ver,
+                    "updatedAt": stamp,
+                }
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = RUNTIME_DIR / f".approved-upgrades.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(accepted, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(APPROVED_UPGRADES_FILE)
+        return accepted
+    except Exception:
+        return cached
+
+
+def _is_upgrade_approved_for(
+    tool_key: str,
+    target_ver: str,
+    approved_map: dict[str, dict[str, str]],
+) -> bool:
+    entry = approved_map.get(tool_key)
+    if not isinstance(entry, dict):
+        return False
+    approved_ver = _normalize_ver(entry.get("toVersion"))
+    req_ver = _normalize_ver(target_ver)
+    return bool(approved_ver and req_ver and approved_ver == req_ver)
+
+
+def _resolve_approved_specs(
+    base_specs: dict,
+    approved_map: dict[str, dict[str, str]],
+    allow_unapproved: bool = False,
+) -> dict:
+    specs = dict(base_specs)
+    if allow_unapproved:
+        return specs
+
+    cbm_acc = approved_map.get("codebase-memory-mcp")
+    if isinstance(cbm_acc, dict) and cbm_acc.get("toVersion"):
+        ver_tag = "v" + _normalize_ver(cbm_acc["toVersion"])
+        specs["codebase_memory_version"] = ver_tag
+        specs["codebase_memory_tar_url"] = (
+            f"https://github.com/DeusData/codebase-memory-mcp/releases/download/"
+            f"{ver_tag}/codebase-memory-mcp-linux-amd64-portable.tar.gz"
+        )
+        specs["codebase_memory_checksum_url"] = (
+            f"https://github.com/DeusData/codebase-memory-mcp/releases/download/"
+            f"{ver_tag}/checksums.txt"
+        )
+
+    oc_acc = approved_map.get("opencode")
+    if isinstance(oc_acc, dict) and oc_acc.get("toVersion"):
+        oc_ver = _normalize_ver(oc_acc["toVersion"])
+        if oc_ver:
+            specs["opencode_version"] = oc_ver
+            specs["opencode_tar_url"] = (
+                f"https://github.com/anomalyco/opencode/releases/download/"
+                f"v{oc_ver}/opencode-linux-x64.tar.gz"
+            )
+            specs["opencode_checksum_url"] = (
+                f"https://github.com/anomalyco/opencode/releases/download/"
+                f"v{oc_ver}/SHA256SUMS"
+            )
+            specs["opencode_sha256"] = ""
+
+    lb_acc = approved_map.get("ladybugdb")
+    if isinstance(lb_acc, dict) and lb_acc.get("toVersion"):
+        lb_ver = _normalize_ver(lb_acc["toVersion"])
+        if lb_ver:
+            cur_specs = list(specs.get("ladybug_pip_specs") or ["ladybug", "mcp", "starlette", "uvicorn"])
+            specs["ladybug_pip_specs"] = [
+                f"ladybug=={lb_ver}" if re.match(r"^ladybug([=<>!~].*)?$", str(item)) else item
+                for item in cur_specs
+            ]
+
+    return specs
+
+
+def _ensure_codebase_memory(
+    specs: dict,
+    state: dict,
+    approved_map: dict[str, dict[str, str]] | None = None,
+    allow_unapproved: bool = False,
+) -> tuple[bool, str]:
     target_ver = specs["codebase_memory_version"]
     bin_path = BIN_DIR / "codebase-memory-mcp"
     sys_link = Path("/usr/local/bin/codebase-memory-mcp")
@@ -289,6 +424,15 @@ def _ensure_codebase_memory(specs: dict, state: dict) -> tuple[bool, str]:
         and (expected_ver in cur_ver or state.get("codebase_memory_version") == target_ver)
     )
     if already_matches:
+        if not sys_link.exists() or sys_link.resolve() != bin_path:
+            sys_link.unlink(missing_ok=True)
+            sys_link.symlink_to(bin_path)
+        return False, cur_ver
+
+    if cur_ver and not allow_unapproved and not _is_upgrade_approved_for("codebase-memory-mcp", target_ver, approved_map or {}):
+        _log(
+            f"Skipping unapproved codebase-memory-mcp binary change (installed={cur_ver}, target={target_ver})"
+        )
         if not sys_link.exists() or sys_link.resolve() != bin_path:
             sys_link.unlink(missing_ok=True)
             sys_link.symlink_to(bin_path)
@@ -356,9 +500,13 @@ def _ensure_codebase_memory(specs: dict, state: dict) -> tuple[bool, str]:
     return True, (r.stdout.strip() or target_ver)
 
 
-def _ensure_opencode(specs: dict) -> tuple[bool, str]:
+def _ensure_opencode(
+    specs: dict,
+    approved_map: dict[str, dict[str, str]] | None = None,
+    allow_unapproved: bool = False,
+) -> tuple[bool, str]:
     """Install/upgrade anomalyco/opencode v2.x portable binary (never v1.x) outside /app/applet."""
-    target_ver = str(specs.get("opencode_version") or "2.4.3").lstrip("v")
+    target_ver = str(specs.get("opencode_version") or "2.4.4").lstrip("v")
     expected_sha = str(specs.get("opencode_sha256") or "").lower()
     tar_url = str(
         specs.get("opencode_tar_url")
@@ -385,6 +533,13 @@ def _ensure_opencode(specs: dict) -> tuple[bool, str]:
             cur_ver = r.stdout.strip()
 
     if cur_ver and target_ver in cur_ver:
+        if not sys_link.exists() or sys_link.resolve() != bin_path:
+            sys_link.unlink(missing_ok=True)
+            sys_link.symlink_to(bin_path)
+        return False, cur_ver
+
+    if cur_ver and not allow_unapproved and not _is_upgrade_approved_for("opencode", target_ver, approved_map or {}):
+        _log(f"Skipping unapproved opencode upgrade (installed={cur_ver}, target={target_ver})")
         if not sys_link.exists() or sys_link.resolve() != bin_path:
             sys_link.unlink(missing_ok=True)
             sys_link.symlink_to(bin_path)
@@ -618,9 +773,16 @@ def _sync_opencode_config(
     return changed, free_models_prefixed, resolved_tiers, repaired_tiers
 
 
-def _ensure_ladybug_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> bool:
+def _ensure_ladybug_venv(
+    uv_bin: Path,
+    pip_specs: list[str],
+    state: dict,
+    approved_map: dict[str, dict[str, str]] | None = None,
+    allow_unapproved: bool = False,
+) -> bool:
     venv_py = VENV_DIR / "bin" / "python"
     changed = False
+    fresh_install = False
     if not venv_py.is_file():
         r = subprocess.run(
             [str(uv_bin), "venv", str(VENV_DIR), "--python", "python3"],
@@ -633,10 +795,17 @@ def _ensure_ladybug_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> boo
         if r.returncode != 0 or not venv_py.is_file():
             raise RuntimeError(f"uv venv failed: {r.stdout[-400:]}")
         changed = True
+        fresh_install = True
 
-    if changed or state.get("ladybug_pip_specs") != pip_specs:
+    approved_lb = (approved_map or {}).get("ladybugdb")
+    specs_differ = state.get("ladybug_pip_specs") != pip_specs
+    if fresh_install or (specs_differ and (allow_unapproved or bool(approved_lb))):
+        cmd = [str(uv_bin), "pip", "install", "--python", str(venv_py)]
+        if allow_unapproved or bool(approved_lb):
+            cmd.append("--upgrade")
+        cmd.extend(pip_specs)
         r = subprocess.run(
-            [str(uv_bin), "pip", "install", "--python", str(venv_py), "--upgrade", *pip_specs],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -649,52 +818,98 @@ def _ensure_ladybug_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> boo
     return changed
 
 
-def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
+def _load_vendored_bundle_files() -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    for rel, vend_name in (
+        ("scripts/factory/ladybug_memory_mcp.py", "ladybug_memory_mcp.py"),
+        ("scripts/factory/sync_ladybug_memory.py", "sync_ladybug_memory.py"),
+        ("scripts/factory/decision_mcp.py", "decision_mcp.py"),
+        ("scripts/factory/opencode.jsonc", "opencode.jsonc"),
+        ("scripts/factory/archon-config.yaml", "archon-config.yaml"),
+    ):
+        vendored = VENDORED_DIR / vend_name
+        if vendored.is_file():
+            files[rel] = vendored.read_bytes()
+    return files
+
+
+def _fetch_or_fallback(
+    offline: bool,
+    state: dict,
+    force: bool,
+    approved_map: dict[str, dict[str, str]] | None = None,
+    allow_unapproved: bool = False,
+) -> dict:
     manifest = up.load_manifest(MANIFEST_PATH)
+    manifest_commit = manifest.get("upstream", {}) if isinstance(manifest, dict) else {}
+    manifest_sha = str(manifest_commit.get("commit_sha") or "").strip()
+    approved_ex = (approved_map or {}).get("excalidraw-rs")
+    accepted_sha = (
+        str(approved_ex.get("toVersion") or "").strip()
+        if isinstance(approved_ex, dict)
+        else ""
+    )
+
     live_meta: dict[str, str] | None = None
     files: dict[str, bytes] = {}
     used_live = False
     new_etag: str | None = state.get("upstream_etag")
     etag_changed = False
 
-    if not offline:
+    prev_sha = str((state.get("upstream_commit") or {}).get("commit_sha") or "").strip()
+    target_ref = ""
+    if allow_unapproved and not offline:
         try:
             probe_etag = None if force else state.get("upstream_etag")
             etag_changed, new_etag, live_meta = up.check_upstream_etag(last_etag=probe_etag, timeout=6.0)
-            prev_sha = str((state.get("upstream_commit") or {}).get("commit_sha") or "")
-            live_sha = str((live_meta or {}).get("commit_sha") or "")
-            commit_differs = bool(etag_changed and (not live_sha or live_sha != prev_sha))
-            if (
-                force
-                or commit_differs
-                or not (RUNTIME_DIR / "ladybug_memory_mcp.py").is_file()
-                or not (RUNTIME_DIR / "archon-config.yaml").is_file()
-            ):
-                for rel in up.WATCHED_FILES:
-                    files[rel] = up.fetch_upstream_raw(rel, timeout=10.0)
-                used_live = True
-                etag_changed = True
-            else:
-                etag_changed = False
+            target_ref = str((live_meta or {}).get("commit_sha") or "").strip() or manifest_sha
+        except Exception:
+            target_ref = manifest_sha
+    elif accepted_sha:
+        target_ref = accepted_sha
+    else:
+        target_ref = manifest_sha
+
+    commit_differs = bool(
+        target_ref
+        and (
+            not prev_sha
+            or (
+                not prev_sha.lower().startswith(target_ref.lower())
+                and not target_ref.lower().startswith(prev_sha.lower())
+            )
+        )
+    )
+
+    should_fetch_approved_remote = bool(
+        not offline
+        and (
+            allow_unapproved
+            or (accepted_sha and not accepted_sha.lower().startswith(manifest_sha[:8].lower()))
+        )
+        and (
+            force
+            or commit_differs
+            or not (RUNTIME_DIR / "ladybug_memory_mcp.py").is_file()
+            or not (RUNTIME_DIR / "archon-config.yaml").is_file()
+        )
+    )
+
+    if should_fetch_approved_remote:
+        try:
+            for rel in up.WATCHED_FILES:
+                files[rel] = up.fetch_upstream_raw(rel, timeout=10.0, ref=target_ref or None)
+            if not live_meta and target_ref:
+                live_meta = up.fetch_upstream_commit_meta_at(target_ref, timeout=8.0)
+            used_live = True
+            etag_changed = True
         except Exception:
             files = {}
             used_live = False
 
-    if not used_live:
-        for rel, vend_name in (
-            ("scripts/factory/ladybug_memory_mcp.py", "ladybug_memory_mcp.py"),
-            ("scripts/factory/sync_ladybug_memory.py", "sync_ladybug_memory.py"),
-            ("scripts/factory/decision_mcp.py", "decision_mcp.py"),
-            ("scripts/factory/opencode.jsonc", "opencode.jsonc"),
-            ("scripts/factory/archon-config.yaml", "archon-config.yaml"),
-        ):
-            cached = RUNTIME_DIR / vend_name
-            vendored = VENDORED_DIR / vend_name
-            if cached.is_file() and not force:
-                files[rel] = cached.read_bytes()
-            elif vendored.is_file():
-                files[rel] = vendored.read_bytes()
-        specs = state.get("specs") or manifest.get("tooling") or {
+    pinned_tooling = (
+        manifest.get("tooling")
+        or {
             "codebase_memory_version": "v0.12.1",
             "codebase_memory_tar_url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-linux-amd64-portable.tar.gz",
             "codebase_memory_checksum_url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/checksums.txt",
@@ -709,9 +924,38 @@ def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
             "julia_model_sha": "",
             "julia_model_files": ["tokenizer.json", "tokenizer_config.json", "model.onnx", "model.onnx.data"],
         }
+    )
+
+    if not used_live:
+        vendored_files = _load_vendored_bundle_files()
+        for rel, vend_name in (
+            ("scripts/factory/ladybug_memory_mcp.py", "ladybug_memory_mcp.py"),
+            ("scripts/factory/sync_ladybug_memory.py", "sync_ladybug_memory.py"),
+            ("scripts/factory/decision_mcp.py", "decision_mcp.py"),
+            ("scripts/factory/opencode.jsonc", "opencode.jsonc"),
+            ("scripts/factory/archon-config.yaml", "archon-config.yaml"),
+        ):
+            cached = RUNTIME_DIR / vend_name
+            if not commit_differs and cached.is_file() and not force:
+                files[rel] = cached.read_bytes()
+            elif rel in vendored_files:
+                files[rel] = vendored_files[rel]
+            elif not offline and target_ref:
+                try:
+                    files[rel] = up.fetch_upstream_raw(rel, timeout=10.0, ref=target_ref)
+                except Exception:
+                    pass
+        specs = dict(pinned_tooling)
+        etag_changed = commit_differs
     else:
         rehydrate_txt = files["scripts/factory/rehydrate.sh"].decode("utf-8", errors="replace")
-        specs = up.parse_memory_specs_from_rehydrate(rehydrate_txt)
+        specs = up.parse_memory_specs_from_rehydrate(
+            rehydrate_txt,
+            allow_dynamic_release_lookup=allow_unapproved,
+            pinned_tooling=pinned_tooling,
+        )
+
+    specs = _resolve_approved_specs(specs, approved_map or {}, allow_unapproved=allow_unapproved)
 
     archon_bytes = files.get("scripts/factory/archon-config.yaml")
     if archon_bytes:
@@ -726,26 +970,188 @@ def _fetch_or_fallback(offline: bool, state: dict, force: bool) -> dict:
         )
         model_tiers["D"] = "local/julia-1-onnx"
 
+    resolved_commit = live_meta or (manifest_commit if not accepted_sha else {"commit_sha": accepted_sha})
+    if not resolved_commit and state.get("upstream_commit"):
+        resolved_commit = state.get("upstream_commit")
+
     return {
         "used_live": used_live,
         "etag_changed": etag_changed,
         "upstream_etag": new_etag,
-        "commit": live_meta or state.get("upstream_commit") or manifest.get("upstream", {}),
+        "commit": resolved_commit,
         "specs": specs,
         "model_tiers": model_tiers,
         "files": files,
     }
 
 
+def _verify_script_imports(
+    script_text: str,
+    venv_py: Path,
+    local_modules: set[str] | None = None,
+) -> tuple[bool, str]:
+    if not venv_py.is_file():
+        return True, "ok"
+    try:
+        imported = up._extract_top_level_imports(script_text)
+    except SyntaxError as exc:
+        return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
+    stdlib = getattr(sys, "stdlib_module_names", frozenset())
+    ignored = set(stdlib) | {"__future__"} | (local_modules or set())
+    external = sorted(m for m in imported if m not in ignored)
+    if not external:
+        return True, "ok"
+    probe = (
+        "import importlib.util, sys; "
+        "missing=[m for m in sys.argv[1:] if importlib.util.find_spec(m) is None]; "
+        "print(','.join(missing)); "
+        "sys.exit(1 if missing else 0)"
+    )
+    r = subprocess.run(
+        [str(venv_py), "-c", probe, *external],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r.returncode != 0:
+        missing = (r.stdout or r.stderr).strip() or "unknown"
+        return False, f"Missing module(s) in venv: {missing}"
+    return True, "ok"
+
+
+def _smoke_test_server_script(
+    script_name: str,
+    script_text: str,
+    venv_py: Path,
+    required_routes: tuple[str, ...],
+    companion_files: dict[str, bytes] | None = None,
+) -> tuple[bool, str]:
+    """Import and build the Starlette ASGI app inside an isolated TemporaryDirectory with zero socket binds."""
+    if not venv_py.is_file():
+        return True, "ok"
+
+    driver = """
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+script_path = Path(sys.argv[1])
+required_routes = json.loads(sys.argv[2])
+sys.path.insert(0, str(script_path.parent))
+
+spec = importlib.util.spec_from_file_location("exo_smoke_target", str(script_path))
+if spec is None or spec.loader is None:
+    print("Unable to construct module spec")
+    sys.exit(2)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+if not callable(getattr(mod, "build_starlette_app", None)):
+    print("Missing callable build_starlette_app()")
+    sys.exit(3)
+if not callable(getattr(mod, "main", None)):
+    print("Missing callable main()")
+    sys.exit(3)
+
+app = mod.build_starlette_app()
+paths = {getattr(r, "path", "") for r in getattr(app, "routes", [])}
+missing = [route for route in required_routes if not any(p == route or p.startswith(route + "/") for p in paths)]
+if missing:
+    print(f"Missing ASGI route(s): {', '.join(missing)}")
+    sys.exit(4)
+print("ok")
+""".strip()
+
+    with tempfile.TemporaryDirectory(prefix="exo-smoke-") as td:
+        tmp_dir = Path(td)
+        if companion_files:
+            for fname, data in companion_files.items():
+                (tmp_dir / fname).write_bytes(data)
+        target_file = tmp_dir / script_name
+        target_file.write_text(script_text, encoding="utf-8")
+        (tmp_dir / "mem").mkdir(parents=True, exist_ok=True)
+        (tmp_dir / "repo").mkdir(parents=True, exist_ok=True)
+        env = {
+            **os.environ,
+            "HOME": td,
+            "EXONOVEL_MEMORY_ROOT": str(tmp_dir / "mem"),
+            "LADYBUG_DB_PATH": str(tmp_dir / "mem" / "smoke.lbug"),
+            "DECISION_MODEL_DIR": str(tmp_dir / "model"),
+            "APPLET_ROOT": str(tmp_dir / "repo"),
+            "EXONOVEL_REPO_DIR": str(tmp_dir / "repo"),
+        }
+        try:
+            r = subprocess.run(
+                [
+                    str(venv_py),
+                    "-c",
+                    driver,
+                    str(target_file),
+                    json.dumps(list(required_routes)),
+                ],
+                cwd=td,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except Exception as exc:
+            return False, f"Smoke test execution failed: {exc}"
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "unknown smoke test failure").strip().splitlines()
+            tail = err[-1] if err else "smoke test failure"
+            return False, f"Isolated ASGI smoke test failed: {tail[:240]}"
+        return True, "ok"
+
+
+def _restore_vendored_script(script_name: str) -> bool:
+    vendored = VENDORED_DIR / script_name
+    dest = RUNTIME_DIR / script_name
+    if not vendored.is_file():
+        return False
+    vend_bytes = vendored.read_bytes()
+    if dest.is_file() and dest.read_bytes() == vend_bytes:
+        return False
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(vend_bytes)
+    dest.chmod(0o755)
+    _log(f"Circuit-breaker: restored verified vendored script {script_name}")
+    return True
+
+
 def _sync_runtime_scripts(bundle: dict) -> bool:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     server_changed = False
+    ladybug_py = VENV_DIR / "bin" / "python"
+    decision_py = DECISION_VENV_DIR / "bin" / "python"
+    exo_sync_path = APPLET_ROOT / "scripts" / "memory" / "sync_ladybug_memory.py"
+    exo_sync_bytes = exo_sync_path.read_bytes()
 
     mcp_bytes = bundle["files"].get("scripts/factory/ladybug_memory_mcp.py")
     if mcp_bytes:
         mcp_text = mcp_bytes.decode("utf-8", errors="replace")
-        valid, _reason = up.validate_ladybug_server_script(mcp_text)
+        valid, reason = up.validate_ladybug_server_script(mcp_text)
+        if valid:
+            valid, reason = _verify_script_imports(
+                mcp_text,
+                ladybug_py,
+                local_modules={"sync_ladybug_memory"},
+            )
+        if valid:
+            valid, reason = _smoke_test_server_script(
+                "ladybug_memory_mcp.py",
+                mcp_text,
+                ladybug_py,
+                required_routes=("/health", "/mcp"),
+                companion_files={"sync_ladybug_memory.py": exo_sync_bytes},
+            )
         if not valid:
+            _log(f"Upstream ladybug_memory_mcp.py rejected ({reason}); using vendored fallback")
             fallback = VENDORED_DIR / "ladybug_memory_mcp.py"
             if fallback.is_file():
                 mcp_bytes = fallback.read_bytes()
@@ -778,8 +1184,18 @@ def _sync_runtime_scripts(bundle: dict) -> bool:
     dec_bytes = bundle["files"].get("scripts/factory/decision_mcp.py")
     if dec_bytes:
         dec_text = dec_bytes.decode("utf-8", errors="replace")
-        valid_dec, _reason_dec = up.validate_decision_server_script(dec_text)
+        valid_dec, reason_dec = up.validate_decision_server_script(dec_text)
+        if valid_dec:
+            valid_dec, reason_dec = _verify_script_imports(dec_text, decision_py)
+        if valid_dec:
+            valid_dec, reason_dec = _smoke_test_server_script(
+                "decision_mcp.py",
+                dec_text,
+                decision_py,
+                required_routes=("/health", "/decide", "/mcp"),
+            )
         if not valid_dec:
+            _log(f"Upstream decision_mcp.py rejected ({reason_dec}); using vendored fallback")
             fallback_dec = VENDORED_DIR / "decision_mcp.py"
             if fallback_dec.is_file():
                 dec_bytes = fallback_dec.read_bytes()
@@ -789,11 +1205,9 @@ def _sync_runtime_scripts(bundle: dict) -> bool:
             dest_dec.chmod(0o755)
             server_changed = True
 
-    exo_sync = APPLET_ROOT / "scripts" / "memory" / "sync_ladybug_memory.py"
     dest_sync = RUNTIME_DIR / "sync_ladybug_memory.py"
-    exo_bytes = exo_sync.read_bytes()
-    if not dest_sync.is_file() or dest_sync.read_bytes() != exo_bytes:
-        dest_sync.write_bytes(exo_bytes)
+    if not dest_sync.is_file() or dest_sync.read_bytes() != exo_sync_bytes:
+        dest_sync.write_bytes(exo_sync_bytes)
         dest_sync.chmod(0o755)
         server_changed = True
 
@@ -817,9 +1231,15 @@ def _sync_runtime_scripts(bundle: dict) -> bool:
     return server_changed
 
 
-def _ensure_decision_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> bool:
+def _ensure_decision_venv(
+    uv_bin: Path,
+    pip_specs: list[str],
+    state: dict,
+    allow_unapproved: bool = False,
+) -> bool:
     venv_py = DECISION_VENV_DIR / "bin" / "python"
     changed = False
+    fresh_install = False
     if not venv_py.is_file():
         r = subprocess.run(
             [str(uv_bin), "venv", str(DECISION_VENV_DIR), "--python", "python3"],
@@ -832,10 +1252,15 @@ def _ensure_decision_venv(uv_bin: Path, pip_specs: list[str], state: dict) -> bo
         if r.returncode != 0 or not venv_py.is_file():
             raise RuntimeError(f"decision uv venv failed: {r.stdout[-400:]}")
         changed = True
+        fresh_install = True
 
-    if changed or state.get("decision_pip_specs") != pip_specs:
+    if fresh_install or (allow_unapproved and state.get("decision_pip_specs") != pip_specs):
+        cmd = [str(uv_bin), "pip", "install", "--python", str(venv_py)]
+        if allow_unapproved:
+            cmd.append("--upgrade")
+        cmd.extend(pip_specs)
         r = subprocess.run(
-            [str(uv_bin), "pip", "install", "--python", str(venv_py), "--upgrade", *pip_specs],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -872,8 +1297,6 @@ def _download_file_range_resumable(
 ) -> None:
     """Download file reliably using 16MB HTTP Range chunks (fast CDN path) + .part resume."""
     part = dest.with_name(f"{fname}.part")
-    legacy_tmp = dest.with_name(f"{fname}.tmp")
-    legacy_tmp.unlink(missing_ok=True)
 
     downloaded = part.stat().st_size if part.is_file() else 0
     if remote_size > 0 and downloaded > remote_size:
@@ -1019,10 +1442,6 @@ def _ensure_julia_model(specs: dict, reason: str, force: bool = False) -> tuple[
     except Exception:
         file_meta = {}
 
-    # Clean stale legacy .tmp partials safely
-    for stale in DECISION_MODEL_DIR.glob("*.tmp"):
-        stale.unlink(missing_ok=True)
-
     files_ready = all(
         (DECISION_MODEL_DIR / f).is_file() and (DECISION_MODEL_DIR / f).stat().st_size > 0
         for f in files
@@ -1109,7 +1528,7 @@ def _ensure_decision_daemon(force_restart: bool) -> dict:
     if not runner.is_file() or not dec_script.is_file() or not venv_py.is_file():
         return {"ok": False, "ready": False, "error": "decision runtime pending"}
 
-    if not _http_ok(health_url, timeout=1.5):
+    def _spawn_and_wait() -> bool:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         log_path = LOGS_DIR / "decision-mcp.log"
         env = dict(
@@ -1139,8 +1558,15 @@ def _ensure_decision_daemon(force_restart: bool) -> dict:
             )
         for _ in range(100):
             if _http_ok(health_url, timeout=1.0):
-                break
+                return True
             time.sleep(0.25)
+        return _http_ok(health_url, timeout=1.0)
+
+    if not _http_ok(health_url, timeout=1.5):
+        if not _spawn_and_wait():
+            _stop_pid_if_running(DECISION_PID_FILE)
+            if _restore_vendored_script("decision_mcp.py"):
+                _spawn_and_wait()
 
     try:
         with urllib.request.urlopen(health_url, timeout=5.0) as r:
@@ -1155,8 +1581,7 @@ def _ensure_ladybug_daemon(force_restart: bool, do_sync: bool = True) -> dict:
     if force_restart:
         _stop_pid_if_running(PID_FILE)
 
-    started = False
-    if not _http_ok(health_url, timeout=1.5):
+    def _spawn_and_wait() -> bool:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         log_path = LOGS_DIR / "ladybug-mcp.log"
@@ -1188,11 +1613,19 @@ def _ensure_ladybug_daemon(force_restart: bool, do_sync: bool = True) -> dict:
                 stderr=lf,
                 start_new_session=True,
             )
-        started = True
-        for _ in range(30):
-            if _http_ok(health_url, timeout=1.0):
-                break
+        for _ in range(45):
+            if _http_ok(health_url, timeout=1.5):
+                return True
             time.sleep(0.25)
+        return _http_ok(health_url, timeout=1.5)
+
+    started = False
+    if not _http_ok(health_url, timeout=1.5):
+        started = True
+        if not _spawn_and_wait():
+            _stop_pid_if_running(PID_FILE)
+            if _restore_vendored_script("ladybug_memory_mcp.py"):
+                _spawn_and_wait()
 
     if do_sync and not started:
         try:
@@ -1201,7 +1634,7 @@ def _ensure_ladybug_daemon(force_restart: bool, do_sync: bool = True) -> dict:
                 return json.loads(r.read().decode("utf-8"))
         except Exception:
             pass
-    with urllib.request.urlopen(health_url, timeout=3.0) as r:
+    with urllib.request.urlopen(health_url, timeout=8.0) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -1286,6 +1719,11 @@ def main() -> int:
     parser.add_argument("--if-changed", action="store_true", help="Exit immediately doing zero work unless code/versions differ")
     parser.add_argument("--force", action="store_true", help="Bypass ETag & re-sync/re-index cleanly")
     parser.add_argument("--no-block-errors", action="store_true", help="Return 0 cleanly after logging error JSON")
+    parser.add_argument(
+        "--allow-unapproved-upgrades",
+        action="store_true",
+        help="Explicitly allow upstream commit or binary upgrades even without accepted upgrade proposals",
+    )
     parser.add_argument("--reason", default="startup", help="Trigger reason displayed in progress telemetry")
     args = parser.parse_args()
 
@@ -1295,13 +1733,21 @@ def main() -> int:
         fcntl.flock(lock_fh, fcntl.LOCK_EX)
         try:
             state = _load_state()
+            approved_map = _fetch_approved_upgrades_from_bridge()
             local_tooling_sha = _local_tooling_digest()
             source_sha = _source_code_digest()
             docs_sha = _docs_digest()
             code_sha = hashlib.sha256(f"{source_sha}:{docs_sha}".encode("utf-8")).hexdigest()
 
-            bundle = _fetch_or_fallback(offline=args.offline, state=state, force=args.force)
+            bundle = _fetch_or_fallback(
+                offline=args.offline,
+                state=state,
+                force=args.force,
+                approved_map=approved_map,
+                allow_unapproved=args.allow_unapproved_upgrades,
+            )
             upstream_changed = bool(bundle["etag_changed"] or bundle["used_live"])
+            approved_changed = state.get("approved_upgrades") != approved_map
             local_tooling_changed = state.get("local_tooling_digest") != local_tooling_sha
             prev_source_sha = state.get("source_code_digest")
             prev_docs_sha = state.get("docs_digest")
@@ -1328,6 +1774,7 @@ def main() -> int:
                 and not args.force
                 and healthy
                 and not upstream_changed
+                and not approved_changed
                 and not local_tooling_changed
                 and not source_code_changed
                 and not tiers_changed
@@ -1390,7 +1837,12 @@ def main() -> int:
                 f"Checking source symbol indexer ({specs['codebase_memory_version']})...",
                 args.reason,
             )
-            cbm_updated, cbm_actual_ver = _ensure_codebase_memory(specs, state)
+            cbm_updated, cbm_actual_ver = _ensure_codebase_memory(
+                specs,
+                state,
+                approved_map=approved_map,
+                allow_unapproved=args.allow_unapproved_upgrades,
+            )
 
             _write_progress(
                 True,
@@ -1399,7 +1851,11 @@ def main() -> int:
                 f"Checking assistant CLI (v{specs.get('opencode_version', '2.4.4')})...",
                 args.reason,
             )
-            oc_updated, oc_actual_ver = _ensure_opencode(specs)
+            oc_updated, oc_actual_ver = _ensure_opencode(
+                specs,
+                approved_map=approved_map,
+                allow_unapproved=args.allow_unapproved_upgrades,
+            )
 
             _write_progress(
                 True,
@@ -1408,7 +1864,13 @@ def main() -> int:
                 "Checking docs & architecture graph environment...",
                 args.reason,
             )
-            venv_updated = _ensure_ladybug_venv(uv_bin, specs["ladybug_pip_specs"], state)
+            venv_updated = _ensure_ladybug_venv(
+                uv_bin,
+                specs["ladybug_pip_specs"],
+                state,
+                approved_map=approved_map,
+                allow_unapproved=args.allow_unapproved_upgrades,
+            )
 
             _write_progress(
                 True,
@@ -1425,7 +1887,12 @@ def main() -> int:
                 "starlette",
                 "uvicorn",
             ]
-            dec_venv_updated = _ensure_decision_venv(uv_bin, decision_specs, state)
+            dec_venv_updated = _ensure_decision_venv(
+                uv_bin,
+                decision_specs,
+                state,
+                allow_unapproved=args.allow_unapproved_upgrades,
+            )
             scripts_updated = _sync_runtime_scripts(bundle)
 
             _write_progress(
@@ -1437,10 +1904,15 @@ def main() -> int:
                 else "Syncing ADRs, skills & lesson graph...",
                 args.reason,
             )
-            ladybug_health = _ensure_ladybug_daemon(
-                force_restart=(venv_updated or scripts_updated),
-                do_sync=(scripts_updated or code_changed or upstream_changed or args.force),
-            )
+            ladybug_error: str | None = None
+            try:
+                ladybug_health = _ensure_ladybug_daemon(
+                    force_restart=(venv_updated or scripts_updated),
+                    do_sync=(scripts_updated or code_changed or upstream_changed or args.force),
+                )
+            except Exception as exc:
+                ladybug_error = str(exc)
+                ladybug_health = {"ok": False, "error": ladybug_error}
 
             _write_progress(
                 True,
@@ -1470,6 +1942,7 @@ def main() -> int:
                 "upstream_etag": bundle["upstream_etag"],
                 "upstream_live_fetched": bundle["used_live"],
                 "upstream_commit": bundle["commit"],
+                "approved_upgrades": approved_map,
                 "specs": specs,
                 "codebase_memory_version": specs["codebase_memory_version"],
                 "codebase_memory_cli_version": cbm_actual_ver,
@@ -1521,6 +1994,8 @@ def main() -> int:
                 },
             }
             _save_state(next_state)
+            if ladybug_error:
+                raise RuntimeError(f"Docs Graph service error: {ladybug_error}")
             _write_progress(
                 False,
                 100,

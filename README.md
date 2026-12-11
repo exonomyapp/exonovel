@@ -19,7 +19,6 @@ assets/         Public raster/vector brand marks & favicons served directly by t
 docs/
   adr/          Architecture Decision Records (`NNN-short.md` and granular sub-ADRs)
   guides/       "Dear World" beginner storytelling chapters (`en`, plus synchronized `de`, `fa`, `pl`, `ru`, `uk` editions under `docs/i18n/`)
-  session.md    Per-author session handoff log across collaborator workspaces
 .github/
   workflows/    CI build (`audit.py`, `npm run test:sync`, Playwright Chromium tests, `cargo check`, `cargo test`, `cargo leptos build --release`) and production deployment
 .agents/skills/ Project engineering audit, memory workflow & UI craft skills (`exonovel-rust-audit`, `exonovel-memory`, `exonovel-ui-craft`)
@@ -52,5 +51,5 @@ sync-console/   Segregated AI Studio development workspace synchronization & Dua
 ## Documentation Policy
 
 - Product and architectural decisions are recorded as standard ADRs under [`docs/adr/`](docs/adr/).
-- Multi-account engineering progress is tracked by author email in [`docs/session.md`](docs/session.md).
+- Multi-account engineering and session history is recorded with per-author attribution in Neon/DBOS (`scripts/memory/mem.py` and Sync Console **Session History**).
 - Workspace behavioral rules live in [`AGENTS.md`](AGENTS.md); workspace environment notes live in [`workspace.md`](workspace.md).

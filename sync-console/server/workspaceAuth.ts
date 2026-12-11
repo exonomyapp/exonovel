@@ -9,9 +9,9 @@ const WORKSPACE_SIGNING_KEY_FILE = path.join(
   '.aistudio',
   '.ws-signing.key'
 );
-const SESSION_COOKIE_NAME = 'exonovel_ws_session';
+const SESSION_COOKIE_NAME = 'ws_sync_session';
 const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
-const SYNC_REQUESTED_WITH = 'exonovel-sync';
+const SYNC_REQUESTED_WITH = 'workspace-sync';
 
 const MAX_FAILED_UNLOCKS = 5;
 const UNLOCK_LOCKOUT_MS = 5 * 60 * 1000;
@@ -69,7 +69,7 @@ function getSessionSigningKey(): Buffer {
   if (explicitSecret) {
     cachedSigningKey = crypto.scryptSync(
       explicitSecret,
-      'exonovel-sync-session-explicit-v2',
+      'ws-sync-session-explicit-v2',
       32
     );
     return cachedSigningKey;
@@ -79,7 +79,7 @@ function getSessionSigningKey(): Buffer {
   if (envPasscode) {
     cachedSigningKey = crypto.scryptSync(
       `${envPasscode}\0${getGithubPat()}`,
-      'exonovel-sync-session-v2',
+      'ws-sync-session-v2',
       32
     );
     return cachedSigningKey;
@@ -88,7 +88,7 @@ function getSessionSigningKey(): Buffer {
   const persistedSecret = getOrCreateLocalSigningSecret();
   cachedSigningKey = crypto.scryptSync(
     persistedSecret,
-    'exonovel-sync-session-local-v2',
+    'ws-sync-session-local-v2',
     32
   );
   return cachedSigningKey;
@@ -283,7 +283,7 @@ export function requireAiStudioEnvironment(
     .status(403)
     .type('html')
     .send(
-      '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Access Restricted</title></head><body style="font-family:system-ui,sans-serif;background:#111317;color:#eceef2;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px"><div style="max-width:440px;border:1px solid #262b36;border-radius:10px;padding:24px;background:#171a21"><h1 style="margin:0 0 8px;font-size:18px">AI Studio Access Only</h1><p style="margin:0;color:#9ca3af;font-size:14px;line-height:1.5">The ExoNovel Sync Console runs exclusively inside AI Studio preview workspaces and cannot be accessed from external public hosts.</p></div></body></html>'
+      '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Access Restricted</title></head><body style="font-family:system-ui,sans-serif;background:#111317;color:#eceef2;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px"><div style="max-width:440px;border:1px solid #262b36;border-radius:10px;padding:24px;background:#171a21"><h1 style="margin:0 0 8px;font-size:18px">AI Studio Access Only</h1><p style="margin:0;color:#9ca3af;font-size:14px;line-height:1.5">Sync Console runs exclusively inside AI Studio preview workspaces and cannot be accessed from external public hosts.</p></div></body></html>'
     );
 }
 

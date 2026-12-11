@@ -14,8 +14,12 @@ import {
   addGitignorePattern,
   computeWorkspaceDiff,
   getGitHubSyncStatus,
+  getProductionSiteUrl,
   getSyncConsoleUiPrefs,
   getWorkspaceFileDiff,
+  GITHUB_BASE_BRANCH,
+  GITHUB_OWNER,
+  GITHUB_REPO,
   GitHubSyncConflictError,
   mergeGitHubPullRequest,
   probeProductionSite,
@@ -49,6 +53,7 @@ import {
   readIndexedDocAsset,
   readIndexedDocContent,
   reconcileMemoryLessons,
+  resolveTimeWindowSinceIso,
   runReadOnlyMemoryQuery,
   startMemoryBridge,
   triggerMemoryRefresh,
@@ -169,7 +174,7 @@ async function startServer() {
       res.status(403).json({ ok: false, error: 'Loopback access only.' });
       return;
     }
-    const providedRaw = req.get('x-exonovel-bridge-token') || '';
+    const providedRaw = req.get('x-sync-bridge-token') || '';
     const providedBuf = Buffer.from(providedRaw, 'utf8');
     const expectedBuf = Buffer.from(loopbackBridgeToken, 'utf8');
     if (
@@ -201,11 +206,12 @@ async function startServer() {
     const actionType =
       typeof req.query?.actionType === 'string' ? req.query.actionType : undefined;
     const q = typeof req.query?.q === 'string' ? req.query.q : undefined;
+    const sort = typeof req.query?.sort === 'string' ? req.query.sort : undefined;
     const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
     try {
       const [runtime, events, filterOptions] = await Promise.all([
         getSessionEventsRuntimeStatus(),
-        listSessionEvents({ authorEmail, actionType, q, limit }),
+        listSessionEvents({ authorEmail, actionType, q, sort, limit }),
         listAvailableSessionFilterOptions(),
       ]);
       res.setHeader('Cache-Control', 'no-store');
@@ -267,6 +273,7 @@ async function startServer() {
             ? (body.metadata as Record<string, unknown>)
             : undefined,
       });
+      notifyWorkspaceChange('session-event');
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -279,9 +286,15 @@ async function startServer() {
 
   app.post('/internal/mem-dbos/session-events/query', requireLoopbackBridge, async (req, res) => {
     const sql = typeof req.body?.sql === 'string' ? req.body.sql : '';
-    const maxRows = typeof req.body?.maxRows === 'number' ? req.body.maxRows : 200;
+    const page = typeof req.body?.page === 'number' ? req.body.page : 1;
+    const pageSize =
+      typeof req.body?.pageSize === 'number'
+        ? req.body.pageSize
+        : typeof req.body?.maxRows === 'number'
+          ? req.body.maxRows
+          : 200;
     try {
-      const result = await executeReadOnlySessionSql(sql, maxRows);
+      const result = await executeReadOnlySessionSql(sql, { page, pageSize });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -329,7 +342,12 @@ async function startServer() {
     try {
       const status = await getWorkspaceAuthStatus(req);
       res.setHeader('Cache-Control', 'no-store');
-      res.json(status);
+      res.json({
+        ...status,
+        repo: `${GITHUB_OWNER}/${GITHUB_REPO}`,
+        baseBranch: GITHUB_BASE_BRANCH,
+        siteUrl: getProductionSiteUrl(),
+      });
     } catch (err) {
       console.error('Failed to read workspace auth status:', err);
       res.status(500).json({ error: 'Unable to check workspace passcode status.' });
@@ -526,8 +544,9 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/memory/activity', requireWorkspaceSession, async (_req, res) => {
+  app.get('/api/admin/memory/activity', requireWorkspaceSession, async (req, res) => {
     try {
+      const timeWindow = typeof req.query?.window === 'string' ? req.query.window : 'all';
       const ghStatus = await getGitHubSyncStatus().catch(() => null);
       const ciGreen = Boolean(
         ghStatus?.checkRuns?.some(
@@ -537,7 +556,7 @@ async function startServer() {
             r.name.toLowerCase().includes('ci')
         )
       );
-      const payload = await getMemoryActivityPayload(ciGreen);
+      const payload = await getMemoryActivityPayload(ciGreen, timeWindow);
       res.setHeader('Cache-Control', 'no-store');
       res.json(payload);
     } catch (err) {
@@ -590,11 +609,15 @@ async function startServer() {
     const actionType =
       typeof req.query?.actionType === 'string' ? req.query.actionType : undefined;
     const q = typeof req.query?.q === 'string' ? req.query.q : undefined;
+    const sort = typeof req.query?.sort === 'string' ? req.query.sort : undefined;
+    const windowKey = typeof req.query?.window === 'string' ? req.query.window : undefined;
+    const explicitSince = typeof req.query?.since === 'string' ? req.query.since : undefined;
+    const since = explicitSince || resolveTimeWindowSinceIso(windowKey);
     const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
     try {
       const [runtime, events, filterOptions] = await Promise.all([
         getSessionEventsRuntimeStatus(),
-        listSessionEvents({ authorEmail, actionType, q, limit }),
+        listSessionEvents({ authorEmail, actionType, q, since, sort, limit }),
         listAvailableSessionFilterOptions(),
       ]);
       res.setHeader('Cache-Control', 'no-store');
@@ -675,9 +698,15 @@ async function startServer() {
 
   app.post('/api/admin/memory/session-events/query', requireWorkspaceSession, async (req, res) => {
     const sql = typeof req.body?.sql === 'string' ? req.body.sql : '';
-    const maxRows = typeof req.body?.maxRows === 'number' ? req.body.maxRows : 200;
+    const page = typeof req.body?.page === 'number' ? req.body.page : 1;
+    const pageSize =
+      typeof req.body?.pageSize === 'number'
+        ? req.body.pageSize
+        : typeof req.body?.maxRows === 'number'
+          ? req.body.maxRows
+          : 200;
     try {
-      const result = await executeReadOnlySessionSql(sql, maxRows);
+      const result = await executeReadOnlySessionSql(sql, { page, pageSize });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -743,6 +772,17 @@ async function startServer() {
           return;
         }
         notifyWorkspaceChange('tool-upgrade-proposal');
+        if (
+          rawStatus === 'accepted' &&
+          ['excalidraw-rs', 'codebase-memory-mcp', 'opencode', 'ladybugdb'].includes(updated.toolKey)
+        ) {
+          void checkMemoryIfChanged(
+            `tool-upgrade-accepted:${updated.toolKey}:${updated.toVersion}`
+          )
+            .then(() => scanToolUpgradesAndNews('tool-upgrade-applied'))
+            .then(() => notifyWorkspaceChange('tool-upgrade-applied'))
+            .catch(() => {});
+        }
         res.setHeader('Cache-Control', 'no-store');
         res.json({ ok: true, proposal: updated });
       } catch (err) {
@@ -1099,8 +1139,9 @@ async function startServer() {
   });
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ExoNovel Sync Console listening on http://0.0.0.0:${PORT}`);
+    console.log(`Sync Console listening on http://0.0.0.0:${PORT}`);
     void startMemoryBridge();
+    void getGitHubSyncStatus().catch(() => {});
     void scanToolUpgradesAndNews('startup').catch(() => {});
     const toolScanTimer = setInterval(() => {
       void scanToolUpgradesAndNews('scheduled').catch(() => {});

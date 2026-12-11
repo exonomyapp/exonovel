@@ -31,10 +31,13 @@ export interface ToolMonitorStatusPayload {
   lastScanAt: string | null;
 }
 
-function readInstalledVenvPackageVersion(venvDir: string, pkgName: string): string | null {
+function readInstalledVenvPackageInfo(
+  venvDir: string,
+  pkgName: string
+): { version: string | null; mtimeIso: string | null } {
   try {
     const libDir = path.join(venvDir, 'lib');
-    if (!fs.existsSync(libDir)) return null;
+    if (!fs.existsSync(libDir)) return { version: null, mtimeIso: null };
     const pyDirs = fs.readdirSync(libDir).filter((d) => d.startsWith('python'));
     const normalizedPkg = pkgName.toLowerCase().replace(/-/g, '_');
     for (const pyDir of pyDirs) {
@@ -47,7 +50,16 @@ function readInstalledVenvPackageVersion(venvDir: string, pkgName: string): stri
           if (fs.existsSync(metaPath)) {
             const raw = fs.readFileSync(metaPath, 'utf8');
             const m = raw.match(/^Version:\s*([^\r\n]+)/m);
-            if (m?.[1]) return m[1].trim();
+            let mtimeIso: string | null = null;
+            try {
+              const st = fs.statSync(metaPath);
+              if (st.mtime.getUTCFullYear() >= 2020) {
+                mtimeIso = st.mtime.toISOString();
+              }
+            } catch {
+              // Ignore stat issues
+            }
+            if (m?.[1]) return { version: m[1].trim(), mtimeIso };
           }
         }
       }
@@ -55,7 +67,7 @@ function readInstalledVenvPackageVersion(venvDir: string, pkgName: string): stri
   } catch {
     // Non-fatal fallback
   }
-  return null;
+  return { version: null, mtimeIso: null };
 }
 
 function normalizeVersionRaw(raw: string | null | undefined, binaryPrefix?: string): string | null {
@@ -102,7 +114,7 @@ export function compareSemver(aRaw: string | null | undefined, bRaw: string | nu
 function buildGithubHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'ExoNovelToolMonitor/1.0',
+    'User-Agent': 'WorkspaceToolMonitor/1.0',
   };
   const pat = process.env.GITHUB_PAT?.trim();
   if (pat) {
@@ -122,77 +134,233 @@ function summarizeReleaseText(raw: string | null | undefined, maxLen = 280): str
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
 }
 
-async function fetchNpmLatest(pkg: string): Promise<{ version: string | null; releaseUrl: string }> {
+interface NpmRegistryMetadata {
+  version: string | null;
+  releaseUrl: string;
+  timeByVersion: Record<string, string>;
+}
+
+async function fetchNpmRegistryInfo(pkg: string): Promise<NpmRegistryMetadata> {
   const encoded = encodeURIComponent(pkg);
+  const releaseUrl = `https://www.npmjs.com/package/${pkg}`;
+  try {
+    const res = await fetch(`https://registry.npmjs.org/${encoded}`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'WorkspaceToolMonitor/1.0' },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        'dist-tags'?: { latest?: unknown };
+        time?: Record<string, unknown>;
+      };
+      const rawLatest = data['dist-tags']?.latest;
+      const version = typeof rawLatest === 'string' ? normalizeVersionRaw(rawLatest) : null;
+      const timeByVersion: Record<string, string> = {};
+      if (data.time && typeof data.time === 'object') {
+        for (const [k, v] of Object.entries(data.time)) {
+          if (typeof v === 'string' && !k.startsWith('created') && !k.startsWith('modified')) {
+            const norm = normalizeVersionRaw(k);
+            if (norm) timeByVersion[norm] = v;
+            timeByVersion[k] = v;
+          }
+        }
+      }
+      return { version, releaseUrl, timeByVersion };
+    }
+  } catch {
+    // Fallback to /latest endpoint
+  }
   const res = await fetch(`https://registry.npmjs.org/${encoded}/latest`, {
-    headers: { Accept: 'application/json', 'User-Agent': 'ExoNovelToolMonitor/1.0' },
+    headers: { Accept: 'application/json', 'User-Agent': 'WorkspaceToolMonitor/1.0' },
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) {
-    return { version: null, releaseUrl: `https://www.npmjs.com/package/${pkg}` };
+    return { version: null, releaseUrl, timeByVersion: {} };
   }
   const data = (await res.json()) as { version?: unknown };
   const version = typeof data.version === 'string' ? normalizeVersionRaw(data.version) : null;
-  return {
-    version,
-    releaseUrl: `https://www.npmjs.com/package/${pkg}`,
-  };
+  return { version, releaseUrl, timeByVersion: {} };
 }
 
-async function fetchPypiLatest(pkg: string): Promise<{ version: string | null; releaseUrl: string }> {
+interface PypiMetadata {
+  version: string | null;
+  releaseUrl: string;
+  dateByVersion: Record<string, string>;
+}
+
+async function fetchPypiPackageInfo(pkg: string): Promise<PypiMetadata> {
   const encoded = encodeURIComponent(pkg);
+  const releaseUrl = `https://pypi.org/project/${pkg}/`;
   const res = await fetch(`https://pypi.org/pypi/${encoded}/json`, {
-    headers: { Accept: 'application/json', 'User-Agent': 'ExoNovelToolMonitor/1.0' },
+    headers: { Accept: 'application/json', 'User-Agent': 'WorkspaceToolMonitor/1.0' },
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) {
-    return { version: null, releaseUrl: `https://pypi.org/project/${pkg}/` };
+    return { version: null, releaseUrl, dateByVersion: {} };
   }
-  const data = (await res.json()) as { info?: { version?: unknown } };
+  const data = (await res.json()) as {
+    info?: { version?: unknown };
+    releases?: Record<string, Array<{ upload_time_iso_8601?: unknown; upload_time?: unknown }>>;
+  };
   const version =
     typeof data.info?.version === 'string' ? normalizeVersionRaw(data.info.version) : null;
+  const dateByVersion: Record<string, string> = {};
+  if (data.releases && typeof data.releases === 'object') {
+    for (const [relVer, files] of Object.entries(data.releases)) {
+      if (!Array.isArray(files) || files.length === 0) continue;
+      const firstDate =
+        typeof files[0]?.upload_time_iso_8601 === 'string'
+          ? files[0].upload_time_iso_8601
+          : typeof files[0]?.upload_time === 'string'
+            ? files[0].upload_time
+            : null;
+      if (firstDate) {
+        const norm = normalizeVersionRaw(relVer);
+        if (norm) dateByVersion[norm] = firstDate;
+        dateByVersion[relVer] = firstDate;
+      }
+    }
+  }
   return {
     version,
-    releaseUrl: `https://pypi.org/project/${pkg}/`,
+    releaseUrl,
+    dateByVersion,
   };
 }
 
-async function fetchGithubLatestRelease(repo: string): Promise<{
+interface GithubReleaseEntry {
   version: string | null;
-  releaseUrl: string | null;
+  tagName: string;
+  releaseUrl: string;
   releaseTitle: string | null;
   releasePublishedAt: string | null;
   releaseNews: string | null;
-}> {
-  const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-    headers: buildGithubHeaders(),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) {
-    return {
-      version: null,
-      releaseUrl: `https://github.com/${repo}/releases`,
-      releaseTitle: null,
-      releasePublishedAt: null,
-      releaseNews: null,
-    };
+}
+
+interface GithubRepoMetadata {
+  latest: GithubReleaseEntry | null;
+  releasesByVersion: Record<string, GithubReleaseEntry>;
+  commitByTagOrVersion: Record<string, string>;
+  defaultReleaseUrl: string;
+}
+
+export function matchVersionKeyInRecord<T>(
+  map: Record<string, T>,
+  version: string | null | undefined,
+  extraPrefixes: string[] = []
+): T | null {
+  if (!version) return null;
+  const clean = normalizeVersionRaw(version) || version.trim();
+  const candidates = [
+    version.trim(),
+    clean,
+    `v${clean}`,
+    ...extraPrefixes.flatMap((p) => [`${p}${clean}`, `${p}v${clean}`]),
+  ];
+  for (const cand of candidates) {
+    if (cand in map) return map[cand];
   }
-  const data = (await res.json()) as {
+  const parts = parseSemverParts(clean);
+  if (parts && parts[2] === 0) {
+    const shortTag = `${parts[0]}.${parts[1]}`;
+    for (const cand of [shortTag, `v${shortTag}`]) {
+      if (cand in map) return map[cand];
+    }
+  }
+  return null;
+}
+
+async function fetchGithubReleasesAndTags(repo: string): Promise<GithubRepoMetadata> {
+  const defaultReleaseUrl = `https://github.com/${repo}/releases`;
+  const headers = buildGithubHeaders();
+  const [relRes, latestRes, tagsRes] = await Promise.all([
+    fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null),
+    fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null),
+    fetch(`https://api.github.com/repos/${repo}/tags?per_page=40`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null),
+  ]);
+
+  const releasesByVersion: Record<string, GithubReleaseEntry> = {};
+  let latest: GithubReleaseEntry | null = null;
+
+  const parseReleaseObj = (data: {
     tag_name?: unknown;
     name?: unknown;
     html_url?: unknown;
     published_at?: unknown;
     body?: unknown;
+  }): GithubReleaseEntry | null => {
+    const tagName = typeof data.tag_name === 'string' ? data.tag_name.trim() : '';
+    const ver = tagName ? normalizeVersionRaw(tagName) : null;
+    if (!tagName && !ver) return null;
+    return {
+      version: ver,
+      tagName,
+      releaseUrl: typeof data.html_url === 'string' ? data.html_url : defaultReleaseUrl,
+      releaseTitle: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : tagName || ver,
+      releasePublishedAt: typeof data.published_at === 'string' ? data.published_at : null,
+      releaseNews: summarizeReleaseText(typeof data.body === 'string' ? data.body : null),
+    };
   };
-  const tag = typeof data.tag_name === 'string' ? normalizeVersionRaw(data.tag_name) : null;
-  const title = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : tag;
+
+  if (relRes?.ok) {
+    const list = (await relRes.json()) as Array<Record<string, unknown>>;
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        const entry = parseReleaseObj(item);
+        if (!entry) continue;
+        if (!latest) latest = entry;
+        if (entry.version) releasesByVersion[entry.version] = entry;
+        if (entry.tagName) releasesByVersion[entry.tagName] = entry;
+      }
+    }
+  }
+
+  if (latestRes?.ok) {
+    const entry = parseReleaseObj((await latestRes.json()) as Record<string, unknown>);
+    if (entry) {
+      latest = entry;
+      if (entry.version) releasesByVersion[entry.version] = entry;
+      if (entry.tagName) releasesByVersion[entry.tagName] = entry;
+    }
+  }
+
+  const commitByTagOrVersion: Record<string, string> = {};
+  if (tagsRes?.ok) {
+    const tags = (await tagsRes.json()) as Array<{ name?: unknown; commit?: { sha?: unknown } }>;
+    if (Array.isArray(tags)) {
+      for (const t of tags) {
+        const name = typeof t.name === 'string' ? t.name.trim() : '';
+        const sha = typeof t.commit?.sha === 'string' ? t.commit.sha.trim() : '';
+        if (!name || !sha) continue;
+        const shortSha = sha.slice(0, 8);
+        commitByTagOrVersion[name] = shortSha;
+        const norm = normalizeVersionRaw(name);
+        if (norm) commitByTagOrVersion[norm] = shortSha;
+        const atIdx = name.lastIndexOf('@');
+        if (atIdx !== -1) {
+          const pkgVer = normalizeVersionRaw(name.slice(atIdx + 1));
+          if (pkgVer && !(pkgVer in commitByTagOrVersion)) {
+            commitByTagOrVersion[pkgVer] = shortSha;
+          }
+        }
+      }
+    }
+  }
+
   return {
-    version: tag,
-    releaseUrl:
-      typeof data.html_url === 'string' ? data.html_url : `https://github.com/${repo}/releases`,
-    releaseTitle: title,
-    releasePublishedAt: typeof data.published_at === 'string' ? data.published_at : null,
-    releaseNews: summarizeReleaseText(typeof data.body === 'string' ? data.body : null),
+    latest,
+    releasesByVersion,
+    commitByTagOrVersion,
+    defaultReleaseUrl,
   };
 }
 
@@ -247,53 +415,172 @@ async function fetchGithubHeadCommit(repo: string, branch = 'main'): Promise<{
   };
 }
 
-async function readBinaryVersion(binPath: string, prefix: string): Promise<string | null> {
-  if (!fs.existsSync(binPath)) return null;
-  try {
-    const { stdout } = await execFileAsync(binPath, ['--version'], { timeout: 3000 });
-    return normalizeVersionRaw(stdout, prefix);
-  } catch {
-    return null;
+async function readBinaryVersionAndMtime(
+  binPaths: string[],
+  prefix: string,
+  stateVersion?: string | null
+): Promise<{ version: string | null; mtimeIso: string | null }> {
+  for (const binPath of binPaths) {
+    if (!fs.existsSync(binPath)) continue;
+    let mtimeIso: string | null = null;
+    try {
+      const real = fs.realpathSync(binPath);
+      const st = fs.statSync(real);
+      // Guard against archive epoch timestamps (e.g., 1970-01-01 tar headers)
+      if (st.mtime.getUTCFullYear() >= 2024) {
+        mtimeIso = st.mtime.toISOString();
+      }
+    } catch {
+      // Ignore stat errors
+    }
+    try {
+      const { stdout } = await execFileAsync(binPath, ['--version'], { timeout: 3000 });
+      const ver = normalizeVersionRaw(stdout, prefix);
+      if (ver) return { version: ver, mtimeIso };
+    } catch {
+      // Fall through to state.json version if available
+    }
+    if (stateVersion) {
+      return { version: normalizeVersionRaw(stateVersion), mtimeIso };
+    }
   }
+  if (stateVersion) {
+    return { version: normalizeVersionRaw(stateVersion), mtimeIso: null };
+  }
+  return { version: null, mtimeIso: null };
 }
 
-function readNodePackageVersion(pkgParts: string[]): string | null {
+function readNodePackageInfo(pkgParts: string[]): {
+  version: string | null;
+  mtimeIso: string | null;
+} {
   try {
     const pkgPath = path.join(ROOT_DIR, 'node_modules', ...pkgParts, 'package.json');
-    if (!fs.existsSync(pkgPath)) return null;
+    if (!fs.existsSync(pkgPath)) return { version: null, mtimeIso: null };
     const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
-    return typeof parsed.version === 'string' ? normalizeVersionRaw(parsed.version) : null;
+    let mtimeIso: string | null = null;
+    try {
+      const st = fs.statSync(pkgPath);
+      if (st.mtime.getUTCFullYear() >= 2020) {
+        mtimeIso = st.mtime.toISOString();
+      }
+    } catch {
+      // Ignore stat issues
+    }
+    return {
+      version: typeof parsed.version === 'string' ? normalizeVersionRaw(parsed.version) : null,
+      mtimeIso,
+    };
   } catch {
-    return null;
+    return { version: null, mtimeIso: null };
   }
 }
 
-function readExcalidrawInstalledCommit(): string | null {
+function readMemoryStateSpecs(): {
+  codebaseMemoryVersion: string | null;
+  opencodeVersion: string | null;
+} {
   try {
-    if (fs.existsSync(UPSTREAM_MANIFEST)) {
-      const parsed = JSON.parse(fs.readFileSync(UPSTREAM_MANIFEST, 'utf8')) as {
-        upstream?: { commit_sha?: unknown };
-      };
-      if (typeof parsed.upstream?.commit_sha === 'string' && parsed.upstream.commit_sha.trim()) {
-        return parsed.upstream.commit_sha.trim().slice(0, 8);
-      }
+    if (!fs.existsSync(MEMORY_STATE_FILE)) {
+      return { codebaseMemoryVersion: null, opencodeVersion: null };
     }
+    const parsed = JSON.parse(fs.readFileSync(MEMORY_STATE_FILE, 'utf8')) as {
+      codebase_memory_version?: unknown;
+      opencode_version?: unknown;
+      specs?: {
+        codebase_memory_version?: unknown;
+        opencode_version?: unknown;
+      };
+    };
+    const cbmRaw = parsed.specs?.codebase_memory_version ?? parsed.codebase_memory_version;
+    const ocRaw = parsed.specs?.opencode_version ?? parsed.opencode_version;
+    return {
+      codebaseMemoryVersion: typeof cbmRaw === 'string' ? normalizeVersionRaw(cbmRaw) : null,
+      opencodeVersion: typeof ocRaw === 'string' ? normalizeVersionRaw(ocRaw) : null,
+    };
   } catch {
-    // Fallback to state file
+    return { codebaseMemoryVersion: null, opencodeVersion: null };
   }
+}
+
+export function readExcalidrawInstalledInfoFromFiles(
+  stateFilePath = MEMORY_STATE_FILE,
+  manifestFilePath = UPSTREAM_MANIFEST
+): { commit: string | null; dateIso: string | null } {
+  let commit: string | null = null;
+  let dateIso: string | null = null;
   try {
-    if (fs.existsSync(MEMORY_STATE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(MEMORY_STATE_FILE, 'utf8')) as {
+    if (fs.existsSync(stateFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(stateFilePath, 'utf8')) as {
         upstream_commit?: unknown;
       };
       if (typeof parsed.upstream_commit === 'string' && parsed.upstream_commit.trim()) {
-        return parsed.upstream_commit.trim().slice(0, 8);
+        commit = parsed.upstream_commit.trim().slice(0, 8);
+      } else if (
+        parsed.upstream_commit &&
+        typeof parsed.upstream_commit === 'object' &&
+        !Array.isArray(parsed.upstream_commit)
+      ) {
+        const obj = parsed.upstream_commit as {
+          commit_sha?: unknown;
+          commit_date?: unknown;
+          committed_at?: unknown;
+          synced_at?: unknown;
+        };
+        if (typeof obj.commit_sha === 'string' && obj.commit_sha.trim()) {
+          commit = obj.commit_sha.trim().slice(0, 8);
+        }
+        if (typeof obj.commit_date === 'string' && obj.commit_date.trim()) {
+          dateIso = obj.commit_date.trim();
+        } else if (typeof obj.committed_at === 'string' && obj.committed_at.trim()) {
+          dateIso = obj.committed_at.trim();
+        } else if (typeof obj.synced_at === 'string' && obj.synced_at.trim()) {
+          dateIso = obj.synced_at.trim();
+        }
       }
     }
   } catch {
-    // Non-fatal
+    // Fallback to manifest
   }
-  return null;
+  if (!commit || !dateIso) {
+    try {
+      if (fs.existsSync(manifestFilePath)) {
+        const parsed = JSON.parse(fs.readFileSync(manifestFilePath, 'utf8')) as {
+          upstream?: {
+            commit_sha?: unknown;
+            commit_date?: unknown;
+            committed_at?: unknown;
+            synced_at?: unknown;
+          };
+        };
+        if (!commit && typeof parsed.upstream?.commit_sha === 'string' && parsed.upstream.commit_sha.trim()) {
+          commit = parsed.upstream.commit_sha.trim().slice(0, 8);
+        }
+        if (!dateIso) {
+          if (typeof parsed.upstream?.commit_date === 'string' && parsed.upstream.commit_date.trim()) {
+            dateIso = parsed.upstream.commit_date.trim();
+          } else if (
+            typeof parsed.upstream?.committed_at === 'string' &&
+            parsed.upstream.committed_at.trim()
+          ) {
+            dateIso = parsed.upstream.committed_at.trim();
+          } else if (typeof parsed.upstream?.synced_at === 'string' && parsed.upstream.synced_at.trim()) {
+            dateIso = parsed.upstream.synced_at.trim();
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  return { commit, dateIso };
+}
+
+export function readExcalidrawInstalledCommitFromFiles(
+  stateFilePath = MEMORY_STATE_FILE,
+  manifestFilePath = UPSTREAM_MANIFEST
+): string | null {
+  return readExcalidrawInstalledInfoFromFiles(stateFilePath, manifestFilePath).commit;
 }
 
 function slugVersionForProposalId(raw: string): string {
@@ -319,10 +606,11 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
 
   activeScanPromise = (async () => {
     const nowIso = new Date().toISOString();
+    const stateSpecs = readMemoryStateSpecs();
 
     const [
-      cbmInstalled,
-      opencodeInstalled,
+      cbmBin,
+      opencodeBin,
       dbosNpm,
       dbosGh,
       ladybugPypi,
@@ -333,54 +621,60 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
       pgGh,
       excalidrawCommit,
     ] = await Promise.all([
-      readBinaryVersion('/usr/local/bin/codebase-memory-mcp', 'codebase-memory-mcp'),
-      readBinaryVersion('/usr/local/bin/opencode', 'opencode'),
-      fetchNpmLatest('@dbos-inc/dbos-sdk').catch(() => ({
+      readBinaryVersionAndMtime(
+        ['/usr/local/bin/codebase-memory-mcp', path.join(MEM_ROOT, 'bin', 'codebase-memory-mcp')],
+        'codebase-memory-mcp',
+        stateSpecs.codebaseMemoryVersion
+      ),
+      readBinaryVersionAndMtime(
+        ['/usr/local/bin/opencode', path.join(MEM_ROOT, 'bin', 'opencode')],
+        'opencode',
+        stateSpecs.opencodeVersion
+      ),
+      fetchNpmRegistryInfo('@dbos-inc/dbos-sdk').catch(() => ({
         version: null,
         releaseUrl: 'https://www.npmjs.com/package/@dbos-inc/dbos-sdk',
+        timeByVersion: {},
       })),
-      fetchGithubLatestRelease('dbos-inc/dbos-transact-ts').catch(() => ({
-        version: null,
-        releaseUrl: 'https://github.com/dbos-inc/dbos-transact-ts/releases',
-        releaseTitle: null,
-        releasePublishedAt: null,
-        releaseNews: null,
+      fetchGithubReleasesAndTags('dbos-inc/dbos-transact-ts').catch(() => ({
+        latest: null,
+        releasesByVersion: {},
+        commitByTagOrVersion: {},
+        defaultReleaseUrl: 'https://github.com/dbos-inc/dbos-transact-ts/releases',
       })),
-      fetchPypiLatest('ladybug').catch(() => ({
+      fetchPypiPackageInfo('ladybug').catch(() => ({
         version: null,
         releaseUrl: 'https://pypi.org/project/ladybug/',
+        dateByVersion: {},
       })),
-      fetchGithubLatestRelease('LadybugDB/ladybug').catch(() => ({
-        version: null,
-        releaseUrl: 'https://github.com/LadybugDB/ladybug/releases',
-        releaseTitle: null,
-        releasePublishedAt: null,
-        releaseNews: null,
+      fetchGithubReleasesAndTags('LadybugDB/ladybug').catch(() => ({
+        latest: null,
+        releasesByVersion: {},
+        commitByTagOrVersion: {},
+        defaultReleaseUrl: 'https://github.com/LadybugDB/ladybug/releases',
       })),
-      fetchGithubLatestRelease('DeusData/codebase-memory-mcp').catch(() => ({
-        version: null,
-        releaseUrl: 'https://github.com/DeusData/codebase-memory-mcp/releases',
-        releaseTitle: null,
-        releasePublishedAt: null,
-        releaseNews: null,
+      fetchGithubReleasesAndTags('DeusData/codebase-memory-mcp').catch(() => ({
+        latest: null,
+        releasesByVersion: {},
+        commitByTagOrVersion: {},
+        defaultReleaseUrl: 'https://github.com/DeusData/codebase-memory-mcp/releases',
       })),
-      fetchGithubLatestRelease('anomalyco/opencode').catch(() => ({
-        version: null,
-        releaseUrl: 'https://github.com/anomalyco/opencode/releases',
-        releaseTitle: null,
-        releasePublishedAt: null,
-        releaseNews: null,
+      fetchGithubReleasesAndTags('anomalyco/opencode').catch(() => ({
+        latest: null,
+        releasesByVersion: {},
+        commitByTagOrVersion: {},
+        defaultReleaseUrl: 'https://github.com/anomalyco/opencode/releases',
       })),
-      fetchNpmLatest('pg').catch(() => ({
+      fetchNpmRegistryInfo('pg').catch(() => ({
         version: null,
         releaseUrl: 'https://www.npmjs.com/package/pg',
+        timeByVersion: {},
       })),
-      fetchGithubLatestRelease('brianc/node-postgres').catch(() => ({
-        version: null,
-        releaseUrl: 'https://github.com/brianc/node-postgres/releases',
-        releaseTitle: null,
-        releasePublishedAt: null,
-        releaseNews: null,
+      fetchGithubReleasesAndTags('brianc/node-postgres').catch(() => ({
+        latest: null,
+        releasesByVersion: {},
+        commitByTagOrVersion: {},
+        defaultReleaseUrl: 'https://github.com/brianc/node-postgres/releases',
       })),
       fetchGithubHeadCommit('adamosophy/Excalidraw-rs', 'main').catch(() => ({
         sha: null,
@@ -392,20 +686,94 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
       })),
     ]);
 
-    const dbosInstalled = normalizeVersionRaw(getDbosSdkVersion());
-    const ladybugInstalled = readInstalledVenvPackageVersion(
-      path.join(MEM_ROOT, 'ladybug-venv'),
-      'ladybug'
-    );
-    const pgInstalled = readNodePackageVersion(['pg']);
-    const excalidrawInstalled = readExcalidrawInstalledCommit();
+    const dbosPkg = readNodePackageInfo(['@dbos-inc', 'dbos-sdk']);
+    const dbosInstalled = normalizeVersionRaw(getDbosSdkVersion()) || dbosPkg.version;
+    const ladybugPkg = readInstalledVenvPackageInfo(path.join(MEM_ROOT, 'ladybug-venv'), 'ladybug');
+    const ladybugInstalled = normalizeVersionRaw(ladybugPkg.version);
+    const cbmInstalled = cbmBin.version;
+    const opencodeInstalled = opencodeBin.version;
+    const pgPkg = readNodePackageInfo(['pg']);
+    const pgInstalled = pgPkg.version;
+    const excalidrawInstalledInfo = readExcalidrawInstalledInfoFromFiles();
+    const excalidrawInstalled = excalidrawInstalledInfo.commit;
 
-    const dbosLatest = dbosNpm.version || dbosGh.version;
-    const ladybugLatest = ladybugPypi.version || ladybugGh.version;
-    const cbmLatest = cbmGh.version;
-    const opencodeLatest = opencodeGh.version;
-    const pgLatest = pgNpm.version || pgGh.version;
+    const dbosLatest = dbosNpm.version || dbosGh.latest?.version || null;
+    const ladybugLatest = ladybugPypi.version || ladybugGh.latest?.version || null;
+    const cbmLatest = cbmGh.latest?.version || null;
+    const opencodeLatest = opencodeGh.latest?.version || null;
+    const pgLatest = pgNpm.version || pgGh.latest?.version || null;
     const excalidrawLatest = excalidrawCommit.shortSha;
+
+    const dbosInstalledRel = matchVersionKeyInRecord(dbosGh.releasesByVersion, dbosInstalled);
+    const dbosInstalledDate =
+      matchVersionKeyInRecord(dbosNpm.timeByVersion, dbosInstalled) ||
+      dbosInstalledRel?.releasePublishedAt ||
+      dbosPkg.mtimeIso;
+    const dbosLatestDate =
+      matchVersionKeyInRecord(dbosNpm.timeByVersion, dbosLatest) ||
+      dbosGh.latest?.releasePublishedAt ||
+      null;
+    const dbosInstalledCommit = matchVersionKeyInRecord(
+      dbosGh.commitByTagOrVersion,
+      dbosInstalled
+    );
+    const dbosLatestCommit = matchVersionKeyInRecord(dbosGh.commitByTagOrVersion, dbosLatest);
+
+    const ladybugInstalledRel = matchVersionKeyInRecord(
+      ladybugGh.releasesByVersion,
+      ladybugInstalled
+    );
+    const ladybugInstalledDate =
+      matchVersionKeyInRecord(ladybugPypi.dateByVersion, ladybugInstalled) ||
+      ladybugInstalledRel?.releasePublishedAt ||
+      ladybugPkg.mtimeIso;
+    const ladybugLatestDate =
+      matchVersionKeyInRecord(ladybugPypi.dateByVersion, ladybugLatest) ||
+      ladybugGh.latest?.releasePublishedAt ||
+      null;
+    const ladybugInstalledCommit = matchVersionKeyInRecord(
+      ladybugGh.commitByTagOrVersion,
+      ladybugInstalled
+    );
+    const ladybugLatestCommit = matchVersionKeyInRecord(
+      ladybugGh.commitByTagOrVersion,
+      ladybugLatest
+    );
+
+    const cbmInstalledRel = matchVersionKeyInRecord(cbmGh.releasesByVersion, cbmInstalled);
+    const cbmInstalledDate = cbmInstalledRel?.releasePublishedAt || cbmBin.mtimeIso;
+    const cbmLatestDate = cbmGh.latest?.releasePublishedAt || null;
+    const cbmInstalledCommit = matchVersionKeyInRecord(cbmGh.commitByTagOrVersion, cbmInstalled);
+    const cbmLatestCommit = matchVersionKeyInRecord(cbmGh.commitByTagOrVersion, cbmLatest);
+
+    const ocInstalledRel = matchVersionKeyInRecord(
+      opencodeGh.releasesByVersion,
+      opencodeInstalled
+    );
+    const ocInstalledDate = ocInstalledRel?.releasePublishedAt || opencodeBin.mtimeIso;
+    const ocLatestDate = opencodeGh.latest?.releasePublishedAt || null;
+    const ocInstalledCommit = matchVersionKeyInRecord(
+      opencodeGh.commitByTagOrVersion,
+      opencodeInstalled
+    );
+    const ocLatestCommit = matchVersionKeyInRecord(
+      opencodeGh.commitByTagOrVersion,
+      opencodeLatest
+    );
+
+    const pgInstalledRel = matchVersionKeyInRecord(pgGh.releasesByVersion, pgInstalled, ['pg@']);
+    const pgInstalledDate =
+      matchVersionKeyInRecord(pgNpm.timeByVersion, pgInstalled) ||
+      pgInstalledRel?.releasePublishedAt ||
+      pgPkg.mtimeIso;
+    const pgLatestDate =
+      matchVersionKeyInRecord(pgNpm.timeByVersion, pgLatest) ||
+      pgGh.latest?.releasePublishedAt ||
+      null;
+    const pgInstalledCommit = matchVersionKeyInRecord(pgGh.commitByTagOrVersion, pgInstalled, [
+      'pg@',
+    ]);
+    const pgLatestCommit = matchVersionKeyInRecord(pgGh.commitByTagOrVersion, pgLatest, ['pg@']);
 
     const snapshots: ToolUpgradeRecord[] = [
       {
@@ -413,11 +781,16 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
         displayName: 'DBOS SDK (@dbos-inc/dbos-sdk)',
         ecosystem: 'npm',
         installedVersion: dbosInstalled,
+        installedDate: dbosInstalledDate,
+        installedCommit: dbosInstalledCommit,
         latestVersion: dbosLatest,
-        releaseUrl: dbosGh.releaseUrl || dbosNpm.releaseUrl,
-        releaseTitle: dbosGh.releaseTitle || (dbosLatest ? `@dbos-inc/dbos-sdk ${dbosLatest}` : null),
-        releasePublishedAt: dbosGh.releasePublishedAt,
-        releaseNews: dbosGh.releaseNews,
+        latestDate: dbosLatestDate,
+        latestCommit: dbosLatestCommit,
+        releaseUrl: dbosGh.latest?.releaseUrl || dbosNpm.releaseUrl,
+        releaseTitle:
+          dbosGh.latest?.releaseTitle || (dbosLatest ? `@dbos-inc/dbos-sdk ${dbosLatest}` : null),
+        releasePublishedAt: dbosLatestDate,
+        releaseNews: dbosGh.latest?.releaseNews || null,
         upgradeAvailable:
           Boolean(dbosInstalled && dbosLatest) && compareSemver(dbosLatest, dbosInstalled) > 0,
         checkedAt: nowIso,
@@ -427,11 +800,16 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
         displayName: 'LadybugDB',
         ecosystem: 'pypi',
         installedVersion: ladybugInstalled,
+        installedDate: ladybugInstalledDate,
+        installedCommit: ladybugInstalledCommit,
         latestVersion: ladybugLatest,
-        releaseUrl: ladybugGh.releaseUrl || ladybugPypi.releaseUrl,
-        releaseTitle: ladybugGh.releaseTitle || (ladybugLatest ? `ladybug ${ladybugLatest}` : null),
-        releasePublishedAt: ladybugGh.releasePublishedAt,
-        releaseNews: ladybugGh.releaseNews,
+        latestDate: ladybugLatestDate,
+        latestCommit: ladybugLatestCommit,
+        releaseUrl: ladybugGh.latest?.releaseUrl || ladybugPypi.releaseUrl,
+        releaseTitle:
+          ladybugGh.latest?.releaseTitle || (ladybugLatest ? `ladybug ${ladybugLatest}` : null),
+        releasePublishedAt: ladybugLatestDate,
+        releaseNews: ladybugGh.latest?.releaseNews || null,
         upgradeAvailable:
           Boolean(ladybugInstalled && ladybugLatest) &&
           compareSemver(ladybugLatest, ladybugInstalled) > 0,
@@ -442,11 +820,15 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
         displayName: 'codebase-memory-mcp',
         ecosystem: 'github',
         installedVersion: cbmInstalled,
+        installedDate: cbmInstalledDate,
+        installedCommit: cbmInstalledCommit,
         latestVersion: cbmLatest,
-        releaseUrl: cbmGh.releaseUrl,
-        releaseTitle: cbmGh.releaseTitle,
-        releasePublishedAt: cbmGh.releasePublishedAt,
-        releaseNews: cbmGh.releaseNews,
+        latestDate: cbmLatestDate,
+        latestCommit: cbmLatestCommit,
+        releaseUrl: cbmGh.latest?.releaseUrl || cbmGh.defaultReleaseUrl,
+        releaseTitle: cbmGh.latest?.releaseTitle || null,
+        releasePublishedAt: cbmLatestDate,
+        releaseNews: cbmGh.latest?.releaseNews || null,
         upgradeAvailable:
           Boolean(cbmInstalled && cbmLatest) && compareSemver(cbmLatest, cbmInstalled) > 0,
         checkedAt: nowIso,
@@ -456,11 +838,15 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
         displayName: 'OpenCode CLI',
         ecosystem: 'github',
         installedVersion: opencodeInstalled,
+        installedDate: ocInstalledDate,
+        installedCommit: ocInstalledCommit,
         latestVersion: opencodeLatest,
-        releaseUrl: opencodeGh.releaseUrl,
-        releaseTitle: opencodeGh.releaseTitle,
-        releasePublishedAt: opencodeGh.releasePublishedAt,
-        releaseNews: opencodeGh.releaseNews,
+        latestDate: ocLatestDate,
+        latestCommit: ocLatestCommit,
+        releaseUrl: opencodeGh.latest?.releaseUrl || opencodeGh.defaultReleaseUrl,
+        releaseTitle: opencodeGh.latest?.releaseTitle || null,
+        releasePublishedAt: ocLatestDate,
+        releaseNews: opencodeGh.latest?.releaseNews || null,
         upgradeAvailable:
           Boolean(opencodeInstalled && opencodeLatest) &&
           compareSemver(opencodeLatest, opencodeInstalled) > 0,
@@ -471,11 +857,15 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
         displayName: 'pg (PostgreSQL client)',
         ecosystem: 'npm',
         installedVersion: pgInstalled,
+        installedDate: pgInstalledDate,
+        installedCommit: pgInstalledCommit,
         latestVersion: pgLatest,
-        releaseUrl: pgGh.releaseUrl || pgNpm.releaseUrl,
-        releaseTitle: pgGh.releaseTitle || (pgLatest ? `pg ${pgLatest}` : null),
-        releasePublishedAt: pgGh.releasePublishedAt,
-        releaseNews: pgGh.releaseNews,
+        latestDate: pgLatestDate,
+        latestCommit: pgLatestCommit,
+        releaseUrl: pgGh.latest?.releaseUrl || pgNpm.releaseUrl,
+        releaseTitle: pgGh.latest?.releaseTitle || (pgLatest ? `pg ${pgLatest}` : null),
+        releasePublishedAt: pgLatestDate,
+        releaseNews: pgGh.latest?.releaseNews || null,
         upgradeAvailable:
           Boolean(pgInstalled && pgLatest) && compareSemver(pgLatest, pgInstalled) > 0,
         checkedAt: nowIso,
@@ -485,7 +875,11 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
         displayName: 'Excalidraw-rs Memory Factory',
         ecosystem: 'github',
         installedVersion: excalidrawInstalled,
+        installedDate: excalidrawInstalledInfo.dateIso,
+        installedCommit: excalidrawInstalled,
         latestVersion: excalidrawLatest,
+        latestDate: excalidrawCommit.releasePublishedAt,
+        latestCommit: excalidrawLatest,
         releaseUrl: excalidrawCommit.releaseUrl,
         releaseTitle: excalidrawCommit.releaseTitle,
         releasePublishedAt: excalidrawCommit.releasePublishedAt,

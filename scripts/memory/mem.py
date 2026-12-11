@@ -88,8 +88,11 @@ def _bridge_request(method: str, bridge_path: str, payload: dict | None = None) 
         }
     try:
         cfg = json.loads(DBOS_BRIDGE_FILE.read_text(encoding="utf-8"))
-        host = str(cfg.get("host") or "127.0.0.1")
-        port = int(cfg.get("port") or 3000)
+        base_url = str(cfg.get("url") or "").rstrip("/")
+        if not base_url:
+            host = str(cfg.get("host") or "127.0.0.1")
+            port = int(cfg.get("port") or 3000)
+            base_url = f"http://{host}:{port}"
         token = str(cfg.get("token") or "")
     except Exception as exc:
         return {"ok": False, "error": f"Failed to read dbos-bridge.json: {exc}"}
@@ -97,10 +100,10 @@ def _bridge_request(method: str, bridge_path: str, payload: dict | None = None) 
     if not token:
         return {"ok": False, "error": "DBOS bridge token missing in dbos-bridge.json."}
 
-    url = f"http://{host}:{port}{bridge_path}"
+    url = f"{base_url}{bridge_path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
-        "X-ExoNovel-Bridge-Token": token,
+        "X-Sync-Bridge-Token": token,
         "Accept": "application/json",
     }
     if payload is not None:
@@ -300,12 +303,12 @@ def main() -> int:
     p_cq = sub.add_parser("code-query", help="Run Cypher query_graph against app-applet")
     p_cq.add_argument("cypher", help="Cypher query")
 
-    p_ds = sub.add_parser("doc-search", help="BM25 full-text search across ADRs, docs, guides, skills, session.md")
+    p_ds = sub.add_parser("doc-search", help="BM25 full-text search across ADRs, docs, guides, skills, and lessons")
     p_ds.add_argument("query", help="Search terms")
     p_ds.add_argument("--limit", type=int, default=8)
 
     p_cr = sub.add_parser("crate-impact", help="Show crate dependencies, dependents, and governing ADRs")
-    p_cr.add_argument("crate", help="Crate name (e.g. exonovel-app, exonovel-server, exonovel-frontend)")
+    p_cr.add_argument("crate", help="Workspace crate name")
 
     p_ls = sub.add_parser("lessons", help="List recorded operational lessons")
     p_ls.add_argument("limit", nargs="?", type=int, default=20)
@@ -367,7 +370,8 @@ def main() -> int:
 
     p_ssql = sub.add_parser("session-sql", help="Run read-only SELECT/WITH SQL against shared Neon DBOS views")
     p_ssql.add_argument("sql", help="Single read-only SELECT or WITH statement")
-    p_ssql.add_argument("--max-rows", type=int, default=100)
+    p_ssql.add_argument("--page", type=int, default=1, help="1-based page number")
+    p_ssql.add_argument("--max-rows", type=int, default=200, help="Rows per page (1-200)")
 
     p_tu = sub.add_parser("tool-upgrades", help="Show tracked memory/runtime tool versions & upgrade proposals")
     p_tu.add_argument("--scan", action="store_true", help="Trigger an upstream npm/PyPI/GitHub release & news scan")
@@ -431,7 +435,7 @@ def main() -> int:
         res = _bridge_request(
             "POST",
             "/internal/mem-dbos/session-events/query",
-            {"sql": args.sql, "maxRows": args.max_rows},
+            {"sql": args.sql, "page": args.page, "pageSize": args.max_rows},
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1

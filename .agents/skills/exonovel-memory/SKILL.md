@@ -33,7 +33,7 @@ python3 scripts/memory/mem.py ensure
   ```
 
 ### 2. Operational & Architecture Memory (`LadybugDB` on `:3177`)
-- Full-text BM25 search across all ADRs, `AGENTS.md`, `workspace.md`, guides, skills, and `docs/session.md`:
+- Full-text BM25 search across all ADRs, `AGENTS.md`, `workspace.md`, guides, and skills:
   ```bash
   python3 scripts/memory/mem.py doc-search "tenant rls scratchpad cursor"
   ```

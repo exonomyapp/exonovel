@@ -104,6 +104,7 @@ interface GitHubSyncStatus {
   configured: boolean;
   repo: string;
   baseBranch: string;
+  siteUrl?: string;
   tokenUser: string | null;
   scopes: string[] | null;
   permissions: {
@@ -285,7 +286,8 @@ type CategoryFilter = 'all' | 'app' | 'console' | 'superseded' | 'ignored';
 
 function buildFallbackSelectionCommit(
   pushFiles: WorkspaceDiffEntry[],
-  deletePaths: string[]
+  deletePaths: string[],
+  repoSlug?: string
 ): string {
   const total = pushFiles.length + deletePaths.length;
   if (total === 0) return '';
@@ -299,9 +301,11 @@ function buildFallbackSelectionCommit(
     return `chore: update ${pushFiles.length} file(s) and remove ${deletePaths.length} file(s)`;
   }
   if (deletePaths.length > 0) {
-    return `chore: remove ${deletePaths.length} file(s) from main`;
+    return `chore: remove ${deletePaths.length} file(s)`;
   }
-  return `chore: sync ${pushFiles.length} file(s) to exonomyapp/exonovel`;
+  return repoSlug
+    ? `chore: sync ${pushFiles.length} file(s) to ${repoSlug}`
+    : `chore: sync ${pushFiles.length} file(s)`;
 }
 
 function statusDisplayLabel(file: WorkspaceDiffEntry): string {
@@ -401,6 +405,7 @@ export function GitHubSyncPanel({
   const [expandedCheckId, setExpandedCheckId] = useState<number | null>(null);
   const [statusPanelExpanded, setStatusPanelExpanded] = useState(false);
   const prefsLoadedRef = useRef(false);
+  const ghCheckIdTouchedRef = useRef(false);
   const [liveConnected, setLiveConnected] = useState(false);
   const [memoryProgress, setMemoryProgress] = useState<MemoryProgressPayload | null>(null);
   const [memoryStatus, setMemoryStatus] = useState<MemoryStatusSnapshot | null>(null);
@@ -417,7 +422,7 @@ export function GitHubSyncPanel({
 
   const [commitMessage, setCommitMessage] = useState('');
   const [branchName, setBranchName] = useState(
-    () => `sync/exonovel-${new Date().toISOString().slice(0, 10)}`
+    () => `sync/workspace-${new Date().toISOString().slice(0, 10)}`
   );
   const [prTitle, setPrTitle] = useState('');
   const [prBody, setPrBody] = useState('');
@@ -459,7 +464,7 @@ export function GitHubSyncPanel({
       credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        'X-Requested-With': 'exonovel-sync',
+        'X-Requested-With': 'workspace-sync',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(init?.headers || {}),
       },
@@ -498,10 +503,19 @@ export function GitHubSyncPanel({
       }
 
       if (prefsRes && prefsRes.ok) {
-        const prefsData = await tryReadJsonSafe<{ statusPanelExpanded?: boolean }>(prefsRes);
-        if (prefsData && typeof prefsData.statusPanelExpanded === 'boolean') {
+        const prefsData = await tryReadJsonSafe<{
+          statusPanelExpanded?: boolean;
+          ghExpandedCheckId?: number | null;
+        }>(prefsRes);
+        if (prefsData) {
           prefsLoadedRef.current = true;
-          setStatusPanelExpanded(prefsData.statusPanelExpanded);
+          if (typeof prefsData.statusPanelExpanded === 'boolean') {
+            setStatusPanelExpanded(prefsData.statusPanelExpanded);
+          }
+          if ('ghExpandedCheckId' in prefsData) {
+            ghCheckIdTouchedRef.current = true;
+            setExpandedCheckId(prefsData.ghExpandedCheckId ?? null);
+          }
         }
       }
 
@@ -513,7 +527,7 @@ export function GitHubSyncPanel({
             (r.conclusion === 'failure' || r.conclusion === 'cancelled') &&
             (r.outputText || r.outputSummary)
         );
-        if (failedRun) {
+        if (failedRun && !ghCheckIdTouchedRef.current) {
           setExpandedCheckId((cur) => cur ?? failedRun.id);
         }
       } else {
@@ -838,10 +852,22 @@ export function GitHubSyncPanel({
     selectedRemoteDeleteCandidates.length,
     selectedUntrackPaths.length,
   ]);
+  const repoSlug = githubStatus?.repo || 'repository';
+  const baseBranch = githubStatus?.baseBranch || 'main';
+  const siteUrl = prodProbe?.siteUrl || githubStatus?.siteUrl || '';
+  const siteHost = useMemo(() => {
+    if (!siteUrl) return 'production site';
+    try {
+      return new URL(siteUrl).host || siteUrl;
+    } catch {
+      return siteUrl;
+    }
+  }, [siteUrl]);
+
   const suggestedCommitPlaceholder =
     (commitSuggestion?.source === 'authored' && commitSuggestion.commitMessage) ||
     commitSuggestion?.commitMessage ||
-    buildFallbackSelectionCommit(selectedPushFiles, allDeletePaths);
+    buildFallbackSelectionCommit(selectedPushFiles, allDeletePaths, githubStatus?.repo);
 
   const reportGetterRef = useRef<() => SyncConsoleReportData>(() => ({
     capturedAt: new Date().toISOString(),
@@ -1125,7 +1151,7 @@ export function GitHubSyncPanel({
             ? ` (${autoMergedCount} 3-way merged with local edits)`
             : '';
         parts.push(
-          `Synced ${data.filesPulled} file(s) from exonomyapp/exonovel@main (${String(data.headSha || '').slice(0, 8)})${mergeNote}`
+          `Synced ${data.filesPulled} file(s) from ${repoSlug}@${baseBranch} (${String(data.headSha || '').slice(0, 8)})${mergeNote}`
         );
       }
       if (deletedLocalCount > 0) {
@@ -1313,11 +1339,11 @@ export function GitHubSyncPanel({
 
   const filterTabs: Array<{ id: CategoryFilter; label: string; count: number }> = [
     { id: 'all', label: 'All Differences', count: countsByCategory.all },
-    { id: 'app', label: 'ExoNovel App & CI', count: countsByCategory.app },
+    { id: 'app', label: 'App & CI', count: countsByCategory.app },
     { id: 'console', label: 'Sync Console', count: countsByCategory.console },
     {
       id: 'superseded',
-      label: 'Superseded on main',
+      label: `Superseded on ${baseBranch}`,
       count: countsByCategory.superseded,
     },
     { id: 'ignored', label: 'Ignored (.gitignore)', count: countsByCategory.ignored },
@@ -1328,8 +1354,10 @@ export function GitHubSyncPanel({
       <div className="flex flex-wrap items-baseline justify-between gap-3">
         <p className="text-sm text-[#57534E] dark:text-[#9CA3AF]">
           Inspect differences against{' '}
-          <code className="font-mono text-xs">exonomyapp/exonovel@main</code>,
-          manage <code className="font-mono text-xs">.gitignore</code> rules,
+          <code className="font-mono text-xs">
+            {repoSlug}@{baseBranch}
+          </code>
+          , manage <code className="font-mono text-xs">.gitignore</code> rules,
           selectively pull updates down, or push selected changes.
         </p>
         <div className="text-xs font-mono text-[#57534E] dark:text-[#9CA3AF] shrink-0">
@@ -1445,15 +1473,17 @@ export function GitHubSyncPanel({
                       </button>
 
                       <div className="flex items-center gap-3 shrink-0">
-                        <a
-                          href="https://exonovel.exosystems.net/"
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
-                        >
-                          <Globe className="w-3 h-3" />
-                          <span>Open</span>
-                        </a>
+                        {siteUrl && (
+                          <a
+                            href={siteUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
+                          >
+                            <Globe className="w-3 h-3" />
+                            <span>Open</span>
+                          </a>
+                        )}
                         <button
                           type="button"
                           onClick={toggleStatusPanel}
@@ -1539,7 +1569,7 @@ export function GitHubSyncPanel({
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 flex-1 min-w-0 font-mono tabular-nums">
                             {!prodProbe ? (
                               <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                                Checking exonovel.exosystems.net...
+                                Checking {siteHost}...
                               </span>
                             ) : (
                               <>
@@ -1774,11 +1804,15 @@ export function GitHubSyncPanel({
                             {hasLog && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setExpandedCheckId((cur) =>
-                                    cur === run.id ? null : run.id
-                                  )
-                                }
+                                onClick={() => {
+                                  const nextId = expandedCheckId === run.id ? null : run.id;
+                                  ghCheckIdTouchedRef.current = true;
+                                  setExpandedCheckId(nextId);
+                                  void authFetch('/api/admin/github/ui-prefs', {
+                                    method: 'PATCH',
+                                    body: JSON.stringify({ ghExpandedCheckId: nextId }),
+                                  }).catch(() => {});
+                                }}
                                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[11px] leading-tight text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] whitespace-nowrap"
                               >
                                 <span>{isExpanded ? 'Hide Log' : 'Read Log'}</span>
@@ -2114,7 +2148,7 @@ export function GitHubSyncPanel({
               ) : visibleFiles.length === 0 ? (
                 <div className="rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] p-3.5 text-xs text-[#57534E] dark:text-[#9CA3AF]">
                   {githubDiff.length === 0
-                    ? 'Everything non-ignored matches exonomyapp/exonovel@main.'
+                    ? `Everything non-ignored matches ${repoSlug}@${baseBranch}.`
                     : debouncedFileFilter || filterBySelectedScope
                       ? 'No files match that filter.'
                       : 'No differences in this category.'}
@@ -2456,8 +2490,10 @@ export function GitHubSyncPanel({
                     <div>
                       <div className="font-medium">
                         Sync Down:{' '}
-                        <code className="font-mono">exonomyapp/exonovel@main</code> →
-                        Local Container
+                        <code className="font-mono">
+                          {repoSlug}@{baseBranch}
+                        </code>{' '}
+                        → Local Container
                       </div>
                       <div className="mt-0.5 text-[#57534E] dark:text-[#9CA3AF]">
                         Downloads new GitHub files and 3-way merges edited files so local
@@ -2568,7 +2604,7 @@ export function GitHubSyncPanel({
                       }}
                       placeholder={
                         suggestedCommitPlaceholder.split('\n')[0] ||
-                        'Summary of changes for exonomyapp/exonovel'
+                        `Summary of changes for ${repoSlug}`
                       }
                       className="w-full px-3 py-2 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/40 focus:border-[#1D4ED8]"
                     />
@@ -2658,7 +2694,7 @@ export function GitHubSyncPanel({
               <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
                 <div className="text-xs font-medium mb-2">
                   Open Pull Requests on{' '}
-                  <code className="font-mono">exonomyapp/exonovel</code>
+                  <code className="font-mono">{repoSlug}</code>
                 </div>
                 <div className="rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
                   {githubStatus.openPulls.map((pr) => (

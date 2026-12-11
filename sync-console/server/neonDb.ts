@@ -9,27 +9,52 @@ import {
   type SyncBaseSource,
 } from './syncMerge.ts';
 
-function getLegacyUiPrefsPath(): string {
-  return path.join(getSyncRootDir(), '.local', 'ui-prefs.json');
+function resolveRepoScopeFromGit(): string {
+  const envScope = process.env.SYNC_CONSOLE_SETTINGS_SCOPE?.trim();
+  if (envScope) return envScope;
+  try {
+    const gitConfigPath = path.join(getSyncRootDir(), '.git', 'config');
+    if (fs.existsSync(gitConfigPath)) {
+      const raw = fs.readFileSync(gitConfigPath, 'utf8');
+      const m = raw.match(/github\.com[:/]([^/\s]+)\/([^/\s.]+?)(?:\.git)?\s*$/m);
+      if (m?.[1] && m?.[2]) {
+        return `${m[1]}/${m[2]}`;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  return 'exonomyapp/exonovel';
 }
 
-const DEFAULT_NEON_PROJECT_ID = 'curly-pine-66858617';
-const DEFAULT_NEON_BRANCH_NAME = 'production';
-const DEFAULT_NEON_DATABASE_NAME = 'exonovel';
-const DEFAULT_NEON_ROLE_NAME = 'exonovel_owner';
-const DEFAULT_SETTINGS_SCOPE = 'exonomyapp/exonovel';
+const DEFAULT_NEON_PROJECT_ID = process.env.NEON_PROJECT_ID?.trim() || 'curly-pine-66858617';
+const DEFAULT_NEON_BRANCH_NAME = process.env.NEON_BRANCH_NAME?.trim() || 'production';
+const DEFAULT_NEON_DATABASE_NAME = process.env.NEON_DATABASE_NAME?.trim() || 'exonovel';
+const DEFAULT_NEON_ROLE_NAME = process.env.NEON_ROLE_NAME?.trim() || 'exonovel_owner';
+const DEFAULT_SETTINGS_SCOPE = resolveRepoScopeFromGit();
 
 export type SyncConsoleTheme = 'light' | 'dark';
 export type SyncConsoleTopTab = 'sync' | 'memory';
+export type SyncConsoleMemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons' | 'sessions';
+export type SyncConsoleTimeWindow = '1h' | '24h' | '7d' | '30d' | 'all';
+export type SyncConsoleDocMode = 'rendered' | 'raw' | 'edit';
 
 export interface SyncConsoleUiPrefs {
   statusPanelExpanded: boolean;
   theme: SyncConsoleTheme;
   activeTab: SyncConsoleTopTab;
+  memSubTab: SyncConsoleMemorySubTab;
+  memTimeWindow: SyncConsoleTimeWindow;
+  memExpandedServers: Record<string, boolean>;
+  memExpandedSessionEvents: Record<string, boolean>;
   indexedDocPath: string | null;
   indexedDocSearch: string;
   indexedDocKind: string;
   indexedDocPaneOpen: boolean;
+  indexedDocListCollapsed: boolean;
+  indexedDocMode: SyncConsoleDocMode;
+  memSelectedCrate: string;
+  ghExpandedCheckId?: number | null;
   memQueryOpen: boolean;
   memQueryEngine: 'code' | 'docs';
   memQueryInput: string;
@@ -51,10 +76,17 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   statusPanelExpanded: false,
   theme: 'light',
   activeTab: 'sync',
+  memSubTab: 'activity',
+  memTimeWindow: 'all',
+  memExpandedServers: {},
+  memExpandedSessionEvents: {},
   indexedDocPath: null,
   indexedDocSearch: '',
   indexedDocKind: 'all',
   indexedDocPaneOpen: true,
+  indexedDocListCollapsed: false,
+  indexedDocMode: 'rendered',
+  memSelectedCrate: '',
   memQueryOpen: false,
   memQueryEngine: 'code',
   memQueryInput: '.*Sync.*',
@@ -376,28 +408,6 @@ export async function getNeonPostgresVersion(): Promise<NeonPostgresVersionInfo 
   }
 }
 
-function readAndClearLegacyUiPrefs(): Partial<SyncConsoleUiPrefs> | null {
-  try {
-    const prefsPath = getLegacyUiPrefsPath();
-    if (!fs.existsSync(prefsPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(prefsPath, 'utf8')) as Record<
-      string,
-      unknown
-    >;
-    const legacy: Partial<SyncConsoleUiPrefs> = {};
-    if (typeof raw?.statusPanelExpanded === 'boolean') {
-      legacy.statusPanelExpanded = raw.statusPanelExpanded;
-    }
-    if (raw?.theme === 'dark' || raw?.theme === 'light') {
-      legacy.theme = raw.theme;
-    }
-    fs.rmSync(prefsPath, { force: true });
-    return legacy;
-  } catch {
-    return null;
-  }
-}
-
 async function ensureSyncSettingsTable(pool: Pool): Promise<void> {
   if (settingsSchemaReady) return;
   await pool.query(`
@@ -411,23 +421,12 @@ async function ensureSyncSettingsTable(pool: Pool): Promise<void> {
     );
   `);
 
-  const existing = await pool.query<{ scope_key: string }>(
-    `SELECT scope_key FROM sync_console.settings WHERE scope_key = $1 LIMIT 1`,
-    [DEFAULT_SETTINGS_SCOPE]
+  await pool.query(
+    `INSERT INTO sync_console.settings (scope_key, status_panel_expanded, theme)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (scope_key) DO NOTHING`,
+    [DEFAULT_SETTINGS_SCOPE, DEFAULT_UI_PREFS.statusPanelExpanded, DEFAULT_UI_PREFS.theme]
   );
-  if (existing.rows.length === 0) {
-    const legacy = readAndClearLegacyUiPrefs();
-    const expanded = legacy?.statusPanelExpanded ?? DEFAULT_UI_PREFS.statusPanelExpanded;
-    const theme = legacy?.theme ?? DEFAULT_UI_PREFS.theme;
-    await pool.query(
-      `INSERT INTO sync_console.settings (scope_key, status_panel_expanded, theme)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (scope_key) DO NOTHING`,
-      [DEFAULT_SETTINGS_SCOPE, expanded, theme]
-    );
-  } else {
-    readAndClearLegacyUiPrefs();
-  }
 
   settingsSchemaReady = true;
 }
@@ -451,16 +450,40 @@ function sanitizeBooleanPanelMap(raw: unknown): Record<string, boolean> {
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof val !== 'boolean') continue;
     const cleanKey = key.trim();
-    if (!cleanKey || cleanKey.length > 80 || !/^[a-zA-Z0-9_.:-]+$/.test(cleanKey)) {
+    if (!cleanKey || cleanKey.length > 120 || !/^[a-zA-Z0-9_.:-]+$/.test(cleanKey)) {
       continue;
     }
     if (val) {
       out[cleanKey] = true;
     }
     count += 1;
-    if (count >= 100) break;
+    if (count >= 250) break;
   }
   return out;
+}
+
+function sanitizeMemorySubTab(raw: unknown): SyncConsoleMemorySubTab {
+  if (
+    raw === 'architecture' ||
+    raw === 'docs' ||
+    raw === 'lessons' ||
+    raw === 'sessions'
+  ) {
+    return raw;
+  }
+  return 'activity';
+}
+
+function sanitizeTimeWindow(raw: unknown): SyncConsoleTimeWindow {
+  if (raw === '1h' || raw === '24h' || raw === '7d' || raw === '30d' || raw === 'all') {
+    return raw;
+  }
+  return 'all';
+}
+
+function sanitizeDocMode(raw: unknown): SyncConsoleDocMode {
+  if (raw === 'raw' || raw === 'edit') return raw;
+  return 'rendered';
 }
 
 function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
@@ -478,6 +501,28 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   if (input.activeTab === 'sync' || input.activeTab === 'memory') {
     out.activeTab = input.activeTab;
   }
+  if ('memSubTab' in input) {
+    out.memSubTab = sanitizeMemorySubTab(input.memSubTab);
+  }
+  if ('memTimeWindow' in input) {
+    out.memTimeWindow = sanitizeTimeWindow(input.memTimeWindow);
+  }
+  if (
+    'memExpandedServers' in input &&
+    input.memExpandedServers &&
+    typeof input.memExpandedServers === 'object' &&
+    !Array.isArray(input.memExpandedServers)
+  ) {
+    out.memExpandedServers = sanitizeBooleanPanelMap(input.memExpandedServers);
+  }
+  if (
+    'memExpandedSessionEvents' in input &&
+    input.memExpandedSessionEvents &&
+    typeof input.memExpandedSessionEvents === 'object' &&
+    !Array.isArray(input.memExpandedSessionEvents)
+  ) {
+    out.memExpandedSessionEvents = sanitizeBooleanPanelMap(input.memExpandedSessionEvents);
+  }
   if ('indexedDocPath' in input) {
     out.indexedDocPath = sanitizeIndexedDocPath(input.indexedDocPath);
   }
@@ -490,6 +535,26 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   }
   if (typeof input.indexedDocPaneOpen === 'boolean') {
     out.indexedDocPaneOpen = input.indexedDocPaneOpen;
+  }
+  if (typeof input.indexedDocListCollapsed === 'boolean') {
+    out.indexedDocListCollapsed = input.indexedDocListCollapsed;
+  }
+  if ('indexedDocMode' in input) {
+    out.indexedDocMode = sanitizeDocMode(input.indexedDocMode);
+  }
+  if (typeof input.memSelectedCrate === 'string') {
+    out.memSelectedCrate = input.memSelectedCrate.trim().slice(0, 128);
+  }
+  if ('ghExpandedCheckId' in input) {
+    if (input.ghExpandedCheckId === null) {
+      out.ghExpandedCheckId = null;
+    } else if (
+      typeof input.ghExpandedCheckId === 'number' &&
+      Number.isInteger(input.ghExpandedCheckId) &&
+      input.ghExpandedCheckId > 0
+    ) {
+      out.ghExpandedCheckId = input.ghExpandedCheckId;
+    }
   }
   if (typeof input.memQueryOpen === 'boolean') {
     out.memQueryOpen = input.memQueryOpen;
@@ -558,6 +623,8 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
         : 'all';
     const rawDocPaneOpen =
       typeof sj.indexedDocPaneOpen === 'boolean' ? sj.indexedDocPaneOpen : true;
+    const rawDocListCollapsed =
+      typeof sj.indexedDocListCollapsed === 'boolean' ? sj.indexedDocListCollapsed : false;
     const rawMemQueryOpen = typeof sj.memQueryOpen === 'boolean' ? sj.memQueryOpen : false;
     const rawMemQueryEngine = sj.memQueryEngine === 'docs' ? 'docs' : 'code';
     const rawMemQueryInput =
@@ -566,15 +633,33 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
       typeof sj.memQueryResultText === 'string'
         ? sj.memQueryResultText.slice(0, 12_000)
         : null;
+    const rawSelectedCrate =
+      typeof sj.memSelectedCrate === 'string' ? sj.memSelectedCrate.trim().slice(0, 128) : '';
+    const hasGhExpandedCheckId = 'ghExpandedCheckId' in sj;
+    const rawGhExpandedCheckId = hasGhExpandedCheckId
+      ? typeof sj.ghExpandedCheckId === 'number' &&
+        Number.isInteger(sj.ghExpandedCheckId) &&
+        sj.ghExpandedCheckId > 0
+        ? sj.ghExpandedCheckId
+        : null
+      : undefined;
 
     return {
       statusPanelExpanded: Boolean(row.status_panel_expanded),
       theme: row.theme === 'dark' ? 'dark' : 'light',
       activeTab: rawTab === 'memory' ? 'memory' : 'sync',
+      memSubTab: sanitizeMemorySubTab(sj.memSubTab),
+      memTimeWindow: sanitizeTimeWindow(sj.memTimeWindow),
+      memExpandedServers: sanitizeBooleanPanelMap(sj.memExpandedServers),
+      memExpandedSessionEvents: sanitizeBooleanPanelMap(sj.memExpandedSessionEvents),
       indexedDocPath: rawDocPath,
       indexedDocSearch: rawDocSearch,
       indexedDocKind: rawDocKind,
       indexedDocPaneOpen: rawDocPaneOpen,
+      indexedDocListCollapsed: rawDocListCollapsed,
+      indexedDocMode: sanitizeDocMode(sj.indexedDocMode),
+      memSelectedCrate: rawSelectedCrate,
+      ...(hasGhExpandedCheckId ? { ghExpandedCheckId: rawGhExpandedCheckId } : {}),
       memQueryOpen: rawMemQueryOpen,
       memQueryEngine: rawMemQueryEngine,
       memQueryInput: rawMemQueryInput,
@@ -593,6 +678,9 @@ export async function updateSyncConsoleUiPrefsInDb(
 ): Promise<SyncConsoleUiPrefs> {
   const patch = sanitizeUiPrefsPatch(patchRaw);
   const current = await getSyncConsoleUiPrefsFromDb();
+  const nextGhExpandedCheckId =
+    'ghExpandedCheckId' in patch ? patch.ghExpandedCheckId : current.ghExpandedCheckId;
+
   const next: SyncConsoleUiPrefs = {
     statusPanelExpanded:
       typeof patch.statusPanelExpanded === 'boolean'
@@ -600,6 +688,16 @@ export async function updateSyncConsoleUiPrefsInDb(
         : current.statusPanelExpanded,
     theme: patch.theme ?? current.theme,
     activeTab: patch.activeTab ?? current.activeTab,
+    memSubTab: patch.memSubTab ?? current.memSubTab,
+    memTimeWindow: patch.memTimeWindow ?? current.memTimeWindow,
+    memExpandedServers:
+      patch.memExpandedServers !== undefined
+        ? patch.memExpandedServers
+        : current.memExpandedServers,
+    memExpandedSessionEvents:
+      patch.memExpandedSessionEvents !== undefined
+        ? patch.memExpandedSessionEvents
+        : current.memExpandedSessionEvents,
     indexedDocPath:
       'indexedDocPath' in patch ? (patch.indexedDocPath ?? null) : current.indexedDocPath,
     indexedDocSearch:
@@ -612,6 +710,16 @@ export async function updateSyncConsoleUiPrefsInDb(
       typeof patch.indexedDocPaneOpen === 'boolean'
         ? patch.indexedDocPaneOpen
         : current.indexedDocPaneOpen,
+    indexedDocListCollapsed:
+      typeof patch.indexedDocListCollapsed === 'boolean'
+        ? patch.indexedDocListCollapsed
+        : current.indexedDocListCollapsed,
+    indexedDocMode: patch.indexedDocMode ?? current.indexedDocMode,
+    memSelectedCrate:
+      typeof patch.memSelectedCrate === 'string'
+        ? patch.memSelectedCrate
+        : current.memSelectedCrate,
+    ...(nextGhExpandedCheckId !== undefined ? { ghExpandedCheckId: nextGhExpandedCheckId } : {}),
     memQueryOpen:
       typeof patch.memQueryOpen === 'boolean' ? patch.memQueryOpen : current.memQueryOpen,
     memQueryEngine: patch.memQueryEngine ?? current.memQueryEngine,
@@ -629,10 +737,18 @@ export async function updateSyncConsoleUiPrefsInDb(
 
   const settingsPatchJson = JSON.stringify({
     activeTab: next.activeTab,
+    memSubTab: next.memSubTab,
+    memTimeWindow: next.memTimeWindow,
+    memExpandedServers: next.memExpandedServers,
+    memExpandedSessionEvents: next.memExpandedSessionEvents,
     indexedDocPath: next.indexedDocPath,
     indexedDocSearch: next.indexedDocSearch,
     indexedDocKind: next.indexedDocKind,
     indexedDocPaneOpen: next.indexedDocPaneOpen,
+    indexedDocListCollapsed: next.indexedDocListCollapsed,
+    indexedDocMode: next.indexedDocMode,
+    memSelectedCrate: next.memSelectedCrate,
+    ...(nextGhExpandedCheckId !== undefined ? { ghExpandedCheckId: nextGhExpandedCheckId } : {}),
     memQueryOpen: next.memQueryOpen,
     memQueryEngine: next.memQueryEngine,
     memQueryInput: next.memQueryInput,
@@ -665,7 +781,7 @@ async function ensureSyncBaselinesTable(pool: Pool): Promise<void> {
   await pool.query(`
     CREATE SCHEMA IF NOT EXISTS sync_console;
     CREATE TABLE IF NOT EXISTS sync_console.baselines (
-      workspace_id TEXT NOT NULL DEFAULT 'legacy',
+      workspace_id TEXT NOT NULL DEFAULT 'default',
       rel_path TEXT NOT NULL,
       blob_sha TEXT NOT NULL,
       head_sha TEXT,
@@ -674,24 +790,6 @@ async function ensureSyncBaselinesTable(pool: Pool): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (workspace_id, rel_path)
     );
-    ALTER TABLE sync_console.baselines
-      ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'legacy';
-    DO $$
-    BEGIN
-      IF EXISTS (
-        SELECT 1
-        FROM pg_constraint c
-        JOIN pg_class t ON t.oid = c.conrelid
-        JOIN pg_namespace n ON n.oid = t.relnamespace
-        WHERE n.nspname = 'sync_console'
-          AND t.relname = 'baselines'
-          AND c.contype = 'p'
-          AND array_length(c.conkey, 1) = 1
-      ) THEN
-        ALTER TABLE sync_console.baselines DROP CONSTRAINT baselines_pkey;
-        ALTER TABLE sync_console.baselines ADD PRIMARY KEY (workspace_id, rel_path);
-      END IF;
-    END $$;
   `);
   baselinesSchemaReady = true;
 }
@@ -816,7 +914,6 @@ async function ensureWorkspaceHeadsTable(pool: Pool): Promise<void> {
       tree_count INTEGER NOT NULL DEFAULT 0,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    DROP TABLE IF EXISTS sync_console.deletion_tombstones;
   `);
   workspaceHeadsSchemaReady = true;
 }
@@ -1138,7 +1235,11 @@ export interface ToolUpgradeRecord {
   displayName: string;
   ecosystem: string;
   installedVersion: string | null;
+  installedDate?: string | null;
+  installedCommit?: string | null;
   latestVersion: string | null;
+  latestDate?: string | null;
+  latestCommit?: string | null;
   releaseUrl: string | null;
   releaseTitle: string | null;
   releasePublishedAt: string | null;
@@ -1171,7 +1272,11 @@ async function ensureToolUpgradesSchema(pool: Pool): Promise<void> {
       display_name TEXT NOT NULL,
       ecosystem TEXT NOT NULL,
       installed_version TEXT,
+      installed_date TEXT,
+      installed_commit TEXT,
       latest_version TEXT,
+      latest_date TEXT,
+      latest_commit TEXT,
       release_url TEXT,
       release_title TEXT,
       release_published_at TEXT,
@@ -1179,6 +1284,11 @@ async function ensureToolUpgradesSchema(pool: Pool): Promise<void> {
       upgrade_available BOOLEAN NOT NULL DEFAULT FALSE,
       checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE sync_console.tool_upgrades
+      ADD COLUMN IF NOT EXISTS installed_date TEXT,
+      ADD COLUMN IF NOT EXISTS installed_commit TEXT,
+      ADD COLUMN IF NOT EXISTS latest_date TEXT,
+      ADD COLUMN IF NOT EXISTS latest_commit TEXT;
     CREATE TABLE IF NOT EXISTS sync_console.tool_upgrade_proposals (
       proposal_id TEXT PRIMARY KEY,
       tool_key TEXT NOT NULL,
@@ -1203,16 +1313,20 @@ export async function upsertToolUpgradeSnapshotInDb(record: ToolUpgradeRecord): 
   await ensureToolUpgradesSchema(pool);
   await pool.query(
     `INSERT INTO sync_console.tool_upgrades (
-       tool_key, display_name, ecosystem, installed_version, latest_version,
-       release_url, release_title, release_published_at, release_news,
-       upgrade_available, checked_at
+       tool_key, display_name, ecosystem, installed_version, installed_date, installed_commit,
+       latest_version, latest_date, latest_commit, release_url, release_title,
+       release_published_at, release_news, upgrade_available, checked_at
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::timestamptz)
      ON CONFLICT (tool_key) DO UPDATE
      SET display_name = EXCLUDED.display_name,
          ecosystem = EXCLUDED.ecosystem,
          installed_version = EXCLUDED.installed_version,
+         installed_date = EXCLUDED.installed_date,
+         installed_commit = EXCLUDED.installed_commit,
          latest_version = EXCLUDED.latest_version,
+         latest_date = EXCLUDED.latest_date,
+         latest_commit = EXCLUDED.latest_commit,
          release_url = EXCLUDED.release_url,
          release_title = EXCLUDED.release_title,
          release_published_at = EXCLUDED.release_published_at,
@@ -1224,7 +1338,11 @@ export async function upsertToolUpgradeSnapshotInDb(record: ToolUpgradeRecord): 
       record.displayName,
       record.ecosystem,
       record.installedVersion,
+      record.installedDate ?? null,
+      record.installedCommit ?? null,
       record.latestVersion,
+      record.latestDate ?? null,
+      record.latestCommit ?? null,
       record.releaseUrl,
       record.releaseTitle,
       record.releasePublishedAt,
@@ -1244,7 +1362,11 @@ export async function listToolUpgradesFromDb(): Promise<ToolUpgradeRecord[]> {
     display_name: string;
     ecosystem: string;
     installed_version: string | null;
+    installed_date: string | null;
+    installed_commit: string | null;
     latest_version: string | null;
+    latest_date: string | null;
+    latest_commit: string | null;
     release_url: string | null;
     release_title: string | null;
     release_published_at: string | null;
@@ -1252,9 +1374,9 @@ export async function listToolUpgradesFromDb(): Promise<ToolUpgradeRecord[]> {
     upgrade_available: boolean;
     checked_at: string | Date;
   }>(
-    `SELECT tool_key, display_name, ecosystem, installed_version, latest_version,
-            release_url, release_title, release_published_at, release_news,
-            upgrade_available, checked_at
+    `SELECT tool_key, display_name, ecosystem, installed_version, installed_date, installed_commit,
+            latest_version, latest_date, latest_commit, release_url, release_title,
+            release_published_at, release_news, upgrade_available, checked_at
      FROM sync_console.tool_upgrades
      ORDER BY upgrade_available DESC, tool_key ASC`
   );
@@ -1263,7 +1385,11 @@ export async function listToolUpgradesFromDb(): Promise<ToolUpgradeRecord[]> {
     displayName: row.display_name,
     ecosystem: row.ecosystem,
     installedVersion: row.installed_version,
+    installedDate: row.installed_date ?? null,
+    installedCommit: row.installed_commit ?? null,
     latestVersion: row.latest_version,
+    latestDate: row.latest_date ?? row.release_published_at ?? null,
+    latestCommit: row.latest_commit ?? null,
     releaseUrl: row.release_url,
     releaseTitle: row.release_title,
     releasePublishedAt: row.release_published_at,

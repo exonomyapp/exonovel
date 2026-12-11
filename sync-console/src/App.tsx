@@ -34,6 +34,9 @@ interface WorkspaceAuthStatus {
   source: 'env' | 'claimed' | 'unclaimed';
   unlocked: boolean;
   aiStudioRestricted?: boolean;
+  repo?: string;
+  baseBranch?: string;
+  siteUrl?: string;
 }
 
 export default function App() {
@@ -51,10 +54,17 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<SyncConsoleTopTab>('sync');
   const [uiPrefsLoaded, setUiPrefsLoaded] = useState<boolean>(false);
   const [indexedDocPrefs, setIndexedDocPrefs] = useState<IndexedDocPrefs>({
+    memSubTab: 'activity',
+    memTimeWindow: 'all',
+    memExpandedServers: {},
+    memExpandedSessionEvents: {},
     indexedDocPath: null,
     indexedDocSearch: '',
     indexedDocKind: 'all',
     indexedDocPaneOpen: true,
+    indexedDocListCollapsed: false,
+    indexedDocMode: 'rendered',
+    memSelectedCrate: '',
     memQueryOpen: false,
     memQueryEngine: 'code',
     memQueryInput: '.*Sync.*',
@@ -85,10 +95,17 @@ export default function App() {
           ? tryReadJsonSafe<{
               theme?: string;
               activeTab?: string;
+              memSubTab?: IndexedDocPrefs['memSubTab'];
+              memTimeWindow?: IndexedDocPrefs['memTimeWindow'];
+              memExpandedServers?: Record<string, boolean>;
+              memExpandedSessionEvents?: Record<string, boolean>;
               indexedDocPath?: string | null;
               indexedDocSearch?: string;
               indexedDocKind?: string;
               indexedDocPaneOpen?: boolean;
+              indexedDocListCollapsed?: boolean;
+              indexedDocMode?: IndexedDocPrefs['indexedDocMode'];
+              memSelectedCrate?: string;
               memQueryOpen?: boolean;
               memQueryEngine?: 'code' | 'docs';
               memQueryInput?: string;
@@ -105,7 +122,39 @@ export default function App() {
             if (data.activeTab === 'memory' || data.activeTab === 'sync') {
               setActiveTab(data.activeTab);
             }
+            const validSubTab =
+              data.memSubTab === 'architecture' ||
+              data.memSubTab === 'docs' ||
+              data.memSubTab === 'lessons' ||
+              data.memSubTab === 'sessions'
+                ? data.memSubTab
+                : 'activity';
+            const validTimeWindow =
+              data.memTimeWindow === '1h' ||
+              data.memTimeWindow === '24h' ||
+              data.memTimeWindow === '7d' ||
+              data.memTimeWindow === '30d'
+                ? data.memTimeWindow
+                : 'all';
+            const validDocMode =
+              data.indexedDocMode === 'raw' || data.indexedDocMode === 'edit'
+                ? data.indexedDocMode
+                : 'rendered';
             setIndexedDocPrefs({
+              memSubTab: validSubTab,
+              memTimeWindow: validTimeWindow,
+              memExpandedServers:
+                data.memExpandedServers &&
+                typeof data.memExpandedServers === 'object' &&
+                !Array.isArray(data.memExpandedServers)
+                  ? data.memExpandedServers
+                  : {},
+              memExpandedSessionEvents:
+                data.memExpandedSessionEvents &&
+                typeof data.memExpandedSessionEvents === 'object' &&
+                !Array.isArray(data.memExpandedSessionEvents)
+                  ? data.memExpandedSessionEvents
+                  : {},
               indexedDocPath:
                 typeof data.indexedDocPath === 'string' && data.indexedDocPath.trim()
                   ? data.indexedDocPath.trim()
@@ -120,6 +169,13 @@ export default function App() {
                 typeof data.indexedDocPaneOpen === 'boolean'
                   ? data.indexedDocPaneOpen
                   : true,
+              indexedDocListCollapsed:
+                typeof data.indexedDocListCollapsed === 'boolean'
+                  ? data.indexedDocListCollapsed
+                  : false,
+              indexedDocMode: validDocMode,
+              memSelectedCrate:
+                typeof data.memSelectedCrate === 'string' ? data.memSelectedCrate : '',
               memQueryOpen:
                 typeof data.memQueryOpen === 'boolean' ? data.memQueryOpen : false,
               memQueryEngine: data.memQueryEngine === 'docs' ? 'docs' : 'code',
@@ -161,7 +217,7 @@ export default function App() {
       credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        'X-Requested-With': 'exonovel-sync',
+        'X-Requested-With': 'workspace-sync',
       },
       body: JSON.stringify(patch),
     }).catch(() => {});
@@ -174,7 +230,7 @@ export default function App() {
       credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        'X-Requested-With': 'exonovel-sync',
+        'X-Requested-With': 'workspace-sync',
       },
       body: JSON.stringify({ activeTab: nextTab }),
     }).catch(() => {});
@@ -210,7 +266,7 @@ export default function App() {
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'exonovel-sync',
+          'X-Requested-With': 'workspace-sync',
         },
         body: JSON.stringify({ theme: next ? 'dark' : 'light' }),
       }).catch(() => {});
@@ -338,7 +394,7 @@ export default function App() {
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'exonovel-sync',
+          'X-Requested-With': 'workspace-sync',
         },
         body: JSON.stringify({ passcode }),
       });
@@ -365,7 +421,7 @@ export default function App() {
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'exonovel-sync',
+          'X-Requested-With': 'workspace-sync',
           ...(memoryTokenRef.current
             ? { Authorization: `Bearer ${memoryTokenRef.current}` }
             : {}),
@@ -392,12 +448,21 @@ export default function App() {
     try {
       const data: SyncConsoleReportData = controls.getReportData();
       const stamp = data.capturedAt.replace(/[:.]/g, '-');
-      const filename = `exonovel-sync-report-${stamp}.md`;
+      const reportRepo = data.githubStatus?.repo || authStatus?.repo || 'workspace';
+      const reportPrefix =
+        reportRepo
+          .split('/')
+          .pop()
+          ?.toLowerCase()
+          .replace(/[^a-z0-9_-]/g, '-') || 'workspace';
+      const filename = `${reportPrefix}-sync-report-${stamp}.md`;
       const selectedSet = new Set(data.selectedPaths);
       const selectedUntrackSet = new Set(data.selectedUntrackPaths);
+      const liveSiteUrl =
+        data.prodProbe?.siteUrl || data.githubStatus?.siteUrl || authStatus?.siteUrl || '';
 
       const lines: string[] = [
-        '# ExoNovel Sync Console Report',
+        '# Sync Console Report',
         '',
         `- Captured At: ${data.capturedAt}`,
         `- Theme Mode: ${darkMode ? 'Dark' : 'Light'}`,
@@ -433,7 +498,12 @@ export default function App() {
           ''
         );
 
-        lines.push('### Live Website Probe (`https://exonovel.exosystems.net`)', '');
+        lines.push(
+          liveSiteUrl
+            ? `### Live Website Probe (\`${liveSiteUrl}\`)`
+            : '### Live Website Probe',
+          ''
+        );
         if (!data.prodProbe) {
           lines.push('- Probe status: pending / unavailable', '');
         } else {
@@ -484,7 +554,7 @@ export default function App() {
       lines.push(
         '## Diff Overview & Active Filters',
         '',
-        `- Category Counts: All (${data.countsByCategory.all}), ExoNovel App & CI (${data.countsByCategory.app}), Sync Console (${data.countsByCategory.console}), Superseded (${data.countsByCategory.superseded}), Ignored (${data.countsByCategory.ignored})`,
+        `- Category Counts: All (${data.countsByCategory.all}), App & CI (${data.countsByCategory.app}), Sync Console (${data.countsByCategory.console}), Superseded (${data.countsByCategory.superseded}), Ignored (${data.countsByCategory.ignored})`,
         `- Active Category Tab: ${data.categoryFilter}`,
         `- Selection Scope: ${data.selectionScope}`,
         `- Filter To Selected Checked: ${data.filterBySelectedScope ? 'Yes' : 'No'}`,
@@ -628,16 +698,18 @@ export default function App() {
     } finally {
       setExportingReport(false);
     }
-  }, [authStatus?.unlocked, darkMode]);
+  }, [authStatus?.repo, authStatus?.siteUrl, authStatus?.unlocked, darkMode]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]">
       <header className="sticky top-0 z-30 h-14 px-3 sm:px-6 border-b border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/95 dark:bg-[#111317]/95 backdrop-blur-sm flex items-center justify-between gap-4 sm:gap-8">
         <span className="font-display text-base sm:text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap truncate">
-          Update{' '}
-          <span className="font-mono text-xs sm:text-sm font-medium">
-            exonomyapp/exonovel
-          </span>
+          Sync Console
+          {authStatus?.repo && (
+            <span className="ml-2 font-mono text-xs sm:text-sm font-medium text-[#57534E] dark:text-[#9CA3AF]">
+              {authStatus.repo}
+            </span>
+          )}
         </span>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -741,7 +813,7 @@ export default function App() {
             </div>
             <p className="mt-2 text-sm text-[#57534E] dark:text-[#9CA3AF]">
               {error ||
-                'The ExoNovel Sync Console is locked to AI Studio preview workspaces and cannot be accessed from external hosts.'}
+                'Sync Console is locked to AI Studio preview workspaces and cannot be accessed from external hosts.'}
             </p>
           </div>
         ) : authStatus.unlocked ? (
@@ -841,7 +913,7 @@ export default function App() {
             </h1>
             <p className="mt-2 text-sm text-[#57534E] dark:text-[#9CA3AF]">
               {authStatus.claimed
-                ? 'Enter workspace passcode to review diffs, pull main updates, and push changes to exonomyapp/exonovel.'
+                ? `Enter workspace passcode to review diffs, pull ${authStatus.baseBranch || 'main'} updates, and push changes${authStatus.repo ? ` to ${authStatus.repo}` : ''}.`
                 : 'Set a workspace passcode to protect GitHub sync actions (browser session stays unlocked for 7 days).'}
             </p>
 

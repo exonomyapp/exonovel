@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -96,8 +97,37 @@ def fetch_upstream_commit_meta(timeout: float = 12.0) -> dict[str, str] | None:
         return None
 
 
-def fetch_upstream_raw(rel_path: str, timeout: float = 15.0) -> bytes:
-    url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{UPSTREAM_BRANCH}/{rel_path}"
+def fetch_upstream_commit_meta_at(ref: str, timeout: float = 12.0) -> dict[str, str] | None:
+    ref_clean = (ref or "").strip()
+    if not ref_clean:
+        return None
+    url = f"https://api.github.com/repos/{UPSTREAM_REPO}/commits/{ref_clean}"
+    req = urllib.request.Request(url, headers=_github_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            top = json.loads(resp.read().decode("utf-8"))
+            if isinstance(top, dict) and top.get("sha"):
+                return {
+                    "commit_sha": str(top.get("sha") or ""),
+                    "commit_date": str(
+                        top.get("commit", {}).get("committer", {}).get("date") or ""
+                    ),
+                    "commit_message": str(
+                        top.get("commit", {}).get("message") or ""
+                    ).splitlines()[0],
+                }
+    except Exception:
+        return None
+    return None
+
+
+def fetch_upstream_raw(
+    rel_path: str,
+    timeout: float = 15.0,
+    ref: str | None = None,
+) -> bytes:
+    target_ref = (ref or UPSTREAM_BRANCH).strip() or UPSTREAM_BRANCH
+    url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{target_ref}/{rel_path}"
     req = urllib.request.Request(url, headers={"User-Agent": "ExoNovel-Memory-Sync"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
@@ -137,8 +167,17 @@ def resolve_julia_hf_meta(repo: str = "SupersonicLabs/Julia-1-ONNX", timeout: fl
         }
 
 
-def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
+def parse_memory_specs_from_rehydrate(
+    rehydrate_text: str,
+    allow_dynamic_release_lookup: bool = True,
+    pinned_tooling: dict | None = None,
+) -> dict:
     """Extract only memory + OpenCode binary specs from Excalidraw-rs rehydrate.sh (never Archon/Factory)."""
+    pinned = pinned_tooling if isinstance(pinned_tooling, dict) else {}
+    pinned_cbm_ver = str(pinned.get("codebase_memory_version") or "v0.12.1").strip() or "v0.12.1"
+    pinned_oc_ver = str(pinned.get("opencode_version") or "2.4.4").strip().lstrip("v") or "2.4.4"
+    pinned_oc_sha = str(pinned.get("opencode_sha256") or "").strip().lower()
+
     shell_vars: dict[str, str] = {}
     for line in rehydrate_text.splitlines():
         m = re.match(r'^\s*([A-Z0-9_]+)\s*=\s*"([^"\n$]+)"\s*$', line)
@@ -166,10 +205,13 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
     if tar_matches:
         raw_tag = expand_vars(tar_matches[0])
         if _has_unexpanded_var(raw_tag):
-            try:
-                raw_tag = resolve_latest_github_release("DeusData/codebase-memory-mcp") or "v0.12.1"
-            except Exception:
-                raw_tag = "v0.12.1"
+            if allow_dynamic_release_lookup:
+                try:
+                    raw_tag = resolve_latest_github_release("DeusData/codebase-memory-mcp") or pinned_cbm_ver
+                except Exception:
+                    raw_tag = pinned_cbm_ver
+            else:
+                raw_tag = pinned_cbm_ver
         cbm_ver = raw_tag
         cbm_tar_url = (
             f"https://github.com/DeusData/codebase-memory-mcp/releases/download/"
@@ -183,7 +225,7 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
     if chk_matches:
         raw_chk_tag = expand_vars(chk_matches[0])
         if _has_unexpanded_var(raw_chk_tag):
-            raw_chk_tag = cbm_ver or "v0.12.1"
+            raw_chk_tag = cbm_ver or pinned_cbm_ver
         cbm_checksum_url = (
             f"https://github.com/DeusData/codebase-memory-mcp/releases/download/"
             f"{raw_chk_tag}/checksums.txt"
@@ -203,10 +245,15 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
     if oc_matches:
         expanded_tag = expand_vars(oc_matches[0])
         if _has_unexpanded_var(expanded_tag):
-            try:
-                expanded_tag = resolve_latest_github_release("anomalyco/opencode") or "v2.4.3"
-            except Exception:
-                expanded_tag = "v2.4.3"
+            if allow_dynamic_release_lookup:
+                try:
+                    expanded_tag = resolve_latest_github_release("anomalyco/opencode") or f"v{pinned_oc_ver}"
+                except Exception:
+                    expanded_tag = f"v{pinned_oc_ver}"
+            else:
+                expanded_tag = f"v{pinned_oc_ver}"
+                if not opencode_sha256 and pinned_oc_sha:
+                    opencode_sha256 = pinned_oc_sha
         opencode_tar_url = (
             f"https://github.com/anomalyco/opencode/releases/download/"
             f"{expanded_tag}/opencode-linux-x64.tar.gz"
@@ -225,7 +272,9 @@ def parse_memory_specs_from_rehydrate(rehydrate_text: str) -> dict:
             except Exception:
                 opencode_sha256 = ""
     else:
-        opencode_ver = opencode_ver or "2.4.3"
+        opencode_ver = opencode_ver or pinned_oc_ver
+        if not opencode_sha256 and opencode_ver == pinned_oc_ver:
+            opencode_sha256 = pinned_oc_sha
         opencode_tar_url = (
             f"https://github.com/anomalyco/opencode/releases/download/"
             f"v{opencode_ver}/opencode-linux-x64.tar.gz"
@@ -331,23 +380,83 @@ def extract_extra_ddl_from_sync_py(sync_text: str) -> list[str]:
     return extra
 
 
+def _extract_top_level_imports(text: str) -> set[str]:
+    tree = ast.parse(text)
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                roots.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            roots.add(node.module.split(".", 1)[0])
+    return roots
+
+
+def _top_level_defs(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+    return names
+
+
+def _has_relative_imports(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            return True
+    return False
+
+
+def _collect_string_literals(tree: ast.Module) -> set[str]:
+    vals: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            vals.add(node.value)
+    return vals
+
+
+def _calls_attribute(tree: ast.Module, obj_name: str, attr_name: str) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (
+                node.func.attr == attr_name
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == obj_name
+            ):
+                return True
+    return False
+
+
 def validate_ladybug_server_script(text: str) -> tuple[bool, str]:
     try:
-        compile(text, "ladybug_memory_mcp.py", "exec")
+        tree = ast.parse(text, filename="ladybug_memory_mcp.py")
     except SyntaxError as exc:
         return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
-    if "uvicorn.run" not in text or "build_starlette_app" not in text:
-        return False, "Missing expected Starlette/Uvicorn entrypoint"
+    if _has_relative_imports(tree):
+        return False, "Relative imports are unsupported in standalone runtime scripts"
+    defs = _top_level_defs(tree)
+    missing_defs = [fn for fn in ("build_starlette_app", "main") if fn not in defs]
+    if missing_defs:
+        return False, f"Missing required entrypoint(s): {', '.join(missing_defs)}"
+    if not _calls_attribute(tree, "uvicorn", "run"):
+        return False, "Missing uvicorn.run(...) ASGI launch call"
+    strings = _collect_string_literals(tree)
+    missing_routes = [r for r in ("/health", "/mcp") if r not in strings]
+    if missing_routes:
+        return False, f"Missing required HTTP/MCP route(s): {', '.join(missing_routes)}"
     return True, "ok"
 
 
 def validate_sync_script_interface(text: str) -> tuple[bool, str]:
     try:
-        compile(text, "sync_ladybug_memory.py", "exec")
+        tree = ast.parse(text, filename="sync_ladybug_memory.py")
     except SyntaxError as exc:
         return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
-    required = ("def ensure_schema", "def sync_connection")
-    missing = [r for r in required if r not in text]
+    if _has_relative_imports(tree):
+        return False, "Relative imports are unsupported in standalone sync scripts"
+    defs = _top_level_defs(tree)
+    required = ("ensure_schema", "sync_connection", "enrich_doc_rows")
+    missing = [r for r in required if r not in defs]
     if missing:
         return False, f"Missing expected helpers: {', '.join(missing)}"
     return True, "ok"
@@ -355,11 +464,23 @@ def validate_sync_script_interface(text: str) -> tuple[bool, str]:
 
 def validate_decision_server_script(text: str) -> tuple[bool, str]:
     try:
-        compile(text, "decision_mcp.py", "exec")
+        tree = ast.parse(text, filename="decision_mcp.py")
     except SyntaxError as exc:
         return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
-    if "uvicorn.run" not in text or "build_starlette_app" not in text or "run_decisions" not in text:
-        return False, "Missing expected Starlette/ONNX Decision entrypoint"
+    if _has_relative_imports(tree):
+        return False, "Relative imports are unsupported in standalone runtime scripts"
+    defs = _top_level_defs(tree)
+    missing_defs = [
+        fn for fn in ("build_starlette_app", "main", "run_decisions") if fn not in defs
+    ]
+    if missing_defs:
+        return False, f"Missing required entrypoint(s): {', '.join(missing_defs)}"
+    if not _calls_attribute(tree, "uvicorn", "run"):
+        return False, "Missing uvicorn.run(...) ASGI launch call"
+    strings = _collect_string_literals(tree)
+    missing_routes = [r for r in ("/health", "/decide", "/mcp") if r not in strings]
+    if missing_routes:
+        return False, f"Missing required HTTP/MCP route(s): {', '.join(missing_routes)}"
     return True, "ok"
 
 

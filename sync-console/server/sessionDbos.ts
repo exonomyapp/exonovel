@@ -16,6 +16,7 @@ import {
 } from './neonDb.ts';
 
 export type SessionEventStatus = 'completed' | 'in_progress' | 'blocked' | 'failed';
+export type SessionEventSort = 'newest' | 'oldest' | 'author' | 'action' | 'status';
 
 export interface SessionEventInput {
   eventId?: string;
@@ -58,6 +59,10 @@ export interface SessionSqlQueryResult {
   columns: string[];
   rows: Array<Record<string, unknown>>;
   rowCount: number;
+  page: number;
+  pageSize: number;
+  totalRows: number;
+  totalPages: number;
   durationMs: number;
   sql: string;
 }
@@ -111,8 +116,7 @@ export const SESSION_SQL_PRESETS: SessionSqlPreset[] = [
     description: 'Latest shared session activity paired with DBOS workflow status.',
     sql: `SELECT id, author_email, action_type, title, status, workflow_id, dbos_workflow_status, created_at
 FROM sync_console.session_events_view
-ORDER BY created_at DESC
-LIMIT 50;`,
+ORDER BY created_at DESC;`,
   },
   {
     id: 'by-author',
@@ -148,8 +152,7 @@ ORDER BY event_count DESC, action_type ASC;`,
        application_version,
        TO_TIMESTAMP(created_at / 1000.0) AS started_at
 FROM dbos.workflow_status
-ORDER BY created_at DESC
-LIMIT 50;`,
+ORDER BY created_at DESC;`,
   },
   {
     id: 'chat-history',
@@ -165,8 +168,7 @@ LIMIT 50;`,
        created_at
 FROM sync_console.session_events_view
 WHERE action_type IN ('chat-turn', 'decision', 'discussion')
-ORDER BY created_at DESC, id DESC
-LIMIT 50;`,
+ORDER BY created_at DESC, id DESC;`,
   },
   {
     id: 'workspace-heads',
@@ -177,8 +179,7 @@ LIMIT 50;`,
        tree_count,
        updated_at
 FROM sync_console.workspace_heads
-ORDER BY updated_at DESC
-LIMIT 50;`,
+ORDER BY updated_at DESC;`,
   },
   {
     id: 'tool-upgrades',
@@ -246,13 +247,13 @@ export function resolveDefaultAuthorEmail(): string {
     resolvedPatAuthorEmail,
     process.env.GIT_AUTHOR_EMAIL,
     process.env.ADMIN_EMAIL,
-    'workspace@exonovel.local',
+    'workspace@sync.local',
   ];
   for (const item of candidates) {
     const trimmed = typeof item === 'string' ? item.trim() : '';
     if (trimmed) return trimmed.slice(0, 200);
   }
-  return 'workspace@exonovel.local';
+  return 'workspace@sync.local';
 }
 
 function normalizeStatus(raw: unknown): SessionEventStatus {
@@ -409,45 +410,6 @@ export async function ensureSessionEventsSchema(poolArg?: Pool | null): Promise<
       CREATE INDEX IF NOT EXISTS session_events_search_gin_idx
         ON sync_console.session_events USING GIN (search_tsv);
     `);
-
-    // Ensure existing pre-migration tables also enforce left(..., 250000) inside search_tsv
-    // so arbitrarily long TEXT summaries never hit PostgreSQL's 1,048,575-byte tsvector cap.
-    try {
-      const exprRes = await pool.query<{ expr: string | null }>(
-        `SELECT pg_get_expr(d.adbin, d.adrelid) AS expr
-         FROM pg_attribute a
-         JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-         JOIN pg_class c ON c.oid = a.attrelid
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'sync_console'
-           AND c.relname = 'session_events'
-           AND a.attname = 'search_tsv'
-         LIMIT 1`
-      );
-      const currentExpr = exprRes.rows[0]?.expr || '';
-      if (currentExpr && !currentExpr.includes('250000')) {
-        await pool.query(`
-          ALTER TABLE sync_console.session_events
-          ALTER COLUMN search_tsv
-          SET EXPRESSION AS (
-            to_tsvector(
-              'english',
-              left(
-                coalesce(author_email, '') || ' ' ||
-                coalesce(action_type, '') || ' ' ||
-                coalesce(title, '') || ' ' ||
-                coalesce(summary, '') || ' ' ||
-                coalesce(files_text, ''),
-                250000
-              )
-            )
-          );
-        `);
-      }
-    } catch {
-      // Non-fatal on mocked pools or already-migrated schemas
-    }
-
     sessionSchemaReady = true;
   }
 
@@ -622,7 +584,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
     let dbosWorkflowTableReady = false;
 
     if (!unpooledUrl) {
-      lastDbosInitError = 'Unpooled Neon PostgreSQL connection string is not configured.';
+      lastDbosInitError = 'PostgreSQL connection string for workflow runtime is not configured.';
       return {
         dbosInitialized: DBOS.isInitialized(),
         dbosSdkVersion: getDbosSdkVersion(),
@@ -639,7 +601,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
     try {
       if (!DBOS.isInitialized()) {
         DBOS.setConfig({
-          name: 'exonovel-sync-console',
+          name: 'sync-console',
           applicationVersion: '1.0.0',
           systemDatabaseUrl: unpooledUrl,
           systemDatabaseSchemaName: 'dbos',
@@ -1091,10 +1053,28 @@ export async function runToolUpgradeWatchWorkflowExecution(
   };
 }
 
+function resolveSessionEventOrderBy(sort?: string): string {
+  switch (sort) {
+    case 'oldest':
+      return 'ORDER BY e.created_at ASC, e.id ASC';
+    case 'author':
+      return 'ORDER BY LOWER(e.author_email) ASC, e.created_at DESC, e.id DESC';
+    case 'action':
+      return 'ORDER BY LOWER(e.action_type) ASC, e.created_at DESC, e.id DESC';
+    case 'status':
+      return "ORDER BY CASE e.status WHEN 'failed' THEN 0 WHEN 'blocked' THEN 1 WHEN 'in_progress' THEN 2 ELSE 3 END, e.created_at DESC, e.id DESC";
+    case 'newest':
+    default:
+      return 'ORDER BY e.created_at DESC, e.id DESC';
+  }
+}
+
 export async function listSessionEvents(filters?: {
   authorEmail?: string;
   actionType?: string;
   q?: string;
+  since?: string | null;
+  sort?: SessionEventSort | string;
   limit?: number;
 }): Promise<SessionEventRecord[]> {
   const pool = await getSessionSchemaPool();
@@ -1134,6 +1114,15 @@ export async function listSessionEvents(filters?: {
     );
   }
 
+  const rawSince = typeof filters?.since === 'string' ? filters.since.trim() : '';
+  if (rawSince) {
+    const parsedMs = Date.parse(rawSince);
+    if (!Number.isNaN(parsedMs)) {
+      params.push(new Date(parsedMs).toISOString());
+      clauses.push(`e.created_at >= $${params.length}::timestamptz`);
+    }
+  }
+
   const rawLimit = Number(filters?.limit ?? 50);
   const safeLimit = Number.isFinite(rawLimit)
     ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
@@ -1141,6 +1130,7 @@ export async function listSessionEvents(filters?: {
   params.push(safeLimit);
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const orderBySql = resolveSessionEventOrderBy(filters?.sort);
   const dbosJoin = dbosWorkflowTableReady
     ? `LEFT JOIN dbos.workflow_status w ON w.workflow_uuid = e.workflow_id`
     : '';
@@ -1165,7 +1155,7 @@ export async function listSessionEvents(filters?: {
      FROM sync_console.session_events e
      ${dbosJoin}
      ${whereSql}
-     ORDER BY e.created_at DESC, e.id DESC
+     ${orderBySql}
      LIMIT $${params.length}`,
     params
   );
@@ -1504,17 +1494,32 @@ export function validateReadOnlySessionSql(rawSql: string): string {
 
 export async function executeReadOnlySessionSql(
   rawSql: string,
-  maxRows = 200
+  pageOrOpts: number | { page?: number; pageSize?: number } = 1,
+  pageSizeArg = 200
 ): Promise<SessionSqlQueryResult> {
   const cleanSql = validateReadOnlySessionSql(rawSql);
-  const safeMaxRows = Math.max(1, Math.min(250, Math.floor(maxRows)));
+  const rawPage =
+    typeof pageOrOpts === 'object' && pageOrOpts !== null
+      ? Number(pageOrOpts.page ?? 1)
+      : Number(pageOrOpts);
+  const rawPageSize =
+    typeof pageOrOpts === 'object' && pageOrOpts !== null
+      ? Number(pageOrOpts.pageSize ?? pageSizeArg)
+      : Number(pageSizeArg);
+
+  const requestedPage = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+  const safePageSize = Number.isFinite(rawPageSize)
+    ? Math.max(1, Math.min(200, Math.floor(rawPageSize)))
+    : 200;
+
   const pool = await getSessionSchemaPool();
   if (!pool) {
-    throw new Error('Neon database connection is unavailable.');
+    throw new Error('PostgreSQL connection is unavailable.');
   }
   await ensureSessionEventsSchema(pool);
 
-  const wrappedSql = `SELECT * FROM (${cleanSql}) AS _session_query_view LIMIT $1`;
+  const countSql = `SELECT COUNT(*)::int AS total_rows FROM (${cleanSql}) AS _session_query_count`;
+  const wrappedSql = `SELECT * FROM (${cleanSql}) AS _session_query_view LIMIT $1 OFFSET $2`;
   const started = Date.now();
 
   const poolWithConnect = pool as unknown as {
@@ -1522,24 +1527,47 @@ export async function executeReadOnlySessionSql(
     query: (text: string, values?: unknown[]) => Promise<QueryResult<Record<string, unknown>>>;
   };
 
+  const runPaginatedTransaction = async (
+    runner: {
+      query: (text: string, values?: unknown[]) => Promise<QueryResult<Record<string, unknown>>>;
+    }
+  ): Promise<SessionSqlQueryResult> => {
+    const countRes = await runner.query(countSql);
+    const totalRows = Math.max(
+      0,
+      Number.parseInt(String(countRes.rows[0]?.total_rows ?? 0), 10) || 0
+    );
+    const totalPages = Math.max(1, Math.ceil(totalRows / safePageSize));
+    const page = Math.max(1, Math.min(requestedPage, totalPages));
+    const offset = (page - 1) * safePageSize;
+
+    const res = await runner.query(wrappedSql, [safePageSize, offset]);
+    const columns =
+      res.fields?.map((f) => f.name) ||
+      (res.rows[0] ? Object.keys(res.rows[0]) : []);
+
+    return {
+      ok: true,
+      columns,
+      rows: res.rows || [],
+      rowCount: res.rows?.length ?? 0,
+      page,
+      pageSize: safePageSize,
+      totalRows,
+      totalPages,
+      durationMs: Math.max(1, Date.now() - started),
+      sql: cleanSql,
+    };
+  };
+
   if (typeof poolWithConnect.connect === 'function') {
     const client = await poolWithConnect.connect();
     try {
       await client.query('BEGIN READ ONLY');
       await client.query(`SET LOCAL statement_timeout = '3000ms'`);
-      const res = await client.query<Record<string, unknown>>(wrappedSql, [safeMaxRows]);
+      const out = await runPaginatedTransaction(client);
       await client.query('COMMIT');
-      const columns =
-        res.fields?.map((f) => f.name) ||
-        (res.rows[0] ? Object.keys(res.rows[0]) : []);
-      return {
-        ok: true,
-        columns,
-        rows: res.rows || [],
-        rowCount: res.rows?.length ?? 0,
-        durationMs: Math.max(1, Date.now() - started),
-        sql: cleanSql,
-      };
+      return out;
     } catch (err) {
       try {
         await client.query('ROLLBACK');
@@ -1552,23 +1580,13 @@ export async function executeReadOnlySessionSql(
     }
   }
 
-  // Fallback for mock pools without connect()
+  // Direct query runner when Pool.connect() is omitted in isolated tests
   await poolWithConnect.query('BEGIN READ ONLY');
   try {
     await poolWithConnect.query(`SET LOCAL statement_timeout = '3000ms'`);
-    const res = await poolWithConnect.query(wrappedSql, [safeMaxRows]);
+    const out = await runPaginatedTransaction(poolWithConnect);
     await poolWithConnect.query('COMMIT');
-    const columns =
-      res.fields?.map((f) => f.name) ||
-      (res.rows[0] ? Object.keys(res.rows[0]) : []);
-    return {
-      ok: true,
-      columns,
-      rows: res.rows || [],
-      rowCount: res.rows?.length ?? 0,
-      durationMs: Math.max(1, Date.now() - started),
-      sql: cleanSql,
-    };
+    return out;
   } catch (err) {
     try {
       await poolWithConnect.query('ROLLBACK');

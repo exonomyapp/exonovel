@@ -54,7 +54,47 @@ function getPendingCommitPath(): string {
   return path.join(getSyncRootDir(), '.local', 'pending-commit.json');
 }
 
-const PRODUCTION_SITE_URL = 'https://exonovel.exosystems.net';
+function resolveRepositoryConfig(): {
+  owner: string;
+  repo: string;
+  baseBranch: string;
+} {
+  let owner = process.env.GITHUB_OWNER?.trim() || '';
+  let repo = process.env.GITHUB_REPO?.trim() || '';
+  const baseBranch = process.env.GITHUB_BASE_BRANCH?.trim() || 'main';
+
+  if (!owner || !repo) {
+    try {
+      const gitConfigPath = path.join(getSyncRootDir(), '.git', 'config');
+      if (fs.existsSync(gitConfigPath)) {
+        const raw = fs.readFileSync(gitConfigPath, 'utf8');
+        const m = raw.match(/github\.com[:/]([^/\s]+)\/([^/\s.]+?)(?:\.git)?\s*$/m);
+        if (m?.[1] && m?.[2]) {
+          owner = owner || m[1];
+          repo = repo || m[2];
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
+  return {
+    owner: owner || 'exonomyapp',
+    repo: repo || 'exonovel',
+    baseBranch,
+  };
+}
+
+export function getProductionSiteUrl(): string {
+  return (
+    process.env.PRODUCTION_SITE_URL?.trim() ||
+    process.env.PUBLIC_SITE_URL?.trim() ||
+    'https://exonovel.exosystems.net'
+  );
+}
+
+const PRODUCTION_SITE_URL = getProductionSiteUrl();
 
 export {
   getSyncConsoleUiPrefsFromDb as getSyncConsoleUiPrefs,
@@ -63,9 +103,10 @@ export {
   type SyncConsoleUiPrefs,
 } from './neonDb.ts';
 
-export const GITHUB_OWNER = 'exonomyapp';
-export const GITHUB_REPO = 'exonovel';
-export const GITHUB_BASE_BRANCH = 'main';
+const REPO_CONFIG = resolveRepositoryConfig();
+export const GITHUB_OWNER = REPO_CONFIG.owner;
+export const GITHUB_REPO = REPO_CONFIG.repo;
+export const GITHUB_BASE_BRANCH = REPO_CONFIG.baseBranch;
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
 
@@ -547,7 +588,7 @@ async function githubRequest<T>(
       Authorization: `Bearer ${options.token}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': GITHUB_API_VERSION,
-      'User-Agent': 'ExoNovel-Workspace-Sync',
+      'User-Agent': 'Workspace-Git-Sync',
       ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
@@ -676,7 +717,7 @@ function buildPreparedCommitSuggestion(
       commitMessage: authored.commitMessage,
       branchName:
         authored.branchName ||
-        `sync/exonovel-${new Date().toISOString().slice(0, 10)}`,
+        `sync/workspace-${new Date().toISOString().slice(0, 10)}`,
       prTitle: authored.prTitle || authored.commitMessage.split('\n')[0],
       prBody: authored.prBody || '',
       source: 'authored',
@@ -764,11 +805,11 @@ export async function probeProductionSite(): Promise<ProductionProbeResult> {
         } else if (!probe.ok) {
           note = `HTTP ${probe.status}`;
           ok = false;
-        } else if (!html.includes('ExoNovel')) {
-          note = `${probe.status} (Unexpected body)`;
+        } else if (!html.trim() || html.includes('Bad Gateway')) {
+          note = `${probe.status} (Empty/Unexpected body)`;
           ok = false;
         } else {
-          note = `${probe.status} (ExoNovel HTML)`;
+          note = `${probe.status} (HTML OK)`;
         }
       }
 
@@ -823,6 +864,7 @@ export interface GitHubSyncStatus {
   configured: boolean;
   repo: string;
   baseBranch: string;
+  siteUrl: string;
   tokenUser: string | null;
   scopes: string[] | null;
   permissions: {
@@ -898,6 +940,7 @@ export async function getGitHubSyncStatus(): Promise<GitHubSyncStatus> {
     configured: Boolean(token),
     repo: `${GITHUB_OWNER}/${GITHUB_REPO}`,
     baseBranch: GITHUB_BASE_BRANCH,
+    siteUrl: PRODUCTION_SITE_URL,
     tokenUser: null,
     scopes: null,
     permissions: null,
@@ -2396,7 +2439,7 @@ export async function syncWorkspaceToGitHub(
   ];
   const defaultBody = commitExtraLines
     ? `${commitExtraLines}\n\n---\nSynced ${resolvedFiles.length} updated/added file(s) and removed ${resolvedDeletePaths.length} file(s):\n\n${summaryLines.join('\n')}`
-    : `Synced ${resolvedFiles.length} updated/added file(s) and removed ${resolvedDeletePaths.length} file(s) from ExoNovel workspace:\n\n${summaryLines.join('\n')}`;
+    : `Synced ${resolvedFiles.length} updated/added file(s) and removed ${resolvedDeletePaths.length} file(s) from workspace:\n\n${summaryLines.join('\n')}`;
   const prBody = ((params.prBody || '').trim() || defaultBody).slice(0, 6000);
 
   const prRes = await githubRequest<{ number: number; html_url: string }>(

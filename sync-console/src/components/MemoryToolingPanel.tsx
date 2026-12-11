@@ -90,7 +90,11 @@ export interface ToolUpgradeRecord {
   displayName: string;
   ecosystem: string;
   installedVersion: string | null;
+  installedDate: string | null;
+  installedCommit: string | null;
   latestVersion: string | null;
+  latestDate: string | null;
+  latestCommit: string | null;
   releaseUrl: string | null;
   releaseTitle: string | null;
   releasePublishedAt: string | null;
@@ -253,6 +257,8 @@ export interface RetrievalMetrics {
 export interface MemoryActivityPayload {
   ok: boolean;
   checkedAt: string;
+  timeWindow?: SyncConsoleTimeWindow;
+  sinceIso?: string | null;
   servers: McpServerActivity[];
   events: McpActivityEvent[];
   codebaseStats: CodebaseRepoStats[];
@@ -303,6 +309,10 @@ export interface SessionSqlQueryResult {
   columns: string[];
   rows: Array<Record<string, unknown>>;
   rowCount: number;
+  page: number;
+  pageSize: number;
+  totalRows: number;
+  totalPages: number;
   durationMs: number;
   sql: string;
 }
@@ -320,12 +330,52 @@ export interface SessionEventsRuntimeStatus {
 }
 
 type MemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons' | 'sessions';
+export type SyncConsoleTimeWindow = '1h' | '24h' | '7d' | '30d' | 'all';
+export type SyncConsoleDocMode = 'rendered' | 'raw' | 'edit';
+
+const TIME_WINDOW_OPTIONS: Array<{ id: SyncConsoleTimeWindow; label: string }> = [
+  { id: '1h', label: '1h' },
+  { id: '24h', label: '24h' },
+  { id: '7d', label: '7d' },
+  { id: '30d', label: '30d' },
+  { id: 'all', label: 'All' },
+];
+
+function resolveTimeWindowSinceMs(win: SyncConsoleTimeWindow): number | null {
+  const now = Date.now();
+  if (win === '1h') return now - 60 * 60 * 1000;
+  if (win === '24h') return now - 24 * 60 * 60 * 1000;
+  if (win === '7d') return now - 7 * 24 * 60 * 60 * 1000;
+  if (win === '30d') return now - 30 * 24 * 60 * 60 * 1000;
+  return null;
+}
+
+function formatToolDateAndCommit(
+  dateStr?: string | null,
+  commitStr?: string | null
+): string {
+  let formattedDate = '—';
+  if (dateStr) {
+    const parsed = Date.parse(dateStr);
+    formattedDate = Number.isNaN(parsed)
+      ? dateStr.slice(0, 10)
+      : new Date(parsed).toISOString().slice(0, 10);
+  }
+  return commitStr ? `${formattedDate} (${commitStr})` : formattedDate;
+}
 
 export interface IndexedDocPrefs {
+  memSubTab?: MemorySubTab;
+  memTimeWindow?: SyncConsoleTimeWindow;
+  memExpandedServers?: Record<string, boolean>;
+  memExpandedSessionEvents?: Record<string, boolean>;
   indexedDocPath: string | null;
   indexedDocSearch: string;
   indexedDocKind: string;
   indexedDocPaneOpen: boolean;
+  indexedDocListCollapsed?: boolean;
+  indexedDocMode?: SyncConsoleDocMode;
+  memSelectedCrate?: string;
   memQueryOpen?: boolean;
   memQueryEngine?: 'code' | 'docs';
   memQueryInput?: string;
@@ -521,6 +571,8 @@ function ServerStatusDot({
 interface CollapsibleSectionCardProps {
   id: string;
   title: string;
+  headingLevel?: 'h2' | 'h3';
+  titleClassName?: string;
   icon?: ReactNode;
   rightMeta?: ReactNode;
   explanation: string;
@@ -536,6 +588,8 @@ interface CollapsibleSectionCardProps {
 function CollapsibleSectionCard({
   id,
   title,
+  headingLevel = 'h3',
+  titleClassName = 'text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2]',
   icon,
   rightMeta,
   explanation,
@@ -548,6 +602,7 @@ function CollapsibleSectionCard({
   children,
 }: CollapsibleSectionCardProps) {
   const showDivider = helpOpen || !collapsed;
+  const HeadingTag = headingLevel;
   return (
     <section
       className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-visible ${
@@ -561,17 +616,17 @@ function CollapsibleSectionCard({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           {icon}
-          <h3 className="min-w-0 flex items-center">
+          <HeadingTag className="min-w-0 flex items-center">
             <button
               type="button"
               onClick={onToggleCollapse}
               aria-expanded={!collapsed}
               aria-controls={`${id}-body`}
-              className="text-left text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate cursor-pointer focus:outline-none focus-visible:underline after:content-[''] after:absolute after:inset-0"
+              className={`text-left truncate cursor-pointer focus:outline-none focus-visible:underline after:content-[''] after:absolute after:inset-0 ${titleClassName}`}
             >
               {title}
             </button>
-          </h3>
+          </HeadingTag>
           <button
             type="button"
             onClick={onToggleHelp}
@@ -626,11 +681,13 @@ export function MemoryToolingPanel({
   indexedDocPrefs,
   onPatchIndexedDocPrefs,
 }: MemoryToolingPanelProps) {
-  const [subTab, setSubTab] = useState<MemorySubTab>('activity');
+  const [subTab, setSubTab] = useState<MemorySubTab>(indexedDocPrefs.memSubTab || 'activity');
+  const [timeWindow, setTimeWindow] = useState<SyncConsoleTimeWindow>(
+    indexedDocPrefs.memTimeWindow || 'all'
+  );
   const [status, setStatus] = useState<MemoryStatusSnapshot | null>(null);
   const [graph, setGraph] = useState<MemoryGraphPayload | null>(null);
   const [activity, setActivity] = useState<MemoryActivityPayload | null>(null);
-  const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -639,8 +696,11 @@ export function MemoryToolingPanel({
     'ladybug-memory': false,
     'codebase-memory': false,
     'decision-model': false,
+    ...(indexedDocPrefs.memExpandedServers || {}),
   });
-  const [selectedCrate, setSelectedCrate] = useState<string>('exonovel-app');
+  const [selectedCrate, setSelectedCrate] = useState<string>(
+    indexedDocPrefs.memSelectedCrate || ''
+  );
 
   // Docs & Search state (persisted via Neon sync_console.settings)
   const [docSearch, setDocSearch] = useState(indexedDocPrefs.indexedDocSearch);
@@ -653,14 +713,18 @@ export function MemoryToolingPanel({
   const [docPaneOpen, setDocPaneOpen] = useState<boolean>(
     indexedDocPrefs.indexedDocPaneOpen
   );
-  const [docListCollapsed, setDocListCollapsed] = useState(false);
+  const [docListCollapsed, setDocListCollapsed] = useState<boolean>(
+    Boolean(indexedDocPrefs.indexedDocListCollapsed)
+  );
   const [openDoc, setOpenDoc] = useState<{
     path: string;
     content: string;
     sizeBytes: number;
   } | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
-  const [docMode, setDocMode] = useState<'rendered' | 'raw' | 'edit'>('rendered');
+  const [docMode, setDocMode] = useState<SyncConsoleDocMode>(
+    indexedDocPrefs.indexedDocMode || 'rendered'
+  );
   const [docDraft, setDocDraft] = useState('');
   const [savingDoc, setSavingDoc] = useState(false);
   const [docSaveNotice, setDocSaveNotice] = useState<string | null>(null);
@@ -700,6 +764,57 @@ export function MemoryToolingPanel({
     [onPatchIndexedDocPrefs]
   );
 
+  const selectSubTab = useCallback(
+    (next: MemorySubTab) => {
+      setSubTab(next);
+      onPatchIndexedDocPrefs({ memSubTab: next });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const selectTimeWindow = useCallback(
+    (next: SyncConsoleTimeWindow) => {
+      setTimeWindow(next);
+      onPatchIndexedDocPrefs({ memTimeWindow: next });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const toggleServerExpanded = useCallback(
+    (serverName: string) => {
+      setExpandedServers((prev) => {
+        const next = { ...prev, [serverName]: !prev[serverName] };
+        onPatchIndexedDocPrefs({ memExpandedServers: next });
+        return next;
+      });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const selectCrate = useCallback(
+    (crateName: string) => {
+      setSelectedCrate(crateName);
+      onPatchIndexedDocPrefs({ memSelectedCrate: crateName });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const updateDocListCollapsed = useCallback(
+    (collapsed: boolean) => {
+      setDocListCollapsed(collapsed);
+      onPatchIndexedDocPrefs({ indexedDocListCollapsed: collapsed });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const selectDocMode = useCallback(
+    (nextMode: SyncConsoleDocMode) => {
+      setDocMode(nextMode);
+      onPatchIndexedDocPrefs({ indexedDocMode: nextMode });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
   // Decision & read-only memory query bench state
   const [evalType, setEvalType] = useState<'choice' | 'score' | 'noul'>('choice');
   const [evalQuestion, setEvalQuestion] = useState(
@@ -734,7 +849,6 @@ export function MemoryToolingPanel({
 
   // Lessons form & filter state
   const [lessonFilter, setLessonFilter] = useState('');
-  const [lessonSyncing, setLessonSyncing] = useState(false);
   const [newLessonId, setNewLessonId] = useState('');
   const [newLessonCategory, setNewLessonCategory] = useState('architecture');
   const [newLessonSummary, setNewLessonSummary] = useState('');
@@ -747,13 +861,29 @@ export function MemoryToolingPanel({
   const [availableAuthors, setAvailableAuthors] = useState<string[]>([]);
   const [availableActions, setAvailableActions] = useState<string[]>([]);
   const [sessionPresets, setSessionPresets] = useState<SessionSqlPreset[]>([]);
-  const [sessionLoading, setSessionLoading] = useState(false);
   const [sessionAuthorFilter, setSessionAuthorFilter] = useState('');
   const [sessionSelectedActions, setSessionSelectedActions] = useState<string[]>([]);
   const [actionDropdownOpen, setActionDropdownOpen] = useState(false);
   const actionDropdownRef = useRef<HTMLDivElement | null>(null);
   const [sessionSearchQuery, setSessionSearchQuery] = useState('');
+  const [sessionSort, setSessionSort] = useState<
+    'newest' | 'oldest' | 'author' | 'action' | 'status'
+  >('newest');
+  const [expandedSessionEventIds, setExpandedSessionEventIds] = useState<
+    Record<string, boolean>
+  >(indexedDocPrefs.memExpandedSessionEvents || {});
+  const toggleSessionEventExpanded = useCallback(
+    (eventId: string) => {
+      setExpandedSessionEventIds((prev) => {
+        const next = { ...prev, [eventId]: !prev[eventId] };
+        onPatchIndexedDocPrefs({ memExpandedSessionEvents: next });
+        return next;
+      });
+    },
+    [onPatchIndexedDocPrefs]
+  );
   const sessionFilterMountedRef = useRef(false);
+  const [defaultAuthorEmail, setDefaultAuthorEmail] = useState<string>('');
   const [newEventAuthor, setNewEventAuthor] = useState('');
   const [newEventAction, setNewEventAction] = useState('work');
   const [newEventStatus, setNewEventStatus] = useState<
@@ -764,8 +894,9 @@ export function MemoryToolingPanel({
   const [newEventFiles, setNewEventFiles] = useState('');
   const [savingSessionEvent, setSavingSessionEvent] = useState(false);
   const [sqlInput, setSqlInput] = useState(
-    `SELECT id, author_email, action_type, title, status, workflow_id, dbos_workflow_status, created_at\nFROM sync_console.session_events_view\nORDER BY created_at DESC\nLIMIT 50;`
+    `SELECT id, author_email, action_type, title, status, workflow_id, dbos_workflow_status, created_at\nFROM sync_console.session_events_view\nORDER BY created_at DESC;`
   );
+  const [sqlPage, setSqlPage] = useState<number>(1);
   const [sqlRunning, setSqlRunning] = useState(false);
   const [sqlError, setSqlError] = useState<string | null>(null);
   const [sqlResult, setSqlResult] = useState<SessionSqlQueryResult | null>(null);
@@ -780,6 +911,29 @@ export function MemoryToolingPanel({
   const [toolLastScanAt, setToolLastScanAt] = useState<string | null>(null);
   const [toolScanLoading, setToolScanLoading] = useState(false);
   const [actingProposalId, setActingProposalId] = useState<string | null>(null);
+
+  const openProposalCount = useMemo(
+    () => toolProposals.filter((p) => p.status === 'open').length,
+    [toolProposals]
+  );
+
+  const jumpToToolUpgrades = useCallback(() => {
+    selectSubTab('activity');
+    setCollapsedPanels((prev) => {
+      if (!prev['toolUpgrades']) return prev;
+      const next = { ...prev, toolUpgrades: false };
+      onPatchIndexedDocPrefs({ collapsedPanels: next });
+      return next;
+    });
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        document.getElementById('panel-tool-upgrades')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }, 60);
+    });
+  }, [onPatchIndexedDocPrefs, selectSubTab]);
 
   const mountedRef = useRef(true);
   const memoryWasActiveRef = useRef(false);
@@ -814,7 +968,7 @@ export function MemoryToolingPanel({
         headers.set('Authorization', `Bearer ${token}`);
       }
       if (init.method && init.method.toUpperCase() !== 'GET') {
-        headers.set('X-Requested-With', 'exonovel-sync');
+        headers.set('X-Requested-With', 'workspace-sync');
       }
       const res = await fetch(input, {
         ...init,
@@ -835,16 +989,21 @@ export function MemoryToolingPanel({
       authorEmail?: string;
       actionTypes?: string[];
       q?: string;
+      sort?: 'newest' | 'oldest' | 'author' | 'action' | 'status';
+      window?: SyncConsoleTimeWindow;
     }) => {
-      if (!opts?.silent) setSessionLoading(true);
       try {
         const params = new URLSearchParams();
         const author = opts?.authorEmail ?? sessionAuthorFilter;
         const actions = opts?.actionTypes ?? sessionSelectedActions;
         const q = opts?.q ?? sessionSearchQuery;
+        const sort = opts?.sort ?? sessionSort;
+        const win = opts?.window ?? timeWindow;
         if (author.trim()) params.set('authorEmail', author.trim());
         if (actions.length > 0) params.set('actionType', actions.join(','));
         if (q.trim()) params.set('q', q.trim());
+        params.set('sort', sort);
+        params.set('window', win);
         params.set('limit', '100');
 
         const res = await authFetch(
@@ -874,15 +1033,14 @@ export function MemoryToolingPanel({
           }
         }
         if (data.defaultAuthorEmail) {
+          setDefaultAuthorEmail(data.defaultAuthorEmail);
           setNewEventAuthor((prev) => prev || data.defaultAuthorEmail || '');
         }
       } catch {
         // Handled cleanly in session panel
-      } finally {
-        if (mountedRef.current && !opts?.silent) setSessionLoading(false);
       }
     },
-    [authFetch, sessionAuthorFilter, sessionSearchQuery, sessionSelectedActions]
+    [authFetch, sessionAuthorFilter, sessionSearchQuery, sessionSelectedActions, sessionSort, timeWindow]
   );
 
   // Close actions multi-select menu on outside click or Escape
@@ -924,13 +1082,14 @@ export function MemoryToolingPanel({
   }, [visible, sessionSearchQuery, loadSessionEvents]);
 
   const loadAll = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
+    async (_silent = false) => {
       try {
         const [statusRes, graphRes, actRes, toolsRes] = await Promise.all([
           authFetch('/api/admin/memory/status', { cache: 'no-store' }),
           authFetch('/api/admin/memory/graph', { cache: 'no-store' }),
-          authFetch('/api/admin/memory/activity', { cache: 'no-store' }),
+          authFetch(`/api/admin/memory/activity?window=${encodeURIComponent(timeWindow)}`, {
+            cache: 'no-store',
+          }),
           authFetch('/api/admin/memory/tool-upgrades', { cache: 'no-store' }),
         ]);
 
@@ -942,31 +1101,24 @@ export function MemoryToolingPanel({
         if (graphRes.ok || graphRes.status === 503) {
           const g = await tryReadJsonSafe<MemoryGraphPayload>(graphRes);
           if (g) {
-            const exoCrates = (g.crates || []).filter(
-              (c) => c.name !== 'sync-console' && c.name !== 'exonovel-sync-console'
-            );
+            const workspaceCrates = (g.crates || []).filter((c) => c.name !== 'sync-console');
             const filteredGraph: MemoryGraphPayload = {
               ...g,
-              crates: exoCrates,
+              crates: workspaceCrates,
               dependsOn: (g.dependsOn || []).filter(
-                (d) =>
-                  d.from !== 'sync-console' &&
-                  d.from !== 'exonovel-sync-console' &&
-                  d.to !== 'sync-console' &&
-                  d.to !== 'exonovel-sync-console'
+                (d) => d.from !== 'sync-console' && d.to !== 'sync-console'
               ),
-              mapsFrom: (g.mapsFrom || []).filter(
-                (m) => m.crate !== 'sync-console' && m.crate !== 'exonovel-sync-console'
-              ),
-              governs: (g.governs || []).filter(
-                (gov) => gov.crate !== 'sync-console' && gov.crate !== 'exonovel-sync-console'
-              ),
+              mapsFrom: (g.mapsFrom || []).filter((m) => m.crate !== 'sync-console'),
+              governs: (g.governs || []).filter((gov) => gov.crate !== 'sync-console'),
             };
             setGraph(filteredGraph);
-            if (exoCrates.length > 0) {
-              setSelectedCrate((prev) =>
-                exoCrates.some((c) => c.name === prev) ? prev : exoCrates[0].name
-              );
+            if (workspaceCrates.length > 0) {
+              setSelectedCrate((prev) => {
+                const candidate = prev || indexedDocPrefs.memSelectedCrate || '';
+                return workspaceCrates.some((c) => c.name === candidate)
+                  ? candidate
+                  : workspaceCrates[0].name;
+              });
             }
           }
         }
@@ -987,11 +1139,9 @@ export function MemoryToolingPanel({
       } catch (err) {
         if (!mountedRef.current) return;
         setError(err instanceof Error ? err.message : 'Unable to load memory telemetry.');
-      } finally {
-        if (mountedRef.current && !silent) setLoading(false);
       }
     },
-    [authFetch]
+    [authFetch, indexedDocPrefs.memSelectedCrate, timeWindow]
   );
 
   useEffect(() => {
@@ -1000,7 +1150,35 @@ export function MemoryToolingPanel({
     void loadSessionEvents({ silent: true });
   }, [visible, refreshTrigger, loadAll, loadSessionEvents]);
 
-  // Listen to SSE memory progress updates when this panel is visible
+  useEffect(() => {
+    if (!visible || subTab !== 'sessions') return;
+    void loadSessionEvents({ silent: true });
+  }, [visible, subTab, loadSessionEvents]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const handleVisibilityOrFocus = () => {
+      if (document.hidden) return;
+      void loadAll(true);
+      void loadSessionEvents({ silent: true });
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadAll(true);
+      if (subTab === 'sessions') {
+        void loadSessionEvents({ silent: true });
+      }
+    }, 30_000);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.clearInterval(timer);
+    };
+  }, [visible, subTab, loadAll, loadSessionEvents]);
+
+  // Listen to SSE memory progress & workspace change updates when this panel is visible
   useEffect(() => {
     if (!visible) return;
     let active = true;
@@ -1047,6 +1225,9 @@ export function MemoryToolingPanel({
                 } catch {
                   // Ignore malformed SSE chunk
                 }
+              } else if (currentEvent === 'update') {
+                void loadAll(true);
+                void loadSessionEvents({ silent: true });
               }
               currentEvent = 'message';
               dataLines = [];
@@ -1068,7 +1249,7 @@ export function MemoryToolingPanel({
       active = false;
       controller.abort();
     };
-  }, [visible, getToken, loadAll]);
+  }, [visible, getToken, loadAll, loadSessionEvents]);
 
   const handleManualSync = async () => {
     if (syncing) return;
@@ -1095,36 +1276,6 @@ export function MemoryToolingPanel({
       setError(err instanceof Error ? err.message : 'Unable to refresh indexing and decision engines.');
     } finally {
       setSyncing(false);
-    }
-  };
-
-  const handleLessonSync = async () => {
-    if (lessonSyncing) return;
-    setLessonSyncing(true);
-    setError(null);
-    try {
-      const res = await authFetch('/api/admin/memory/lessons');
-      const data =
-        (await tryReadJsonSafe<{
-          error?: string;
-          neonAvailable?: boolean;
-          totalCount?: number;
-          pushedToDb?: number;
-          pulledFromDb?: number;
-        }>(res)) || {};
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to synchronize cross-account lessons.');
-      }
-      await loadAll(true);
-      setNotice(
-        data.neonAvailable
-          ? `Shared DB <-> Git <-> Docs Graph synchronized (${data.totalCount} total lessons · +${data.pushedToDb} to Shared DB · +${data.pulledFromDb} pulled to workspace).`
-          : `Synchronized ${data.totalCount} lessons from Git workspace JSON (Shared DB unavailable).`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Lesson synchronization failed.');
-    } finally {
-      setLessonSyncing(false);
     }
   };
 
@@ -1217,22 +1368,24 @@ export function MemoryToolingPanel({
     }
   };
 
-  const handleRunSessionSqlQuery = async (e?: FormEvent) => {
+  const handleRunSessionSqlQuery = async (e?: FormEvent, pageOverride?: number) => {
     if (e) e.preventDefault();
     const targetSql = sqlInput.trim();
     if (sqlRunning || !targetSql) return;
+    const targetPage = Math.max(1, Math.floor(pageOverride ?? (e ? 1 : sqlPage) ?? 1));
     setSqlRunning(true);
     setSqlError(null);
     try {
       const res = await authFetch('/api/admin/memory/session-events/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sql: targetSql, maxRows: 200 }),
+        body: JSON.stringify({ sql: targetSql, page: targetPage, pageSize: 200 }),
       });
       const data = await tryReadJsonSafe<SessionSqlQueryResult & { error?: string }>(res);
       if (!res.ok || !data || !data.ok) {
         throw new Error(data?.error || 'SQL query execution failed.');
       }
+      setSqlPage(data.page || targetPage);
       setSqlResult(data);
       setSqlColumnFilters({});
       setSqlTargetColumn('__all__');
@@ -1327,6 +1480,36 @@ export function MemoryToolingPanel({
   useEffect(() => {
     if (!uiPrefsLoaded || hydratedPrefsRef.current) return;
     hydratedPrefsRef.current = true;
+    if (indexedDocPrefs.memSubTab) {
+      setSubTab(indexedDocPrefs.memSubTab);
+    }
+    if (indexedDocPrefs.memTimeWindow) {
+      setTimeWindow(indexedDocPrefs.memTimeWindow);
+    }
+    if (
+      indexedDocPrefs.memExpandedServers &&
+      typeof indexedDocPrefs.memExpandedServers === 'object'
+    ) {
+      setExpandedServers((prev) => ({
+        ...prev,
+        ...indexedDocPrefs.memExpandedServers,
+      }));
+    }
+    if (
+      indexedDocPrefs.memExpandedSessionEvents &&
+      typeof indexedDocPrefs.memExpandedSessionEvents === 'object'
+    ) {
+      setExpandedSessionEventIds(indexedDocPrefs.memExpandedSessionEvents);
+    }
+    if (typeof indexedDocPrefs.indexedDocListCollapsed === 'boolean') {
+      setDocListCollapsed(indexedDocPrefs.indexedDocListCollapsed);
+    }
+    if (indexedDocPrefs.indexedDocMode) {
+      setDocMode(indexedDocPrefs.indexedDocMode);
+    }
+    if (typeof indexedDocPrefs.memSelectedCrate === 'string' && indexedDocPrefs.memSelectedCrate) {
+      setSelectedCrate(indexedDocPrefs.memSelectedCrate);
+    }
     setDocSearch(indexedDocPrefs.indexedDocSearch);
     setDocKindFilter(indexedDocPrefs.indexedDocKind || 'all');
     setSelectedDocPath(indexedDocPrefs.indexedDocPath);
@@ -1397,7 +1580,7 @@ export function MemoryToolingPanel({
         setDocPaneOpen(true);
       }
       if (!opts?.preserveCollapsed) {
-        setDocListCollapsed(false);
+        updateDocListCollapsed(false);
       }
       if (opts?.persistSelection !== false) {
         onPatchIndexedDocPrefs({
@@ -1436,7 +1619,7 @@ export function MemoryToolingPanel({
         setLoadingDoc(false);
       }
     },
-    [authFetch, onPatchIndexedDocPrefs]
+    [authFetch, onPatchIndexedDocPrefs, updateDocListCollapsed]
   );
 
   const handleRequestCloseDoc = () => {
@@ -1447,7 +1630,7 @@ export function MemoryToolingPanel({
     setPendingDocAction(null);
     setDocSaveNotice(null);
     setDocSaveError(null);
-    setDocListCollapsed(false);
+    updateDocListCollapsed(false);
     setDocPaneOpen(false);
     onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
   };
@@ -1457,10 +1640,10 @@ export function MemoryToolingPanel({
       selectedDocPath || openDoc?.path || filteredDocs[0]?.path || graph?.docs[0]?.path || null;
     if (!targetPath) return;
     if (targetMode) {
-      setDocMode(targetMode);
+      selectDocMode(targetMode);
     }
     setDocPaneOpen(true);
-    setDocListCollapsed(false);
+    updateDocListCollapsed(false);
     onPatchIndexedDocPrefs({ indexedDocPath: targetPath, indexedDocPaneOpen: true });
     if (!openDoc || openDoc.path !== targetPath) {
       await loadDocImmediate(targetPath, { openPane: true });
@@ -1474,13 +1657,13 @@ export function MemoryToolingPanel({
     opts?: { fromArchMap?: boolean; fromViewer?: boolean }
   ) => {
     if (opts?.fromArchMap) {
-      setSubTab('docs');
-      setDocListCollapsed(false);
+      selectSubTab('docs');
+      updateDocListCollapsed(false);
     }
     if (selectedDocPath === docPath && openDoc?.path === docPath) {
       if (!docPaneOpen) {
         setDocPaneOpen(true);
-        setDocListCollapsed(false);
+        updateDocListCollapsed(false);
         onPatchIndexedDocPrefs({ indexedDocPath: docPath, indexedDocPaneOpen: true });
       }
       return;
@@ -1535,7 +1718,7 @@ export function MemoryToolingPanel({
       void loadAll(true);
       if (afterAction?.type === 'close') {
         setPendingDocAction(null);
-        setDocListCollapsed(false);
+        updateDocListCollapsed(false);
         setDocPaneOpen(false);
         onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
       } else if (afterAction?.type === 'switch') {
@@ -1784,10 +1967,10 @@ export function MemoryToolingPanel({
   const handleSubTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (e.key === 'ArrowRight') {
       e.preventDefault();
-      setSubTab(subTabs[(idx + 1) % subTabs.length].id);
+      selectSubTab(subTabs[(idx + 1) % subTabs.length].id);
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      setSubTab(subTabs[(idx - 1 + subTabs.length) % subTabs.length].id);
+      selectSubTab(subTabs[(idx - 1 + subTabs.length) % subTabs.length].id);
     }
   };
 
@@ -1852,11 +2035,45 @@ export function MemoryToolingPanel({
   const layer1CrateY = 16 + 26 + Math.max(0, Math.floor((layer1H - 34 - crateH) / 2));
   const layer2CrateY = layer2Y + 26 + Math.max(0, Math.floor((layer1H - 34 - crateH) / 2));
 
-  const crateCoords: Record<string, { x: number; y: number; w: number; h: number }> = {
-    'exonovel-frontend': { x: 48, y: layer1CrateY, w: 230, h: crateH },
-    'exonovel-server': { x: 342, y: layer1CrateY, w: 230, h: crateH },
-    'exonovel-app': { x: 195, y: layer2CrateY, w: 230, h: crateH },
-  };
+  const crateCoords = useMemo(() => {
+    const map: Record<string, { x: number; y: number; w: number; h: number }> = {};
+    const crates = graph?.crates || [];
+    const topCrates = crates.filter((c) => c.layer !== 'shared-ui');
+    const bottomCrates = crates.filter((c) => c.layer === 'shared-ui');
+    const placeRow = (items: MemoryCrateNode[], y: number) => {
+      if (items.length === 0) return;
+      const canvasW = 620;
+      const margin = 28;
+      const gap = 24;
+      const availW = canvasW - margin * 2 - gap * Math.max(0, items.length - 1);
+      const cardW = Math.min(230, Math.max(110, Math.floor(availW / items.length)));
+      const totalW = cardW * items.length + gap * Math.max(0, items.length - 1);
+      const startX = Math.floor((canvasW - totalW) / 2);
+      items.forEach((c, idx) => {
+        map[c.name] = {
+          x: startX + idx * (cardW + gap),
+          y,
+          w: cardW,
+          h: crateH,
+        };
+      });
+    };
+    placeRow(topCrates, layer1CrateY);
+    placeRow(bottomCrates, layer2CrateY);
+    return map;
+  }, [graph?.crates, layer1CrateY, layer2CrateY, crateH]);
+
+  const sessionAuthorOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const candidate of [defaultAuthorEmail, ...availableAuthors, newEventAuthor]) {
+      const clean = candidate.trim().toLowerCase();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }, [defaultAuthorEmail, availableAuthors, newEventAuthor]);
 
   // Distinct action choices for multi-select checklist (DB-present actions + standard actions)
   const sessionActionOptions = useMemo(() => {
@@ -2037,214 +2254,274 @@ export function MemoryToolingPanel({
         const dbosBrand = tv?.dbosSdk?.brand || '@dbos-inc/dbos-sdk';
         const dbosVer = tv?.dbosSdk?.version || sessionRuntime?.dbosSdkVersion || null;
         return (
-          <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 sm:p-4 space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
-                  Dual-Index &amp; Decision Engine
-                </h2>
-                <p className="mt-0.5 text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                  Architectural docs graph, source symbol index, active engine services, and
-                  cross-account lesson sync.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void loadAll(false)}
-                  disabled={loading}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                  <span>{loading ? 'Refreshing...' : 'Refresh Telemetry'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleManualSync()}
-                  disabled={syncing || bootstrapActive}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <Database className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                  <span>{syncing ? 'Re-Indexing...' : 'Re-Index & Sync'}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* KPI Grid (flat elevation, tabular-nums, zero pills) */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[#E5E0D5] dark:border-[#262B36]">
-              <div>
-                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-                  <OperationalBrandLabel
-                    label="Architecture & Docs"
-                    brand={docsBrand}
-                    version={docsVer}
-                    align="left"
-                  />
-                </div>
-                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  {graph?.docs.length ?? 0}{' '}
-                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                    docs · {graph?.crates.length ?? 0} modules
-                  </span>
-                </div>
-              </div>
-
-              <div>
-                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-                  <OperationalBrandLabel
-                    label="Source Symbol Graph"
-                    brand={symBrand}
-                    version={symVer}
-                  />
-                </div>
-                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  {codebaseSummary.totalNodes.toLocaleString()}{' '}
-                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                    nodes · {codebaseSummary.totalEdges.toLocaleString()} edges
-                  </span>
-                </div>
-              </div>
-
-              <div>
-                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-                  Active Engine Services
-                </div>
-                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  {(activity?.servers || []).filter((s) => s.status === 'connected').length} /{' '}
-                  {(activity?.servers || []).length || 3}{' '}
-                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                    connected
-                  </span>
-                </div>
-              </div>
-
-              <div>
-                <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-                  Cross-Account Lessons
-                </div>
-                <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  {graph?.lessons.length ?? 0}{' '}
-                  <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
-                    {graph?.neonLessonSync?.neonAvailable ? (
-                      <>
-                        <OperationalBrandLabel
-                          label="Shared DB"
-                          brand={dbBrand}
-                          version={dbVer}
-                          align="right"
-                        />{' '}
-                        + Git synced
-                      </>
-                    ) : (
-                      'Git synced'
-                    )}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Uniform Tiers & Explicit Brand/Version Reference Strip */}
-            <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1 text-xs">
-              <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                Tiers:{' '}
-                <OperationalBrandLabel
-                  label={`L:${shortModelName(tiers.L)} · M:${shortModelName(tiers.M)} · S:${shortModelName(tiers.S)}`}
-                  brand={cliBrand}
-                  version={cliVer}
-                  align="left"
-                />{' '}
-                ·{' '}
-                <OperationalBrandLabel
-                  label={`D:${tiers.D ? 'local-classifier' : '—'}`}
-                  brand={decBrand}
-                  version={decVer}
-                />
-              </div>
-              <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                <span>
-                  Assistant CLI:{' '}
-                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    {cliBrand}
-                    {cliVer ? ` ${cliVer}` : ''}
-                  </span>
-                </span>
-                <span>·</span>
-                <span>
-                  Symbol Indexer:{' '}
-                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    {symBrand}
-                    {symVer ? ` ${symVer}` : ''}
-                  </span>
-                </span>
-                <span>·</span>
-                <span>
-                  Docs Graph:{' '}
-                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    {docsBrand}
-                    {docsVer ? ` ${docsVer}` : ''}
-                  </span>
-                </span>
-                <span>·</span>
-                <span>
-                  Classifier:{' '}
-                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    {decBrand}
-                    {decVer ? ` (${decVer})` : ''}
-                  </span>
-                </span>
-                <span>·</span>
-                <span>
-                  Shared DB:{' '}
-                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    {dbBrand}
-                    {dbVer ? ` (${dbVer})` : ''}
-                  </span>
-                </span>
-                <span>·</span>
-                <span>
-                  Workflow Runtime:{' '}
-                  <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                    {dbosBrand}
-                    {dbosVer ? ` ${dbosVer}` : ''}
-                  </span>
-                </span>
-              </div>
-            </div>
-
-            {bootstrapActive && progress && (
-              <div
-                aria-live="polite"
-                className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1"
+          <CollapsibleSectionCard
+            id="panel-top-summary"
+            title="Dual-Index & Decision Engine"
+            headingLevel="h2"
+            titleClassName="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]"
+            rightMeta={
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleManualSync();
+                }}
+                disabled={syncing || bootstrapActive}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap disabled:opacity-50"
               >
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                    {progress.description}
-                  </span>
-                  <span className="font-mono tabular-nums font-medium text-[#1D4ED8] dark:text-[#60A5FA]">
-                    {progress.percent}%
-                  </span>
-                </div>
-                <div
-                  role="progressbar"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={progress.percent}
-                  className="h-1.5 w-full rounded-[3px] overflow-hidden bg-[#E5E0D5] dark:bg-[#262B36]"
-                >
-                  <div
-                    style={{ width: `${Math.max(4, progress.percent)}%` }}
-                    className="relative h-full rounded-[3px] bg-[#1D4ED8] dark:bg-[#3B82F6] transition-[width] duration-500 ease-out overflow-hidden"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="exo-progress-shimmer absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/40 to-transparent"
+                <Database className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>{syncing ? 'Re-Indexing...' : 'Re-Index & Sync'}</span>
+              </button>
+            }
+            explanation="Evaluates whether coding agents have complete structural context before editing code. Full engine connectivity (3 / 3), populated symbol and document counts, and an active shared history stream verify that agents are consulting live workspace graphs instead of relying on ungrounded file guesses; drops in indexed counts, offline engines, or stale tool alerts warn that agent accuracy and coordination across sessions are degraded."
+            collapsed={Boolean(collapsedPanels['panel-top-summary'])}
+            helpOpen={Boolean(openHelpPanels['panel-top-summary'])}
+            onToggleCollapse={() => togglePanelCollapsed('panel-top-summary')}
+            onToggleHelp={() => togglePanelHelp('panel-top-summary')}
+          >
+            <div className="p-3.5 sm:p-4 pt-3 space-y-3">
+              {/* KPI Grid (flat elevation, tabular-nums, zero pills) */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                    <OperationalBrandLabel
+                      label="Architecture & Docs"
+                      brand={docsBrand}
+                      version={docsVer}
+                      align="left"
                     />
+                  </div>
+                  <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    {graph?.docs.length ?? 0}{' '}
+                    <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                      docs · {graph?.crates.length ?? 0} modules
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                    <OperationalBrandLabel
+                      label="Source Symbol Graph"
+                      brand={symBrand}
+                      version={symVer}
+                    />
+                  </div>
+                  <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    {codebaseSummary.totalNodes.toLocaleString()}{' '}
+                    <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                      nodes · {codebaseSummary.totalEdges.toLocaleString()} edges
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                    Active Engine Services
+                  </div>
+                  <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    {(activity?.servers || []).filter((s) => s.status === 'connected').length} /{' '}
+                    {(activity?.servers || []).length || 3}{' '}
+                    <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                      connected
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
+                    Cross-Account Lessons
+                  </div>
+                  <div className="mt-0.5 font-mono tabular-nums text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                    {graph?.lessons.length ?? 0}{' '}
+                    <span className="text-xs font-normal text-[#57534E] dark:text-[#9CA3AF]">
+                      {graph?.neonLessonSync?.neonAvailable ? (
+                        <>
+                          <OperationalBrandLabel
+                            label="Shared DB"
+                            brand={dbBrand}
+                            version={dbVer}
+                            align="right"
+                          />{' '}
+                          + Git synced
+                        </>
+                      ) : (
+                        'Git synced'
+                      )}
+                    </span>
                   </div>
                 </div>
               </div>
-            )}
-          </section>
+
+              {/* 4-Line Uniform Tiers, Runtime & Tooling Summary Strip */}
+              <div className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1 text-xs font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                <div>
+                  Tiers:{' '}
+                  <OperationalBrandLabel
+                    label={`L:${shortModelName(tiers.L)} · M:${shortModelName(tiers.M)} · S:${shortModelName(tiers.S)}`}
+                    brand={cliBrand}
+                    version={cliVer}
+                    align="left"
+                  />{' '}
+                  ·{' '}
+                  <OperationalBrandLabel
+                    label={`D:${tiers.D ? 'local-classifier' : '—'}`}
+                    brand={decBrand}
+                    version={decVer}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span>
+                    Assistant CLI:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {cliBrand}
+                      {cliVer ? ` ${cliVer}` : ''}
+                    </span>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Symbol Indexer:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {symBrand}
+                      {symVer ? ` ${symVer}` : ''}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span>
+                    Docs Graph:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {docsBrand}
+                      {docsVer ? ` ${docsVer}` : ''}
+                    </span>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Classifier:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {decBrand}
+                      {decVer ? ` (${decVer})` : ''}
+                    </span>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Shared DB:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {dbBrand}
+                      {dbVer ? ` (${dbVer})` : ''}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span>
+                    Workflow Runtime:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {dbosBrand}
+                      {dbosVer ? ` v${String(dbosVer).replace(/^v/i, '')}` : ''}
+                    </span>{' '}
+                    ({sessionRuntime?.dbosInitialized ? 'initialized' : 'standby'})
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Shared History:{' '}
+                    <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                      {sessionRuntime?.schemaReady && sessionRuntime?.dbosInitialized
+                        ? 'Ready · Auto-Backup Active'
+                        : sessionRuntime?.schemaReady
+                          ? 'Ready'
+                          : 'Pending'}
+                    </span>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Upgrade Proposals:{' '}
+                    {openProposalCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={jumpToToolUpgrades}
+                        className="underline decoration-[#1D4ED8]/50 dark:decoration-[#60A5FA]/50 text-[#1D4ED8] dark:text-[#60A5FA] hover:text-[#1E40AF] dark:hover:text-[#93C5FD]"
+                      >
+                        {openProposalCount} awaiting review
+                      </button>
+                    ) : (
+                      <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                        All current
+                      </span>
+                    )}
+                  </span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1">
+                    <span>Window:</span>
+                    <span
+                      role="group"
+                      aria-label="Global telemetry time window"
+                      className="inline-flex items-center rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] p-0.5"
+                    >
+                      {TIME_WINDOW_OPTIONS.map((opt) => {
+                        const active = timeWindow === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => selectTimeWindow(opt.id)}
+                            className={`px-1.5 py-0.5 text-[10px] leading-none rounded transition-colors ${
+                              active
+                                ? 'bg-[#1D4ED8] text-white font-semibold'
+                                : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </span>
+                  </span>
+                  {sessionRuntime?.lastError && (
+                    <>
+                      <span>·</span>
+                      <span className="text-red-700 dark:text-red-400">
+                        {sessionRuntime.lastError}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {bootstrapActive && progress && (
+                <div
+                  aria-live="polite"
+                  className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[#57534E] dark:text-[#9CA3AF]">
+                      {progress.description}
+                    </span>
+                    <span className="font-mono tabular-nums font-medium text-[#1D4ED8] dark:text-[#60A5FA]">
+                      {progress.percent}%
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progress.percent}
+                    className="h-1.5 w-full rounded-[3px] overflow-hidden bg-[#E5E0D5] dark:bg-[#262B36]"
+                  >
+                    <div
+                      style={{ width: `${Math.max(4, progress.percent)}%` }}
+                      className="relative h-full rounded-[3px] bg-[#1D4ED8] dark:bg-[#3B82F6] transition-[width] duration-500 ease-out overflow-hidden"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="exo-progress-shimmer absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-white/40 to-transparent"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </CollapsibleSectionCard>
         );
       })()}
 
@@ -2265,7 +2542,7 @@ export function MemoryToolingPanel({
               aria-selected={selected}
               aria-controls={`mem-subpanel-${t.id}`}
               tabIndex={selected ? 0 : -1}
-              onClick={() => setSubTab(t.id)}
+              onClick={() => selectSubTab(t.id)}
               onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
               className={`px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors ${
                 selected
@@ -2302,7 +2579,7 @@ export function MemoryToolingPanel({
               Checked {formatClock(activity?.checkedAt)}
             </span>
           }
-          explanation="Live connection status, transport metadata, and recent events across the three indexing and inference services. Architecture & Docs Graph maps modules, design records, guides, and lessons; Source Symbol Graph indexes source files, types, functions, and call paths; Decision Classifier evaluates classification and rubric queries locally on CPU. Green indicates activity within the past 90 seconds, blue indicates standby, and amber indicates startup."
+          explanation="Tracks live agent engagement and runtime readiness across the docs graph, source symbol indexer, and local decision classifier. Comparing last operation timestamps and execution durations distinguishes agents actively querying structural memory from stalled tooling that forces agents back to slow trial-and-error file scans."
           collapsed={Boolean(collapsedPanels['engines'])}
           helpOpen={Boolean(openHelpPanels['engines'])}
           onToggleCollapse={() => togglePanelCollapsed('engines')}
@@ -2320,12 +2597,7 @@ export function MemoryToolingPanel({
                 <div key={srv.name} className="text-xs">
                   <button
                     type="button"
-                    onClick={() =>
-                      setExpandedServers((prev) => ({
-                        ...prev,
-                        [srv.name]: !prev[srv.name],
-                      }))
-                    }
+                    onClick={() => toggleServerExpanded(srv.name)}
                     className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] transition-colors"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
@@ -2443,7 +2715,7 @@ export function MemoryToolingPanel({
                 />
               </span>
             }
-            explanation="Contrasts specification linkage against indexed source code artifacts. The upper section summarizes architectural dependencies, governing specification links, and indexed markdown counts in Architecture & Docs Graph; the lower section reports indexed source files, vectors, and AST symbol counts in Source Symbol Graph."
+            explanation="Measures whether agent changes keep written specifications synchronized with parsed source code symbols. Comparing ADR, guide, and skill ratios against indexed files, functions, and structs reveals when agents ship code without updating architectural specs—or generate documents detached from compiled symbols—signaling drift in spec-driven development."
             collapsed={Boolean(collapsedPanels['footprint'])}
             helpOpen={Boolean(openHelpPanels['footprint'])}
             onToggleCollapse={() => togglePanelCollapsed('footprint')}
@@ -2570,9 +2842,10 @@ export function MemoryToolingPanel({
             rightMeta={
               <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
                 Last {Math.min(16, activity?.events.length ?? 0)} ops
+                {timeWindow !== 'all' ? ` · ${timeWindow}` : ''}
               </span>
             }
-            explanation="Latency in milliseconds and operation distribution across recent indexing and classification events. Bar color indicates service engine (emerald: docs-graph, blue: symbol-graph, violet: decision, red: error). Operation Intent groups calls by function: Reads (targeted lookups), Writes (index updates and lesson persistence), Decisions (local classification), and Discovery (workspace scans and tool inspection)."
+            explanation="Diagnostic profile of how coding agents actually interact with memory tools rather than passive uptime. A healthy Reads-and-Decisions share shows agents verifying call paths, checking docs, and offloading binary routing before writing code, while Write-heavy bursts indicate index churn and millisecond latency spikes expose tool bottlenecks slowing multi-step agent turns."
             collapsed={Boolean(collapsedPanels['latency'])}
             helpOpen={Boolean(openHelpPanels['latency'])}
             onToggleCollapse={() => togglePanelCollapsed('latency')}
@@ -2840,7 +3113,7 @@ export function MemoryToolingPanel({
                 Specs vs. Source Code
               </span>
             }
-            explanation="Compares specification linkage and indexed source inventory per Rust crate. Green bars measure governing architectural docs plus upstream references; blue bars measure indexed source files."
+            explanation="Audits module-by-module balance between governing specifications and indexed source files to measure how well agents stay within documented boundaries. Large code growth in a module with flat governing-doc bars shows agents modifying subsystems faster than specs capture architectural rules, increasing cross-crate regression risk."
             collapsed={Boolean(collapsedPanels['coverage'])}
             helpOpen={Boolean(openHelpPanels['coverage'])}
             onToggleCollapse={() => togglePanelCollapsed('coverage')}
@@ -2848,9 +3121,7 @@ export function MemoryToolingPanel({
           >
             <div className="px-3.5 py-1.5 divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70 lg:flex-1 lg:grid lg:auto-rows-fr">
               {(activity?.moduleCoverage || [])
-                .filter(
-                  (mod) => mod.name !== 'sync-console' && mod.name !== 'exonovel-sync-console'
-                )
+                .filter((mod) => mod.name !== 'sync-console')
                 .map((mod) => {
                 const docTotal = mod.governsDocs + mod.upstreamRefs;
                 const docPct = Math.round((docTotal / maxCoverageDocs) * 100);
@@ -2864,8 +3135,8 @@ export function MemoryToolingPanel({
                       <button
                         type="button"
                         onClick={() => {
-                          setSelectedCrate(mod.name);
-                          setSubTab('architecture');
+                          selectCrate(mod.name);
+                          selectSubTab('architecture');
                         }}
                         className="font-mono font-medium text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
                       >
@@ -2916,7 +3187,7 @@ export function MemoryToolingPanel({
                   : '—'}
               </span>
             }
-            explanation="Aggregate lookup reliability, latency metrics, local Decision Query classification, and read-only regex or full-text search against Source Symbols and Architecture & Docs."
+            explanation="Quantifies memory retrieval effectiveness for autonomous turns and lets developers reproduce exact agent lookups. High hit rates and low lookup latency confirm agents locate symbols and rules on first attempt instead of wasting context tokens on repeated grep searches; the interactive harnesses test local classifier calibration and verify the exact query results returned to agents."
             collapsed={Boolean(collapsedPanels['queryBench'])}
             helpOpen={Boolean(openHelpPanels['queryBench'])}
             onToggleCollapse={() => togglePanelCollapsed('queryBench')}
@@ -3102,7 +3373,7 @@ export function MemoryToolingPanel({
                 )}
               </form>
 
-              {/* Read-Only Code / Docs Search Form */}
+              {/* Code / Docs Search Form */}
               <form
                 onSubmit={handleMemoryQuery}
                 className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2"
@@ -3194,9 +3465,10 @@ export function MemoryToolingPanel({
           rightMeta={
             <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
               {activity?.events.length ?? 0} events
+              {timeWindow !== 'all' ? ` · ${timeWindow}` : ''}
             </span>
           }
-          explanation="Chronological log of recent indexing, symbol-lookup, and classification calls showing engine, operation, target, status, duration, and completion time."
+          explanation="Operation-level trace of how agents step through discovery, symbol tracing, docs lookup, and index syncs during active work. Inspecting op sequences, targets, and red failures confirms whether agents trace call paths before editing code and pinpoints failing or mis-scoped queries that cause agent rework."
           collapsed={Boolean(collapsedPanels['recentOps'])}
           helpOpen={Boolean(openHelpPanels['recentOps'])}
           onToggleCollapse={() => togglePanelCollapsed('recentOps')}
@@ -3280,7 +3552,7 @@ export function MemoryToolingPanel({
               </button>
             </div>
           }
-          explanation="Tracks installed vs. latest upstream versions across npm, PyPI, and GitHub for DBOS SDK, LadybugDB, codebase-memory-mcp, OpenCode CLI, pg, and Excalidraw-rs Memory Factory. Upstream release changes automatically generate reviewable upgrade proposals without auto-upgrading runtime packages."
+          explanation="Audits whether upstream releases across the memory and coding-CLI toolchain solve agent bottlenecks before changing the live environment. Comparing installed release dates and commits against upstream release notes lets developers accept targeted improvements—such as faster symbol indexing or better model routing—while holding back risky updates that could disrupt active agent workflows."
           collapsed={Boolean(collapsedPanels['toolUpgrades'])}
           helpOpen={Boolean(openHelpPanels['toolUpgrades'])}
           onToggleCollapse={() => togglePanelCollapsed('toolUpgrades')}
@@ -3294,95 +3566,168 @@ export function MemoryToolingPanel({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {toolUpgrades.map((tool) => (
-                  <div
-                    key={tool.toolKey}
-                    className={`rounded border p-2.5 space-y-1.5 ${
-                      tool.upgradeAvailable
-                        ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20'
-                        : 'border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate">
-                          {tool.displayName}
+                {toolUpgrades.map((tool) => {
+                  const installedDateText = formatToolDateAndCommit(
+                    tool.installedDate,
+                    tool.installedCommit
+                  );
+                  const latestDateText = formatToolDateAndCommit(
+                    tool.latestDate || tool.releasePublishedAt,
+                    tool.latestCommit
+                  );
+                  return (
+                    <div
+                      key={tool.toolKey}
+                      className={`rounded border p-2.5 space-y-1.5 ${
+                        tool.upgradeAvailable
+                          ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20'
+                          : 'border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] truncate">
+                            {tool.displayName}
+                          </div>
+                          <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            {tool.ecosystem} ·{' '}
+                            <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                              {tool.installedVersion || '—'}
+                            </span>
+                            {tool.latestVersion && tool.latestVersion !== tool.installedVersion && (
+                              <>
+                                {' -> '}
+                                <span
+                                  className={
+                                    tool.upgradeAvailable
+                                      ? 'font-semibold text-amber-700 dark:text-amber-400'
+                                      : 'text-[#1C1917] dark:text-[#ECEEF2]'
+                                  }
+                                >
+                                  {tool.latestVersion}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <div className="mt-1 grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-0.5 font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            <span className="truncate">
+                              installed:{' '}
+                              <span className="text-[#1C1917] dark:text-[#ECEEF2]">
+                                {installedDateText}
+                              </span>
+                            </span>
+                            <span className="truncate">
+                              latest:{' '}
+                              <span
+                                className={
+                                  tool.upgradeAvailable
+                                    ? 'font-semibold text-amber-700 dark:text-amber-400'
+                                    : 'text-[#1C1917] dark:text-[#ECEEF2]'
+                                }
+                              >
+                                {latestDateText}
+                              </span>
+                            </span>
+                          </div>
                         </div>
-                        <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                          {tool.ecosystem} · installed{' '}
-                          <span className="text-[#1C1917] dark:text-[#ECEEF2]">
-                            {tool.installedVersion || '—'}
-                          </span>{' '}
-                          · latest{' '}
+                        <div className="flex items-center gap-2 shrink-0">
                           <span
-                            className={
+                            className={`font-mono text-[11px] ${
                               tool.upgradeAvailable
-                                ? 'font-semibold text-amber-700 dark:text-amber-400'
-                                : 'text-[#1C1917] dark:text-[#ECEEF2]'
-                            }
+                                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
                           >
-                            {tool.latestVersion || '—'}
+                            {tool.upgradeAvailable ? 'Upgrade available' : 'Current'}
                           </span>
+                          {tool.releaseUrl && (
+                            <a
+                              href={tool.releaseUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Open upstream release notes"
+                              aria-label={`Open release notes for ${tool.displayName}`}
+                              className="text-[#1D4ED8] dark:text-[#60A5FA] hover:opacity-80"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span
-                          className={`font-mono text-[11px] ${
-                            tool.upgradeAvailable
-                              ? 'text-amber-700 dark:text-amber-400 font-medium'
-                              : 'text-emerald-700 dark:text-emerald-400'
-                          }`}
-                        >
-                          {tool.upgradeAvailable ? 'Upgrade available' : 'Current'}
-                        </span>
-                        {tool.releaseUrl && (
-                          <a
-                            href={tool.releaseUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="Open upstream release notes"
-                            aria-label={`Open release notes for ${tool.displayName}`}
-                            className="text-[#1D4ED8] dark:text-[#60A5FA] hover:opacity-80"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        )}
-                      </div>
+                      {tool.releaseNews && (
+                        <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed line-clamp-2">
+                          {tool.releaseNews}
+                        </p>
+                      )}
                     </div>
-                    {tool.releaseNews && (
-                      <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed line-clamp-2">
-                        {tool.releaseNews}
-                      </p>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 
             {/* Auto-Proposed Upgrade Queue */}
-            <div className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <h4 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  Upgrade Proposals ({toolProposals.filter((p) => p.status === 'open').length} open ·{' '}
-                  {toolProposals.length} total)
-                </h4>
-              </div>
+            {(() => {
+              const sinceMs = resolveTimeWindowSinceMs(timeWindow);
+              const visibleProposals = sinceMs
+                ? toolProposals.filter((p) => {
+                    const ts = Date.parse(p.updatedAt || p.createdAt || '');
+                    return !Number.isNaN(ts) && ts >= sinceMs;
+                  })
+                : toolProposals;
+              const openVisibleCount = visibleProposals.filter((p) => p.status === 'open').length;
+              return (
+                <div className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      Upgrade Proposals ({openVisibleCount} open · {visibleProposals.length} shown
+                      {timeWindow !== 'all' ? ` in ${timeWindow}` : ''})
+                    </h4>
+                    <div
+                      role="group"
+                      aria-label="Filter telemetry time window"
+                      className="inline-flex items-center p-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] shrink-0"
+                    >
+                      {TIME_WINDOW_OPTIONS.map((opt) => {
+                        const active = timeWindow === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => selectTimeWindow(opt.id)}
+                            className={`px-2 py-0.5 text-[11px] font-mono rounded transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1D4ED8] dark:text-[#60A5FA] font-semibold shadow-xs'
+                                : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              {toolProposals.length === 0 ? (
-                <div className="py-3 text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                  No upgrade proposals generated yet.
-                </div>
-              ) : (
-                <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] border border-[#E5E0D5] dark:border-[#262B36] rounded">
-                  {toolProposals.map((prop) => {
+                  {visibleProposals.length === 0 ? (
+                    <div className="py-3 text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                      {toolProposals.length === 0
+                        ? 'No upgrade proposals generated yet.'
+                        : `No upgrade proposals recorded within the last ${timeWindow}.`}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] border border-[#E5E0D5] dark:border-[#262B36] rounded">
+                      {visibleProposals.map((prop) => {
                     const isOpen = prop.status === 'open';
                     const isActing = actingProposalId === prop.proposalId;
+                    const createdLabel = prop.createdAt
+                      ? `${prop.createdAt.replace('T', ' ').slice(0, 16)} UTC`
+                      : '—';
                     return (
                       <div
                         key={prop.proposalId}
-                        className="p-2.5 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 bg-[#FFFFFF] dark:bg-[#171A21]"
+                        className="p-3 flex flex-col sm:flex-row sm:items-stretch justify-between gap-3 bg-[#FFFFFF] dark:bg-[#171A21]"
                       >
-                        <div className="space-y-1 min-w-0">
+                        <div className="space-y-1 flex-1 min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                               {prop.title}
@@ -3419,34 +3764,42 @@ export function MemoryToolingPanel({
                           </div>
                         </div>
 
-                        {isOpen && (
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={isActing}
-                              onClick={() => void handleProposalAction(prop.proposalId, 'accepted')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
-                            >
-                              <Check className="w-3 h-3" />
-                              <span>Accept</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isActing}
-                              onClick={() => void handleProposalAction(prop.proposalId, 'dismissed')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
-                            >
-                              <X className="w-3 h-3" />
-                              <span>Dismiss</span>
-                            </button>
+                        <div className="flex sm:flex-col items-end justify-between gap-2 shrink-0">
+                          <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
+                            {createdLabel}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+
+                          {isOpen && (
+                            <div className="flex flex-col gap-1.5 w-24 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isActing}
+                                onClick={() => void handleProposalAction(prop.proposalId, 'accepted')}
+                                className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap disabled:opacity-50"
+                              >
+                                <Check className="w-3 h-3" />
+                                <span>Accept</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isActing}
+                                onClick={() => void handleProposalAction(prop.proposalId, 'dismissed')}
+                                className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap disabled:opacity-50"
+                              >
+                                <X className="w-3 h-3" />
+                                <span>Dismiss</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              );
+            })()}
           </div>
         </CollapsibleSectionCard>
       </div>
@@ -3468,7 +3821,7 @@ export function MemoryToolingPanel({
               Click any crate to inspect
             </span>
           }
-          explanation="Interactive workspace dependency diagram separating Layer 1 (WebAssembly frontend and native Axum server) from Layer 2 (shared isomorphic UI and CRDT state core). Selecting a crate highlights its dependency edges and updates the Module Inspector."
+          explanation="Visualizes module coupling and structural blast radius to verify whether agent edits respect architectural boundaries. Highlighting a target crate shows every upstream caller and downstream dependency an agent should traverse via graph queries before modifying shared interfaces."
           collapsed={Boolean(collapsedPanels['archMap'])}
           helpOpen={Boolean(openHelpPanels['archMap'])}
           onToggleCollapse={() => togglePanelCollapsed('archMap')}
@@ -3485,11 +3838,11 @@ export function MemoryToolingPanel({
               preserveAspectRatio="xMidYMid meet"
               className="w-full h-auto lg:absolute lg:inset-0 lg:h-full block"
               role="img"
-              aria-label="ExoNovel crate architecture diagram"
+              aria-label="Workspace module architecture diagram"
             >
               <defs>
                 <marker
-                  id="exo-arch-arrow"
+                  id="sync-arch-arrow"
                   markerWidth="8"
                   markerHeight="8"
                   refX="6"
@@ -3499,7 +3852,7 @@ export function MemoryToolingPanel({
                   <path d="M0,1 L7,4 L0,7 Z" fill={svgPalette.arrow} />
                 </marker>
                 <marker
-                  id="exo-arch-arrow-active"
+                  id="sync-arch-arrow-active"
                   markerWidth="8"
                   markerHeight="8"
                   refX="6"
@@ -3570,7 +3923,7 @@ export function MemoryToolingPanel({
                     stroke={activeEdge ? svgPalette.arrowActive : svgPalette.arrow}
                     strokeWidth={activeEdge ? 2 : 1.3}
                     markerEnd={
-                      activeEdge ? 'url(#exo-arch-arrow-active)' : 'url(#exo-arch-arrow)'
+                      activeEdge ? 'url(#sync-arch-arrow-active)' : 'url(#sync-arch-arrow)'
                     }
                   />
                 );
@@ -3608,13 +3961,13 @@ export function MemoryToolingPanel({
                   <g
                     key={c.name}
                     className="cursor-pointer"
-                    onClick={() => setSelectedCrate(c.name)}
+                    onClick={() => selectCrate(c.name)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setSelectedCrate(c.name);
+                        selectCrate(c.name);
                       }
                     }}
                   >
@@ -3764,7 +4117,7 @@ export function MemoryToolingPanel({
               </span>
             ) : undefined
           }
-          explanation="Inspects crate purpose, internal workspace dependencies, upstream mappings, and governing architectural specifications for the crate currently selected on the dependency map."
+          explanation="Connects a module's code footprint directly to its governing specifications and upstream origins to evaluate agent compliance on complex changes. Reviewing linked specs alongside AST counts shows whether agents have clear written guardrails for a crate or operate on underspecified code."
           collapsed={Boolean(collapsedPanels['archInspector'])}
           helpOpen={Boolean(openHelpPanels['archInspector'])}
           onToggleCollapse={() => togglePanelCollapsed('archInspector')}
@@ -3816,7 +4169,7 @@ export function MemoryToolingPanel({
                           {i > 0 && ', '}
                           <button
                             type="button"
-                            onClick={() => setSelectedCrate(d)}
+                            onClick={() => selectCrate(d)}
                             className="font-mono text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
                           >
                             {d}
@@ -3837,7 +4190,7 @@ export function MemoryToolingPanel({
                           {i > 0 && ', '}
                           <button
                             type="button"
-                            onClick={() => setSelectedCrate(u)}
+                            onClick={() => selectCrate(u)}
                             className="font-mono text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
                           >
                             {u}
@@ -3941,7 +4294,7 @@ export function MemoryToolingPanel({
                   {docPaneOpen && openDoc && (
                     <button
                       type="button"
-                      onClick={() => setDocListCollapsed(true)}
+                      onClick={() => updateDocListCollapsed(true)}
                       aria-label="Collapse indexed docs list"
                       title="Collapse docs list for full-width reading & editing"
                       className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
@@ -3951,7 +4304,7 @@ export function MemoryToolingPanel({
                   )}
                 </div>
               }
-              explanation="Searchable catalog of workspace ADRs, engineering guides, and project skills tracked in the documentation index. Selecting any document opens it in the split reader and Markdown editor beside this list."
+              explanation="Audits the specification corpus—ADRs, user guides, skills, and architecture notes—available to ground coding agents during retrieval. Tracking category balance, status, and diagram attachments verifies that design decisions agents depend on are actually indexed and discoverable via full-text search."
               collapsed={Boolean(collapsedPanels['docsList'])}
               helpOpen={Boolean(openHelpPanels['docsList'])}
               onToggleCollapse={() => togglePanelCollapsed('docsList')}
@@ -4088,7 +4441,7 @@ export function MemoryToolingPanel({
                   {docListCollapsed && (
                     <button
                       type="button"
-                      onClick={() => setDocListCollapsed(false)}
+                      onClick={() => updateDocListCollapsed(false)}
                       aria-label="Expand indexed docs list"
                       title="Show indexed docs list (50/50 split)"
                       className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
@@ -4127,7 +4480,7 @@ export function MemoryToolingPanel({
                             if (item.id === 'edit' && !isDocDirty) {
                               setDocDraft(openDoc.content);
                             }
-                            setDocMode(item.id);
+                            selectDocMode(item.id);
                           }}
                           className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
                             active
@@ -4180,7 +4533,7 @@ export function MemoryToolingPanel({
                   </button>
                 </div>
               }
-              explanation="Interactive reader and source editor for the selected Markdown document. Rendered mode previews formatted headings, diagrams, and cross-links; Edit mode writes changes to disk, refreshes knowledge graphs, and logs a session event."
+              explanation="Inspects and refines the exact Markdown and architectural diagrams indexed into agent memory without breaking synchronization. Editing outdated ambiguity out of high-traffic specs immediately updates the Docs Graph so subsequent agent queries enforce corrected rules on the next turn."
               collapsed={Boolean(collapsedPanels['docViewer'])}
               helpOpen={Boolean(openHelpPanels['docViewer'])}
               onToggleCollapse={() => togglePanelCollapsed('docViewer')}
@@ -4206,7 +4559,7 @@ export function MemoryToolingPanel({
                         setPendingDocAction(null);
                         if (act.type === 'close') {
                           setDocDraft(openDoc.content);
-                          setDocListCollapsed(false);
+                          updateDocListCollapsed(false);
                           setDocPaneOpen(false);
                           onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
                         } else {
@@ -4304,59 +4657,16 @@ export function MemoryToolingPanel({
           id="panel-lessons-manage"
           title="Cross-Account Lesson Persistence"
           icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />}
-          rightMeta={
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleLessonSync();
-              }}
-              disabled={lessonSyncing}
-              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${lessonSyncing ? 'animate-spin' : ''}`}
-              />
-              <span>
-                {lessonSyncing ? 'Syncing...' : 'Sync Shared DB <-> Git <-> Docs Graph'}
-              </span>
-            </button>
-          }
-          explanation="Synchronizes verified operational guardrails across Neon PostgreSQL, the repository lessons file, and the local documentation graph so every workspace account inherits discovered constraints before changes reach Git."
+          explanation="Converts recurring agent mistakes, edge-case failures, and review corrections into permanent operational guardrails across all contributor accounts. Recording concrete constraints in shared storage and the Docs Graph reduces repeat defect loops when different agents or sessions touch related subsystems."
           collapsed={Boolean(collapsedPanels['lessonsManage'])}
           helpOpen={Boolean(openHelpPanels['lessonsManage'])}
           onToggleCollapse={() => togglePanelCollapsed('lessonsManage')}
           onToggleHelp={() => togglePanelHelp('lessonsManage')}
         >
-          <div className="p-3.5 space-y-3 text-xs">
-            <p className="text-[#57534E] dark:text-[#9CA3AF]">
-              Lessons synchronize automatically between{' '}
-              <OperationalBrandLabel
-                label="Shared DB"
-                brand={
-                  (status?.toolVersions || activity?.toolVersions)?.lessonsDb.brand ||
-                  'Neon PostgreSQL'
-                }
-                version={(status?.toolVersions || activity?.toolVersions)?.lessonsDb.version}
-                detail="sync_console.memory_lessons"
-                align="left"
-              />
-              , <code className="font-mono">docs/memory-lessons.json</code>, and the local{' '}
-              <OperationalBrandLabel
-                label="Architecture & Docs Graph"
-                brand={
-                  (status?.toolVersions || activity?.toolVersions)?.docsGraph.brand ||
-                  'LadybugDB'
-                }
-                version={(status?.toolVersions || activity?.toolVersions)?.docsGraph.version}
-              />{' '}
-              so every AI Studio account inherits verified guardrails without relying only on
-              manual Git pushes.
-            </p>
-
+          <div className="p-3.5 text-xs">
             <form
               onSubmit={handleCreateLesson}
-              className="pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-2.5"
+              className="space-y-2.5"
             >
               <div className="font-medium text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5">
                 <Plus className="w-3.5 h-3.5" />
@@ -4425,7 +4735,7 @@ export function MemoryToolingPanel({
               className="px-2.5 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
             />
           }
-          explanation="Chronological archive of engineering guardrails and resolved operational findings persisted across workspaces. Use the header search input to filter by lesson ID, category, or summary."
+          explanation="Evaluates the maturity and coverage of verified guardrails actively constraining agent behavior across sessions. Filtering existing lessons reveals which failure classes have encoded rules—and where recurring review friction points to missing rules."
           collapsed={Boolean(collapsedPanels['lessonsList'])}
           helpOpen={Boolean(openHelpPanels['lessonsList'])}
           onToggleCollapse={() => togglePanelCollapsed('lessonsList')}
@@ -4464,70 +4774,13 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'sessions'}
         className="space-y-4"
       >
-        <CollapsibleSectionCard
-          id="panel-session-runtime"
-          title="Shared Session Event Log & DBOS Workflows"
-          icon={<Database className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
-          rightMeta={
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                void loadSessionEvents();
-              }}
-              disabled={sessionLoading}
-              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${sessionLoading ? 'animate-spin' : ''}`} />
-              <span>{sessionLoading ? 'Loading...' : 'Refresh Log'}</span>
-            </button>
-          }
-          explanation="Displays the live DBOS workflow runtime version and initialization status, the direct unpooled Neon PostgreSQL connection used for workflow state, and the SQL view uniting shared session events with workflow status."
-          collapsed={Boolean(collapsedPanels['sessionRuntime'])}
-          helpOpen={Boolean(openHelpPanels['sessionRuntime'])}
-          onToggleCollapse={() => togglePanelCollapsed('sessionRuntime')}
-          onToggleHelp={() => togglePanelHelp('sessionRuntime')}
-        >
-          <div className="px-3.5 py-2.5 text-xs">
-            <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>
-                Workflow Runtime:{' '}
-                <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  DBOS v{sessionRuntime?.dbosSdkVersion || '5.7.0'}
-                </strong>{' '}
-                ({sessionRuntime?.dbosInitialized ? 'initialized' : 'standby'})
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Direct Connection:{' '}
-                <strong className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                  {sessionRuntime?.unpooledConfigured ? 'unpooled Neon' : 'unconfigured'}
-                </strong>
-                {sessionRuntime?.dbName ? ` (${sessionRuntime.dbName})` : ''}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Relation:{' '}
-                <code className="text-[#1C1917] dark:text-[#ECEEF2]">
-                  sync_console.session_events_view
-                </code>
-              </span>
-            </div>
-            {sessionRuntime?.lastError && (
-              <div className="mt-1.5 text-[11px] text-red-700 dark:text-red-400">
-                {sessionRuntime.lastError}
-              </div>
-            )}
-          </div>
-        </CollapsibleSectionCard>
-
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-stretch">
           {/* Left: Record Session Event Form (DBOS Workflow) */}
           <CollapsibleSectionCard
             id="panel-session-record"
             title="Record Session Event"
             icon={<Plus className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
-            explanation="Records a durable milestone, decision, discussion summary, or operational note into the shared PostgreSQL session timeline through DBOS workflow execution."
+            explanation="Captures high-signal decisions, handoffs, and unresolved questions so context survives session resets and account switches without repetitive prompting. Complete structured handoffs reduce onboarding overhead for coding agents and preserve alignment across parallel workstreams."
             collapsed={Boolean(collapsedPanels['sessionRecord'])}
             helpOpen={Boolean(openHelpPanels['sessionRecord'])}
             onToggleCollapse={() => togglePanelCollapsed('sessionRecord')}
@@ -4539,14 +4792,22 @@ export function MemoryToolingPanel({
               className="p-3.5 flex-1 flex flex-col gap-2 text-xs"
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 shrink-0">
-                <input
-                  type="email"
-                  value={newEventAuthor}
+                <select
+                  value={newEventAuthor || sessionAuthorOptions[0] || ''}
                   onChange={(e) => setNewEventAuthor(e.target.value)}
-                  placeholder="Author account email"
                   aria-label="Session event author email"
-                  className="px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-                />
+                  className="px-2 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                >
+                  {sessionAuthorOptions.length === 0 ? (
+                    <option value="">Workspace author</option>
+                  ) : (
+                    sessionAuthorOptions.map((email) => (
+                      <option key={email} value={email}>
+                        {email}
+                      </option>
+                    ))
+                  )}
+                </select>
                 <div className="grid grid-cols-2 gap-2">
                   <select
                     value={newEventAction}
@@ -4622,92 +4883,102 @@ export function MemoryToolingPanel({
             </form>
           </CollapsibleSectionCard>
 
-          {/* Right: Read-Only SQL Query View */}
+          {/* Right: SQL Query View */}
           <CollapsibleSectionCard
             id="panel-session-sql"
-            title="Read-Only SQL Query View"
+            title="SQL Query View"
             icon={<Terminal className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
-            explanation="Runs single read-only SELECT or WITH queries against shared session history, DBOS workflow status, workspace heads, and tracked tool upgrades inside a 3-second read-only transaction. Selecting a preset loads SQL into the editor without executing automatically; execution happens via Run SQL Query, and returned columns drive the filter bar below."
+            explanation="Runs analytical queries across historical session logs, CI outcomes, and tool-upgrade decisions to measure long-horizon agent reliability. Auditing frequency of blocked states, failed workflows, and multi-session handoffs exposes systemic workflow friction over time."
             collapsed={Boolean(collapsedPanels['sessionSql'])}
             helpOpen={Boolean(openHelpPanels['sessionSql'])}
             onToggleCollapse={() => togglePanelCollapsed('sessionSql')}
             onToggleHelp={() => togglePanelHelp('sessionSql')}
             className="lg:col-span-7"
           >
-            <div className="p-3.5 flex-1 flex flex-col gap-2.5 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {sessionPresets.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    title={preset.description}
-                    onClick={() => {
-                      setSqlInput(preset.sql);
-                      setSqlError(null);
-                    }}
-                    className="px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-
-              <form onSubmit={(e) => void handleRunSessionSqlQuery(e)} className="space-y-2.5">
-                <textarea
-                  rows={4}
-                  spellCheck={false}
-                  value={sqlInput}
-                  onChange={(e) => setSqlInput(e.target.value)}
-                  aria-label="Read-only SQL query editor"
-                  placeholder="SELECT ... FROM sync_console.session_events_view ORDER BY created_at DESC LIMIT 50;"
-                  className="w-full px-2.5 py-2 text-xs font-mono leading-relaxed rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:border-[#1D4ED8]"
-                />
-
-                {/* Run Bar + Inline Row/Latency Metrics + Persistently Collapsible Resultset Header */}
-                <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]">
-                  <div className="relative z-10 flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="submit"
-                      disabled={sqlRunning || !sqlInput.trim()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
-                    >
-                      <Search className="w-3 h-3" />
-                      <span>{sqlRunning ? 'Executing...' : 'Run SQL Query'}</span>
-                    </button>
-                    {sqlResult && (
-                      <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                        {sqlHasActiveFilters
-                          ? `${filteredSqlRows.length}/${sqlResult.rowCount}`
-                          : sqlResult.rowCount}{' '}
-                        {(sqlHasActiveFilters ? filteredSqlRows.length : sqlResult.rowCount) === 1
-                          ? 'row'
-                          : 'rows'}{' '}
-                        · {sqlResult.durationMs}ms
-                      </span>
-                    )}
+            {(() => {
+              const expandSqlEditor =
+                !sqlError && (!sqlResult || Boolean(collapsedPanels['sessionSqlResults']));
+              return (
+                <div className="p-3.5 flex-1 flex flex-col gap-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {sessionPresets.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        title={preset.description}
+                        onClick={() => {
+                          setSqlInput(preset.sql);
+                          setSqlError(null);
+                        }}
+                        className="px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap shrink-0"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => togglePanelCollapsed('sessionSqlResults')}
-                    aria-expanded={!collapsedPanels['sessionSqlResults']}
-                    aria-controls="session-sql-results-body"
-                    aria-label={
-                      collapsedPanels['sessionSqlResults']
-                        ? 'Expand SQL result set'
-                        : 'Collapse SQL result set'
+                  <form
+                    onSubmit={(e) => void handleRunSessionSqlQuery(e, 1)}
+                    className={
+                      expandSqlEditor
+                        ? 'flex-1 flex flex-col gap-2.5'
+                        : 'shrink-0 flex flex-col gap-2.5'
                     }
-                    className="ml-auto inline-flex items-center gap-1.5 text-[11px] font-mono text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] focus:outline-none after:content-[''] after:absolute after:inset-0"
                   >
-                    <span className="hidden sm:inline">BEGIN READ ONLY · max 200 rows</span>
-                    {collapsedPanels['sessionSqlResults'] ? (
-                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                  </button>
-                </div>
-              </form>
+                    <textarea
+                      rows={4}
+                      spellCheck={false}
+                      value={sqlInput}
+                      onChange={(e) => setSqlInput(e.target.value)}
+                      aria-label="SQL query editor"
+                      placeholder="SELECT ... FROM sync_console.session_events_view ORDER BY created_at DESC;"
+                      className={`w-full px-2.5 py-2 text-xs font-mono leading-relaxed rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:border-[#1D4ED8] resize-y ${
+                        expandSqlEditor ? 'flex-1 min-h-[112px]' : 'min-h-[104px]'
+                      }`}
+                    />
+
+                    {/* Run Bar + Inline Row/Latency Metrics + Persistently Collapsible Resultset Header */}
+                    <div className="relative shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]">
+                      <div className="relative z-10 flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="submit"
+                          disabled={sqlRunning || !sqlInput.trim()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          <Search className="w-3 h-3" />
+                          <span>{sqlRunning ? 'Executing...' : 'Run SQL Query'}</span>
+                        </button>
+                        {sqlResult && (
+                          <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            {sqlResult.totalRows > 0
+                              ? `${(sqlResult.page - 1) * sqlResult.pageSize + 1}–${(sqlResult.page - 1) * sqlResult.pageSize + sqlResult.rowCount} of ${sqlResult.totalRows} ${sqlResult.totalRows === 1 ? 'row' : 'rows'}`
+                              : '0 rows'}
+                            {sqlHasActiveFilters ? ` (${filteredSqlRows.length} shown)` : ''} ·{' '}
+                            {sqlResult.durationMs}ms
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => togglePanelCollapsed('sessionSqlResults')}
+                        aria-expanded={!collapsedPanels['sessionSqlResults']}
+                        aria-controls="session-sql-results-body"
+                        aria-label={
+                          collapsedPanels['sessionSqlResults']
+                            ? 'Expand SQL result set'
+                            : 'Collapse SQL result set'
+                        }
+                        className="ml-auto inline-flex items-center gap-1.5 text-[11px] font-mono text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] focus:outline-none after:content-[''] after:absolute after:inset-0"
+                      >
+                        {collapsedPanels['sessionSqlResults'] ? (
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                      </button>
+                    </div>
+                  </form>
 
               {sqlError && (
                 <div
@@ -4834,16 +5105,44 @@ export function MemoryToolingPanel({
                       </table>
                     </div>
                   )}
+
+                  {sqlResult.totalPages > 1 && (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
+                      <button
+                        type="button"
+                        disabled={sqlRunning || sqlResult.page <= 1}
+                        onClick={() => void handleRunSessionSqlQuery(undefined, sqlResult.page - 1)}
+                        className="px-2.5 py-1 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] disabled:opacity-45"
+                      >
+                        Previous
+                      </button>
+                      <span>
+                        Page {sqlResult.page} of {sqlResult.totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={sqlRunning || sqlResult.page >= sqlResult.totalPages}
+                        onClick={() => void handleRunSessionSqlQuery(undefined, sqlResult.page + 1)}
+                        className="px-2.5 py-1 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] disabled:opacity-45"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
+                </div>
+              );
+            })()}
           </CollapsibleSectionCard>
         </div>
 
         {/* Full-Width Chronological Session Event Stream */}
         <CollapsibleSectionCard
           id="panel-session-events"
-          title={`Shared Session Events (${sessionEvents.length})`}
+          title={`Shared Session Events (${sessionEvents.length}${
+            timeWindow !== 'all' ? ` · ${timeWindow}` : ''
+          })`}
           rightMeta={
             <div
               className="flex flex-wrap items-center gap-2"
@@ -4944,9 +5243,31 @@ export function MemoryToolingPanel({
                 aria-label="Search session events"
                 className="px-2.5 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
               />
+
+              <select
+                value={sessionSort}
+                onChange={(e) => {
+                  const val = e.target.value as
+                    | 'newest'
+                    | 'oldest'
+                    | 'author'
+                    | 'action'
+                    | 'status';
+                  setSessionSort(val);
+                  void loadSessionEvents({ silent: true, sort: val });
+                }}
+                aria-label="Sort session events"
+                className="px-2 py-1 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              >
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="author">Author (A-Z)</option>
+                <option value="action">Action type (A-Z)</option>
+                <option value="status">Status (Issues first)</option>
+              </select>
             </div>
           }
-          explanation="Chronological shared event feed recording durable milestones, discussions, decisions, CI audits, and workspace sync mutations across collaborator accounts. Author choices reflect only emails present in the stored data, action types filter via multi-select checkboxes and removable chips, and text searches update automatically as keywords are typed."
+          explanation="Timeline of multi-session outcomes, decisions, prompts, and touched files for evaluating end-to-end agent autonomy across contributor accounts. Expanding entries verifies whether agents accurately understood instructions, resolved open questions cleanly, and limited edits to intended files."
           collapsed={Boolean(collapsedPanels['sessionEvents'])}
           helpOpen={Boolean(openHelpPanels['sessionEvents'])}
           onToggleCollapse={() => togglePanelCollapsed('sessionEvents')}
@@ -4990,79 +5311,111 @@ export function MemoryToolingPanel({
             )}
 
             <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
-            {sessionEvents.map((ev) => (
-              <div key={ev.eventId} className="py-2.5 space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    {ev.title}
-                  </div>
-                  <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2">
-                    <span className="text-[#1D4ED8] dark:text-[#60A5FA]">{ev.authorEmail}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{ev.actionType}</span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={
-                        ev.status === 'failed'
-                          ? 'text-red-700 dark:text-red-400'
-                          : ev.status === 'blocked'
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                      }
+              {sessionEvents.map((ev) => {
+                const isExpanded = Boolean(expandedSessionEventIds[ev.eventId]);
+                const responseText =
+                  typeof ev.metadata?.assistantSummary === 'string' &&
+                  ev.metadata.assistantSummary.trim()
+                    ? ev.metadata.assistantSummary
+                    : typeof ev.metadata?.response === 'string' && ev.metadata.response.trim()
+                      ? ev.metadata.response
+                      : null;
+                return (
+                  <div key={ev.eventId}>
+                    <button
+                      type="button"
+                      onClick={() => toggleSessionEventExpanded(ev.eventId)}
+                      aria-expanded={isExpanded}
+                      className="w-full py-2.5 text-left hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/60 transition-colors focus:outline-none focus-visible:underline"
                     >
-                      {ev.status}
-                    </span>
-                    {ev.workflowId && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span title={ev.workflowId}>
-                          wf:{ev.workflowId.slice(0, 18)}
-                          {ev.dbosWorkflowStatus ? ` (${ev.dbosWorkflowStatus})` : ''}
+                      <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] break-words">
+                        {ev.title}
+                      </div>
+                      <div className="mt-1 font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2">
+                        <span className="text-[#1D4ED8] dark:text-[#60A5FA]">
+                          {ev.authorEmail}
                         </span>
-                      </>
+                        <span aria-hidden="true">·</span>
+                        <span>{ev.actionType}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            ev.status === 'failed'
+                              ? 'text-red-700 dark:text-red-400'
+                              : ev.status === 'blocked'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                          }
+                        >
+                          {ev.status}
+                        </span>
+                        {ev.workflowId && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span title={ev.workflowId}>
+                              wf:{ev.workflowId.slice(0, 18)}
+                              {ev.dbosWorkflowStatus ? ` (${ev.dbosWorkflowStatus})` : ''}
+                            </span>
+                          </>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <span>{ev.createdAt.replace('T', ' ').slice(0, 19)} UTC</span>
+                      </div>
+                    </button>
+
+                    {isExpanded && (
+                      <div className="pb-3 pt-1 space-y-1.5 text-xs">
+                        <p className="text-[#57534E] dark:text-[#9CA3AF] leading-relaxed whitespace-pre-wrap">
+                          {ev.summary}
+                        </p>
+                        {typeof ev.metadata?.userPrompt === 'string' &&
+                          ev.metadata.userPrompt.trim() && (
+                            <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                              <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                                Prompt:
+                              </span>{' '}
+                              {ev.metadata.userPrompt}
+                            </div>
+                          )}
+                        {typeof ev.metadata?.decisions === 'string' &&
+                          ev.metadata.decisions.trim() && (
+                            <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                              <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                                Decisions:
+                              </span>{' '}
+                              {ev.metadata.decisions}
+                            </div>
+                          )}
+                        {responseText && (
+                          <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                              Response:
+                            </span>{' '}
+                            {responseText}
+                          </div>
+                        )}
+                        {typeof ev.metadata?.openQuestions === 'string' &&
+                          ev.metadata.openQuestions.trim() && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-400">
+                              <span className="font-semibold">Open Questions:</span>{' '}
+                              {ev.metadata.openQuestions}
+                            </div>
+                          )}
+                        {ev.filesChanged.length > 0 && (
+                          <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            Files: {ev.filesChanged.join(', ')}
+                          </div>
+                        )}
+                      </div>
                     )}
-                    <span aria-hidden="true">·</span>
-                    <span>{ev.createdAt.replace('T', ' ').slice(0, 19)} UTC</span>
                   </div>
+                );
+              })}
+              {sessionEvents.length === 0 && (
+                <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                  No shared session events recorded for this filter.
                 </div>
-                <p className="text-[#57534E] dark:text-[#9CA3AF] leading-relaxed whitespace-pre-wrap">
-                  {ev.summary}
-                </p>
-                {typeof ev.metadata?.userPrompt === 'string' && ev.metadata.userPrompt.trim() && (
-                  <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                      Prompt:
-                    </span>{' '}
-                    {ev.metadata.userPrompt}
-                  </div>
-                )}
-                {typeof ev.metadata?.decisions === 'string' && ev.metadata.decisions.trim() && (
-                  <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                      Decisions:
-                    </span>{' '}
-                    {ev.metadata.decisions}
-                  </div>
-                )}
-                {typeof ev.metadata?.openQuestions === 'string' &&
-                  ev.metadata.openQuestions.trim() && (
-                    <div className="text-[11px] text-amber-700 dark:text-amber-400">
-                      <span className="font-semibold">Open Questions:</span>{' '}
-                      {ev.metadata.openQuestions}
-                    </div>
-                  )}
-                {ev.filesChanged.length > 0 && (
-                  <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                    Files: {ev.filesChanged.join(', ')}
-                  </div>
-                )}
-              </div>
-            ))}
-            {sessionEvents.length === 0 && (
-              <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                No shared session events recorded for this filter.
-              </div>
-            )}
+              )}
             </div>
           </div>
         </CollapsibleSectionCard>

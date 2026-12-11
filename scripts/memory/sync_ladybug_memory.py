@@ -103,7 +103,7 @@ def discover_crates() -> tuple[list[tuple[str, str, str, bool, str]], list[tuple
     for pkg_name, member, _manifest in parsed_manifests:
         layer, browser_free, desc = CRATE_DESCRIPTIONS.get(
             pkg_name,
-            ("crate", False, f"ExoNovel Rust workspace crate at {member}"),
+            ("crate", False, f"Rust workspace crate at {member}"),
         )
         crates.append((pkg_name, member, layer, browser_free, desc))
 
@@ -208,7 +208,6 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
         ("workspace.md", "governance"),
         ("README.md", "readme"),
         ("sync-console/README.md", "readme"),
-        ("docs/session.md", "session"),
         ("docs/memory-upstream.json", "manifest"),
         ("docs/memory-lessons.json", "lessons"),
     ]
@@ -251,12 +250,135 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
     return docs
 
 
+def _load_doc_status_overrides() -> dict[str, dict[str, str]]:
+    merged: dict[str, dict[str, str]] = {}
+    for root in (APPLET_ROOT, REPO_DIR):
+        p = root / "docs" / "doc-status.json"
+        if not p.is_file():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                status_val = str(v.get("status", "")).strip().lower()
+                date_val = str(v.get("statusChangedAt", "")).strip()
+                if status_val or date_val:
+                    merged[k] = {
+                        "status": status_val or "active",
+                        "statusChangedAt": date_val,
+                    }
+    return merged
+
+
+def _strip_yaml_quotes(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1].strip()
+    return val
+
+
+def _parse_frontmatter(text: str) -> dict[str, str]:
+    lines = text.splitlines()
+    if not lines:
+        return {}
+    if lines[0].strip() == "---":
+        meta: dict[str, str] = {}
+        for line in lines[1:40]:
+            stripped = line.strip()
+            if stripped == "---":
+                return meta
+            if ":" not in stripped:
+                continue
+            key, raw_val = stripped.split(":", 1)
+            k = key.strip().lower()
+            v = _strip_yaml_quotes(raw_val)
+            if k and v:
+                meta[k] = v
+        return {}
+    meta = {}
+    for line in lines[:12]:
+        stripped = line.strip()
+        m = re.match(r"^(Status|Date|Updated):\s*(.+)$", stripped, flags=re.IGNORECASE)
+        if m:
+            key = m.group(1).lower()
+            val = m.group(2).strip()
+            if key == "status":
+                val = val.split("(", 1)[0].strip().lower()
+            meta[key] = val
+    return meta
+
+
+def extract_doc_status_and_date(
+    path: Path,
+    rel: str,
+    text: str | None = None,
+    overrides: dict[str, dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    if text is None:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:8000]
+        except OSError:
+            text = ""
+    fm = _parse_frontmatter(text)
+    ov_map = overrides if overrides is not None else _load_doc_status_overrides()
+    ov = ov_map.get(rel, {})
+    raw_status = fm.get("status") or ov.get("status") or "active"
+    status = raw_status.strip().lower() or "active"
+    raw_date = ""
+    for candidate in (
+        fm.get("updated"),
+        fm.get("status_changed"),
+        fm.get("statuschangedat"),
+        ov.get("statusChangedAt"),
+        fm.get("date"),
+    ):
+        cand = (candidate or "").strip()
+        if cand and cand.upper() != "YYYY-MM-DD":
+            raw_date = cand
+            break
+    if not raw_date:
+        try:
+            raw_date = datetime.date.fromtimestamp(path.stat().st_mtime).isoformat()
+        except OSError:
+            raw_date = datetime.date.today().isoformat()
+    return status, raw_date
+
+
+def resolve_doc_path_on_disk(rel: str) -> Path | None:
+    for root in (APPLET_ROOT, REPO_DIR):
+        p = root / rel
+        if p.is_file():
+            return p
+    return None
+
+
+def enrich_doc_rows(docs: list[dict]) -> list[dict]:
+    overrides = _load_doc_status_overrides()
+    for doc in docs:
+        rel = str(doc.get("path", ""))
+        disk_path = resolve_doc_path_on_disk(rel)
+        if disk_path is not None:
+            status, changed_at = extract_doc_status_and_date(disk_path, rel, overrides=overrides)
+            doc["status"] = status
+            doc["statusChangedAt"] = changed_at
+        elif not doc.get("statusChangedAt"):
+            ov = overrides.get(rel, {})
+            if ov.get("status"):
+                doc["status"] = ov["status"]
+            doc["statusChangedAt"] = ov.get("statusChangedAt") or None
+    return docs
+
+
 def sync_connection(conn: lb.Connection) -> dict[str, int]:
     ensure_schema(conn)
     crates, crate_deps = discover_crates()
     try:
         conn.execute(
-            "MATCH (c:Crate) WHERE c.name IN ['exonovel-sync-console', 'sync-console'] DETACH DELETE c"
+            "MATCH (c:Crate) WHERE c.name = 'sync-console' DETACH DELETE c"
         )
         conn.execute(
             "MATCH (u:UpstreamPkg) WHERE NOT (:Crate)-[:MAPS_FROM]->(u) DETACH DELETE u"
@@ -320,16 +442,29 @@ def sync_connection(conn: lb.Connection) -> dict[str, int]:
         pass
 
     docs = collect_docs()
+    overrides = _load_doc_status_overrides()
     doc_paths = [d[0] for d in docs]
     doc_stems = {Path(p).stem: p for p in doc_paths if re.match(r"^\d{3}-", Path(p).stem)}
 
     for rel_path, kind, title, content in docs:
+        disk_path = resolve_doc_path_on_disk(rel_path)
+        doc_status, _ = (
+            extract_doc_status_and_date(disk_path, rel_path, text=content, overrides=overrides)
+            if disk_path is not None
+            else ("active", "")
+        )
         conn.execute(
             """
             MERGE (d:Doc {path: $path})
-            SET d.kind = $kind, d.title = $title, d.status = 'active', d.content = $content
+            SET d.kind = $kind, d.title = $title, d.status = $status, d.content = $content
             """,
-            {"path": rel_path, "kind": kind, "title": title, "content": content},
+            {
+                "path": rel_path,
+                "kind": kind,
+                "title": title,
+                "status": doc_status,
+                "content": content,
+            },
         )
         lowered = content.lower()
         for crate_name, crate_path, _, _, _ in crates:

@@ -593,11 +593,11 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     });
     assert.equal(closed.memQueryOpen, false);
     assert.equal(closed.memQueryResultText, 'Matched 2 docs.');
-    assert.deepEqual(closed.collapsedPanels, { 'panel-session-runtime': false });
+    assert.deepEqual(closed.collapsedPanels, {});
     assert.deepEqual(closed.openHelpPanels, { 'panel-session-events': true });
   });
 
-  it('detects embedded doc images outside code blocks and excludes sync-console from ExoNovel crates', async () => {
+  it('detects embedded doc images outside code blocks and excludes sync-console from workspace modules', async () => {
     const memoryBridge = await import('../memoryBridge.js');
 
     writeWorkspaceFile(
@@ -625,14 +625,13 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     const textOnly = memoryBridge.detectDocEmbeddedImages('docs/sample-text-only.md', TEMP_ROOT);
     assert.deepEqual(textOnly, { hasImages: false, imageCount: 0 });
 
-    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-app'), true);
-    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-frontend'), true);
-    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-server'), true);
-    assert.equal(memoryBridge.isExoNovelCrateName('sync-console'), false);
-    assert.equal(memoryBridge.isExoNovelCrateName('exonovel-sync-console'), false);
+    assert.equal(memoryBridge.isWorkspaceCrateName('app-core'), true);
+    assert.equal(memoryBridge.isWorkspaceCrateName('app-frontend'), true);
+    assert.equal(memoryBridge.isWorkspaceCrateName('app-server'), true);
+    assert.equal(memoryBridge.isWorkspaceCrateName('sync-console'), false);
   });
 
-  it('captures deployed gitSha and buildTime from ExoNovel /api/health during production probe', async () => {
+  it('captures deployed gitSha and buildTime from /api/health during production probe', async () => {
     const deployedSha = 'f'.repeat(40);
     const builtAt = '2026-12-05T15:00:00Z';
     globalThis.fetch = (async (input: string | URL | Request) => {
@@ -654,7 +653,7 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      return new Response('<html><title>ExoNovel</title></html>', {
+      return new Response('<html><title>WorkspaceApp</title></html>', {
         status: 200,
         headers: { 'Content-Type': 'text/html' },
       });
@@ -790,10 +789,17 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
         if (trimmed.includes('FROM sync_console.session_events e')) {
           return { rows: [...storedRows].reverse() };
         }
+        if (trimmed.includes('AS _session_query_count')) {
+          executedTxLog.push(trimmed);
+          return { rows: [{ total_rows: storedRows.length }], fields: [{ name: 'total_rows' }] };
+        }
         if (trimmed.includes('AS _session_query_view')) {
           executedTxLog.push(trimmed);
+          const limit = Number(params[0] ?? 200);
+          const offset = Number(params[1] ?? 0);
+          const pageRows = storedRows.slice(offset, offset + limit);
           return {
-            rows: storedRows.map((r) => ({
+            rows: pageRows.map((r) => ({
               id: r.id,
               author_email: r.author_email,
               title: r.title,
@@ -839,10 +845,39 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     );
     assert.equal(queryResult.ok, true);
     assert.equal(queryResult.rowCount, 1);
+    assert.equal(queryResult.page, 1);
+    assert.equal(queryResult.pageSize, 200);
+    assert.equal(queryResult.totalRows, 1);
+    assert.equal(queryResult.totalPages, 1);
     assert.deepEqual(queryResult.columns, ['id', 'author_email', 'title']);
     assert.ok(executedTxLog.includes('BEGIN READ ONLY'));
     assert.ok(executedTxLog.some((q) => q.includes('statement_timeout')));
     assert.ok(executedTxLog.includes('COMMIT'));
+
+    await sessionDbos.recordSessionEvent({
+      authorEmail: 'exonomyapp@gmail.com',
+      actionType: 'decision',
+      title: 'Second paginated event',
+      summary: 'Second stored record for pagination test.',
+    });
+    await sessionDbos.recordSessionEvent({
+      authorEmail: 'exonomyapp@gmail.com',
+      actionType: 'work',
+      title: 'Third paginated event',
+      summary: 'Third stored record for pagination test.',
+    });
+
+    const page2Result = await sessionDbos.executeReadOnlySessionSql(
+      'SELECT id, author_email, title FROM sync_console.session_events_view ORDER BY id ASC;',
+      { page: 2, pageSize: 2 }
+    );
+    assert.equal(page2Result.ok, true);
+    assert.equal(page2Result.page, 2);
+    assert.equal(page2Result.pageSize, 2);
+    assert.equal(page2Result.totalRows, 3);
+    assert.equal(page2Result.totalPages, 2);
+    assert.equal(page2Result.rowCount, 1);
+    assert.equal(page2Result.rows[0]?.title, 'Third paginated event');
 
     neonDb.__resetSyncBaselineTestState();
     sessionDbos.__resetSessionEventsSchemaCacheForTests();
@@ -1052,7 +1087,7 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       delete process.env.GIT_AUTHOR_EMAIL;
       delete process.env.ADMIN_EMAIL;
       sessionDbos.__resetSessionEventsSchemaCacheForTests();
-      assert.equal(sessionDbos.resolveDefaultAuthorEmail(), 'workspace@exonovel.local');
+      assert.equal(sessionDbos.resolveDefaultAuthorEmail(), 'workspace@sync.local');
 
       sessionDbos.setResolvedAuthorEmail('ActiveUser@Example.org');
       assert.equal(sessionDbos.resolveDefaultAuthorEmail(), 'activeuser@example.org');
@@ -1075,7 +1110,11 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
         displayName: 'DBOS SDK (@dbos-inc/dbos-sdk)',
         ecosystem: 'npm',
         installedVersion: '5.7.0',
+        installedDate: '2026-12-01T00:00:00Z',
+        installedCommit: null,
         latestVersion: '5.8.0',
+        latestDate: '2026-12-09T00:00:00Z',
+        latestCommit: 'a1b2c3d4',
         releaseUrl: 'https://github.com/dbos-inc/dbos-transact-ts/releases/tag/v5.8.0',
         releaseTitle: 'v5.8.0',
         releasePublishedAt: '2026-12-09T00:00:00Z',
@@ -1088,7 +1127,11 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
         displayName: 'LadybugDB',
         ecosystem: 'pypi',
         installedVersion: '0.15.2',
+        installedDate: '2026-11-28T00:00:00Z',
+        installedCommit: null,
         latestVersion: '0.15.2',
+        latestDate: '2026-11-28T00:00:00Z',
+        latestCommit: null,
         releaseUrl: 'https://pypi.org/project/ladybug/',
         releaseTitle: '0.15.2',
         releasePublishedAt: null,
@@ -1128,7 +1171,6 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     const filterOpts = await sessionDbos.listAvailableSessionFilterOptions({
       async query(sql: string) {
         if (sql.includes('to_regclass')) return { rows: [{ reg: 'sync_console.session_events' }] };
-        if (sql.includes('pg_get_expr')) return { rows: [{ expr: 'left(..., 250000)' }] };
         if (sql.includes('DISTINCT LOWER(author_email)')) {
           return {
             rows: [
@@ -1151,6 +1193,193 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     } as never);
     assert.deepEqual(filterOpts.authors, ['exonomyapp@gmail.com', 'tamiroslaw@gmail.com']);
     assert.deepEqual(filterOpts.actions, ['chat-turn', 'decision', 'sync-push']);
+
+    const observedOrderBy: string[] = [];
+    const neonDb = await import('../neonDb.js');
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string) {
+        if (sql.includes('to_regclass')) return { rows: [{ reg: 'sync_console.session_events' }] };
+        if (sql.includes('FROM sync_console.session_events e')) {
+          const match = sql.match(/ORDER BY [^\n]+/);
+          if (match) observedOrderBy.push(match[0]);
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+    } as never);
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+    for (const sortMode of ['newest', 'oldest', 'author', 'action', 'status'] as const) {
+      await sessionDbos.listSessionEvents({ sort: sortMode });
+    }
+    assert.deepEqual(observedOrderBy, [
+      'ORDER BY e.created_at DESC, e.id DESC',
+      'ORDER BY e.created_at ASC, e.id ASC',
+      'ORDER BY LOWER(e.author_email) ASC, e.created_at DESC, e.id DESC',
+      'ORDER BY LOWER(e.action_type) ASC, e.created_at DESC, e.id DESC',
+      "ORDER BY CASE e.status WHEN 'failed' THEN 0 WHEN 'blocked' THEN 1 WHEN 'in_progress' THEN 2 ELSE 3 END, e.created_at DESC, e.id DESC",
+    ]);
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+  });
+
+  it('reads Excalidraw-rs installed commit from runtime state.json before falling back to memory-upstream.json', async () => {
+    const toolMonitor = await import('../toolMonitor.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exonovel-excalidraw-state-'));
+    try {
+      const statePath = path.join(dir, 'state.json');
+      const manifestPath = path.join(dir, 'memory-upstream.json');
+
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({ upstream: { commit_sha: '8306ad6111111111111111111111111111111111' } }),
+        'utf8'
+      );
+
+      // 1. Falls back to manifest when state.json is missing
+      assert.equal(toolMonitor.readExcalidrawInstalledCommitFromFiles(statePath, manifestPath), '8306ad61');
+
+      // 2. Falls back to manifest when state.json lacks upstream_commit
+      fs.writeFileSync(statePath, JSON.stringify({ other: true }), 'utf8');
+      assert.equal(toolMonitor.readExcalidrawInstalledCommitFromFiles(statePath, manifestPath), '8306ad61');
+
+      // 3. Reads object upstream_commit.commit_sha from state.json first
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({
+          upstream_commit: { commit_sha: 'abcdef1234567890abcdef1234567890abcdef12' },
+        }),
+        'utf8'
+      );
+      assert.equal(toolMonitor.readExcalidrawInstalledCommitFromFiles(statePath, manifestPath), 'abcdef12');
+
+      // 4. Reads string upstream_commit from state.json first
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({ upstream_commit: '99887766554433221100ffeeddccbbaa99887766' }),
+        'utf8'
+      );
+      assert.equal(toolMonitor.readExcalidrawInstalledCommitFromFiles(statePath, manifestPath), '99887766');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists full expansion/tab/window UI prefs and filters session events by time window', async () => {
+    const neonDb = await import('../neonDb.js');
+    const sessionDbos = await import('../sessionDbos.js');
+    const memoryBridge = await import('../memoryBridge.js');
+    const toolMonitor = await import('../toolMonitor.js');
+
+    let storedSettingsJson: Record<string, unknown> | null = null;
+    let storedStatusPanelExpanded = false;
+    let storedTheme = 'light';
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('FROM sync_console.settings')) {
+          return {
+            rows: storedSettingsJson
+              ? [
+                  {
+                    status_panel_expanded: storedStatusPanelExpanded,
+                    theme: storedTheme,
+                    settings_json: storedSettingsJson,
+                  },
+                ]
+              : [],
+          };
+        }
+        if (sql.includes('INSERT INTO sync_console.settings')) {
+          storedStatusPanelExpanded = Boolean(params[1]);
+          storedTheme = String(params[2] || 'light');
+          storedSettingsJson = JSON.parse(String(params[3] || '{}')) as Record<string, unknown>;
+          return { rows: [{ settings_json: storedSettingsJson }] };
+        }
+        return { rows: [] };
+      },
+    } as never);
+
+    const updated = await neonDb.updateSyncConsoleUiPrefsInDb({
+      memSubTab: 'sessions',
+      memTimeWindow: '24h',
+      memExpandedServers: { 'ladybug-memory': true },
+      memExpandedSessionEvents: { 'evt-1': true },
+      indexedDocListCollapsed: true,
+      indexedDocMode: 'edit',
+      memSelectedCrate: 'exonovel-server',
+      ghExpandedCheckId: null,
+      collapsedPanels: { 'panel-top-summary': true },
+      openHelpPanels: { 'panel-top-summary': true },
+    });
+    assert.equal(updated.memSubTab, 'sessions');
+    assert.equal(updated.memTimeWindow, '24h');
+    assert.deepEqual(updated.memExpandedServers, { 'ladybug-memory': true });
+    assert.deepEqual(updated.memExpandedSessionEvents, { 'evt-1': true });
+    assert.equal(updated.indexedDocListCollapsed, true);
+    assert.equal(updated.indexedDocMode, 'edit');
+    assert.equal(updated.memSelectedCrate, 'exonovel-server');
+    assert.equal(updated.ghExpandedCheckId, null);
+
+    const hydrated = await neonDb.getSyncConsoleUiPrefsFromDb();
+    assert.equal(hydrated.memSubTab, 'sessions');
+    assert.equal(hydrated.memTimeWindow, '24h');
+    assert.equal(hydrated.indexedDocMode, 'edit');
+    assert.equal(hydrated.ghExpandedCheckId, null);
+
+    const updatedWithCheck = await neonDb.updateSyncConsoleUiPrefsInDb({
+      ghExpandedCheckId: 987654,
+    });
+    assert.equal(updatedWithCheck.ghExpandedCheckId, 987654);
+
+    assert.equal(memoryBridge.resolveTimeWindowSinceIso('all'), null);
+    const since1h = memoryBridge.resolveTimeWindowSinceIso('1h');
+    assert.ok(typeof since1h === 'string' && !Number.isNaN(Date.parse(since1h)));
+
+    let capturedSql = '';
+    let capturedParams: unknown[] = [];
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('to_regclass')) return { rows: [{ reg: 'sync_console.session_events' }] };
+        if (sql.includes('FROM sync_console.session_events e')) {
+          capturedSql = sql;
+          capturedParams = params;
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+    } as never);
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+    await sessionDbos.listSessionEvents({ since: since1h });
+    assert.ok(capturedSql.includes('e.created_at >= $1::timestamptz'));
+    assert.equal(capturedParams[0], since1h);
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+
+    assert.equal(
+      toolMonitor.matchVersionKeyInRecord({ v18_1: '2026-12-01', '18.2.0': '2026-12-05' }, '18.2.0'),
+      '2026-12-05'
+    );
+    const infoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exonovel-excalidraw-info-'));
+    try {
+      const stateFile = path.join(infoDir, 'state.json');
+      const manifestFile = path.join(infoDir, 'memory-upstream.json');
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          upstream_commit: {
+            commit_sha: '8306ad6111111111111111111111111111111111',
+            commit_date: '2026-12-03T22:12:51Z',
+          },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(manifestFile, JSON.stringify({}), 'utf8');
+      const info = toolMonitor.readExcalidrawInstalledInfoFromFiles(stateFile, manifestFile);
+      assert.equal(info.commit, '8306ad61');
+      assert.equal(info.dateIso, '2026-12-03T22:12:51Z');
+    } finally {
+      fs.rmSync(infoDir, { recursive: true, force: true });
+    }
   });
 });
 
