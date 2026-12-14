@@ -37,14 +37,31 @@ export type SyncConsoleTheme = 'light' | 'dark';
 export type SyncConsoleTopTab = 'sync' | 'memory';
 export type SyncConsoleMemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons' | 'sessions';
 export type SyncConsoleTimeWindow = '1h' | '24h' | '7d' | '30d' | 'all';
+export const TIME_WINDOW_BLOCK_KEYS = [
+  'services',
+  'latency',
+  'recentOps',
+  'toolProposals',
+  'sessionEvents',
+] as const;
+export type SyncConsoleTimeWindowBlock = (typeof TIME_WINDOW_BLOCK_KEYS)[number];
+export type SyncConsoleTimeWindowsMap = Record<SyncConsoleTimeWindowBlock, SyncConsoleTimeWindow>;
 export type SyncConsoleDocMode = 'rendered' | 'raw' | 'edit';
+
+export const DEFAULT_TIME_WINDOWS: SyncConsoleTimeWindowsMap = {
+  services: 'all',
+  latency: 'all',
+  recentOps: 'all',
+  toolProposals: 'all',
+  sessionEvents: 'all',
+};
 
 export interface SyncConsoleUiPrefs {
   statusPanelExpanded: boolean;
   theme: SyncConsoleTheme;
   activeTab: SyncConsoleTopTab;
   memSubTab: SyncConsoleMemorySubTab;
-  memTimeWindow: SyncConsoleTimeWindow;
+  memTimeWindows: SyncConsoleTimeWindowsMap;
   memExpandedServers: Record<string, boolean>;
   memExpandedSessionEvents: Record<string, boolean>;
   indexedDocPath: string | null;
@@ -52,6 +69,7 @@ export interface SyncConsoleUiPrefs {
   indexedDocKind: string;
   indexedDocPaneOpen: boolean;
   indexedDocListCollapsed: boolean;
+  indexedDocSplitPct: number;
   indexedDocMode: SyncConsoleDocMode;
   memSelectedCrate: string;
   ghExpandedCheckId?: number | null;
@@ -77,7 +95,7 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   theme: 'light',
   activeTab: 'sync',
   memSubTab: 'activity',
-  memTimeWindow: 'all',
+  memTimeWindows: { ...DEFAULT_TIME_WINDOWS },
   memExpandedServers: {},
   memExpandedSessionEvents: {},
   indexedDocPath: null,
@@ -85,6 +103,7 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   indexedDocKind: 'all',
   indexedDocPaneOpen: true,
   indexedDocListCollapsed: false,
+  indexedDocSplitPct: 50,
   indexedDocMode: 'rendered',
   memSelectedCrate: '',
   memQueryOpen: false,
@@ -108,6 +127,7 @@ let baselinesSchemaReady = false;
 let workspaceHeadsSchemaReady = false;
 let memoryLessonsSchemaReady = false;
 let toolUpgradesSchemaReady = false;
+let memoryOpEventsSchemaReady = false;
 
 export function resolveWorkspaceId(rootDir?: string): string {
   const explicit = process.env.SYNC_CONSOLE_WORKSPACE_ID?.trim();
@@ -146,6 +166,7 @@ export function __setSyncNeonPoolForTests(pool: Pool | null): void {
   settingsSchemaReady = false;
   memoryLessonsSchemaReady = false;
   toolUpgradesSchemaReady = false;
+  memoryOpEventsSchemaReady = false;
 }
 
 export function __setSyncNeonUnpooledPoolForTests(pool: Pool | null): void {
@@ -162,6 +183,7 @@ export function __resetSyncBaselineTestState(): void {
   settingsSchemaReady = false;
   memoryLessonsSchemaReady = false;
   toolUpgradesSchemaReady = false;
+  memoryOpEventsSchemaReady = false;
 }
 
 export function deriveUnpooledConnectionString(rawUrl: string): string | null {
@@ -481,17 +503,48 @@ function sanitizeTimeWindow(raw: unknown): SyncConsoleTimeWindow {
   return 'all';
 }
 
+function sanitizeTimeWindowsPatch(raw: unknown): Partial<SyncConsoleTimeWindowsMap> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const src = raw as Record<string, unknown>;
+  const out: Partial<SyncConsoleTimeWindowsMap> = {};
+  for (const key of TIME_WINDOW_BLOCK_KEYS) {
+    if (key in src) {
+      out[key] = sanitizeTimeWindow(src[key]);
+    }
+  }
+  return out;
+}
+
+function sanitizeTimeWindowsMap(raw: unknown): SyncConsoleTimeWindowsMap {
+  return {
+    ...DEFAULT_TIME_WINDOWS,
+    ...sanitizeTimeWindowsPatch(raw),
+  };
+}
+
 function sanitizeDocMode(raw: unknown): SyncConsoleDocMode {
   if (raw === 'raw' || raw === 'edit') return raw;
   return 'rendered';
 }
 
-function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
+function sanitizeDocSplitPct(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return 50;
+  return Math.max(25, Math.min(75, Math.round(n)));
+}
+
+function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
+  memTimeWindows?: Partial<SyncConsoleTimeWindowsMap>;
+} {
   const input =
     raw && typeof raw === 'object' && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {};
-  const out: Partial<SyncConsoleUiPrefs> = {};
+  const out: Partial<SyncConsoleUiPrefs> & {
+    memTimeWindows?: Partial<SyncConsoleTimeWindowsMap>;
+  } = {};
   if (typeof input.statusPanelExpanded === 'boolean') {
     out.statusPanelExpanded = input.statusPanelExpanded;
   }
@@ -504,8 +557,13 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   if ('memSubTab' in input) {
     out.memSubTab = sanitizeMemorySubTab(input.memSubTab);
   }
-  if ('memTimeWindow' in input) {
-    out.memTimeWindow = sanitizeTimeWindow(input.memTimeWindow);
+  if (
+    'memTimeWindows' in input &&
+    input.memTimeWindows &&
+    typeof input.memTimeWindows === 'object' &&
+    !Array.isArray(input.memTimeWindows)
+  ) {
+    out.memTimeWindows = sanitizeTimeWindowsPatch(input.memTimeWindows) as SyncConsoleTimeWindowsMap;
   }
   if (
     'memExpandedServers' in input &&
@@ -538,6 +596,9 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> {
   }
   if (typeof input.indexedDocListCollapsed === 'boolean') {
     out.indexedDocListCollapsed = input.indexedDocListCollapsed;
+  }
+  if ('indexedDocSplitPct' in input && typeof input.indexedDocSplitPct === 'number') {
+    out.indexedDocSplitPct = sanitizeDocSplitPct(input.indexedDocSplitPct);
   }
   if ('indexedDocMode' in input) {
     out.indexedDocMode = sanitizeDocMode(input.indexedDocMode);
@@ -649,7 +710,7 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
       theme: row.theme === 'dark' ? 'dark' : 'light',
       activeTab: rawTab === 'memory' ? 'memory' : 'sync',
       memSubTab: sanitizeMemorySubTab(sj.memSubTab),
-      memTimeWindow: sanitizeTimeWindow(sj.memTimeWindow),
+      memTimeWindows: sanitizeTimeWindowsMap(sj.memTimeWindows),
       memExpandedServers: sanitizeBooleanPanelMap(sj.memExpandedServers),
       memExpandedSessionEvents: sanitizeBooleanPanelMap(sj.memExpandedSessionEvents),
       indexedDocPath: rawDocPath,
@@ -657,6 +718,7 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
       indexedDocKind: rawDocKind,
       indexedDocPaneOpen: rawDocPaneOpen,
       indexedDocListCollapsed: rawDocListCollapsed,
+      indexedDocSplitPct: sanitizeDocSplitPct(sj.indexedDocSplitPct),
       indexedDocMode: sanitizeDocMode(sj.indexedDocMode),
       memSelectedCrate: rawSelectedCrate,
       ...(hasGhExpandedCheckId ? { ghExpandedCheckId: rawGhExpandedCheckId } : {}),
@@ -669,7 +731,7 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
     };
   } catch (err) {
     console.error('Failed to read Sync Console UI prefs from Neon:', err);
-    return { ...DEFAULT_UI_PREFS };
+    return { ...DEFAULT_UI_PREFS, memTimeWindows: { ...DEFAULT_TIME_WINDOWS } };
   }
 }
 
@@ -689,7 +751,10 @@ export async function updateSyncConsoleUiPrefsInDb(
     theme: patch.theme ?? current.theme,
     activeTab: patch.activeTab ?? current.activeTab,
     memSubTab: patch.memSubTab ?? current.memSubTab,
-    memTimeWindow: patch.memTimeWindow ?? current.memTimeWindow,
+    memTimeWindows: {
+      ...current.memTimeWindows,
+      ...(patch.memTimeWindows || {}),
+    },
     memExpandedServers:
       patch.memExpandedServers !== undefined
         ? patch.memExpandedServers
@@ -714,6 +779,10 @@ export async function updateSyncConsoleUiPrefsInDb(
       typeof patch.indexedDocListCollapsed === 'boolean'
         ? patch.indexedDocListCollapsed
         : current.indexedDocListCollapsed,
+    indexedDocSplitPct:
+      typeof patch.indexedDocSplitPct === 'number'
+        ? sanitizeDocSplitPct(patch.indexedDocSplitPct)
+        : current.indexedDocSplitPct,
     indexedDocMode: patch.indexedDocMode ?? current.indexedDocMode,
     memSelectedCrate:
       typeof patch.memSelectedCrate === 'string'
@@ -738,7 +807,7 @@ export async function updateSyncConsoleUiPrefsInDb(
   const settingsPatchJson = JSON.stringify({
     activeTab: next.activeTab,
     memSubTab: next.memSubTab,
-    memTimeWindow: next.memTimeWindow,
+    memTimeWindows: next.memTimeWindows,
     memExpandedServers: next.memExpandedServers,
     memExpandedSessionEvents: next.memExpandedSessionEvents,
     indexedDocPath: next.indexedDocPath,
@@ -746,6 +815,7 @@ export async function updateSyncConsoleUiPrefsInDb(
     indexedDocKind: next.indexedDocKind,
     indexedDocPaneOpen: next.indexedDocPaneOpen,
     indexedDocListCollapsed: next.indexedDocListCollapsed,
+    indexedDocSplitPct: next.indexedDocSplitPct,
     indexedDocMode: next.indexedDocMode,
     memSelectedCrate: next.memSelectedCrate,
     ...(nextGhExpandedCheckId !== undefined ? { ghExpandedCheckId: nextGhExpandedCheckId } : {}),
@@ -1562,3 +1632,159 @@ export async function updateToolUpgradeProposalStatusInDb(
       row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
   };
 }
+
+export interface MemoryOpEventRecord {
+  id: string;
+  server: string;
+  ts: string;
+  op: string;
+  target: string;
+  status: string;
+  durationMs: number;
+  detail?: string;
+}
+
+export function buildMemoryOpEventKey(ev: {
+  server: string;
+  ts: string;
+  op: string;
+  target: string;
+}): string {
+  const raw = `${ev.server.trim()}|${ev.ts.trim()}|${ev.op.trim()}|${ev.target.trim().slice(0, 180)}`;
+  return `op_${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 24)}`;
+}
+
+async function ensureMemoryOpEventsSchema(pool: Pool): Promise<void> {
+  if (memoryOpEventsSchemaReady) return;
+  await pool.query(`
+    CREATE SCHEMA IF NOT EXISTS sync_console;
+    CREATE TABLE IF NOT EXISTS sync_console.memory_op_events (
+      event_key TEXT PRIMARY KEY,
+      server TEXT NOT NULL,
+      ts TIMESTAMPTZ NOT NULL,
+      op TEXT NOT NULL,
+      target TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'ok',
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS memory_op_events_ts_idx
+      ON sync_console.memory_op_events (ts DESC);
+  `);
+  memoryOpEventsSchemaReady = true;
+}
+
+export async function upsertMemoryOpEventsInDb(events: MemoryOpEventRecord[]): Promise<number> {
+  if (!Array.isArray(events) || events.length === 0) return 0;
+  const pool = await getSyncNeonPool();
+  if (!pool) return 0;
+  await ensureMemoryOpEventsSchema(pool);
+
+  const normalized = events
+    .filter((ev) => ev && typeof ev.server === 'string' && typeof ev.op === 'string')
+    .map((ev) => {
+      const tsParsed = Date.parse(ev.ts || '');
+      const isoTs = Number.isNaN(tsParsed) ? new Date().toISOString() : new Date(tsParsed).toISOString();
+      const server = ev.server.trim().slice(0, 64) || 'unknown';
+      const op = ev.op.trim().slice(0, 128) || 'op';
+      const target = String(ev.target || '').trim().slice(0, 400);
+      const status = String(ev.status || 'ok').trim().slice(0, 32) || 'ok';
+      const durationMs = Math.max(0, Math.round(Number(ev.durationMs) || 0));
+      const detail = typeof ev.detail === 'string' && ev.detail.trim() ? ev.detail.trim().slice(0, 300) : null;
+      const eventKey = buildMemoryOpEventKey({ server, ts: isoTs, op, target });
+      return { eventKey, server, isoTs, op, target, status, durationMs, detail };
+    })
+    .slice(0, 250);
+
+  if (normalized.length === 0) return 0;
+
+  const keys = normalized.map((n) => n.eventKey);
+  const servers = normalized.map((n) => n.server);
+  const timestamps = normalized.map((n) => n.isoTs);
+  const ops = normalized.map((n) => n.op);
+  const targets = normalized.map((n) => n.target);
+  const statuses = normalized.map((n) => n.status);
+  const durations = normalized.map((n) => n.durationMs);
+  const details = normalized.map((n) => n.detail);
+
+  const res = await pool.query(
+    `INSERT INTO sync_console.memory_op_events (
+       event_key, server, ts, op, target, status, duration_ms, detail
+     )
+     SELECT * FROM UNNEST(
+       $1::text[],
+       $2::text[],
+       $3::timestamptz[],
+       $4::text[],
+       $5::text[],
+       $6::text[],
+       $7::integer[],
+       $8::text[]
+     )
+     ON CONFLICT (event_key) DO NOTHING`,
+    [keys, servers, timestamps, ops, targets, statuses, durations, details]
+  );
+  return res.rowCount ?? 0;
+}
+
+export async function listMemoryOpEventsFromDb(
+  sinceIso?: string | null,
+  limit = 250
+): Promise<MemoryOpEventRecord[]> {
+  const pool = await getSyncNeonPool();
+  if (!pool) return [];
+  await ensureMemoryOpEventsSchema(pool);
+
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 250)));
+  const validSince =
+    typeof sinceIso === 'string' && sinceIso.trim() && !Number.isNaN(Date.parse(sinceIso))
+      ? new Date(Date.parse(sinceIso)).toISOString()
+      : null;
+
+  const res = validSince
+    ? await pool.query<{
+        event_key: string;
+        server: string;
+        ts: string | Date;
+        op: string;
+        target: string;
+        status: string;
+        duration_ms: number;
+        detail: string | null;
+      }>(
+        `SELECT event_key, server, ts, op, target, status, duration_ms, detail
+         FROM sync_console.memory_op_events
+         WHERE ts >= $1::timestamptz
+         ORDER BY ts DESC
+         LIMIT $2`,
+        [validSince, safeLimit]
+      )
+    : await pool.query<{
+        event_key: string;
+        server: string;
+        ts: string | Date;
+        op: string;
+        target: string;
+        status: string;
+        duration_ms: number;
+        detail: string | null;
+      }>(
+        `SELECT event_key, server, ts, op, target, status, duration_ms, detail
+         FROM sync_console.memory_op_events
+         ORDER BY ts DESC
+         LIMIT $1`,
+        [safeLimit]
+      );
+
+  return res.rows.map((row) => ({
+    id: row.event_key,
+    server: row.server,
+    ts: row.ts instanceof Date ? row.ts.toISOString() : String(row.ts),
+    op: row.op,
+    target: row.target || '',
+    status: row.status || 'ok',
+    durationMs: Number(row.duration_ms) || 0,
+    ...(row.detail ? { detail: row.detail } : {}),
+  }));
+}
+

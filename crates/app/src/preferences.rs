@@ -1140,7 +1140,7 @@ pub fn PreferencesView(
                 <button type="button" class="exo-btn" on:click=move |_| on_back()>
                     {move || match return_tab.get() {
                         ActiveTab::Docs => view! {
-                            <span lang="en" dir="ltr">"← Docs & ADRs"</span>
+                            <span lang="en" dir="ltr">"← Admin Services"</span>
                         }.into_any(),
                         ActiveTab::Guides => view! {
                             <span>{format!("← {}", i18n.tr("nav_dear_world", "Dear World"))}</span>
@@ -1653,6 +1653,19 @@ pub fn PreferencesView(
                                                     />
                                                     <span><strong>{move || i18n.tr("notif_maturity_title", "Maturity Scanner Release Alerts")}</strong> " — " {move || i18n.tr("notif_maturity_desc", "Notify when tracked dependencies ship new versions.")}</span>
                                                 </label>
+                                                <Show when=move || current_user.get().is_some_and(|u| u.is_admin)>
+                                                    <label class="exo-check-row" lang="en" dir="ltr">
+                                                        <input
+                                                            type="checkbox"
+                                                            prop:checked=p.notify_maturity_unblocked
+                                                            on:change=move |ev| {
+                                                                let v = event_target_checked(&ev);
+                                                                set_notif_prefs.update(|np| np.notify_maturity_unblocked = v);
+                                                            }
+                                                        />
+                                                        <span><strong>"ADR Maturity Unblock Alerts"</strong> " — Notify when all semver dependencies on an on-hold ADR are satisfied."</span>
+                                                    </label>
+                                                </Show>
                                             </div>
                                         }
                                     }}

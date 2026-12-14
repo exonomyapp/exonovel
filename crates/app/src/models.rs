@@ -408,6 +408,14 @@ pub struct AdrRecord {
     pub locale: String,
     #[serde(default)]
     pub translation_status: String,
+    #[serde(default)]
+    pub willow_namespace: String,
+    #[serde(default)]
+    pub willow_subspace: String,
+    #[serde(default)]
+    pub willow_path: String,
+    #[serde(default)]
+    pub willow_timestamp_us: i64,
     pub updated_at: String,
 }
 
@@ -465,12 +473,83 @@ pub struct ProviderModelInfo {
     pub last_verified_at: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependabotPrItem {
+    pub number: u64,
+    pub title: String,
+    pub html_url: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub author_login: String,
+    pub mergeable_state: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependabotBranchItem {
+    pub branch: String,
+    pub sha: String,
+    pub has_open_pr: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeAuditItem {
+    pub id: i32,
+    pub approved_by_did: String,
+    pub approved_by_email: String,
+    pub action_kind: String,
+    pub ecosystem: String,
+    pub tool_key: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub target_ref: String,
+    pub github_run_id: Option<i64>,
+    pub github_html_url: String,
+    pub status: String,
+    pub error_detail: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WillowCoordinatesView {
+    pub namespace: String,
+    pub subspace: String,
+    pub path: String,
+    pub timestamp_us: i64,
+    pub entry_uri: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdrExportResponse {
+    pub id: i32,
+    pub filename: String,
+    pub markdown: String,
+    pub willow: WillowCoordinatesView,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CmsToolingResponse {
     pub tools: Vec<ToolCatalogItem>,
     pub notes: Vec<MaturityNoteItem>,
     pub provider_models: Vec<ProviderModelInfo>,
+    #[serde(default)]
+    pub dependabot_prs: Vec<DependabotPrItem>,
+    #[serde(default)]
+    pub dependabot_branches: Vec<DependabotBranchItem>,
+    #[serde(default)]
+    pub upgrade_audits: Vec<UpgradeAuditItem>,
+    #[serde(default)]
+    pub github_actions_configured: bool,
+    #[serde(default)]
+    pub github_repo: String,
+    #[serde(default)]
+    pub dependabot_status_note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1344,6 +1423,32 @@ pub fn copy_text_to_clipboard(text: &str) {
     }
 }
 
+pub fn trigger_markdown_download(filename: &str, markdown: &str) {
+    let parts = js_sys::Array::new();
+    parts.push(&wasm_bindgen::JsValue::from_str(markdown));
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type("text/markdown;charset=utf-8");
+    if let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag) {
+        if let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) {
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                if let Ok(el) = doc.create_element("a") {
+                    if let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
+                        a.set_href(&url);
+                        a.set_download(filename);
+                        let _ = a.set_attribute("style", "display:none");
+                        if let Some(body) = doc.body() {
+                            let _ = body.append_child(&a);
+                            a.click();
+                            let _ = body.remove_child(&a);
+                        }
+                    }
+                }
+            }
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+}
+
 pub async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(win) = web_sys::window() {
@@ -2005,6 +2110,7 @@ struct ScopeRecord {
     children: Vec<u64>,
     debounce_slots: HashMap<u64, u64>,
     active_timers: HashMap<u64, ScopeTimerEntry>,
+    visibility_wakers: Vec<Arc<Mutex<Option<Waker>>>>,
 }
 
 struct ScopeRegistry {
@@ -2099,6 +2205,13 @@ fn dispose_scope_tree(root_id: u64) {
                 for (_entry_id, entry) in rec.active_timers.into_iter() {
                     entry.cancelled.store(true, Ordering::SeqCst);
                     if let Ok(mut wg) = entry.waker.lock() {
+                        if let Some(w) = wg.take() {
+                            wakers_to_wake.push(w);
+                        }
+                    }
+                }
+                for vw in rec.visibility_wakers.into_iter() {
+                    if let Ok(mut wg) = vw.lock() {
                         if let Some(w) = wg.take() {
                             wakers_to_wake.push(w);
                         }
@@ -2414,6 +2527,114 @@ impl Default for OwnerScope {
 
 pub fn use_owner_scope() -> OwnerScope {
     OwnerScope::new()
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+fn is_document_visible_now() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_none_or(|d| !d.hidden())
+}
+
+pub struct VisibilityWaitFuture {
+    scope_id: u64,
+    waker: Arc<Mutex<Option<Waker>>>,
+    #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+    listener: Option<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>>,
+}
+
+impl Future for VisibilityWaitFuture {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let alive = scope_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scopes
+            .get(&self.scope_id)
+            .is_some_and(|r| r.alive);
+        if !alive {
+            return Poll::Ready(false);
+        }
+
+        #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+        {
+            if is_document_visible_now() {
+                return Poll::Ready(true);
+            }
+            if let Ok(mut wg) = self.waker.lock() {
+                *wg = Some(cx.waker().clone());
+            }
+            if self.listener.is_none() {
+                let waker_cb = Arc::clone(&self.waker);
+                let cb = wasm_bindgen::closure::Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                    if let Ok(mut wg) = waker_cb.lock() {
+                        if let Some(w) = wg.take() {
+                            w.wake();
+                        }
+                    }
+                }) as Box<dyn FnMut(web_sys::Event)>);
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    let _ = doc.add_event_listener_with_callback(
+                        "visibilitychange",
+                        cb.as_ref().unchecked_ref(),
+                    );
+                }
+                self.listener = Some(cb);
+            }
+            // Re-check visibility & scope liveness after attaching listener to prevent missed wakeups.
+            let still_alive = scope_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scopes
+                .get(&self.scope_id)
+                .is_some_and(|r| r.alive);
+            if !still_alive {
+                return Poll::Ready(false);
+            }
+            if is_document_visible_now() {
+                return Poll::Ready(true);
+            }
+            Poll::Pending
+        }
+
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "ssr"))))]
+        {
+            let _ = cx;
+            Poll::Ready(true)
+        }
+    }
+}
+
+impl Drop for VisibilityWaitFuture {
+    fn drop(&mut self) {
+        #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+        if let Some(cb) = self.listener.take() {
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let _ = doc.remove_event_listener_with_callback(
+                    "visibilitychange",
+                    cb.as_ref().unchecked_ref(),
+                );
+            }
+        }
+    }
+}
+
+pub fn wait_until_document_visible(scope: OwnerScope) -> VisibilityWaitFuture {
+    let waker = Arc::new(Mutex::new(None));
+    if let Ok(mut reg) = scope_registry().lock() {
+        if let Some(rec) = reg.scopes.get_mut(&scope.0) {
+            if rec.alive {
+                rec.visibility_wakers.push(Arc::clone(&waker));
+            }
+        }
+    }
+    VisibilityWaitFuture {
+        scope_id: scope.0,
+        waker,
+        #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]
+        listener: None,
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "ssr")))]

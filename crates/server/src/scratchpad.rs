@@ -4,9 +4,11 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
@@ -2177,26 +2179,35 @@ async fn handle_scratchpad_presence_socket(
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let send_task = tokio::spawn(async move {
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+        ping_interval.tick().await;
         loop {
-            match room_rx.recv().await {
-                Ok(PresenceWireMsg::Binary { sender_conn, bytes }) => {
-                    if sender_conn == conn_id {
-                        continue;
-                    }
-                    if ws_sender.send(Message::Binary(bytes.into())).await.is_err() {
+            tokio::select! {
+                _ = ping_interval.tick() => {
+                    if ws_sender.send(Message::Ping(Bytes::new())).await.is_err() {
                         break;
                     }
                 }
-                Ok(PresenceWireMsg::Text { sender_conn, json }) => {
-                    if sender_conn == conn_id {
-                        continue;
+                recv_res = room_rx.recv() => match recv_res {
+                    Ok(PresenceWireMsg::Binary { sender_conn, bytes }) => {
+                        if sender_conn == conn_id {
+                            continue;
+                        }
+                        if ws_sender.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
                     }
-                    if ws_sender.send(Message::Text(json.into())).await.is_err() {
-                        break;
+                    Ok(PresenceWireMsg::Text { sender_conn, json }) => {
+                        if sender_conn == conn_id {
+                            continue;
+                        }
+                        if ws_sender.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

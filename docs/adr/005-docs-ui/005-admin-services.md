@@ -1,7 +1,7 @@
 # 005-005. Admin Services & Multi-Ecosystem Tooling Upgrade Control Plane
 
 Date: 2026-12-09
-Status: Proposed
+Status: Accepted
 Parent: [005-docs-ui](../005-docs-ui.md)
 Related: [005-003](003-cms.md), [005-004](004-inference.md), [006-001](../../006-stack/001-releases.md), [006-002](../../006-stack/002-sync-workflows.md), [014-agent-memory](../../014-agent-memory.md)
 

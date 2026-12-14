@@ -53,6 +53,7 @@ import {
   readIndexedDocAsset,
   readIndexedDocContent,
   reconcileMemoryLessons,
+  recordDirectMemoryOpEvent,
   resolveTimeWindowSinceIso,
   runReadOnlyMemoryQuery,
   startMemoryBridge,
@@ -61,13 +62,17 @@ import {
 } from './memoryBridge.ts';
 
 import {
+  acquireFileLease,
   executeReadOnlySessionSql,
+  FileLeaseConflictError,
   getSessionContextSnapshot,
   getSessionEventsRuntimeStatus,
   initDbosSessionRuntime,
+  listActiveFileLeases,
   listAvailableSessionFilterOptions,
   listSessionEvents,
   recordSessionEvent,
+  releaseFileLease,
   resolveDefaultAuthorEmail,
   SESSION_SQL_PRESETS,
   shutdownDbosSessionRuntime,
@@ -75,6 +80,7 @@ import {
 import {
   getToolUpgradeMonitorStatus,
   scanToolUpgradesAndNews,
+  scanToolUpgradesIfStale,
   updateToolUpgradeProposalAction,
 } from './toolMonitor.ts';
 
@@ -332,6 +338,107 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to scan tool releases.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/op-event', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const server = typeof body.server === 'string' ? body.server.trim() : '';
+    const op = typeof body.op === 'string' ? body.op.trim() : '';
+    const target = typeof body.target === 'string' ? body.target.trim() : '';
+    if (!server || !op) {
+      res.status(400).json({ ok: false, error: 'server and op are required.' });
+      return;
+    }
+    try {
+      await recordDirectMemoryOpEvent({
+        server,
+        op,
+        target: target || 'workspace',
+        status: typeof body.status === 'string' ? body.status : 'ok',
+        durationMs: typeof body.durationMs === 'number' ? body.durationMs : 0,
+        detail: typeof body.detail === 'string' ? body.detail : '',
+        ts: typeof body.ts === 'string' ? body.ts : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to record memory operation event.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/leases', requireLoopbackBridge, async (req, res) => {
+    const ownerEmail =
+      typeof req.query?.ownerEmail === 'string' ? req.query.ownerEmail : undefined;
+    const filePath = typeof req.query?.filePath === 'string' ? req.query.filePath : undefined;
+    try {
+      const leases = await listActiveFileLeases({ ownerEmail, filePath });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, leases, defaultAuthorEmail: resolveDefaultAuthorEmail() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to list active edit leases.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/leases/claim', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const files = Array.isArray(body.files)
+      ? body.files.filter((f: unknown): f is string => typeof f === 'string')
+      : [];
+    try {
+      const result = await acquireFileLease({
+        files,
+        ownerEmail: typeof body.ownerEmail === 'string' ? body.ownerEmail : undefined,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : 'mem-cli',
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : undefined,
+        force: Boolean(body.force),
+      });
+      notifyWorkspaceChange('file-lease');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof FileLeaseConflictError) {
+        res.status(409).json({
+          ok: false,
+          error: err.message,
+          conflicts: err.conflicts,
+        });
+        return;
+      }
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to acquire edit lease.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/leases/release', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const files = Array.isArray(body.files)
+      ? body.files.filter((f: unknown): f is string => typeof f === 'string')
+      : [];
+    try {
+      const result = await releaseFileLease({
+        files,
+        ownerEmail: typeof body.ownerEmail === 'string' ? body.ownerEmail : undefined,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : 'mem-cli',
+        force: Boolean(body.force),
+      });
+      notifyWorkspaceChange('file-lease');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to release edit lease.',
       });
     }
   });
@@ -713,6 +820,92 @@ async function startServer() {
       res.status(400).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Read-only SQL query failed.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/leases', requireWorkspaceSession, async (req, res) => {
+    const ownerEmail =
+      typeof req.query?.ownerEmail === 'string' ? req.query.ownerEmail : undefined;
+    const filePath = typeof req.query?.filePath === 'string' ? req.query.filePath : undefined;
+    try {
+      const leases = await listActiveFileLeases({ ownerEmail, filePath });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, leases, defaultAuthorEmail: resolveDefaultAuthorEmail() });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load active edit leases.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/leases/claim', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawFiles = Array.isArray(body.files)
+      ? body.files.filter((f: unknown): f is string => typeof f === 'string')
+      : typeof body.filePath === 'string'
+        ? [body.filePath]
+        : typeof body.files === 'string'
+          ? body.files
+              .split(',')
+              .map((s: string) => s.trim())
+              .filter(Boolean)
+          : [];
+    try {
+      const result = await acquireFileLease({
+        files: rawFiles,
+        ownerEmail: typeof body.ownerEmail === 'string' ? body.ownerEmail : undefined,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : undefined,
+        force: Boolean(body.force),
+      });
+      notifyWorkspaceChange('file-lease');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof FileLeaseConflictError) {
+        res.status(409).json({
+          ok: false,
+          error: err.message,
+          conflicts: err.conflicts,
+        });
+        return;
+      }
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to acquire edit lease.',
+      });
+    }
+  });
+
+  app.post('/api/admin/memory/leases/release', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawFiles = Array.isArray(body.files)
+      ? body.files.filter((f: unknown): f is string => typeof f === 'string')
+      : typeof body.filePath === 'string'
+        ? [body.filePath]
+        : typeof body.files === 'string'
+          ? body.files
+              .split(',')
+              .map((s: string) => s.trim())
+              .filter(Boolean)
+          : [];
+    try {
+      const result = await releaseFileLease({
+        files: rawFiles,
+        ownerEmail: typeof body.ownerEmail === 'string' ? body.ownerEmail : undefined,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        force: Boolean(body.force),
+      });
+      notifyWorkspaceChange('file-lease');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to release edit lease.',
       });
     }
   });
@@ -1142,11 +1335,7 @@ async function startServer() {
     console.log(`Sync Console listening on http://0.0.0.0:${PORT}`);
     void startMemoryBridge();
     void getGitHubSyncStatus().catch(() => {});
-    void scanToolUpgradesAndNews('startup').catch(() => {});
-    const toolScanTimer = setInterval(() => {
-      void scanToolUpgradesAndNews('scheduled').catch(() => {});
-    }, 6 * 60 * 60 * 1000);
-    toolScanTimer.unref();
+    void scanToolUpgradesIfStale(6 * 60 * 60 * 1000, 'startup').catch(() => {});
   });
 
   const handleShutdown = () => {

@@ -1363,6 +1363,7 @@ pub async fn api_activate_sync_plan(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    state.auth_cache.invalidate_did(did).await;
 
     emit_live_patch(
         Some(pool),

@@ -22,7 +22,9 @@ import {
   type SyncConsoleReportData,
 } from './components/GitHubSyncPanel';
 import {
+  DEFAULT_TIME_WINDOWS,
   MemoryToolingPanel,
+  sanitizeTimeWindowsMap,
   type IndexedDocPrefs,
 } from './components/MemoryToolingPanel';
 import { readJsonSafe, tryReadJsonSafe } from './lib/safeJson';
@@ -55,7 +57,7 @@ export default function App() {
   const [uiPrefsLoaded, setUiPrefsLoaded] = useState<boolean>(false);
   const [indexedDocPrefs, setIndexedDocPrefs] = useState<IndexedDocPrefs>({
     memSubTab: 'activity',
-    memTimeWindow: 'all',
+    memTimeWindows: { ...DEFAULT_TIME_WINDOWS },
     memExpandedServers: {},
     memExpandedSessionEvents: {},
     indexedDocPath: null,
@@ -64,6 +66,7 @@ export default function App() {
     indexedDocPaneOpen: true,
     indexedDocListCollapsed: false,
     indexedDocMode: 'rendered',
+    indexedDocSplitPct: 50,
     memSelectedCrate: '',
     memQueryOpen: false,
     memQueryEngine: 'code',
@@ -96,7 +99,7 @@ export default function App() {
               theme?: string;
               activeTab?: string;
               memSubTab?: IndexedDocPrefs['memSubTab'];
-              memTimeWindow?: IndexedDocPrefs['memTimeWindow'];
+              memTimeWindows?: IndexedDocPrefs['memTimeWindows'];
               memExpandedServers?: Record<string, boolean>;
               memExpandedSessionEvents?: Record<string, boolean>;
               indexedDocPath?: string | null;
@@ -105,6 +108,7 @@ export default function App() {
               indexedDocPaneOpen?: boolean;
               indexedDocListCollapsed?: boolean;
               indexedDocMode?: IndexedDocPrefs['indexedDocMode'];
+              indexedDocSplitPct?: number;
               memSelectedCrate?: string;
               memQueryOpen?: boolean;
               memQueryEngine?: 'code' | 'docs';
@@ -129,20 +133,13 @@ export default function App() {
               data.memSubTab === 'sessions'
                 ? data.memSubTab
                 : 'activity';
-            const validTimeWindow =
-              data.memTimeWindow === '1h' ||
-              data.memTimeWindow === '24h' ||
-              data.memTimeWindow === '7d' ||
-              data.memTimeWindow === '30d'
-                ? data.memTimeWindow
-                : 'all';
             const validDocMode =
               data.indexedDocMode === 'raw' || data.indexedDocMode === 'edit'
                 ? data.indexedDocMode
                 : 'rendered';
             setIndexedDocPrefs({
               memSubTab: validSubTab,
-              memTimeWindow: validTimeWindow,
+              memTimeWindows: sanitizeTimeWindowsMap(data.memTimeWindows),
               memExpandedServers:
                 data.memExpandedServers &&
                 typeof data.memExpandedServers === 'object' &&
@@ -174,6 +171,11 @@ export default function App() {
                   ? data.indexedDocListCollapsed
                   : false,
               indexedDocMode: validDocMode,
+              indexedDocSplitPct:
+                typeof data.indexedDocSplitPct === 'number' &&
+                Number.isFinite(data.indexedDocSplitPct)
+                  ? Math.max(25, Math.min(75, Math.round(data.indexedDocSplitPct)))
+                  : 50,
               memSelectedCrate:
                 typeof data.memSelectedCrate === 'string' ? data.memSelectedCrate : '',
               memQueryOpen:
@@ -211,7 +213,14 @@ export default function App() {
   }, []);
 
   const patchIndexedDocPrefs = useCallback((patch: Partial<IndexedDocPrefs>) => {
-    setIndexedDocPrefs((prev) => ({ ...prev, ...patch }));
+    setIndexedDocPrefs((prev) => ({
+      ...prev,
+      ...patch,
+      memTimeWindows:
+        patch.memTimeWindows && prev.memTimeWindows
+          ? { ...prev.memTimeWindows, ...patch.memTimeWindows }
+          : (patch.memTimeWindows ?? prev.memTimeWindows),
+    }));
     void fetch('/api/workspace/ui-prefs', {
       method: 'PATCH',
       credentials: 'include',

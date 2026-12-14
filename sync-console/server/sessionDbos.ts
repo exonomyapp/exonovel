@@ -1,4 +1,5 @@
 import { DBOS } from '@dbos-inc/dbos-sdk';
+import { DBOSExecutor } from '@dbos-inc/dbos-sdk/internal/dbos-executor';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,6 +53,49 @@ export interface SessionSqlPreset {
   label: string;
   description: string;
   sql: string;
+}
+
+export interface FileLeaseRecord {
+  filePath: string;
+  ownerEmail: string;
+  sessionId: string;
+  reason: string;
+  workflowId: string | null;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface AcquireFileLeaseInput {
+  files: string[];
+  ownerEmail?: string;
+  sessionId?: string;
+  reason?: string;
+  ttlMinutes?: number;
+  force?: boolean;
+}
+
+export interface ReleaseFileLeaseInput {
+  files: string[];
+  ownerEmail?: string;
+  sessionId?: string;
+  force?: boolean;
+}
+
+export class FileLeaseConflictError extends Error {
+  readonly statusCode = 409;
+  readonly conflicts: FileLeaseRecord[];
+
+  constructor(conflicts: FileLeaseRecord[]) {
+    const summary = conflicts
+      .map(
+        (c) =>
+          `${c.filePath} (held by ${c.ownerEmail} until ${c.expiresAt.replace('T', ' ').slice(0, 19)} UTC)`
+      )
+      .join('; ');
+    super(`Active edit lease conflict: ${summary}`);
+    this.name = 'FileLeaseConflictError';
+    this.conflicts = conflicts;
+  }
 }
 
 export interface SessionSqlQueryResult {
@@ -194,6 +238,40 @@ ORDER BY updated_at DESC;`,
        checked_at
 FROM sync_console.tool_upgrades
 ORDER BY upgrade_available DESC, tool_key ASC;`,
+  },
+  {
+    id: 'failures-troubleshooting',
+    label: 'Failures & Verifications',
+    description: 'Compiler/test failures, troubleshooting rationale, and ad-hoc verification checks.',
+    sql: `SELECT id,
+       author_email,
+       action_type,
+       status,
+       title,
+       metadata->>'errorOutput' AS error_output,
+       metadata->>'rejectedAlternatives' AS rejected_alternatives,
+       metadata->>'verificationTarget' AS verification_target,
+       summary,
+       created_at
+FROM sync_console.session_events_view
+WHERE action_type IN ('failed-attempt', 'troubleshooting', 'verification')
+   OR status = 'failed'
+ORDER BY created_at DESC, id DESC;`,
+  },
+  {
+    id: 'active-leases',
+    label: 'Active File Leases',
+    description: 'Live file edit reservations preventing concurrent cross-session overwrites.',
+    sql: `SELECT file_path,
+       owner_email,
+       session_id,
+       reason,
+       acquired_at,
+       expires_at,
+       workflow_id
+FROM sync_console.file_leases
+WHERE expires_at > NOW()
+ORDER BY expires_at ASC, file_path ASC;`,
   },
 ];
 
@@ -370,6 +448,13 @@ export async function ensureSessionEventsSchema(poolArg?: Pool | null): Promise<
     return { schemaReady: false, dbosWorkflowTableReady: false };
   }
 
+  if (sessionSchemaReady && sessionViewJoinedDbos) {
+    return {
+      schemaReady: true,
+      dbosWorkflowTableReady: true,
+    };
+  }
+
   if (!sessionSchemaReady) {
     await pool.query(`
       CREATE SCHEMA IF NOT EXISTS sync_console;
@@ -409,6 +494,21 @@ export async function ensureSessionEventsSchema(poolArg?: Pool | null): Promise<
         ON sync_console.session_events (action_type, created_at DESC);
       CREATE INDEX IF NOT EXISTS session_events_search_gin_idx
         ON sync_console.session_events USING GIN (search_tsv);
+      CREATE TABLE IF NOT EXISTS sync_console.file_leases (
+        file_path TEXT PRIMARY KEY,
+        owner_email TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        workflow_id TEXT,
+        acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL
+      );
+      ALTER TABLE sync_console.file_leases
+        ADD COLUMN IF NOT EXISTS workflow_id TEXT;
+      CREATE INDEX IF NOT EXISTS file_leases_expires_idx
+        ON sync_console.file_leases (expires_at ASC);
+      CREATE INDEX IF NOT EXISTS file_leases_owner_idx
+        ON sync_console.file_leases (LOWER(owner_email), expires_at DESC);
     `);
     sessionSchemaReady = true;
   }
@@ -611,6 +711,10 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
           useListenNotify: false,
         });
         await DBOS.launch();
+      }
+      if (DBOS.isInitialized()) {
+        await DBOS.deactivateEventReceivers().catch(() => {});
+        await DBOSExecutor.globalInstance?.stopBackgroundJobs().catch(() => {});
       }
       const schemaState = await ensureSessionEventsSchema();
       schemaReady = schemaState.schemaReady;
@@ -1048,6 +1152,450 @@ export async function runToolUpgradeWatchWorkflowExecution(
   }
   return {
     createdProposals,
+    workflowId: null,
+    durableViaDbos: false,
+  };
+}
+
+interface FileLeaseDbRow {
+  file_path: string;
+  owner_email: string;
+  session_id: string | null;
+  reason: string | null;
+  workflow_id: string | null;
+  acquired_at: string | Date;
+  expires_at: string | Date;
+}
+
+function mapFileLeaseRow(row: FileLeaseDbRow): FileLeaseRecord {
+  const acquiredAt =
+    row.acquired_at instanceof Date
+      ? row.acquired_at.toISOString()
+      : String(row.acquired_at || new Date().toISOString());
+  const expiresAt =
+    row.expires_at instanceof Date
+      ? row.expires_at.toISOString()
+      : String(row.expires_at || new Date().toISOString());
+  return {
+    filePath: row.file_path,
+    ownerEmail: row.owner_email || 'unknown',
+    sessionId: row.session_id || '',
+    reason: row.reason || '',
+    workflowId: row.workflow_id || null,
+    acquiredAt,
+    expiresAt,
+  };
+}
+
+export function sanitizeLeaseFilePaths(rawFiles: unknown): string[] {
+  if (!Array.isArray(rawFiles)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawFiles) {
+    if (typeof item !== 'string') continue;
+    const normalized = item
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '')
+      .slice(0, 260);
+    if (!normalized || normalized.includes('\0')) continue;
+    const parts = normalized.split('/');
+    if (parts.some((p) => !p || p === '.' || p === '..')) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function clampLeaseTtlMinutes(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 120;
+  return Math.max(5, Math.min(24 * 60, Math.round(num)));
+}
+
+async function claimFileLeasesStep(params: {
+  files: string[];
+  ownerEmail: string;
+  sessionId: string;
+  reason: string;
+  expiresAtIso: string;
+  force: boolean;
+  workflowId: string | null;
+}): Promise<FileLeaseRecord[]> {
+  const pool = await getSessionSchemaPool();
+  if (!pool) {
+    throw new Error('Neon database pool is not configured for file leases.');
+  }
+  await ensureSessionEventsSchema(pool);
+
+  const poolWithConnect = pool as unknown as {
+    connect?: () => Promise<PoolClient>;
+    query: (text: string, values?: unknown[]) => Promise<QueryResult<Record<string, unknown>>>;
+  };
+
+  const runClaim = async (runner: {
+    query: (text: string, values?: unknown[]) => Promise<QueryResult<Record<string, unknown>>>;
+  }): Promise<FileLeaseRecord[]> => {
+    await runner.query(`DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()`);
+
+    const existingRes = await runner.query(
+      `SELECT file_path, owner_email, session_id, reason, workflow_id, acquired_at, expires_at
+       FROM sync_console.file_leases
+       WHERE file_path = ANY($1::text[])
+         AND expires_at > NOW()`,
+      [params.files]
+    );
+    const existingRows = (existingRes.rows || []) as unknown as FileLeaseDbRow[];
+    const conflicts = existingRows
+      .filter((r) => r.owner_email.trim().toLowerCase() !== params.ownerEmail)
+      .map(mapFileLeaseRow);
+
+    if (conflicts.length > 0 && !params.force) {
+      throw new FileLeaseConflictError(conflicts);
+    }
+
+    const upsertRes = await runner.query(
+      `INSERT INTO sync_console.file_leases (
+         file_path,
+         owner_email,
+         session_id,
+         reason,
+         workflow_id,
+         acquired_at,
+         expires_at
+       )
+       SELECT f,
+              $2,
+              $3,
+              $4,
+              $5,
+              NOW(),
+              $6::timestamptz
+       FROM UNNEST($1::text[]) AS t(f)
+       ON CONFLICT (file_path) DO UPDATE SET
+         owner_email = EXCLUDED.owner_email,
+         session_id = EXCLUDED.session_id,
+         reason = EXCLUDED.reason,
+         workflow_id = EXCLUDED.workflow_id,
+         acquired_at = NOW(),
+         expires_at = EXCLUDED.expires_at
+       RETURNING file_path, owner_email, session_id, reason, workflow_id, acquired_at, expires_at`,
+      [
+        params.files,
+        params.ownerEmail,
+        params.sessionId,
+        params.reason,
+        params.workflowId,
+        params.expiresAtIso,
+      ]
+    );
+    return ((upsertRes.rows || []) as unknown as FileLeaseDbRow[]).map(mapFileLeaseRow);
+  };
+
+  if (typeof poolWithConnect.connect === 'function') {
+    const client = await poolWithConnect.connect();
+    try {
+      await client.query('BEGIN');
+      const claimed = await runClaim(client);
+      await client.query('COMMIT');
+      return claimed;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  return runClaim(poolWithConnect);
+}
+
+async function releaseFileLeasesStep(params: {
+  files: string[];
+  ownerEmail: string;
+  force: boolean;
+}): Promise<{ releasedPaths: string[]; remainingConflicts: FileLeaseRecord[] }> {
+  const pool = await getSessionSchemaPool();
+  if (!pool) {
+    throw new Error('Neon database pool is not configured for file leases.');
+  }
+  await ensureSessionEventsSchema(pool);
+
+  await pool.query(`DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()`);
+
+  const delRes = params.force
+    ? await pool.query<{ file_path: string }>(
+        `DELETE FROM sync_console.file_leases
+         WHERE file_path = ANY($1::text[])
+         RETURNING file_path`,
+        [params.files]
+      )
+    : await pool.query<{ file_path: string }>(
+        `DELETE FROM sync_console.file_leases
+         WHERE file_path = ANY($1::text[])
+           AND LOWER(owner_email) = LOWER($2)
+         RETURNING file_path`,
+        [params.files, params.ownerEmail]
+      );
+
+  const releasedPaths = (delRes.rows || []).map((r) => r.file_path);
+  const remainRes = await pool.query<FileLeaseDbRow>(
+    `SELECT file_path, owner_email, session_id, reason, workflow_id, acquired_at, expires_at
+     FROM sync_console.file_leases
+     WHERE file_path = ANY($1::text[])
+       AND expires_at > NOW()`,
+    [params.files]
+  );
+
+  return {
+    releasedPaths,
+    remainingConflicts: (remainRes.rows || []).map(mapFileLeaseRow),
+  };
+}
+
+const acquireFileLeaseWorkflow = DBOS.registerWorkflow(
+  async (params: {
+    files: string[];
+    ownerEmail: string;
+    sessionId: string;
+    reason: string;
+    expiresAtIso: string;
+    force: boolean;
+  }): Promise<FileLeaseRecord[]> => {
+    const workflowId = DBOS.workflowID ?? null;
+    const claimed = await DBOS.runStep(
+      () => claimFileLeasesStep({ ...params, workflowId }),
+      { name: 'claimFileLeasesStep' }
+    );
+    const ev = normalizeSessionEventInput({
+      authorEmail: params.ownerEmail,
+      sessionId: params.sessionId,
+      actionType: 'lease-claim',
+      title: `Claimed ${claimed.length} file edit ${claimed.length === 1 ? 'lease' : 'leases'}`,
+      summary: params.reason
+        ? `Reserved ${claimed.map((c) => c.filePath).join(', ')} (${params.reason}).`
+        : `Reserved ${claimed.map((c) => c.filePath).join(', ')} until ${params.expiresAtIso}.`,
+      filesChanged: claimed.map((c) => c.filePath),
+      status: 'in_progress',
+      metadata: {
+        expiresAt: params.expiresAtIso,
+        force: params.force,
+        reason: params.reason,
+      },
+    });
+    await DBOS.runStep(() => persistSessionEventStep(ev, workflowId), {
+      name: 'persistLeaseClaimEvent',
+    });
+    return claimed;
+  },
+  { name: 'acquireFileLeaseWorkflow' }
+);
+
+const releaseFileLeaseWorkflow = DBOS.registerWorkflow(
+  async (params: {
+    files: string[];
+    ownerEmail: string;
+    sessionId: string;
+    force: boolean;
+  }): Promise<{ releasedPaths: string[]; remainingConflicts: FileLeaseRecord[] }> => {
+    const workflowId = DBOS.workflowID ?? null;
+    const outcome = await DBOS.runStep(() => releaseFileLeasesStep(params), {
+      name: 'releaseFileLeasesStep',
+    });
+    if (outcome.releasedPaths.length > 0) {
+      const ev = normalizeSessionEventInput({
+        authorEmail: params.ownerEmail,
+        sessionId: params.sessionId,
+        actionType: 'lease-release',
+        title: `Released ${outcome.releasedPaths.length} file edit ${outcome.releasedPaths.length === 1 ? 'lease' : 'leases'}`,
+        summary: `Released concurrent edit locks on ${outcome.releasedPaths.join(', ')}.`,
+        filesChanged: outcome.releasedPaths,
+        status: 'completed',
+        metadata: {
+          force: params.force,
+        },
+      });
+      await DBOS.runStep(() => persistSessionEventStep(ev, workflowId), {
+        name: 'persistLeaseReleaseEvent',
+      });
+    }
+    return outcome;
+  },
+  { name: 'releaseFileLeaseWorkflow' }
+);
+
+export async function listActiveFileLeases(
+  filters?: { ownerEmail?: string; filePath?: string },
+  poolArg?: Pool | null
+): Promise<FileLeaseRecord[]> {
+  const pool = poolArg || (await getSessionSchemaPool());
+  if (!pool) return [];
+  await ensureSessionEventsSchema(pool);
+  await pool.query(`DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()`);
+
+  const whereClauses = ['expires_at > NOW()'];
+  const params: unknown[] = [];
+
+  if (typeof filters?.ownerEmail === 'string' && filters.ownerEmail.trim()) {
+    params.push(filters.ownerEmail.trim().toLowerCase());
+    whereClauses.push(`LOWER(owner_email) = $${params.length}`);
+  }
+  if (typeof filters?.filePath === 'string' && filters.filePath.trim()) {
+    params.push(filters.filePath.trim().replace(/\\/g, '/').replace(/^\/+/, ''));
+    whereClauses.push(`file_path = $${params.length}`);
+  }
+
+  const res = await pool.query<FileLeaseDbRow>(
+    `SELECT file_path, owner_email, session_id, reason, workflow_id, acquired_at, expires_at
+     FROM sync_console.file_leases
+     WHERE ${whereClauses.join(' AND ')}
+     ORDER BY acquired_at DESC, file_path ASC`,
+    params
+  );
+
+  return (res.rows || []).map(mapFileLeaseRow);
+}
+
+export async function acquireFileLease(input: AcquireFileLeaseInput): Promise<{
+  leases: FileLeaseRecord[];
+  workflowId: string | null;
+  durableViaDbos: boolean;
+}> {
+  const files = sanitizeLeaseFilePaths(input.files);
+  if (files.length === 0) {
+    throw new Error('At least one valid repository-relative file path is required.');
+  }
+  const ownerEmail = (
+    typeof input.ownerEmail === 'string' && input.ownerEmail.trim()
+      ? input.ownerEmail.trim().toLowerCase()
+      : resolveDefaultAuthorEmail().toLowerCase()
+  ).slice(0, 200);
+  const sessionId = (
+    typeof input.sessionId === 'string' && input.sessionId.trim()
+      ? input.sessionId.trim()
+      : process.env.HOSTNAME || 'sync-console'
+  ).slice(0, 128);
+  const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 400) : '';
+  const ttlMinutes = clampLeaseTtlMinutes(input.ttlMinutes);
+  const expiresAtIso = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
+  const force = Boolean(input.force);
+
+  if (DBOS.isInitialized()) {
+    const workflowID = `lease-claim-${crypto.randomBytes(6).toString('hex')}`;
+    const handle = await DBOS.startWorkflow(acquireFileLeaseWorkflow, {
+      workflowID,
+    })({
+      files,
+      ownerEmail,
+      sessionId,
+      reason,
+      expiresAtIso,
+      force,
+    });
+    const leases = await handle.getResult();
+    return {
+      leases,
+      workflowId: handle.workflowID || workflowID,
+      durableViaDbos: true,
+    };
+  }
+
+  const leases = await claimFileLeasesStep({
+    files,
+    ownerEmail,
+    sessionId,
+    reason,
+    expiresAtIso,
+    force,
+    workflowId: null,
+  });
+  const ev = normalizeSessionEventInput({
+    authorEmail: ownerEmail,
+    sessionId,
+    actionType: 'lease-claim',
+    title: `Claimed ${leases.length} file edit ${leases.length === 1 ? 'lease' : 'leases'}`,
+    summary: reason
+      ? `Reserved ${leases.map((c) => c.filePath).join(', ')} (${reason}).`
+      : `Reserved ${leases.map((c) => c.filePath).join(', ')} until ${expiresAtIso}.`,
+    filesChanged: leases.map((c) => c.filePath),
+    status: 'in_progress',
+    metadata: {
+      expiresAt: expiresAtIso,
+      force,
+      reason,
+    },
+  });
+  await persistSessionEventStep(ev, null);
+  return {
+    leases,
+    workflowId: null,
+    durableViaDbos: false,
+  };
+}
+
+export async function releaseFileLease(input: ReleaseFileLeaseInput): Promise<{
+  releasedPaths: string[];
+  remainingConflicts: FileLeaseRecord[];
+  workflowId: string | null;
+  durableViaDbos: boolean;
+}> {
+  const files = sanitizeLeaseFilePaths(input.files);
+  if (files.length === 0) {
+    throw new Error('At least one valid repository-relative file path is required to release.');
+  }
+  const ownerEmail = (
+    typeof input.ownerEmail === 'string' && input.ownerEmail.trim()
+      ? input.ownerEmail.trim().toLowerCase()
+      : resolveDefaultAuthorEmail().toLowerCase()
+  ).slice(0, 200);
+  const sessionId = (
+    typeof input.sessionId === 'string' && input.sessionId.trim()
+      ? input.sessionId.trim()
+      : process.env.HOSTNAME || 'sync-console'
+  ).slice(0, 128);
+  const force = Boolean(input.force);
+
+  if (DBOS.isInitialized()) {
+    const workflowID = `lease-rel-${crypto.randomBytes(6).toString('hex')}`;
+    const handle = await DBOS.startWorkflow(releaseFileLeaseWorkflow, {
+      workflowID,
+    })({
+      files,
+      ownerEmail,
+      sessionId,
+      force,
+    });
+    const outcome = await handle.getResult();
+    return {
+      ...outcome,
+      workflowId: handle.workflowID || workflowID,
+      durableViaDbos: true,
+    };
+  }
+
+  const outcome = await releaseFileLeasesStep({ files, ownerEmail, force });
+  if (outcome.releasedPaths.length > 0) {
+    const ev = normalizeSessionEventInput({
+      authorEmail: ownerEmail,
+      sessionId,
+      actionType: 'lease-release',
+      title: `Released ${outcome.releasedPaths.length} file edit ${outcome.releasedPaths.length === 1 ? 'lease' : 'leases'}`,
+      summary: `Released concurrent edit locks on ${outcome.releasedPaths.join(', ')}.`,
+      filesChanged: outcome.releasedPaths,
+      status: 'completed',
+      metadata: { force },
+    });
+    await persistSessionEventStep(ev, null);
+  }
+  return {
+    ...outcome,
     workflowId: null,
     durableViaDbos: false,
   };

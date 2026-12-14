@@ -108,6 +108,28 @@ async fn claim_pending_invite_if_any(jwt: &str) {
     }
 }
 
+fn clear_signin_route_if_present() {
+    if let Some(win) = web_sys::window() {
+        if let Ok(pathname) = win.location().pathname() {
+            if pathname == "/signin" || pathname == "/signin/" {
+                let search = win.location().search().unwrap_or_default();
+                let next_url = if search.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{search}")
+                };
+                if let Ok(history) = win.history() {
+                    let _ = history.replace_state_with_url(
+                        &wasm_bindgen::JsValue::NULL,
+                        "",
+                        Some(&next_url),
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     provide_meta_context();
@@ -518,6 +540,7 @@ fn HomeView(
                                 }
                                 let _ = set_adding_account.try_set(false);
                                 let _ = set_show_signin.try_set(false);
+                                clear_signin_route_if_present();
                                 let _ = set_device_accounts.try_set(res.accounts);
                                 let _ = set_session_jwt.try_set(Some(next_jwt));
                                 apply_user_profile_state(&res.user);
@@ -782,6 +805,7 @@ fn HomeView(
                         }
                         if resp.ok() {
                             let _ = set_show_signin.try_set(false);
+                            clear_signin_route_if_present();
                             let _ = set_show_guides.try_set(false);
                             let _ = active_scratchpad_id.try_set(Some(pad_id));
                             let _ = set_active_tab.try_set(ActiveTab::Workspace);
@@ -1128,6 +1152,7 @@ fn HomeView(
                 let _ = set_unread_count.try_set(0);
                 let _ = set_adding_account.try_set(false);
                 let _ = set_show_signin.try_set(false);
+                clear_signin_route_if_present();
                 let _ = set_session_jwt.try_set(Some(final_jwt));
                 apply_user_profile_state(&final_user);
                 let _ = set_current_user.try_set(Some(final_user));
@@ -1295,6 +1320,7 @@ fn HomeView(
                     }
                     let _ = set_adding_account.try_set(false);
                     let _ = set_show_signin.try_set(false);
+                    clear_signin_route_if_present();
                     let _ = set_session_jwt.try_set(Some(final_jwt));
                     apply_user_profile_state(&user);
                     let _ = set_current_user.try_set(Some(user));
@@ -1361,6 +1387,7 @@ fn HomeView(
                 let _ = set_session_jwt.try_set(None);
                 let _ = set_device_accounts.try_set(Vec::new());
                 let _ = set_show_signin.try_set(false);
+                clear_signin_route_if_present();
                 let _ = set_show_guides.try_set(false);
                 let _ = set_active_tab.try_set(ActiveTab::Workspace);
             });
@@ -1389,6 +1416,7 @@ fn HomeView(
                         on:click=move |ev: web_sys::MouseEvent| {
                             ev.prevent_default();
                             set_show_signin.set(false);
+                            clear_signin_route_if_present();
                             set_show_guides.set(false);
                             set_chip_open.set(false);
                             set_bell_open.set(false);
@@ -1513,6 +1541,7 @@ fn HomeView(
                                             class=move || if show_guides.get() && !show_signin.get() { "nav-link nav-link-active" } else { "nav-link" }
                                             on:click=move |_| {
                                                 set_show_signin.set(false);
+                                                clear_signin_route_if_present();
                                                 set_show_guides.set(true);
                                             }
                                         >
@@ -1880,7 +1909,7 @@ fn HomeView(
                                                         persist_profile_patch(serde_json::json!({ "lastActiveTab": "docs" }));
                                                     }
                                                 >
-                                                    <span lang="en" dir="ltr">"Docs & ADRs"</span>
+                                                    <span lang="en" dir="ltr">"Admin Services"</span>
                                                 </button>
                                             </Show>
 
@@ -2143,6 +2172,7 @@ fn HomeView(
                                                 session_ctrl.cancel_add_account(odid, pdid);
                                                 set_adding_account.set(false);
                                                 set_show_signin.set(false);
+                                                clear_signin_route_if_present();
                                             }
                                             on_authenticated=Callback::new(complete_authenticated_session)
                                         />

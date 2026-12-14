@@ -205,9 +205,11 @@ pub fn spawn_live_sse_connector(
         let active_done = active_done_top;
         let immediate_wake = wake_flag;
 
+        let last_resync_ms = Rc::new(std::cell::RefCell::new(0.0_f64));
         let wake_conn = {
             let active_done = active_done.clone();
             let immediate_wake = immediate_wake.clone();
+            let last_resync_ms = last_resync_ms.clone();
             let live_wake = live;
             let alive_wake = alive;
             let scope_wake = sse_scope;
@@ -217,6 +219,15 @@ pub fn spawn_live_sse_connector(
                     || !scope_wake.is_alive()
                     || !task_active_wake.load(Ordering::SeqCst)
                 {
+                    return;
+                }
+                if live_wake.connected.try_get_untracked().unwrap_or(false) {
+                    let now_ms = js_sys::Date::now();
+                    let mut last = last_resync_ms.borrow_mut();
+                    if now_ms - *last >= 60_000.0 {
+                        *last = now_ms;
+                        live_wake.bump_resync();
+                    }
                     return;
                 }
                 immediate_wake.store(true, Ordering::Relaxed);
@@ -267,13 +278,19 @@ pub fn spawn_live_sse_connector(
 
         let mut backoff_ms = 1500_i32;
         while alive.is_alive() && sse_scope.is_alive() && task_active.load(Ordering::SeqCst) {
+            if !crate::models::wait_until_document_visible(sse_scope).await
+                || !alive.is_alive()
+                || !task_active.load(Ordering::SeqCst)
+            {
+                break;
+            }
             immediate_wake.store(false, Ordering::Relaxed);
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 let _ = live.connected.try_set(false);
                 if !sse_scope.sleep_ms(backoff_ms).await {
                     break;
                 }
-                backoff_ms = (backoff_ms * 2).min(15_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
                 continue;
             };
             if !alive.is_alive() || !sse_scope.is_alive() || !task_active.load(Ordering::SeqCst) {
@@ -306,7 +323,7 @@ pub fn spawn_live_sse_connector(
                 if !sse_scope.sleep_ms(backoff_ms).await {
                     break;
                 }
-                backoff_ms = (backoff_ms * 2).min(15_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
                 continue;
             };
 
@@ -410,7 +427,7 @@ pub fn spawn_live_sse_connector(
                 if !sse_scope.sleep_ms(backoff_ms).await {
                     break;
                 }
-                backoff_ms = (backoff_ms * 2).min(15_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
             }
         }
 

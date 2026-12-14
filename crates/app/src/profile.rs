@@ -1253,7 +1253,7 @@ pub fn ProfileView(
                 <button type="button" class="exo-btn" on:click=move |_| on_back()>
                     {move || match return_tab.get() {
                         ActiveTab::Docs => view! {
-                            <span lang="en" dir="ltr">"← Docs & ADRs"</span>
+                            <span lang="en" dir="ltr">"← Admin Services"</span>
                         }.into_any(),
                         ActiveTab::Guides => view! {
                             <span>{format!("← {}", i18n.tr("nav_dear_world", "Dear World"))}</span>

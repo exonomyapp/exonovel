@@ -628,6 +628,12 @@ pub fn spawn_scratchpad_presence_ws(
             Rc::new(RefCell::new(BTreeMap::new()));
 
         while alive.is_alive() && room_scope.is_alive() && handle.is_room_gen_current(room_gen) {
+            if !crate::models::wait_until_document_visible(room_scope).await
+                || !alive.is_alive()
+                || !handle.is_room_gen_current(room_gen)
+            {
+                break;
+            }
             let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
                 if !alive.is_alive() || !room_scope.is_alive() || !handle.is_room_gen_current(room_gen) {
                     break;
@@ -635,7 +641,7 @@ pub fn spawn_scratchpad_presence_ws(
                 if !room_scope.sleep_ms(backoff_ms).await {
                     break;
                 }
-                backoff_ms = (backoff_ms * 2).min(60_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
                 continue;
             };
             if !alive.is_alive() || !room_scope.is_alive() || !handle.is_room_gen_current(room_gen) {
@@ -666,7 +672,7 @@ pub fn spawn_scratchpad_presence_ws(
                 if !room_scope.sleep_ms(backoff_ms).await {
                     break;
                 }
-                backoff_ms = (backoff_ms * 2).min(60_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
                 continue;
             };
 
@@ -692,7 +698,7 @@ pub fn spawn_scratchpad_presence_ws(
                 if !room_scope.sleep_ms(backoff_ms).await {
                     break;
                 }
-                backoff_ms = (backoff_ms * 2).min(60_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
                 continue;
             };
             ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
@@ -871,7 +877,7 @@ pub fn spawn_scratchpad_presence_ws(
             if opened_flag.load(Ordering::SeqCst) {
                 backoff_ms = 2000;
             } else {
-                backoff_ms = (backoff_ms * 2).min(60_000);
+                backoff_ms = (backoff_ms * 2).min(300_000);
             }
             if !room_scope.sleep_ms(backoff_ms).await {
                 break;

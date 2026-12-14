@@ -12,7 +12,12 @@ mod media;
 mod notify;
 mod scratchpad;
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{DefaultBodyLimit, FromRef, Path, Query, State},
@@ -33,9 +38,11 @@ use crate::{
     auth::{
         append_session_cookies, build_verified_user_from_did, encode_active_slot,
         encode_device_slots, is_https_request, parse_active_slot, parse_device_slots,
-        verify_any_device_slot, verify_same_origin, AuthUser, OptionalPrimaryAuthUser, JwksCache,
+        verify_any_device_slot, verify_same_origin, AuthCache, AuthUser, JwksCache,
+        OptionalPrimaryAuthUser,
     },
     cms::{
+        api_cms_approve_upgrade, api_cms_dependabot_action, api_cms_export_adr,
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
         api_cms_list_tasks, api_cms_refresh_models, api_cms_run_deterministic_scan,
         api_cms_toggle_task, api_cms_tooling_and_notes, api_cms_update_note_status,
@@ -81,6 +88,35 @@ use crate::{
     },
 };
 
+#[derive(Clone, Default)]
+pub struct HealthDbCache {
+    inner: Arc<tokio::sync::RwLock<Option<(Instant, bool)>>>,
+}
+
+impl HealthDbCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn check(&self, pool_opt: Option<&PgPool>) -> bool {
+        let Some(pool) = pool_opt else {
+            return false;
+        };
+        {
+            let guard = self.inner.read().await;
+            if let Some((checked_at, true)) = *guard {
+                if checked_at.elapsed() < Duration::from_secs(120) {
+                    return true;
+                }
+            }
+        }
+        let ok = sqlx::query("SELECT 1").execute(pool).await.is_ok();
+        let mut guard = self.inner.write().await;
+        *guard = Some((Instant::now(), ok));
+        ok
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub leptos_options: LeptosOptions,
@@ -88,6 +124,8 @@ pub struct AppState {
     pub neon_auth_base_url: Option<String>,
     pub neon_auth_jwks_url: Option<String>,
     pub jwks_cache: JwksCache,
+    pub auth_cache: AuthCache,
+    pub health_db_cache: HealthDbCache,
     pub live_bus: LiveBus,
     pub scratchpad_presence: ScratchpadPresenceHub,
     pub root_dir: PathBuf,
@@ -165,6 +203,8 @@ async fn main() {
         neon_auth_base_url,
         neon_auth_jwks_url,
         jwks_cache: JwksCache::new(),
+        auth_cache: AuthCache::new(),
+        health_db_cache: HealthDbCache::new(),
         live_bus,
         scratchpad_presence,
         root_dir,
@@ -245,8 +285,11 @@ pub fn build_api_routes() -> Router<AppState> {
         .route("/api/docs", get(api_docs))
         .route("/api/doc", get(api_doc))
         .route("/api/cms/adrs", get(api_cms_list_adrs).post(api_cms_upsert_adr))
+        .route("/api/cms/adrs/{id}/export", get(api_cms_export_adr))
         .route("/api/cms/dependencies", post(api_cms_link_dependency))
         .route("/api/cms/tooling", get(api_cms_tooling_and_notes).post(api_cms_upsert_tool))
+        .route("/api/cms/tooling/approve-upgrade", post(api_cms_approve_upgrade))
+        .route("/api/cms/dependabot/action", post(api_cms_dependabot_action))
         .route("/api/cms/scan", post(api_cms_run_deterministic_scan))
         .route("/api/cms/models/refresh", post(api_cms_refresh_models))
         .route("/api/cms/proposals", post(api_cms_generate_proposal))
@@ -351,11 +394,7 @@ fn db_unavailable() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
-    let db_ok = if let Some(pool) = &state.db {
-        sqlx::query("SELECT 1").execute(pool).await.is_ok()
-    } else {
-        false
-    };
+    let db_ok = state.health_db_cache.check(state.db.as_ref()).await;
     let auth_ok = state.neon_auth_base_url.is_some() && state.neon_auth_jwks_url.is_some();
     let git_sha = std::env::var("EXONOVEL_GIT_SHA")
         .ok()
@@ -433,6 +472,7 @@ async fn api_update_profile(
         .find(|p| p.persona_did == profile.active_persona_did)
         .or_else(|| personas.first())
         .cloned();
+    state.auth_cache.invalidate_did(did_peer).await;
 
     emit_live_patch(
         Some(pool),
@@ -495,6 +535,7 @@ async fn api_update_account_email(
                 Json(serde_json::json!({ "error": msg })),
             ),
         })?;
+    state.auth_cache.invalidate_did(did_peer).await;
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -612,6 +653,8 @@ async fn api_remember_device(
     let accounts = list_device_sessions_for_slots(pool, &slots, Some(chosen_did.as_str()))
         .await
         .unwrap_or_default();
+    state.auth_cache.invalidate_did(did_peer).await;
+    state.auth_cache.invalidate_slot(&chosen_slot).await;
     Ok((
         resp_headers,
         Json(serde_json::json!({
@@ -730,6 +773,12 @@ async fn api_switch_account(
         ));
     };
     let matches_primary = resolved_user.is_primary_session;
+    if let Some(sid) = target_slot {
+        state.auth_cache.invalidate_slot(sid).await;
+    }
+    if let Some(ref did) = resolved_user.did_peer {
+        state.auth_cache.invalidate_did(did).await;
+    }
     let accounts = list_device_sessions_for_slots(pool, &slots, resolved_user.did_peer.as_deref())
         .await
         .unwrap_or_default();
@@ -791,6 +840,7 @@ async fn api_forget_device_account(
     if let Some((_, raw_token)) = slots.iter().find(|(id, _)| id == sid) {
         let _ = forget_device_session(pool, sid, raw_token).await;
     }
+    state.auth_cache.invalidate_slot(sid).await;
     slots.retain(|(id, _)| id != sid);
     let encoded_slots = encode_device_slots(&slots).map_err(|e| {
         (
@@ -861,6 +911,7 @@ async fn api_upload_avatar(
     let result = save_avatar_asset(pool, owner_did, body.persona_did.as_deref(), derivatives)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+    state.auth_cache.invalidate_did(owner_did).await;
 
     Ok(Json(result))
 }
@@ -942,6 +993,7 @@ async fn api_create_persona(
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
     let personas = list_personas(pool, owner_did).await.unwrap_or_default();
+    state.auth_cache.invalidate_did(owner_did).await;
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -972,6 +1024,7 @@ async fn api_update_persona(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
     let personas = list_personas(pool, owner_did).await.unwrap_or_default();
+    state.auth_cache.invalidate_did(owner_did).await;
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -1220,6 +1273,7 @@ async fn api_claim_invite(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
     if claimed {
+        state.auth_cache.invalidate_did(owner_did).await;
         emit_live_patch(
             Some(pool),
             &state.live_bus,
@@ -1429,6 +1483,7 @@ async fn api_admin_update_identity_profile(
     let profile = update_user_profile(pool, did, &input)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
+    state.auth_cache.invalidate_did(did).await;
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -1481,6 +1536,7 @@ async fn api_admin_upsert(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
+    state.auth_cache.invalidate_all().await;
 
     emit_live_patch(
         Some(pool),
@@ -1525,6 +1581,7 @@ async fn api_admin_delete(
                     Json(serde_json::json!({ "error": e })),
                 )
             })?;
+    state.auth_cache.invalidate_all().await;
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -1552,6 +1609,8 @@ mod tests {
             neon_auth_base_url: None,
             neon_auth_jwks_url: None,
             jwks_cache: JwksCache::new(),
+            auth_cache: AuthCache::new(),
+            health_db_cache: HealthDbCache::new(),
             live_bus: LiveBus::new(),
             scratchpad_presence: ScratchpadPresenceHub::new(),
             root_dir: PathBuf::from("."),

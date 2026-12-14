@@ -6,11 +6,12 @@ use crate::{
     live::use_live_sync,
     models::{
         authed_get, authed_post, authed_put, copy_text_to_clipboard, extract_api_error_message,
-        resolve_fresh_jwt, save_profile_patch, start_google_connect_flow, use_alive_guard,
-        use_owner_scope, AdrRecord, AuthConfigResponse, CmsAdrsResponse, CmsTasksResponse,
-        CmsToolingResponse, ConnectedAppsResponse, DriveBackupResponse, DriveSaveResponse,
-        MaturityNoteItem, OwnerExternalTask, OwnerScope, ProviderModelInfo, ToolCatalogItem,
-        VerifiedUser,
+        resolve_fresh_jwt, save_profile_patch, start_google_connect_flow,
+        trigger_markdown_download, use_alive_guard, use_owner_scope, AdrExportResponse, AdrRecord,
+        AuthConfigResponse, CmsAdrsResponse, CmsTasksResponse, CmsToolingResponse,
+        ConnectedAppsResponse, DependabotBranchItem, DependabotPrItem, DriveBackupResponse,
+        DriveSaveResponse, MaturityNoteItem, OwnerExternalTask, OwnerScope, ProviderModelInfo,
+        ToolCatalogItem, UpgradeAuditItem, VerifiedUser,
     },
     session::SessionController,
     ui::{
@@ -226,9 +227,17 @@ pub fn DocsCmsView(
     let (notes, set_notes) = signal::<Vec<MaturityNoteItem>>(Vec::new());
     let (models, set_models) = signal::<Vec<ProviderModelInfo>>(Vec::new());
     let (tasks, set_tasks) = signal::<Vec<OwnerExternalTask>>(Vec::new());
+    let (dependabot_prs, set_dependabot_prs) = signal::<Vec<DependabotPrItem>>(Vec::new());
+    let (dependabot_branches, set_dependabot_branches) =
+        signal::<Vec<DependabotBranchItem>>(Vec::new());
+    let (upgrade_audits, set_upgrade_audits) = signal::<Vec<UpgradeAuditItem>>(Vec::new());
+    let (gh_actions_configured, set_gh_actions_configured) = signal(false);
+    let (gh_repo, set_gh_repo) = signal(String::new());
+    let (dependabot_note, set_dependabot_note) = signal::<Option<String>>(None);
 
     let (status_filter, set_status_filter) = signal("all".to_string());
     let (proposal_filter, set_proposal_filter) = signal("all".to_string());
+    let (eco_filter, set_eco_filter) = signal("all".to_string());
     let (search_query, set_search_query) = signal(String::new());
     let (expanded_folders, set_expanded_folders) = signal(BTreeSet::from([
         "docs".to_string(),
@@ -236,9 +245,14 @@ pub fn DocsCmsView(
     ]));
     let (cms_mode, set_cms_mode) = signal(CmsMode::ReadAdr);
     let (busy_msg, set_busy_msg) = signal::<Option<String>>(None);
+    let (confirm_upgrade_tool, set_confirm_upgrade_tool) = signal::<Option<String>>(None);
+    let (confirm_merge_pr, set_confirm_merge_pr) = signal::<Option<u64>>(None);
+    let (confirm_del_branch, set_confirm_del_branch) = signal::<Option<String>>(None);
+    let (dispatch_busy, set_dispatch_busy) = signal(false);
 
     // MADR 4.0.0 ADR Form State (Admin Create/Edit)
     let (form_id, set_form_id) = signal::<Option<i32>>(None);
+    let (form_source_note_id, set_form_source_note_id) = signal::<Option<i32>>(None);
     let (form_adr_num, set_form_adr_num) = signal(String::new());
     let (form_doc_kind, set_form_doc_kind) = signal("adr".to_string());
     let (form_title, set_form_title) = signal(String::new());
@@ -246,11 +260,15 @@ pub fn DocsCmsView(
     let (form_status, set_form_status) = signal("proposed".to_string());
     let (form_context, set_form_context) = signal(String::new());
     let (form_drivers, set_form_drivers) = signal(String::new());
+    let (form_options, set_form_options) = signal(String::new());
     let (form_outcome, set_form_outcome) = signal(String::new());
     let (form_consequences, set_form_consequences) = signal(String::new());
     let (form_confirmation, set_form_confirmation) = signal(String::new());
     let (form_makers, set_form_makers) = signal(String::new());
+    let (form_consulted, set_form_consulted) = signal(String::new());
+    let (form_informed, set_form_informed) = signal(String::new());
     let (form_raw_md, set_form_raw_md) = signal(String::new());
+    let (editing_raw_snapshot, set_editing_raw_snapshot) = signal(String::new());
 
     // Link Dependency State
     let (dep_tool_key, set_dep_tool_key) = signal("willow25".to_string());
@@ -383,6 +401,13 @@ pub fn DocsCmsView(
                             let _ = set_tools.try_set(data.tools);
                             let _ = set_notes.try_set(data.notes);
                             let _ = set_models.try_set(data.provider_models);
+                            let _ = set_dependabot_prs.try_set(data.dependabot_prs);
+                            let _ = set_dependabot_branches.try_set(data.dependabot_branches);
+                            let _ = set_upgrade_audits.try_set(data.upgrade_audits);
+                            let _ =
+                                set_gh_actions_configured.try_set(data.github_actions_configured);
+                            let _ = set_gh_repo.try_set(data.github_repo);
+                            let _ = set_dependabot_note.try_set(data.dependabot_status_note);
                         }
                     }
                 }
@@ -419,6 +444,15 @@ pub fn DocsCmsView(
             let _ = set_notes.try_set(Vec::new());
             let _ = set_models.try_set(Vec::new());
             let _ = set_tasks.try_set(Vec::new());
+            let _ = set_dependabot_prs.try_set(Vec::new());
+            let _ = set_dependabot_branches.try_set(Vec::new());
+            let _ = set_upgrade_audits.try_set(Vec::new());
+            let _ = set_gh_actions_configured.try_set(false);
+            let _ = set_gh_repo.try_set(String::new());
+            let _ = set_dependabot_note.try_set(None);
+            let _ = set_confirm_upgrade_tool.try_set(None);
+            let _ = set_confirm_merge_pr.try_set(None);
+            let _ = set_confirm_del_branch.try_set(None);
             let _ = set_google_connected.try_set(false);
             let _ = set_google_email.try_set(String::new());
             let _ = set_drive_link.try_set(None);
@@ -644,6 +678,7 @@ pub fn DocsCmsView(
 
     let load_adr_into_form = move |adr: &AdrRecord| {
         set_form_id.set(Some(adr.id));
+        set_form_source_note_id.set(None);
         set_form_adr_num.set(adr.adr_number.clone().unwrap_or_default());
         set_form_doc_kind.set(adr.doc_kind.clone());
         set_form_title.set(adr.title.clone());
@@ -651,16 +686,31 @@ pub fn DocsCmsView(
         set_form_status.set(adr.status.clone());
         set_form_context.set(adr.context_problem.clone());
         set_form_drivers.set(adr.decision_drivers.clone());
+        let opts_lines = adr
+            .considered_options
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        set_form_options.set(opts_lines);
         set_form_outcome.set(adr.decision_outcome.clone());
         set_form_consequences.set(adr.consequences_pros_cons.clone());
         set_form_confirmation.set(adr.confirmation_criteria.clone());
         set_form_makers.set(adr.decision_makers.clone());
-        set_form_raw_md.set(adr.raw_markdown.clone());
+        set_form_consulted.set(adr.consulted.clone());
+        set_form_informed.set(adr.informed.clone());
+        set_editing_raw_snapshot.set(adr.raw_markdown.clone());
+        set_form_raw_md.set(String::new());
         set_cms_mode.set(CmsMode::CreateOrEditAdr);
     };
 
     let start_blank_adr = move || {
         set_form_id.set(None);
+        set_form_source_note_id.set(None);
         set_form_adr_num.set(String::new());
         set_form_doc_kind.set("adr".to_string());
         set_form_title.set(String::new());
@@ -668,12 +718,113 @@ pub fn DocsCmsView(
         set_form_status.set("proposed".to_string());
         set_form_context.set(String::new());
         set_form_drivers.set(String::new());
+        set_form_options.set(String::new());
         set_form_outcome.set(String::new());
         set_form_consequences.set(String::new());
         set_form_confirmation.set(String::new());
         set_form_makers.set("ExoNovel Product Owner".to_string());
+        set_form_consulted.set(String::new());
+        set_form_informed.set(String::new());
+        set_editing_raw_snapshot.set(String::new());
         set_form_raw_md.set(String::new());
         set_cms_mode.set(CmsMode::CreateOrEditAdr);
+    };
+
+    let draft_adr_from_note = move |note: &MaturityNoteItem| {
+        let slug: String = note
+            .tool_key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let clean_slug = slug.trim_matches('-');
+        let path_slug = if clean_slug.is_empty() {
+            "tooling"
+        } else {
+            clean_slug
+        };
+        set_form_id.set(None);
+        set_form_source_note_id.set(Some(note.id));
+        set_form_adr_num.set(String::new());
+        set_form_doc_kind.set("adr".to_string());
+        set_form_title.set(note.title.clone());
+        set_form_rel_path.set(format!("docs/adr/010-{path_slug}-upgrade.md"));
+        set_form_status.set("proposed".to_string());
+        set_form_context.set(format!(
+            "Tracked dependency `{}` reported target release `{}` (proposal source: `{} / {}`).\n\n{}",
+            note.tool_key, note.target_version, note.provider_used, note.model_used, note.rationale
+        ));
+        set_form_drivers.set(format!(
+            "- Evaluate and adopt {} {}",
+            note.tool_key, note.target_version
+        ));
+        set_form_options.set(format!(
+            "Option 1: Upgrade {} to {} via Admin Services workflow\nOption 2: Defer upgrade and keep current pinned version",
+            note.tool_key, note.target_version
+        ));
+        set_form_outcome.set(note.proposed_feature_changes.clone());
+        set_form_consequences.set(String::new());
+        set_form_confirmation.set("CI checks and parity verification pass on main.".to_string());
+        set_form_makers.set("ExoNovel Product Owner".to_string());
+        set_form_consulted.set(String::new());
+        set_form_informed.set(String::new());
+        set_editing_raw_snapshot.set(String::new());
+        set_form_raw_md.set(String::new());
+        set_cms_mode.set(CmsMode::CreateOrEditAdr);
+    };
+
+    let export_adr_markdown = {
+        let alive = alive.clone();
+        move |adr_id: i32| {
+            let alive = alive.clone();
+            let _ = set_busy_msg.try_set(Some("Preparing canonical MADR 4.0.0 Markdown export...".to_string()));
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_busy_msg.try_set(None);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                let url = format!("/api/cms/adrs/{adr_id}/export");
+                match authed_get(&url, Some(&jwt)).send().await {
+                    Ok(resp) if resp.ok() => {
+                        if let Ok(parsed) = resp.json::<AdrExportResponse>().await {
+                            if !alive.is_alive() {
+                                return;
+                            }
+                            trigger_markdown_download(&parsed.filename, &parsed.markdown);
+                            let _ = set_busy_msg.try_set(Some(format!(
+                                "Exported {} · {}",
+                                parsed.filename, parsed.willow.entry_uri
+                            )));
+                            on_toast("Exported canonical MADR 4.0.0 .md".to_string());
+                        } else if alive.is_alive() {
+                            let _ = set_busy_msg.try_set(Some("Failed to parse export payload.".to_string()));
+                        }
+                    }
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        if alive.is_alive() {
+                            let _ = set_busy_msg.try_set(Some(extract_api_error_message(&txt, "Export failed.")));
+                        }
+                    }
+                    Err(e) => {
+                        if alive.is_alive() {
+                            let _ = set_busy_msg.try_set(Some(e.to_string()));
+                        }
+                    }
+                }
+            });
+        }
     };
 
     let submit_adr_form = {
@@ -683,8 +834,16 @@ pub fn DocsCmsView(
             let _ = set_busy_msg.try_set(Some("Saving MADR 4.0.0 record...".to_string()));
             let raw_adr_num = form_adr_num.try_get_untracked().unwrap_or_default();
             let raw_md = form_raw_md.try_get_untracked().unwrap_or_default();
+            let opts_vec: Vec<String> = form_options
+                .try_get_untracked()
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().trim_start_matches("- ").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             let payload = serde_json::json!({
                 "id": form_id.try_get_untracked().flatten(),
+                "sourceNoteId": form_source_note_id.try_get_untracked().flatten(),
                 "adrNumber": if raw_adr_num.trim().is_empty() { None } else { Some(raw_adr_num) },
                 "docKind": form_doc_kind.try_get_untracked().unwrap_or_default(),
                 "title": form_title.try_get_untracked().unwrap_or_default(),
@@ -692,10 +851,13 @@ pub fn DocsCmsView(
                 "status": form_status.try_get_untracked().unwrap_or_default(),
                 "contextProblem": form_context.try_get_untracked().unwrap_or_default(),
                 "decisionDrivers": form_drivers.try_get_untracked().unwrap_or_default(),
+                "consideredOptions": opts_vec,
                 "decisionOutcome": form_outcome.try_get_untracked().unwrap_or_default(),
                 "consequencesProsCons": form_consequences.try_get_untracked().unwrap_or_default(),
                 "confirmationCriteria": form_confirmation.try_get_untracked().unwrap_or_default(),
                 "decisionMakers": form_makers.try_get_untracked().unwrap_or_default(),
+                "consulted": form_consulted.try_get_untracked().unwrap_or_default(),
+                "informed": form_informed.try_get_untracked().unwrap_or_default(),
                 "rawMarkdown": if raw_md.trim().is_empty() { None } else { Some(raw_md) },
                 "locale": "en",
             });
@@ -719,6 +881,7 @@ pub fn DocsCmsView(
                         }
                         if resp.ok() {
                             let _ = set_active_doc_path.try_set(saved_path);
+                            let _ = set_form_source_note_id.try_set(None);
                             let _ = set_cms_mode.try_set(CmsMode::ReadAdr);
                             let _ = set_busy_msg.try_set(None);
                             reload_cms();
@@ -784,13 +947,14 @@ pub fn DocsCmsView(
         let alive = alive.clone();
         move |_| {
             let _ = set_busy_msg
-                .try_set(Some("Running deterministic crates.io release scan...".to_string()));
+                .try_set(Some("Running deterministic 6-ecosystem release scan...".to_string()));
             let alive = alive.clone();
             leptos::task::spawn_local(async move {
                 if !alive.is_alive() {
                     return;
                 }
                 let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_busy_msg.try_set(None);
                     return;
                 };
                 if !alive.is_alive() {
@@ -803,10 +967,123 @@ pub fn DocsCmsView(
                     let _ = set_busy_msg.try_set(None);
                     if resp.ok() {
                         reload_cms();
-                        on_toast("crates.io release catalog updated".to_string());
+                        on_toast("Multi-ecosystem release catalog updated".to_string());
                     } else {
                         let _ = set_busy_msg.try_set(Some("Scan failed.".to_string()));
                     }
+                }
+            });
+        }
+    };
+
+    let approve_upgrade = {
+        let alive = alive.clone();
+        move |tool_key: String, target_version: String| {
+            let _ = set_confirm_upgrade_tool.try_set(None);
+            let _ = set_dispatch_busy.try_set(true);
+            let _ = set_busy_msg.try_set(Some(format!(
+                "Dispatching GitHub Actions upgrade workflow for {tool_key} -> {target_version}..."
+            )));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_dispatch_busy.try_set(false);
+                    let _ = set_busy_msg.try_set(None);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) = authed_post("/api/cms/tooling/approve-upgrade", Some(&jwt)).json(
+                    &serde_json::json!({
+                        "toolKey": tool_key,
+                        "targetVersion": target_version,
+                    }),
+                ) {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            let _ = set_busy_msg.try_set(Some(
+                                "Production upgrade workflow dispatched and recorded in audit log."
+                                    .to_string(),
+                            ));
+                            reload_cms();
+                            on_toast("Upgrade workflow dispatched".to_string());
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(extract_api_error_message(
+                                    &txt,
+                                    "Upgrade workflow dispatch failed.",
+                                )));
+                            }
+                            reload_cms();
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                if alive.is_alive() {
+                    let _ = set_dispatch_busy.try_set(false);
+                }
+            });
+        }
+    };
+
+    let run_dependabot_action = {
+        let alive = alive.clone();
+        move |payload: serde_json::Value, toast_ok: &'static str| {
+            let _ = set_confirm_merge_pr.try_set(None);
+            let _ = set_confirm_del_branch.try_set(None);
+            let _ = set_dispatch_busy.try_set(true);
+            let _ = set_busy_msg.try_set(Some("Executing GitHub Dependabot action...".to_string()));
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    let _ = set_dispatch_busy.try_set(false);
+                    let _ = set_busy_msg.try_set(None);
+                    return;
+                };
+                if !alive.is_alive() {
+                    return;
+                }
+                if let Ok(req) =
+                    authed_post("/api/cms/dependabot/action", Some(&jwt)).json(&payload)
+                {
+                    match req.send().await {
+                        Ok(resp) if resp.ok() => {
+                            let _ = set_busy_msg.try_set(Some(toast_ok.to_string()));
+                            reload_cms();
+                            on_toast(toast_ok.to_string());
+                        }
+                        Ok(resp) => {
+                            let txt = resp.text().await.unwrap_or_default();
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(extract_api_error_message(
+                                    &txt,
+                                    "Dependabot action failed.",
+                                )));
+                            }
+                            reload_cms();
+                        }
+                        Err(e) => {
+                            if alive.is_alive() {
+                                let _ = set_busy_msg.try_set(Some(e.to_string()));
+                            }
+                        }
+                    }
+                }
+                if alive.is_alive() {
+                    let _ = set_dispatch_busy.try_set(false);
                 }
             });
         }
@@ -1015,10 +1292,10 @@ pub fn DocsCmsView(
         <ExoSplitPage resize=resize ltr_only=true>
             <header class="exo-gh-header">
                 <div style="min-width: 0;">
-                    <h1 class="exo-h1">"Docs & ADRs"</h1>
+                    <h1 class="exo-h1">"Admin Services"</h1>
                     <p class="exo-sub" style="margin: 4px 0 0;">
                         {move || format!(
-                            "MADR 4.0.0 architecture decision records, tooling dependencies, and ops tasks · {} records",
+                            "MADR 4.0.0 architecture decision records, multi-ecosystem tooling control plane, and ops tasks · {} records",
                             adrs.get().len()
                         )}
                     </p>
@@ -1214,7 +1491,7 @@ pub fn DocsCmsView(
                                         style="min-height: 36px; font-size: 15px;"
                                         on:click=move |_| set_cms_mode.set(CmsMode::ToolingAndProposals)
                                     >
-                                        "Tooling & Proposals"
+                                        "Tooling & Releases"
                                     </button>
                                     <button
                                         type="button"
@@ -1365,12 +1642,33 @@ pub fn DocsCmsView(
                                     let doc_path_gdoc = StoredValue::new(doc.rel_path.clone());
                                     let doc_path_md = StoredValue::new(doc.rel_path.clone());
                                     let doc_id_for_dep = doc.id;
+                                    let doc_id_for_export = doc.id;
                                     let doc_id_str = doc.id.to_string();
                                     let dep_list = doc.dependencies.clone();
+                                    let w_ns = if doc.willow_namespace.trim().is_empty() {
+                                        "exonovel".to_string()
+                                    } else {
+                                        doc.willow_namespace.clone()
+                                    };
+                                    let w_sub = if doc.willow_subspace.trim().is_empty() {
+                                        "shared".to_string()
+                                    } else {
+                                        doc.willow_subspace.clone()
+                                    };
+                                    let w_path = if doc.willow_path.trim().is_empty() {
+                                        format!("/cms/{}", doc.rel_path)
+                                    } else {
+                                        doc.willow_path.clone()
+                                    };
+                                    let willow_uri = format!(
+                                        "willow://{w_ns}/{w_sub}{w_path}@{}",
+                                        doc.willow_timestamp_us
+                                    );
+                                    let willow_uri_copy = willow_uri.clone();
 
                                     view! {
                                         <div class=move || live.anim_class("adr", &doc_id_str)>
-                                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px;">
+                                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px;">
                                                 <div class="exo-eyebrow tabular-nums" style="margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                                                     <span>
                                                         {doc.rel_path.clone()}
@@ -1385,6 +1683,25 @@ pub fn DocsCmsView(
                                                     </span>
                                                 </div>
                                                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        style="min-height: 34px; font-size: 14px;"
+                                                        on:click=move |_| export_adr_markdown(doc_id_for_export)
+                                                    >
+                                                        "Export .md"
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        style="min-height: 34px; font-size: 14px;"
+                                                        on:click=move |_| {
+                                                            copy_text_to_clipboard(&willow_uri_copy);
+                                                            on_toast("Willow25 coordinates copied".to_string());
+                                                        }
+                                                    >
+                                                        "Copy Willow25 Coordinates"
+                                                    </button>
                                                     {move || if google_connected.get() {
                                                         view! {
                                                             <>
@@ -1432,6 +1749,11 @@ pub fn DocsCmsView(
                                                         </button>
                                                     </Show>
                                                 </div>
+                                            </div>
+
+                                            <div class="exo-sub exo-mono" style="margin: 0 0 14px; font-size: 12.5px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-muted); word-break: break-all;">
+                                                <strong>"Willow25: "</strong>
+                                                {willow_uri}
                                             </div>
 
                                             <div class="exo-card" style="margin-bottom: 22px; padding: 18px 20px;">
@@ -1534,6 +1856,23 @@ pub fn DocsCmsView(
                                                     "Create New MADR 4.0.0 ADR"
                                                 }}
                                             </h2>
+                                            {move || form_source_note_id.get().map(|nid| view! {
+                                                <div class="exo-invite-banner" style="justify-content: space-between; margin-bottom: 14px;">
+                                                    <span>
+                                                        "Drafting ADR from Maturity Proposal #"
+                                                        {nid}
+                                                        " — saving marks that proposal accepted and links it to this ADR."
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        class="exo-btn"
+                                                        style="min-height: 30px; font-size: 13px;"
+                                                        on:click=move |_| set_form_source_note_id.set(None)
+                                                    >
+                                                        "Detach Proposal"
+                                                    </button>
+                                                </div>
+                                            })}
                                             <form on:submit=submit_adr_form>
                                                 <div class="exo-grid-2">
                                                     <div class="exo-field">
@@ -1582,6 +1921,26 @@ pub fn DocsCmsView(
                                                             on:input=move |ev| set_form_makers.set(event_target_value(&ev))
                                                         />
                                                     </div>
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Consulted (optional MADR 4.0.0 role)"</label>
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input"
+                                                            placeholder="Reviewers / domain specialists consulted"
+                                                            prop:value=move || form_consulted.get()
+                                                            on:input=move |ev| set_form_consulted.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Informed (optional MADR 4.0.0 role)"</label>
+                                                        <input
+                                                            type="text"
+                                                            class="exo-input"
+                                                            placeholder="Teams notified once decision changes"
+                                                            prop:value=move || form_informed.get()
+                                                            on:input=move |ev| set_form_informed.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
                                                 </div>
 
                                                 <div class="exo-field">
@@ -1601,6 +1960,15 @@ pub fn DocsCmsView(
                                                     />
                                                 </div>
                                                 <div class="exo-field">
+                                                    <label class="exo-label">"Considered Options (one per line)"</label>
+                                                    <textarea
+                                                        class="exo-input exo-textarea"
+                                                        placeholder="Option 1: ...\nOption 2: ..."
+                                                        prop:value=move || form_options.get()
+                                                        on:input=move |ev| set_form_options.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div class="exo-field">
                                                     <label class="exo-label">"Decision Outcome"</label>
                                                     <textarea
                                                         class="exo-input exo-textarea"
@@ -1608,11 +1976,54 @@ pub fn DocsCmsView(
                                                         on:input=move |ev| set_form_outcome.set(event_target_value(&ev))
                                                     />
                                                 </div>
+                                                <div class="exo-grid-2">
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Consequences (Good / Bad / Neutral)"</label>
+                                                        <textarea
+                                                            class="exo-input exo-textarea"
+                                                            prop:value=move || form_consequences.get()
+                                                            on:input=move |ev| set_form_consequences.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
+                                                    <div class="exo-field">
+                                                        <label class="exo-label">"Confirmation & Compliance Criteria"</label>
+                                                        <textarea
+                                                            class="exo-input exo-textarea"
+                                                            prop:value=move || form_confirmation.get()
+                                                            on:input=move |ev| set_form_confirmation.set(event_target_value(&ev))
+                                                        />
+                                                    </div>
+                                                </div>
                                                 <div class="exo-field">
-                                                    <label class="exo-label">"Full Markdown (optional override)"</label>
+                                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
+                                                        <label class="exo-label" style="margin: 0;">"Full Markdown (optional override — leave blank to synthesize canonical MADR 4.0.0)"</label>
+                                                        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                                            <Show when=move || !editing_raw_snapshot.get().is_empty() && form_raw_md.get().is_empty()>
+                                                                <button
+                                                                    type="button"
+                                                                    class="exo-btn"
+                                                                    style="min-height: 30px; font-size: 13px;"
+                                                                    on:click=move |_| set_form_raw_md.set(editing_raw_snapshot.get_untracked())
+                                                                >
+                                                                    "Load Raw Markdown Override"
+                                                                </button>
+                                                            </Show>
+                                                            <Show when=move || !form_raw_md.get().is_empty()>
+                                                                <button
+                                                                    type="button"
+                                                                    class="exo-btn"
+                                                                    style="min-height: 30px; font-size: 13px;"
+                                                                    on:click=move |_| set_form_raw_md.set(String::new())
+                                                                >
+                                                                    "Clear Raw Override"
+                                                                </button>
+                                                            </Show>
+                                                        </div>
+                                                    </div>
                                                     <textarea
                                                         class="exo-input exo-textarea exo-mono"
-                                                        style="min-height: 180px;"
+                                                        style="min-height: 140px;"
+                                                        placeholder="Leave blank to serialize structured MADR 4.0.0 fields automatically..."
                                                         prop:value=move || form_raw_md.get()
                                                         on:input=move |ev| set_form_raw_md.set(event_target_value(&ev))
                                                     />
@@ -1634,6 +2045,14 @@ pub fn DocsCmsView(
                                     }.into_any()
                                 }
                                 CmsMode::ToolingAndProposals => {
+                                    let filtered_tools = move || {
+                                        let ef = eco_filter.get();
+                                        tools
+                                            .get()
+                                            .into_iter()
+                                            .filter(|t| ef == "all" || t.ecosystem == ef)
+                                            .collect::<Vec<_>>()
+                                    };
                                     let filtered_notes = move || {
                                         let pf = proposal_filter.get();
                                         notes
@@ -1648,52 +2067,207 @@ pub fn DocsCmsView(
                                                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
                                                     <div>
                                                         <h2 class="exo-h2" style="margin: 0;">
-                                                            "Tooling Catalog & Release Scanner"
+                                                            "6-Ecosystem Tooling & Releases Matrix"
                                                         </h2>
                                                         <p class="exo-sub" style="margin: 4px 0 0;">
-                                                            "Deterministic multi-ecosystem (crates.io, npm, PyPI, GitHub) version monitoring linked to architectural decision records."
+                                                            "Unified installed vs. verified upstream parity across Rust crates, Python runtime, CLI binaries, Node/DBOS, GitHub Actions, and Dependabot. No silent upgrades; approved upgrades dispatch GitHub Actions."
                                                         </p>
                                                     </div>
                                                     <Show when=is_admin>
-                                                        <button type="button" class="exo-btn exo-btn-primary" on:click=run_crates_scan>
+                                                        <button
+                                                            type="button"
+                                                            class="exo-btn exo-btn-primary"
+                                                            disabled=move || dispatch_busy.get()
+                                                            on:click=run_crates_scan
+                                                        >
                                                             "Run Release Scan"
                                                         </button>
                                                     </Show>
                                                 </div>
 
-                                                <div style="overflow-x: auto; margin-top: 16px;">
-                                                    <table class="exo-table">
-                                                        <thead>
-                                                            <tr>
-                                                                <th>"Tool"</th>
-                                                                <th>"Installed"</th>
-                                                                <th>"Latest"</th>
-                                                                <th>"Purpose"</th>
-                                                            </tr>
-                                                        </thead>
-                                                        <tbody>
-                                                            <For
-                                                                each=move || tools.get()
-                                                                key=|t| format!("{}-{}-{}", t.tool_key, t.latest_version, t.last_checked_at)
-                                                                children=move |t| {
-                                                                    view! {
-                                                                        <tr>
-                                                                            <td><strong>{t.name}</strong> " (" {t.package_name} ")"</td>
-                                                                            <td class="exo-mono tabular-nums">{t.installed_version}</td>
-                                                                            <td class="exo-mono tabular-nums">{t.latest_version}</td>
-                                                                            <td>{t.purpose}</td>
-                                                                        </tr>
-                                                                    }
+                                                <div class="exo-filter-bar" style="margin-top: 14px;">
+                                                    {[
+                                                        ("all", "All"),
+                                                        ("crates.io", "Rust Crates"),
+                                                        ("pypi", "Python Runtime"),
+                                                        ("github", "CLI Binaries"),
+                                                        ("npm", "Node & DBOS"),
+                                                        ("github-actions", "GitHub Actions"),
+                                                        ("dependabot", "Dependabot & PRs"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(ef_key, ef_label)| {
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || if eco_filter.get() == ef_key {
+                                                                    "exo-filter-chip exo-filter-chip-active"
+                                                                } else {
+                                                                    "exo-filter-chip"
                                                                 }
-                                                            />
-                                                        </tbody>
-                                                    </table>
+                                                                on:click=move |_| set_eco_filter.set(ef_key.to_string())
+                                                            >
+                                                                <span>{ef_label}</span>
+                                                                <span class="tabular-nums" style="opacity: 0.8;">
+                                                                    {move || if ef_key == "all" {
+                                                                        tools.get().len()
+                                                                    } else if ef_key == "dependabot" {
+                                                                        dependabot_prs.get().len()
+                                                                    } else {
+                                                                        tools.get().iter().filter(|t| t.ecosystem == ef_key).count()
+                                                                    }}
+                                                                </span>
+                                                            </button>
+                                                        }
+                                                    })
+                                                    .collect_view()}
                                                 </div>
+
+                                                <Show when=move || eco_filter.get() != "dependabot">
+                                                    <div style="overflow-x: auto; margin-top: 14px;">
+                                                        <table class="exo-table">
+                                                            <thead>
+                                                                <tr>
+                                                                    <th>"Ecosystem"</th>
+                                                                    <th>"Tool / Package"</th>
+                                                                    <th>"Installed"</th>
+                                                                    <th>"Latest Upstream"</th>
+                                                                    <th>"Parity"</th>
+                                                                    <Show when=is_admin>
+                                                                        <th>"Action"</th>
+                                                                    </Show>
+                                                                </tr>
+                                                            </thead>
+                                                            <tbody>
+                                                                <For
+                                                                    each=filtered_tools
+                                                                    key=|t| format!("{}-{}-{}-{}", t.tool_key, t.installed_version, t.latest_version, t.last_checked_at)
+                                                                    children=move |t| {
+                                                                        let eco_label = match t.ecosystem.as_str() {
+                                                                            "crates.io" => "crates.io",
+                                                                            "pypi" => "PyPI",
+                                                                            "github" => "GitHub CLI",
+                                                                            "npm" => "npm",
+                                                                            "github-actions" => "GH Actions",
+                                                                            other => other,
+                                                                        };
+                                                                        let is_on_hold = t.installed_version.contains("on-hold");
+                                                                        let has_latest = !t.latest_version.trim().is_empty();
+                                                                        let has_drift = has_latest
+                                                                            && !t.installed_version.trim().is_empty()
+                                                                            && t.installed_version.trim() != t.latest_version.trim();
+                                                                        let parity_cls = if is_on_hold {
+                                                                            "exo-tag"
+                                                                        } else if has_drift {
+                                                                            "exo-tag exo-tag-warn"
+                                                                        } else {
+                                                                            "exo-tag exo-tag-ok"
+                                                                        };
+                                                                        let parity_lbl = if is_on_hold {
+                                                                            "On Hold"
+                                                                        } else if has_drift {
+                                                                            "Upgrade Available"
+                                                                        } else if has_latest {
+                                                                            "Parity"
+                                                                        } else {
+                                                                            "Unscanned"
+                                                                        };
+                                                                        let notes_ok = t.release_notes_url.starts_with("https://");
+                                                                        let notes_href = t.release_notes_url.clone();
+                                                                        let tk_confirm = StoredValue::new(t.tool_key.clone());
+                                                                        let ver_confirm = StoredValue::new(t.latest_version.clone());
+                                                                        let tk_check = t.tool_key.clone();
+
+                                                                        view! {
+                                                                            <tr>
+                                                                                <td><span class="exo-tag">{eco_label}</span></td>
+                                                                                <td>
+                                                                                    {if notes_ok {
+                                                                                        view! {
+                                                                                            <a href=notes_href target="_blank" rel="noopener noreferrer" style="font-weight: 600;">
+                                                                                                {t.name.clone()}
+                                                                                            </a>
+                                                                                        }.into_any()
+                                                                                    } else {
+                                                                                        view! { <strong>{t.name.clone()}</strong> }.into_any()
+                                                                                    }}
+                                                                                    <div class="exo-sub exo-mono" style="margin: 2px 0 0; font-size: 12px;">
+                                                                                        {t.package_name.clone()}
+                                                                                    </div>
+                                                                                    <div class="exo-sub" style="margin: 2px 0 0; font-size: 12.5px;">
+                                                                                        {t.purpose.clone()}
+                                                                                    </div>
+                                                                                </td>
+                                                                                <td class="exo-mono tabular-nums">{t.installed_version.clone()}</td>
+                                                                                <td class="exo-mono tabular-nums">{if has_latest { t.latest_version.clone() } else { "—".to_string() }}</td>
+                                                                                <td><span class=parity_cls>{parity_lbl}</span></td>
+                                                                                <Show when=is_admin>
+                                                                                    <td>
+                                                                                        {if has_drift {
+                                                                                            let tk_cmp_btn = tk_check.clone();
+                                                                                            view! {
+                                                                                                {move || if confirm_upgrade_tool.get().as_deref() == Some(tk_cmp_btn.as_str()) {
+                                                                                                    view! {
+                                                                                                        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                                                                                            <button
+                                                                                                                type="button"
+                                                                                                                class="exo-btn exo-btn-primary"
+                                                                                                                style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                                disabled=move || dispatch_busy.get()
+                                                                                                                on:click=move |_| {
+                                                                                                                    if let (Some(k), Some(v)) = (tk_confirm.try_get_value(), ver_confirm.try_get_value()) {
+                                                                                                                        approve_upgrade(k, v);
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            >
+                                                                                                                "Confirm Deploy"
+                                                                                                            </button>
+                                                                                                            <button
+                                                                                                                type="button"
+                                                                                                                class="exo-btn"
+                                                                                                                style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                                on:click=move |_| set_confirm_upgrade_tool.set(None)
+                                                                                                            >
+                                                                                                                "Cancel"
+                                                                                                            </button>
+                                                                                                        </div>
+                                                                                                    }.into_any()
+                                                                                                } else {
+                                                                                                    view! {
+                                                                                                        <button
+                                                                                                            type="button"
+                                                                                                            class="exo-btn"
+                                                                                                            style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                            disabled=move || !gh_actions_configured.get() || dispatch_busy.get()
+                                                                                                            on:click=move |_| {
+                                                                                                                if let Some(k) = tk_confirm.try_get_value() {
+                                                                                                                    set_confirm_upgrade_tool.set(Some(k));
+                                                                                                                }
+                                                                                                            }
+                                                                                                        >
+                                                                                                            "Approve & Upgrade"
+                                                                                                        </button>
+                                                                                                    }.into_any()
+                                                                                                }}
+                                                                                            }.into_any()
+                                                                                        } else {
+                                                                                            view! { <span class="exo-sub" style="margin: 0; font-size: 12.5px;">"—"</span> }.into_any()
+                                                                                        }}
+                                                                                    </td>
+                                                                                </Show>
+                                                                            </tr>
+                                                                        }
+                                                                    }
+                                                                />
+                                                            </tbody>
+                                                        </table>
+                                                    </div>
+                                                </Show>
 
                                                 <Show when=is_admin>
                                                     <form on:submit=add_tool_catalog style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
                                                         <div class="exo-label">
-                                                            "Track Another Crate, Package, or GitHub Tool"
+                                                            "Track Another Crate, Package, GitHub Action, or CLI Binary"
                                                         </div>
                                                         <div class="exo-grid-3">
                                                             <input
@@ -1716,9 +2290,10 @@ pub fn DocsCmsView(
                                                                 value=Signal::derive(move || new_tool_eco.get())
                                                                 options=Signal::derive(|| vec![
                                                                     select_opt("crates.io", "crates.io (Rust)"),
-                                                                    select_opt("npm", "npm (Node/TS)"),
                                                                     select_opt("pypi", "pypi (Python)"),
-                                                                    select_opt("github", "github (owner/repo)"),
+                                                                    select_opt("github", "github (CLI / owner/repo)"),
+                                                                    select_opt("npm", "npm (Node/TS)"),
+                                                                    select_opt("github-actions", "github-actions (owner/repo)"),
                                                                 ])
                                                                 aria_label=Signal::derive(|| "Ecosystem".to_string())
                                                                 on_change=Callback::new(move |val: String| set_new_tool_eco.set(val))
@@ -1753,6 +2328,326 @@ pub fn DocsCmsView(
                                                 </Show>
                                             </div>
 
+                                            <Show when=move || eco_filter.get() == "all" || eco_filter.get() == "dependabot">
+                                                <div class="exo-card">
+                                                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+                                                        <div>
+                                                            <h2 class="exo-h2" style="margin: 0;">
+                                                                "Dependabot Pull Requests & Branches"
+                                                            </h2>
+                                                            <p class="exo-sub exo-mono" style="margin: 4px 0 0;">
+                                                                {move || {
+                                                                    let r = gh_repo.get();
+                                                                    if r.is_empty() {
+                                                                        "Repository: exonomyapp/exonovel".to_string()
+                                                                    } else {
+                                                                        format!("Repository: {r}")
+                                                                    }
+                                                                }}
+                                                            </p>
+                                                        </div>
+                                                        <Show when=is_admin>
+                                                            <button
+                                                                type="button"
+                                                                class="exo-btn"
+                                                                disabled=move || !gh_actions_configured.get() || dispatch_busy.get()
+                                                                on:click=move |_| {
+                                                                    run_dependabot_action(
+                                                                        serde_json::json!({ "action": "cleanup_all" }),
+                                                                        "Dispatched cleanup-dependabot.yml",
+                                                                    );
+                                                                }
+                                                            >
+                                                                "Run Branch Cleanup Workflow"
+                                                            </button>
+                                                        </Show>
+                                                    </div>
+
+                                                    {move || dependabot_note.get().map(|note_txt| view! {
+                                                        <div class="exo-invite-banner" style="margin-top: 12px;">
+                                                            <span>{note_txt}</span>
+                                                        </div>
+                                                    })}
+
+                                                    <div style="margin-top: 14px;">
+                                                        <div class="exo-label">"Open Dependabot Pull Requests"</div>
+                                                        {move || if dependabot_prs.get().is_empty() {
+                                                            view! {
+                                                                <p class="exo-sub" style="margin: 6px 0 0;">
+                                                                    "No open Dependabot pull requests."
+                                                                </p>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! {
+                                                                <div style="overflow-x: auto; margin-top: 8px;">
+                                                                    <table class="exo-table">
+                                                                        <thead>
+                                                                            <tr>
+                                                                                <th>"PR"</th>
+                                                                                <th>"Title & Branch"</th>
+                                                                                <th>"State"</th>
+                                                                                <Show when=is_admin>
+                                                                                    <th>"Action"</th>
+                                                                                </Show>
+                                                                            </tr>
+                                                                        </thead>
+                                                                        <tbody>
+                                                                            <For
+                                                                                each=move || dependabot_prs.get()
+                                                                                key=|p| format!("{}-{}", p.number, p.head_sha)
+                                                                                children=move |pr| {
+                                                                                    let pr_num = pr.number;
+                                                                                    let sha_sv = StoredValue::new(pr.head_sha.clone());
+                                                                                    let link_ok = pr.html_url.starts_with("https://");
+                                                                                    let pr_href = pr.html_url.clone();
+                                                                                    view! {
+                                                                                        <tr>
+                                                                                            <td class="exo-mono tabular-nums">"#" {pr_num}</td>
+                                                                                            <td>
+                                                                                                {if link_ok {
+                                                                                                    view! {
+                                                                                                        <a href=pr_href target="_blank" rel="noopener noreferrer" style="font-weight: 600;">
+                                                                                                            {pr.title.clone()}
+                                                                                                        </a>
+                                                                                                    }.into_any()
+                                                                                                } else {
+                                                                                                    view! { <strong>{pr.title.clone()}</strong> }.into_any()
+                                                                                                }}
+                                                                                                <div class="exo-sub exo-mono" style="margin: 2px 0 0; font-size: 12px;">
+                                                                                                    {pr.head_ref.clone()}
+                                                                                                </div>
+                                                                                            </td>
+                                                                                            <td><span class="exo-tag">{pr.mergeable_state.clone()}</span></td>
+                                                                                            <Show when=is_admin>
+                                                                                                <td>
+                                                                                                    {move || if confirm_merge_pr.get() == Some(pr_num) {
+                                                                                                        view! {
+                                                                                                            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                                                                                                <button
+                                                                                                                    type="button"
+                                                                                                                    class="exo-btn exo-btn-primary"
+                                                                                                                    style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                                    disabled=move || dispatch_busy.get()
+                                                                                                                    on:click=move |_| {
+                                                                                                                        if let Some(sha) = sha_sv.try_get_value() {
+                                                                                                                            run_dependabot_action(
+                                                                                                                                serde_json::json!({
+                                                                                                                                    "action": "merge_pr",
+                                                                                                                                    "prNumber": pr_num,
+                                                                                                                                    "headSha": sha,
+                                                                                                                                }),
+                                                                                                                                "Dependabot PR squash-merged",
+                                                                                                                            );
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                >
+                                                                                                                    "Confirm Squash & Merge"
+                                                                                                                </button>
+                                                                                                                <button
+                                                                                                                    type="button"
+                                                                                                                    class="exo-btn"
+                                                                                                                    style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                                    on:click=move |_| set_confirm_merge_pr.set(None)
+                                                                                                                >
+                                                                                                                    "Cancel"
+                                                                                                                </button>
+                                                                                                            </div>
+                                                                                                        }.into_any()
+                                                                                                    } else {
+                                                                                                        view! {
+                                                                                                            <button
+                                                                                                                type="button"
+                                                                                                                class="exo-btn"
+                                                                                                                style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                                disabled=move || !gh_actions_configured.get() || dispatch_busy.get()
+                                                                                                                on:click=move |_| set_confirm_merge_pr.set(Some(pr_num))
+                                                                                                            >
+                                                                                                                "Squash & Merge"
+                                                                                                            </button>
+                                                                                                        }.into_any()
+                                                                                                    }}
+                                                                                                </td>
+                                                                                            </Show>
+                                                                                        </tr>
+                                                                                    }
+                                                                                }
+                                                                            />
+                                                                        </tbody>
+                                                                    </table>
+                                                                </div>
+                                                            }.into_any()
+                                                        }}
+                                                    </div>
+
+                                                    <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
+                                                        <div class="exo-label">"Dependabot Branches"</div>
+                                                        {move || if dependabot_branches.get().is_empty() {
+                                                            view! {
+                                                                <p class="exo-sub" style="margin: 6px 0 0;">
+                                                                    "No remote dependabot/* branches detected."
+                                                                </p>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! {
+                                                                <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px;">
+                                                                    <For
+                                                                        each=move || dependabot_branches.get()
+                                                                        key=|b| format!("{}-{}", b.branch, b.sha)
+                                                                        children=move |b| {
+                                                                            let br_sv = StoredValue::new(b.branch.clone());
+                                                                            let br_cmp = b.branch.clone();
+                                                                            let is_open_pr = b.has_open_pr;
+                                                                            view! {
+                                                                                <div class="exo-dep-card" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 0;">
+                                                                                    <div>
+                                                                                        <span class="exo-mono" style="font-size: 13px;">{b.branch.clone()}</span>
+                                                                                        <span class=if is_open_pr { "exo-tag" } else { "exo-tag exo-tag-warn" } style="margin-left: 8px;">
+                                                                                            {if is_open_pr { "Open PR" } else { "Orphaned" }}
+                                                                                        </span>
+                                                                                    </div>
+                                                                                    <Show when=is_admin>
+                                                                                        {move || {
+                                                                                            let br_cmp_in = br_cmp.clone();
+                                                                                            if confirm_del_branch.get().as_deref() == Some(br_cmp_in.as_str()) {
+                                                                                                view! {
+                                                                                                    <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                                                                                        <button
+                                                                                                            type="button"
+                                                                                                            class="exo-btn exo-btn-primary"
+                                                                                                            style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                            disabled=move || dispatch_busy.get()
+                                                                                                            on:click=move |_| {
+                                                                                                                if let Some(br_name) = br_sv.try_get_value() {
+                                                                                                                    run_dependabot_action(
+                                                                                                                        serde_json::json!({
+                                                                                                                            "action": "delete_branch",
+                                                                                                                            "branch": br_name,
+                                                                                                                        }),
+                                                                                                                        "Dependabot branch deleted",
+                                                                                                                    );
+                                                                                                                }
+                                                                                                            }
+                                                                                                        >
+                                                                                                            "Confirm Delete"
+                                                                                                        </button>
+                                                                                                        <button
+                                                                                                            type="button"
+                                                                                                            class="exo-btn"
+                                                                                                            style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                            on:click=move |_| set_confirm_del_branch.set(None)
+                                                                                                        >
+                                                                                                            "Cancel"
+                                                                                                        </button>
+                                                                                                    </div>
+                                                                                                }.into_any()
+                                                                                            } else {
+                                                                                                view! {
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        class="exo-btn"
+                                                                                                        style="min-height: 30px; font-size: 12.5px; padding: 0 10px;"
+                                                                                                        disabled=move || !gh_actions_configured.get() || dispatch_busy.get()
+                                                                                                        on:click=move |_| {
+                                                                                                            if let Some(br_name) = br_sv.try_get_value() {
+                                                                                                                set_confirm_del_branch.set(Some(br_name));
+                                                                                                            }
+                                                                                                        }
+                                                                                                    >
+                                                                                                        "Delete Branch"
+                                                                                                    </button>
+                                                                                                }.into_any()
+                                                                                            }
+                                                                                        }}
+                                                                                    </Show>
+                                                                                </div>
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                </div>
+                                                            }.into_any()
+                                                        }}
+                                                    </div>
+                                                </div>
+                                            </Show>
+
+                                            <div class="exo-card">
+                                                <h2 class="exo-h2" style="margin: 0;">
+                                                    "Production Upgrade & Dispatch Audits"
+                                                </h2>
+                                                <p class="exo-sub" style="margin: 4px 0 0;">
+                                                    "Immutable log of operator-approved production upgrade workflows and Dependabot actions."
+                                                </p>
+                                                {move || if upgrade_audits.get().is_empty() {
+                                                    view! {
+                                                        <p class="exo-sub" style="margin-top: 12px;">
+                                                            "No production upgrade dispatches recorded yet."
+                                                        </p>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <div style="overflow-x: auto; margin-top: 12px;">
+                                                            <table class="exo-table">
+                                                                <thead>
+                                                                    <tr>
+                                                                        <th>"Time"</th>
+                                                                        <th>"Action"</th>
+                                                                        <th>"Target"</th>
+                                                                        <th>"Transition"</th>
+                                                                        <th>"Operator"</th>
+                                                                        <th>"Status"</th>
+                                                                    </tr>
+                                                                </thead>
+                                                                <tbody>
+                                                                    <For
+                                                                        each=move || upgrade_audits.get()
+                                                                        key=|a| format!("{}-{}", a.id, a.status)
+                                                                        children=move |a| {
+                                                                            let status_cls = if a.status == "failed" {
+                                                                                "exo-tag exo-tag-warn"
+                                                                            } else {
+                                                                                "exo-tag exo-tag-ok"
+                                                                            };
+                                                                            let url_ok = a.github_html_url.starts_with("https://github.com/");
+                                                                            let href = a.github_html_url.clone();
+                                                                            let actor = if a.approved_by_email.is_empty() {
+                                                                                a.approved_by_did.clone()
+                                                                            } else {
+                                                                                a.approved_by_email.clone()
+                                                                            };
+                                                                            let transition = if a.from_version.is_empty() && a.to_version.is_empty() {
+                                                                                "—".to_string()
+                                                                            } else {
+                                                                                format!("{} -> {}", a.from_version, a.to_version)
+                                                                            };
+                                                                            view! {
+                                                                                <tr>
+                                                                                    <td class="exo-mono tabular-nums" style="font-size: 12.5px;">{a.created_at}</td>
+                                                                                    <td class="exo-mono" style="font-size: 12.5px;">{a.action_kind}</td>
+                                                                                    <td>
+                                                                                        <span class="exo-tag" style="margin-right: 6px;">{a.ecosystem}</span>
+                                                                                        <span class="exo-mono" style="font-size: 13px;">{a.tool_key}</span>
+                                                                                    </td>
+                                                                                    <td class="exo-mono tabular-nums" style="font-size: 12.5px;">{transition}</td>
+                                                                                    <td style="font-size: 12.5px;">{actor}</td>
+                                                                                    <td>
+                                                                                        <span class=status_cls>{a.status}</span>
+                                                                                        {url_ok.then(|| view! {
+                                                                                            <a href=href target="_blank" rel="noopener noreferrer" style="margin-left: 8px; font-size: 12.5px;">
+                                                                                                "Run ↗"
+                                                                                            </a>
+                                                                                        })}
+                                                                                    </td>
+                                                                                </tr>
+                                                                            }
+                                                                        }
+                                                                    />
+                                                                </tbody>
+                                                            </table>
+                                                        </div>
+                                                    }.into_any()
+                                                }}
+                                            </div>
+
                                             <div class="exo-card">
                                                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
                                                     <div>
@@ -1760,7 +2655,7 @@ pub fn DocsCmsView(
                                                             "Maturity Proposals"
                                                         </h2>
                                                         <p class="exo-sub" style="margin: 4px 0 0;">
-                                                            "Generate upgrade recommendations for tracked dependencies and accept or dismiss proposals."
+                                                            "Generate upgrade recommendations for tracked dependencies, accept/dismiss proposals, or draft an ADR directly."
                                                         </p>
                                                     </div>
                                                     <Show when=is_admin>
@@ -1830,19 +2725,20 @@ pub fn DocsCmsView(
                                                                     };
                                                                     let has_rationale = !n.rationale.trim().is_empty();
                                                                     let rationale_text = n.rationale.clone();
+                                                                    let note_sv = StoredValue::new(n.clone());
                                                                     view! {
                                                                         <div class="exo-proposal-card">
                                                                             <div style="display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline;">
-                                                                                <strong>{n.title}</strong>
+                                                                                <strong>{n.title.clone()}</strong>
                                                                                 <span class="exo-eyebrow" style="margin: 0;">
                                                                                     "Status: " {cur_status_lbl}
                                                                                 </span>
                                                                             </div>
                                                                             <div class="exo-eyebrow" style="margin: 4px 0;">
-                                                                                {n.tool_key} " " {n.target_version} " · " {n.provider_used} " / " {n.model_used}
+                                                                                {n.tool_key.clone()} " " {n.target_version.clone()} " · " {n.provider_used.clone()} " / " {n.model_used.clone()}
                                                                             </div>
                                                                             <p class="exo-sub" style="color: var(--text); white-space: pre-wrap;">
-                                                                                {n.proposed_feature_changes}
+                                                                                {n.proposed_feature_changes.clone()}
                                                                             </p>
                                                                             {has_rationale.then(|| view! {
                                                                                 <div class="exo-sub" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); white-space: pre-wrap;">
@@ -1852,6 +2748,16 @@ pub fn DocsCmsView(
                                                                             })}
                                                                             <Show when=is_admin>
                                                                                 <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;">
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        class="exo-btn exo-btn-primary"
+                                                                                        style="min-height: 36px; font-size: 14px;"
+                                                                                        on:click=move |_| {
+                                                                                            let _ = note_sv.try_with_value(|item| draft_adr_from_note(item));
+                                                                                        }
+                                                                                    >
+                                                                                        "Draft ADR from Proposal"
+                                                                                    </button>
                                                                                     {(cur_status != "accepted").then(|| view! {
                                                                                         <button
                                                                                             type="button"

@@ -399,6 +399,124 @@ impl JwksCache {
     }
 }
 
+const PRIMARY_AUTH_CACHE_TTL: Duration = Duration::from_secs(120);
+const SLOT_AUTH_CACHE_TTL: Duration = Duration::from_secs(120);
+const SLOT_TOUCH_THROTTLE: Duration = Duration::from_secs(900);
+const AUTH_CACHE_MAX_ENTRIES: usize = 1024;
+
+#[derive(Default)]
+struct AuthCacheInner {
+    primary: HashMap<String, (Instant, VerifiedSessionUser)>,
+    slots: HashMap<String, (Instant, String, VerifiedSessionUser)>,
+    touches: HashMap<String, Instant>,
+}
+
+#[derive(Clone, Default)]
+pub struct AuthCache {
+    inner: Arc<RwLock<AuthCacheInner>>,
+}
+
+impl AuthCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn hash_key(raw: &str) -> String {
+        let digest = Sha256::digest(raw.as_bytes());
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    pub async fn get_primary(&self, key: &str) -> Option<VerifiedSessionUser> {
+        let guard = self.inner.read().await;
+        let (ts, user) = guard.primary.get(key)?;
+        if ts.elapsed() < PRIMARY_AUTH_CACHE_TTL {
+            Some(user.clone())
+        } else {
+            None
+        }
+    }
+
+    pub async fn put_primary(&self, key: String, user: VerifiedSessionUser) {
+        let mut guard = self.inner.write().await;
+        if guard.primary.len() >= AUTH_CACHE_MAX_ENTRIES {
+            guard
+                .primary
+                .retain(|_, (ts, _)| ts.elapsed() < PRIMARY_AUTH_CACHE_TTL);
+            if guard.primary.len() >= AUTH_CACHE_MAX_ENTRIES {
+                guard.primary.clear();
+            }
+        }
+        guard.primary.insert(key, (Instant::now(), user));
+    }
+
+    pub async fn get_slot(&self, key: &str) -> Option<(String, VerifiedSessionUser)> {
+        let guard = self.inner.read().await;
+        let (ts, slot_id, user) = guard.slots.get(key)?;
+        if ts.elapsed() < SLOT_AUTH_CACHE_TTL {
+            Some((slot_id.clone(), user.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub async fn put_slot(&self, key: String, slot_id: String, user: VerifiedSessionUser) {
+        let mut guard = self.inner.write().await;
+        if guard.slots.len() >= AUTH_CACHE_MAX_ENTRIES {
+            guard
+                .slots
+                .retain(|_, (ts, _, _)| ts.elapsed() < SLOT_AUTH_CACHE_TTL);
+            if guard.slots.len() >= AUTH_CACHE_MAX_ENTRIES {
+                guard.slots.clear();
+            }
+        }
+        guard.slots.insert(key, (Instant::now(), slot_id, user));
+    }
+
+    pub async fn should_touch_slot(&self, slot_id: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.inner.write().await;
+        if guard.touches.len() >= AUTH_CACHE_MAX_ENTRIES {
+            guard
+                .touches
+                .retain(|_, ts| now.saturating_duration_since(*ts) < SLOT_TOUCH_THROTTLE);
+        }
+        let due = guard
+            .touches
+            .get(slot_id)
+            .is_none_or(|last| now.saturating_duration_since(*last) >= SLOT_TOUCH_THROTTLE);
+        if due {
+            guard.touches.insert(slot_id.to_string(), now);
+        }
+        due
+    }
+
+    pub async fn invalidate_did(&self, did_peer: &str) {
+        let mut guard = self.inner.write().await;
+        guard
+            .primary
+            .retain(|_, (_, u)| u.did_peer.as_deref() != Some(did_peer));
+        guard
+            .slots
+            .retain(|_, (_, _, u)| u.did_peer.as_deref() != Some(did_peer));
+    }
+
+    pub async fn invalidate_slot(&self, slot_id: &str) {
+        let mut guard = self.inner.write().await;
+        guard.slots.retain(|_, (_, sid, _)| sid != slot_id);
+        guard.touches.remove(slot_id);
+    }
+
+    pub async fn invalidate_all(&self) {
+        let mut guard = self.inner.write().await;
+        guard.primary.clear();
+        guard.slots.clear();
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenClaims {
     sub: String,
@@ -500,6 +618,16 @@ pub async fn verify_neon_auth_token(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
 
+    let primary_cache_key = AuthCache::hash_key(&format!(
+        "{}:{}:{}",
+        claims.sub,
+        email.as_deref().unwrap_or(""),
+        claims.email_verified.unwrap_or(false)
+    ));
+    if let Some(cached) = state.auth_cache.get_primary(&primary_cache_key).await {
+        return Ok(cached);
+    }
+
     let locale = claims
         .locale
         .clone()
@@ -595,7 +723,7 @@ pub async fn verify_neon_auth_token(
     let (authorized, is_admin) =
         is_authorized_for_docs(state.db.as_ref(), did_peer.as_deref(), email.as_deref()).await;
 
-    Ok(VerifiedSessionUser {
+    let verified_user = VerifiedSessionUser {
         auth_user_id: claims.sub,
         email,
         email_editable,
@@ -609,7 +737,14 @@ pub async fn verify_neon_auth_token(
         profile,
         personas,
         active_persona,
-    })
+    };
+    if verified_user.did_peer.is_some() {
+        state
+            .auth_cache
+            .put_primary(primary_cache_key, verified_user.clone())
+            .await;
+    }
+    Ok(verified_user)
 }
 
 pub async fn build_verified_user_from_did(
@@ -654,6 +789,7 @@ pub async fn build_verified_user_from_did(
 }
 
 pub async fn resolve_active_device_user(
+    state: &AppState,
     pool: &sqlx::PgPool,
     headers: &HeaderMap,
     require_same_origin: bool,
@@ -671,13 +807,28 @@ pub async fn resolve_active_device_user(
             Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
         ));
     }
+    let slot_cache_key = AuthCache::hash_key(&format!("{active_slot}:{raw_token}"));
+    if let Some((cached_slot, cached_user)) = state.auth_cache.get_slot(&slot_cache_key).await {
+        if cached_slot == active_slot {
+            if state.auth_cache.should_touch_slot(&active_slot).await {
+                touch_device_slot(pool, &active_slot).await;
+            }
+            return Ok(Some((active_slot, cached_user)));
+        }
+    }
     let Ok(Some((_, target_did))) = verify_device_slot(pool, &active_slot, raw_token).await else {
         return Ok(None);
     };
     let Some(user) = build_verified_user_from_did(pool, &target_did).await? else {
         return Ok(None);
     };
-    touch_device_slot(pool, &active_slot).await;
+    state
+        .auth_cache
+        .put_slot(slot_cache_key, active_slot.clone(), user.clone())
+        .await;
+    if state.auth_cache.should_touch_slot(&active_slot).await {
+        touch_device_slot(pool, &active_slot).await;
+    }
     Ok(Some((active_slot, user)))
 }
 
@@ -793,7 +944,7 @@ impl FromRequestParts<AppState> for AuthUser {
         if let Some(Ok(mut primary_user)) = bearer_attempt {
             if let Some(pool) = &state.db {
                 if let Some((_, mut switched_user)) =
-                    resolve_active_device_user(pool, &parts.headers, is_mutation).await?
+                    resolve_active_device_user(state, pool, &parts.headers, is_mutation).await?
                 {
                     if switched_user.did_peer != primary_user.did_peer {
                         switched_user.is_primary_session = false;
@@ -809,7 +960,7 @@ impl FromRequestParts<AppState> for AuthUser {
 
         if let Some(pool) = &state.db {
             if let Some((_, cookie_user)) =
-                resolve_active_device_user(pool, &parts.headers, is_mutation).await?
+                resolve_active_device_user(state, pool, &parts.headers, is_mutation).await?
             {
                 verify_expected_did_header(&parts.headers, cookie_user.did_peer.as_deref())?;
                 return Ok(AuthUser(cookie_user));
@@ -842,10 +993,11 @@ mod tests {
     use super::{
         append_session_cookies, build_cookie_header, encode_active_slot, encode_device_slots,
         is_https_request, parse_active_slot, parse_device_slots, verify_expected_did_header,
-        verify_same_origin, AuthUser, JwksCache, ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE,
-        LEGACY_ACTIVE_ACCOUNT_COOKIE, LEGACY_DEVICE_ACCOUNTS_COOKIE,
+        verify_same_origin, AuthCache, AuthUser, JwksCache, VerifiedSessionUser,
+        ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, LEGACY_ACTIVE_ACCOUNT_COOKIE,
+        LEGACY_DEVICE_ACCOUNTS_COOKIE,
     };
-    use crate::{live::LiveBus, scratchpad::ScratchpadPresenceHub, AppState};
+    use crate::{live::LiveBus, scratchpad::ScratchpadPresenceHub, AppState, HealthDbCache};
 
     fn test_app_state() -> AppState {
         AppState {
@@ -854,6 +1006,8 @@ mod tests {
             neon_auth_base_url: None,
             neon_auth_jwks_url: None,
             jwks_cache: JwksCache::new(),
+            auth_cache: AuthCache::new(),
+            health_db_cache: HealthDbCache::new(),
             live_bus: LiveBus::new(),
             scratchpad_presence: ScratchpadPresenceHub::new(),
             root_dir: PathBuf::from("."),
@@ -1054,6 +1208,42 @@ mod tests {
             Err((status, _)) => assert_eq!(status, StatusCode::UNAUTHORIZED),
             Ok(_) => panic!("cookie-session Bearer token must never authenticate without a verified device cookie"),
         }
+    }
+
+    #[tokio::test]
+    async fn auth_cache_throttles_slot_touches_and_invalidates_by_did_or_slot() {
+        let cache = AuthCache::new();
+        assert!(cache.should_touch_slot("slot_a").await);
+        assert!(!cache.should_touch_slot("slot_a").await);
+
+        let user = VerifiedSessionUser {
+            auth_user_id: "uid_1".into(),
+            email: Some("writer@example.com".into()),
+            email_editable: false,
+            name: Some("Writer".into()),
+            did_peer: Some("did:peer:0zWriter".into()),
+            is_primary_session: true,
+            account_role: "user".into(),
+            account_status: "active".into(),
+            authorized: false,
+            is_admin: false,
+            profile: None,
+            personas: vec![],
+            active_persona: None,
+        };
+        cache.put_primary("k1".into(), user.clone()).await;
+        cache
+            .put_slot("s1".into(), "slot_a".into(), user.clone())
+            .await;
+        assert!(cache.get_primary("k1").await.is_some());
+        assert!(cache.get_slot("s1").await.is_some());
+
+        cache.invalidate_slot("slot_a").await;
+        assert!(cache.get_slot("s1").await.is_none());
+        assert!(cache.should_touch_slot("slot_a").await);
+
+        cache.invalidate_did("did:peer:0zWriter").await;
+        assert!(cache.get_primary("k1").await.is_none());
     }
 }
 

@@ -48,7 +48,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Global",
         nav_desk: "Desk",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs & ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "Profile",
         nav_preferences: "Preferences",
         nav_sign_out: "Sign out",
@@ -68,7 +68,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Schreibtisch",
         nav_dear_world: "Dear World",
-        nav_docs: "Doku & ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "Profil",
         nav_preferences: "Präferenzen",
         nav_sign_out: "Abmelden",
@@ -88,7 +88,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Biurko",
         nav_dear_world: "Dear World",
-        nav_docs: "Dokumentacja i ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Profil",
         nav_preferences: "Preferencje",
         nav_sign_out: "Wyloguj się",
@@ -108,7 +108,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Bureau",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs et ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Profil",
         nav_preferences: "Préférences",
         nav_sign_out: "Se déconnecter",
@@ -128,7 +128,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe & Americas",
         nav_desk: "Escritorio",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs y ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "Perfil",
         nav_preferences: "Preferencias",
         nav_sign_out: "Cerrar sesión",
@@ -148,7 +148,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Scrivania",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs e ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Profilo",
         nav_preferences: "Preferenze",
         nav_sign_out: "Esci",
@@ -168,7 +168,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Bureau",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs & ADR's",
+        nav_docs: "Admin Services",
         nav_profile: "Profiel",
         nav_preferences: "Voorkeuren",
         nav_sign_out: "Uitloggen",
@@ -188,7 +188,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe & Americas",
         nav_desk: "Mesa",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs e ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "Perfil",
         nav_preferences: "Preferências",
         nav_sign_out: "Sair",
@@ -208,7 +208,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Íróasztal",
         nav_dear_world: "Dear World",
-        nav_docs: "Doksi és ADR-ek",
+        nav_docs: "Admin Services",
         nav_profile: "Profil",
         nav_preferences: "Preferenciák",
         nav_sign_out: "Kijelentkezés",
@@ -228,7 +228,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Birou",
         nav_dear_world: "Dear World",
-        nav_docs: "Documente și ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Profil",
         nav_preferences: "Preferințe",
         nav_sign_out: "Deconectare",
@@ -248,7 +248,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Стіл",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs & ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "Профіль",
         nav_preferences: "Вподобання",
         nav_sign_out: "Вийти",
@@ -268,7 +268,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe & Eurasia",
         nav_desk: "Стол",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs & ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "Профиль",
         nav_preferences: "Предпочтения",
         nav_sign_out: "Выйти",
@@ -288,7 +288,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Радни сто",
         nav_dear_world: "Dear World",
-        nav_docs: "Документација и ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Профил",
         nav_preferences: "Преференције",
         nav_sign_out: "Одјави се",
@@ -308,7 +308,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Europe",
         nav_desk: "Γραφείο",
         nav_dear_world: "Dear World",
-        nav_docs: "Έγγραφα & ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Προφίλ",
         nav_preferences: "Προτιμήσεις",
         nav_sign_out: "Αποσύνδεση",
@@ -328,7 +328,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "MENA",
         nav_desk: "المكتب",
         nav_dear_world: "Dear World",
-        nav_docs: "الوثائق و ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "الملف الشخصي",
         nav_preferences: "التفضيلات",
         nav_sign_out: "تسجيل الخروج",
@@ -348,7 +348,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "MENA",
         nav_desk: "שולחן כתיבה",
         nav_dear_world: "Dear World",
-        nav_docs: "מסמכים ו-ADR",
+        nav_docs: "Admin Services",
         nav_profile: "פרופיל",
         nav_preferences: "העדפות",
         nav_sign_out: "התנתקות",
@@ -368,7 +368,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "MENA",
         nav_desk: "میز کار",
         nav_dear_world: "Dear World",
-        nav_docs: "Docs & ADRs",
+        nav_docs: "Admin Services",
         nav_profile: "نمایه",
         nav_preferences: "تنظیمات",
         nav_sign_out: "خروج",
@@ -388,7 +388,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "East Asia",
         nav_desk: "书桌",
         nav_dear_world: "Dear World",
-        nav_docs: "文档与架构决策",
+        nav_docs: "Admin Services",
         nav_profile: "个人资料",
         nav_preferences: "偏好设置",
         nav_sign_out: "退出登录",
@@ -408,7 +408,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "East Asia",
         nav_desk: "書桌",
         nav_dear_world: "Dear World",
-        nav_docs: "文件與架構決策",
+        nav_docs: "Admin Services",
         nav_profile: "個人檔案",
         nav_preferences: "偏好設定",
         nav_sign_out: "登出",
@@ -428,7 +428,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "South Asia",
         nav_desk: "डेस्क",
         nav_dear_world: "Dear World",
-        nav_docs: "दस्तावेज़ और ADR",
+        nav_docs: "Admin Services",
         nav_profile: "प्रोफ़ाइल",
         nav_preferences: "प्राथमिकताएँ",
         nav_sign_out: "साइन आउट",
@@ -448,7 +448,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "South Asia",
         nav_desk: "ডেস্ক",
         nav_dear_world: "Dear World",
-        nav_docs: "ডক্স ও ADR",
+        nav_docs: "Admin Services",
         nav_profile: "প্রোফাইল",
         nav_preferences: "পছন্দসমূহ",
         nav_sign_out: "সাইন আউট",
@@ -468,7 +468,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "South Asia",
         nav_desk: "डेस्क",
         nav_dear_world: "Dear World",
-        nav_docs: "दस्तऐवज आणि ADR",
+        nav_docs: "Admin Services",
         nav_profile: "प्रोफाइल",
         nav_preferences: "प्राधान्ये",
         nav_sign_out: "साइन आउट",
@@ -488,7 +488,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "South Asia",
         nav_desk: "డెస్క్",
         nav_dear_world: "Dear World",
-        nav_docs: "డాక్స్ & ADRలు",
+        nav_docs: "Admin Services",
         nav_profile: "ప్రొఫైల్",
         nav_preferences: "ప్రాధాన్యతలు",
         nav_sign_out: "సైన్ అవుట్",
@@ -508,7 +508,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "South Asia",
         nav_desk: "மேசை",
         nav_dear_world: "Dear World",
-        nav_docs: "ஆவணங்கள் & ADR",
+        nav_docs: "Admin Services",
         nav_profile: "சுயவிவரம்",
         nav_preferences: "விருப்பத்தேர்வுகள்",
         nav_sign_out: "வெளியேறு",
@@ -528,7 +528,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Africa",
         nav_desk: "Dawati",
         nav_dear_world: "Dear World",
-        nav_docs: "Nyaraka na ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Wasifu",
         nav_preferences: "Mapendeleo",
         nav_sign_out: "Toka",
@@ -548,7 +548,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Africa",
         nav_desk: "Tebur",
         nav_dear_world: "Dear World",
-        nav_docs: "Takardu da ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Bayanan Kaina",
         nav_preferences: "Abubuwan da aka fi so",
         nav_sign_out: "Fita",
@@ -568,7 +568,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Africa",
         nav_desk: "Tábìlì",
         nav_dear_world: "Dear World",
-        nav_docs: "Àwọn Ìwé àti ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Àpèjúwe Mi",
         nav_preferences: "Àwọn ohun ààyò",
         nav_sign_out: "Jáde",
@@ -588,7 +588,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Africa",
         nav_desk: "Teebụl",
         nav_dear_world: "Dear World",
-        nav_docs: "Akwụkwọ na ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Profaịlụ",
         nav_preferences: "Mmasị",
         nav_sign_out: "Pụọ",
@@ -608,7 +608,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Africa",
         nav_desk: "ጠረጴዛ",
         nav_dear_world: "Dear World",
-        nav_docs: "ሰነዶች እና ADR",
+        nav_docs: "Admin Services",
         nav_profile: "መገለጫ",
         nav_preferences: "ምርጫዎች",
         nav_sign_out: "ውጣ",
@@ -628,7 +628,7 @@ const LOCALES: &[LocaleSeed] = &[
         region: "Africa",
         nav_desk: "Idesika",
         nav_dear_world: "Dear World",
-        nav_docs: "Amadokhumenti ne-ADR",
+        nav_docs: "Admin Services",
         nav_profile: "Iphrofayela",
         nav_preferences: "Okuncamelayo",
         nav_sign_out: "Phuma",
@@ -1069,7 +1069,7 @@ drive-restore-btn = Przywróć\n\
 drive-delete-forever-btn = Usuń trwale\n\
 drive-trash-item-btn = Do kosza\n\
 drive-confirm-perm-delete = Potwierdzić trwałe usunięcie?\n\
-drive-empty-files = Brak plików w tym widoku. Kliknij '+ Nowy Dokument Google' lub zapisz ADR z sekcji Dokumentacja.\n\
+drive-empty-files = Brak plików w tym widoku. Kliknij '+ Nowy Dokument Google' lub zapisz ADR z sekcji Admin Services.\n\
 drive-close-preview = Zamknij podgląd\n\
 drive-toast-doc-copied = Skopiowano treść dokumentu\n\
 conn-msg-list-err = Nie udało się pobrać listy plików Dysku i Dokumentów Google.\n\
@@ -1246,7 +1246,7 @@ cms-hide = Ukryj\n\
 cms-show-explorer = Pokaż eksplorator\n\
 cms-read-adr = Czytaj ADR\n\
 cms-new-madr = + Nowy MADR 4.0\n\
-cms-tooling-proposals = Narzędzia i propozycje\n\
+cms-tooling-proposals = Tooling & Releases\n\
 cms-inference-runtimes = Środowiska wnioskowania AI\n\
 cms-owner-tasks = Zadania właściciela i operacje\n\
 cms-connect-google-docs = Połącz Dokumenty Google\n\
@@ -1868,7 +1868,7 @@ drive-restore-btn = Wiederherstellen\n\
 drive-delete-forever-btn = Endgültig löschen\n\
 drive-trash-item-btn = In Papierkorb\n\
 drive-confirm-perm-delete = Endgültig löschen bestätigen?\n\
-drive-empty-files = Keine Dateien in dieser Ansicht. Klicke '+ Neues Google Doc' oder sichere ADRs aus Docs & ADRs.\n\
+drive-empty-files = Keine Dateien in dieser Ansicht. Klicke '+ Neues Google Doc' oder sichere ADRs aus Admin Services.\n\
 drive-close-preview = Vorschau schließen\n\
 drive-toast-doc-copied = Dokumentinhalt kopiert\n\
 conn-msg-list-err = Google Drive & Docs Dateien konnten nicht aufgelistet werden.\n\
@@ -2045,7 +2045,7 @@ cms-hide = Ausblenden\n\
 cms-show-explorer = Explorer einblenden\n\
 cms-read-adr = ADR lesen\n\
 cms-new-madr = + Neuer MADR 4.0\n\
-cms-tooling-proposals = Tooling & Vorschläge\n\
+cms-tooling-proposals = Tooling & Releases\n\
 cms-inference-runtimes = KI-Inferenz-Laufzeiten\n\
 cms-owner-tasks = Owner- & Ops-Aufgaben\n\
 cms-connect-google-docs = Google Docs verbinden\n\
@@ -2844,7 +2844,7 @@ cms-hide = Hide\n\
 cms-show-explorer = Show Explorer\n\
 cms-read-adr = Read ADR\n\
 cms-new-madr = + New MADR 4.0\n\
-cms-tooling-proposals = Tooling & Proposals\n\
+cms-tooling-proposals = Tooling & Releases\n\
 cms-inference-runtimes = Inference Runtimes\n\
 cms-owner-tasks = Owner & Ops Tasks\n\
 cms-connect-google-docs = Connect Google Docs\n\
@@ -3643,7 +3643,7 @@ cms-hide = Hide\n\
 cms-show-explorer = Show Explorer\n\
 cms-read-adr = Read ADR\n\
 cms-new-madr = + New MADR 4.0\n\
-cms-tooling-proposals = Tooling & Proposals\n\
+cms-tooling-proposals = Tooling & Releases\n\
 cms-inference-runtimes = Inference Runtimes\n\
 cms-owner-tasks = Owner & Ops Tasks\n\
 cms-connect-google-docs = Connect Google Docs\n\
@@ -4442,7 +4442,7 @@ cms-hide = Hide\n\
 cms-show-explorer = Show Explorer\n\
 cms-read-adr = Read ADR\n\
 cms-new-madr = + New MADR 4.0\n\
-cms-tooling-proposals = Tooling & Proposals\n\
+cms-tooling-proposals = Tooling & Releases\n\
 cms-inference-runtimes = Inference Runtimes\n\
 cms-owner-tasks = Owner & Ops Tasks\n\
 cms-connect-google-docs = Connect Google Docs\n\
@@ -5064,7 +5064,7 @@ drive-restore-btn = Restore\n\
 drive-delete-forever-btn = Delete Forever\n\
 drive-trash-item-btn = Trash\n\
 drive-confirm-perm-delete = Confirm permanent delete?\n\
-drive-empty-files = No files found in this view. Click '+ New Google Doc' or save ADRs from Docs & ADRs.\n\
+drive-empty-files = No files found in this view. Click '+ New Google Doc' or save ADRs from Admin Services.\n\
 drive-close-preview = Close Preview\n\
 drive-toast-doc-copied = Document content copied\n\
 conn-msg-list-err = Unable to list Google Drive & Docs files.\n\
@@ -5241,7 +5241,7 @@ cms-hide = Hide\n\
 cms-show-explorer = Show Explorer\n\
 cms-read-adr = Read ADR\n\
 cms-new-madr = + New MADR 4.0\n\
-cms-tooling-proposals = Tooling & Proposals\n\
+cms-tooling-proposals = Tooling & Releases\n\
 cms-inference-runtimes = Inference Runtimes\n\
 cms-owner-tasks = Owner & Ops Tasks\n\
 cms-connect-google-docs = Connect Google Docs\n\

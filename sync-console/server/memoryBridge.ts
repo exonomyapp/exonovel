@@ -3,9 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  buildMemoryOpEventKey,
   getNeonPostgresVersion,
+  listMemoryOpEventsFromDb,
   syncMemoryLessonsWithDb,
   upsertMemoryLessonInDb,
+  upsertMemoryOpEventsInDb,
   type MemoryLessonRecord,
 } from './neonDb.ts';
 import { getDbosSdkVersion } from './sessionDbos.ts';
@@ -220,6 +223,16 @@ export interface MemoryActivityPayload {
 let activeBootstrap: Promise<void> | null = null;
 let queuedReason: string | null = null;
 let refreshInFlight = false;
+const LESSON_SYNC_THROTTLE_MS = 60_000;
+let lastLessonSyncAtMs = 0;
+let lastLessonSyncResult: {
+  neonAvailable: boolean;
+  totalCount: number;
+  writtenToDisk: boolean;
+  pushedToDb: number;
+  pulledFromDb: number;
+  lessons: MemoryLessonRecord[];
+} | null = null;
 let lessonSyncInFlight: Promise<{
   neonAvailable: boolean;
   totalCount: number;
@@ -228,6 +241,12 @@ let lessonSyncInFlight: Promise<{
   pulledFromDb: number;
   lessons: MemoryLessonRecord[];
 }> | null = null;
+
+export function __resetLessonSyncThrottleForTests(): void {
+  lastLessonSyncAtMs = 0;
+  lastLessonSyncResult = null;
+  lessonSyncInFlight = null;
+}
 let fsWatchersStarted = false;
 let localChangeDebounce: NodeJS.Timeout | null = null;
 const activeWatchers: fs.FSWatcher[] = [];
@@ -323,11 +342,26 @@ export async function reconcileMemoryLessons(triggerLadybugSync = false): Promis
   pulledFromDb: number;
   lessons: MemoryLessonRecord[];
 }> {
+  if (
+    !triggerLadybugSync &&
+    lastLessonSyncResult &&
+    lastLessonSyncResult.neonAvailable &&
+    Date.now() - lastLessonSyncAtMs < LESSON_SYNC_THROTTLE_MS
+  ) {
+    return {
+      ...lastLessonSyncResult,
+      writtenToDisk: false,
+      pushedToDb: 0,
+      pulledFromDb: 0,
+    };
+  }
   if (lessonSyncInFlight) {
     return lessonSyncInFlight;
   }
   lessonSyncInFlight = (async () => {
     const result = await syncMemoryLessonsWithDb(ROOT_DIR);
+    lastLessonSyncAtMs = Date.now();
+    lastLessonSyncResult = result;
     if (
       result.writtenToDisk ||
       result.pulledFromDb > 0 ||
@@ -394,7 +428,10 @@ export async function addOrUpdateMemoryLesson(input: {
   });
 
   // Update local JSON directly so offline mode & Git stay current too
+  lastLessonSyncAtMs = 0;
   const syncState = await syncMemoryLessonsWithDb(ROOT_DIR);
+  lastLessonSyncAtMs = Date.now();
+  lastLessonSyncResult = syncState;
   const existsInMerged = syncState.lessons.some((l) => l.id === cleanId);
   if (!existsInMerged) {
     const lessonsPath = path.join(ROOT_DIR, 'docs', 'memory-lessons.json');
@@ -596,17 +633,9 @@ export function checkMemoryIfChanged(reason = 'event'): Promise<void> {
   return runBootstrap(['--if-changed', '--no-block-errors'], reason);
 }
 
-let lessonSyncInterval: NodeJS.Timeout | null = null;
-
 export function startMemoryBridge(): Promise<void> {
   startLocalFsWatchers();
   void reconcileMemoryLessons(false).catch(() => {});
-  if (!lessonSyncInterval) {
-    lessonSyncInterval = setInterval(() => {
-      void reconcileMemoryLessons(false).catch(() => {});
-    }, 45_000);
-    lessonSyncInterval.unref();
-  }
   return checkMemoryIfChanged('startup');
 }
 
@@ -956,12 +985,12 @@ try:
         ).fetchall()
     out = []
     for row_id, ts, source, msg, proj in rows:
-        if source not in ("mcp.request", "daemon.start", "watcher.start", "index.repo", "cli.command"):
+        if source not in ("mcp.request", "daemon.start", "watcher.start", "index.repo", "cli.command", "daemon.index.result"):
             continue
         method_m = re.search(r"method=([^\\s]+)", msg or "")
         status_m = re.search(r"status=([^\\s]+)", msg or "")
         dur_m = re.search(r"duration_ms=([0-9]+)", msg or "")
-        op = method_m.group(1) if method_m else source
+        op = method_m.group(1) if method_m else ("index_repository" if source == "daemon.index.result" else source)
         if op == "server/discover":
             continue
         status = status_m.group(1) if status_m else "ok"
@@ -1292,9 +1321,38 @@ export async function getMemoryActivityPayload(
       getMemoryBridgeStatus(),
     ]);
 
-  const lbWindowEvents = (lbAct.events || []).filter((e) => eventWithinSinceIso(e.ts, sinceIso));
-  const cbmWindowEvents = (cbmEvents || []).filter((e) => eventWithinSinceIso(e.ts, sinceIso));
-  const decWindowEvents = (decAct.events || []).filter((e) => eventWithinSinceIso(e.ts, sinceIso));
+  const rawLiveEvents: McpActivityEvent[] = [
+    ...(lbAct.events || []),
+    ...(cbmEvents || []),
+    ...(decAct.events || []),
+  ];
+  if (rawLiveEvents.length > 0) {
+    await upsertMemoryOpEventsInDb(rawLiveEvents).catch(() => 0);
+  }
+  const dbEvents = await listMemoryOpEventsFromDb(sinceIso, 250).catch(
+    () => [] as McpActivityEvent[]
+  );
+
+  const dedupedByKey = new Map<string, McpActivityEvent>();
+  for (const ev of [...rawLiveEvents.filter((e) => eventWithinSinceIso(e.ts, sinceIso)), ...dbEvents]) {
+    const key = buildMemoryOpEventKey({
+      server: ev.server,
+      ts: ev.ts,
+      op: ev.op,
+      target: ev.target,
+    });
+    if (!dedupedByKey.has(key)) {
+      dedupedByKey.set(key, { ...ev, id: ev.id || key });
+    }
+  }
+
+  const mergedEvents = Array.from(dedupedByKey.values())
+    .sort((a, b) => (b.ts || '').localeCompare(a.ts || ''))
+    .slice(0, 250);
+
+  const lbWindowEvents = mergedEvents.filter((e) => e.server === 'ladybug-memory');
+  const cbmWindowEvents = mergedEvents.filter((e) => e.server === 'codebase-memory');
+  const decWindowEvents = mergedEvents.filter((e) => e.server === 'decision-model');
 
   const lbHealthy = Boolean(bridgeStatus.ladybugHealthy);
   const cbmReady = bridgeStatus.codebaseMemoryInstalled && astStats.repos.length > 0;
@@ -1324,8 +1382,8 @@ export async function getMemoryActivityPayload(
       scopeLabel: 'Indexed Knowledge Scope',
       scopeValue: `${graphPayload.crates.length} modules · ${graphPayload.docs.length} docs · ${graphPayload.lessons.length} cross-account lessons`,
       activeOp: lbAct.activeOp,
-      lastEvent: lbWindowEvents[0] ?? lbAct.events[0] ?? null,
-      recentEvents: lbWindowEvents.slice(0, 12),
+      lastEvent: lbWindowEvents[0] ?? (normalizedWindow === 'all' ? lbAct.events[0] ?? null : null),
+      recentEvents: lbWindowEvents.slice(0, normalizedWindow === 'all' ? 60 : 20),
     },
     {
       name: 'codebase-memory',
@@ -1345,9 +1403,9 @@ export async function getMemoryActivityPayload(
         ? `${astStats.repos[0].name} (${astStats.repos[0].files} files)`
         : 'Awaiting initial index',
       activeOp: null,
-      lastEvent: cbmWindowEvents[0] ?? cbmEvents[0] ?? null,
+      lastEvent: cbmWindowEvents[0] ?? (normalizedWindow === 'all' ? cbmEvents[0] ?? null : null),
       indexedRepos: astStats.repos.map((r) => r.name),
-      recentEvents: cbmWindowEvents.slice(0, 12),
+      recentEvents: cbmWindowEvents.slice(0, normalizedWindow === 'all' ? 60 : 20),
     },
     {
       name: 'decision-model',
@@ -1369,14 +1427,10 @@ export async function getMemoryActivityPayload(
       scopeLabel: 'Classifier Runtime Profile',
       scopeValue: `${decisionState?.params || '144.3M'} local classifier · CPU inference${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
       activeOp: decAct.activeOp,
-      lastEvent: decWindowEvents[0] ?? decAct.events[0] ?? null,
-      recentEvents: decWindowEvents.slice(0, 12),
+      lastEvent: decWindowEvents[0] ?? (normalizedWindow === 'all' ? decAct.events[0] ?? null : null),
+      recentEvents: decWindowEvents.slice(0, normalizedWindow === 'all' ? 60 : 20),
     },
   ];
-
-  const mergedEvents = [...lbWindowEvents, ...cbmWindowEvents, ...decWindowEvents]
-    .sort((a, b) => (b.ts || '').localeCompare(a.ts || ''))
-    .slice(0, 120);
 
   const governsCountByCrate = new Map<string, number>();
   for (const g of graphPayload.governs || []) {
@@ -1663,6 +1717,34 @@ export function readIndexedDocAsset(relPathRaw: string): {
   throw new Error('Document asset not found.');
 }
 
+export async function recordDirectMemoryOpEvent(input: {
+  server: string;
+  op: string;
+  target: string;
+  status?: string;
+  durationMs?: number;
+  detail?: string;
+  ts?: string;
+}): Promise<void> {
+  const ts = input.ts || new Date().toISOString();
+  const ev: McpActivityEvent = {
+    id: buildMemoryOpEventKey({
+      server: input.server,
+      ts,
+      op: input.op,
+      target: input.target,
+    }),
+    server: input.server,
+    ts,
+    op: input.op,
+    target: input.target,
+    status: input.status || 'ok',
+    durationMs: Math.max(0, Math.round(Number(input.durationMs) || 0)),
+    ...(input.detail ? { detail: input.detail } : {}),
+  };
+  await upsertMemoryOpEventsInDb([ev]).catch(() => 0);
+}
+
 export async function runReadOnlyMemoryQuery(
   engine: 'code' | 'docs',
   query: string
@@ -1671,37 +1753,58 @@ export async function runReadOnlyMemoryQuery(
   if (!trimmed) {
     throw new Error('Search query is required.');
   }
+  const startedAt = Date.now();
   if (engine === 'code') {
     if (!fs.existsSync('/usr/local/bin/codebase-memory-mcp')) {
       throw new Error('codebase-memory-mcp is not installed yet.');
     }
-    const { stdout } = await execFileAsync(
-      '/usr/local/bin/codebase-memory-mcp',
-      [
-        'cli',
-        '--json',
-        'search_graph',
-        JSON.stringify({ project: 'app-applet', name_pattern: trimmed, limit: 25 }),
-      ],
-      { cwd: ROOT_DIR, timeout: 12_000 }
-    );
-    const trimmedOut = stdout.trim();
-    if (!trimmedOut) return {};
     try {
-      const parsed = JSON.parse(trimmedOut) as {
-        content?: Array<{ text?: string }>;
-      };
-      const innerText = parsed?.content?.[0]?.text;
-      if (innerText) {
-        try {
-          return JSON.parse(innerText);
-        } catch {
-          return { text: innerText };
+      const { stdout } = await execFileAsync(
+        '/usr/local/bin/codebase-memory-mcp',
+        [
+          'cli',
+          '--json',
+          'search_graph',
+          JSON.stringify({ project: 'app-applet', name_pattern: trimmed, limit: 25 }),
+        ],
+        { cwd: ROOT_DIR, timeout: 12_000 }
+      );
+      void recordDirectMemoryOpEvent({
+        server: 'codebase-memory',
+        op: 'search_graph',
+        target: trimmed,
+        status: 'ok',
+        durationMs: Date.now() - startedAt,
+        detail: 'live-bench',
+      });
+      const trimmedOut = stdout.trim();
+      if (!trimmedOut) return {};
+      try {
+        const parsed = JSON.parse(trimmedOut) as {
+          content?: Array<{ text?: string }>;
+        };
+        const innerText = parsed?.content?.[0]?.text;
+        if (innerText) {
+          try {
+            return JSON.parse(innerText);
+          } catch {
+            return { text: innerText };
+          }
         }
+        return parsed;
+      } catch {
+        return { text: trimmedOut };
       }
-      return parsed;
-    } catch {
-      return { text: trimmedOut };
+    } catch (err) {
+      void recordDirectMemoryOpEvent({
+        server: 'codebase-memory',
+        op: 'search_graph',
+        target: trimmed,
+        status: 'error',
+        durationMs: Date.now() - startedAt,
+        detail: 'live-bench',
+      });
+      throw err;
     }
   }
 

@@ -85,7 +85,7 @@ When Sync Console (port 3000) is running, CLI sessions recover compacted context
   python3 scripts/memory/mem.py session-log --action chat-turn,decision,discussion --limit 20
   python3 scripts/memory/mem.py session-search "blobless"
   ```
-- Record a durable chat turn, decision, discussion, or engineering milestone with explicit per-account `--author` attribution (matching the active AI Studio session `User Email` rather than relying solely on fallback env vars):
+- Record a durable chat turn, decision, discussion, failure, troubleshooting rationale, verification check, or engineering milestone with explicit per-account attribution (`--author <session-account-email>` or `EXONOVEL_SESSION_AUTHOR`, strictly required by `mem.py session-record` to prevent fallback mis-attribution):
   ```bash
   python3 scripts/memory/mem.py session-record "<concise title>" "<summary>" \
     --action chat-turn \
@@ -95,6 +95,18 @@ When Sync Console (port 3000) is running, CLI sessions recover compacted context
     --response "<assistant outcome summary>" \
     --open-questions "<remaining open items>" \
     --files path/a path/b
+  python3 scripts/memory/mem.py session-record "<failed step>" "<error summary>" \
+    --action failed-attempt --status failed --author <session-account-email> \
+    --error-output "<stderr>" --files path/a
+  python3 scripts/memory/mem.py session-record "<verified check>" "<assertion summary>" \
+    --action verification --author <session-account-email> \
+    --verification-target "http://127.0.0.1:3000" --files path/a
+  ```
+- Coordinate concurrent edits across sibling accounts with time-bounded DBOS edit leases (`sync_console.file_leases`):
+  ```bash
+  python3 scripts/memory/mem.py leases
+  python3 scripts/memory/mem.py lease-claim path/a path/b --author <session-account-email> --reason "<task>" --ttl-minutes 120
+  python3 scripts/memory/mem.py lease-release path/a path/b --author <session-account-email>
   ```
 - Run read-only `SELECT` / `WITH` queries (`BEGIN READ ONLY`, 3s timeout):
   ```bash

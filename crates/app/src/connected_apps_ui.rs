@@ -1245,7 +1245,7 @@ pub fn ConnectedAppsPreferencesPanel(
                         </table>
                         {move || drive_files.get().is_empty().then(|| view! {
                             <p class="exo-sub" style="margin-top: 12px;">
-                                {move || i18n.tr("drive_empty_files", "No files found in this view. Click '+ New Google Doc' or save ADRs from Docs & ADRs.")}
+                                {move || i18n.tr("drive_empty_files", "No files found in this view. Click '+ New Google Doc' or save ADRs from Admin Services.")}
                             </p>
                         })}
                     </div>

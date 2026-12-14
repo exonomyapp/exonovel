@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -123,6 +124,50 @@ def _bridge_request(method: str, bridge_path: str, payload: dict | None = None) 
         return {"ok": False, "error": f"DBOS bridge request failed: {exc}"}
 
 
+def _record_op_event(
+    server: str,
+    op: str,
+    target: str,
+    status: str,
+    duration_ms: int,
+    detail: str = "",
+) -> None:
+    if not DBOS_BRIDGE_FILE.is_file():
+        return
+    try:
+        cfg = json.loads(DBOS_BRIDGE_FILE.read_text(encoding="utf-8"))
+        base_url = str(cfg.get("url") or "").rstrip("/")
+        if not base_url:
+            host = str(cfg.get("host") or "127.0.0.1")
+            port = int(cfg.get("port") or 3000)
+            base_url = f"http://{host}:{port}"
+        token = str(cfg.get("token") or "")
+        if not token:
+            return
+        payload = {
+            "server": server,
+            "op": op,
+            "target": (target or "workspace")[:240],
+            "status": status,
+            "durationMs": max(0, int(duration_ms)),
+            "detail": (detail or "")[:400],
+        }
+        req = urllib.request.Request(
+            f"{base_url}/internal/mem-dbos/op-event",
+            method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "X-Sync-Bridge-Token": token,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=2.5):
+            pass
+    except Exception:
+        pass
+
+
 def _persist_lesson_to_repo(lesson_id: str, category: str, summary: str, status: str) -> None:
     today = datetime.date.today().isoformat()
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
@@ -225,7 +270,30 @@ def _run_cbm(tool: str, args_json: str) -> None:
     if not CBM_BIN.is_file():
         print("codebase-memory-mcp is not installed; run `python3 scripts/memory/mem.py ensure`", file=sys.stderr)
         raise SystemExit(1)
+    started = time.monotonic()
     r = subprocess.run([str(CBM_BIN), "cli", tool, args_json], check=False)
+    duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+    target = "app-applet"
+    try:
+        parsed = json.loads(args_json)
+        if isinstance(parsed, dict):
+            target = str(
+                parsed.get("name_pattern")
+                or parsed.get("function_name")
+                or parsed.get("query")
+                or parsed.get("repo_path")
+                or parsed.get("project")
+                or "app-applet"
+            )
+    except Exception:
+        pass
+    _record_op_event(
+        "codebase-memory",
+        tool,
+        target,
+        "ok" if r.returncode == 0 else "error",
+        duration_ms,
+    )
     raise SystemExit(r.returncode)
 
 
@@ -359,14 +427,37 @@ def main() -> int:
     p_srec = sub.add_parser("session-record", help="Record an engineering event or blow-by-blow chat turn through DBOS")
     p_srec.add_argument("title", help="Concise action or turn title")
     p_srec.add_argument("summary", help="Outcome, discussion summary, or technical details")
-    p_srec.add_argument("--action", default="work", help="Action type (chat-turn, decision, discussion, work, schema, doc-edit, etc.)")
+    p_srec.add_argument(
+        "--action",
+        default="work",
+        help="Action type (chat-turn, decision, discussion, work, schema, doc-edit, failed-attempt, troubleshooting, verification, etc.)",
+    )
     p_srec.add_argument("--author", default="", help="Active author account email (e.g. session User Email)")
     p_srec.add_argument("--user-prompt", default="", help="User prompt / request summary for chat-turn records")
     p_srec.add_argument("--decisions", default="", help="Key decisions agreed in the discussion")
     p_srec.add_argument("--response", default="", help="Concise assistant response / conclusion summary")
     p_srec.add_argument("--open-questions", default="", help="Unresolved questions carried forward")
+    p_srec.add_argument("--error-output", default="", help="Compiler/test/runtime failure output for failed-attempt events")
+    p_srec.add_argument("--rejected", default="", help="Rejected candidate approaches for troubleshooting events")
+    p_srec.add_argument("--verification-target", default="", help="URL, selector, test suite, or assertion checked in verification events")
     p_srec.add_argument("--status", default="completed", choices=["completed", "in_progress", "blocked", "failed"])
     p_srec.add_argument("--files", nargs="*", default=[], help="Modified file paths")
+
+    p_leases = sub.add_parser("leases", help="List active concurrent file-edit leases")
+    p_leases.add_argument("--author", default="", help="Filter by lease owner email")
+    p_leases.add_argument("--file", default="", help="Filter by repository-relative file path")
+
+    p_lclaim = sub.add_parser("lease-claim", help="Claim exclusive temporary edit leases on workspace files")
+    p_lclaim.add_argument("files", nargs="+", help="Repository-relative file paths to reserve")
+    p_lclaim.add_argument("--author", default="", help="Active author account email")
+    p_lclaim.add_argument("--reason", default="", help="Short description of intended edits")
+    p_lclaim.add_argument("--ttl-minutes", type=int, default=120, help="Lease TTL in minutes (5-1440)")
+    p_lclaim.add_argument("--force", action="store_true", help="Override an existing active lease held by another account")
+
+    p_lrel = sub.add_parser("lease-release", help="Release active concurrent file-edit leases")
+    p_lrel.add_argument("files", nargs="+", help="Repository-relative file paths to release")
+    p_lrel.add_argument("--author", default="", help="Active author account email")
+    p_lrel.add_argument("--force", action="store_true", help="Force release even if held by another account")
 
     p_ssql = sub.add_parser("session-sql", help="Run read-only SELECT/WITH SQL against shared Neon DBOS views")
     p_ssql.add_argument("sql", help="Single read-only SELECT or WITH statement")
@@ -406,8 +497,14 @@ def main() -> int:
         resolved_author = (
             args.author.strip()
             or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
-            or os.environ.get("GIT_AUTHOR_EMAIL", "").strip()
         )
+        if not resolved_author:
+            err = {
+                "ok": False,
+                "error": "Explicit --author <session-account-email> or EXONOVEL_SESSION_AUTHOR is required for session-record.",
+            }
+            print(json.dumps(err, indent=2), file=sys.stderr)
+            return 1
         metadata: dict = {}
         if args.user_prompt.strip():
             metadata["userPrompt"] = args.user_prompt.strip()
@@ -417,18 +514,81 @@ def main() -> int:
             metadata["assistantSummary"] = args.response.strip()
         if args.open_questions.strip():
             metadata["openQuestions"] = args.open_questions.strip()
+        if args.error_output.strip():
+            metadata["errorOutput"] = args.error_output.strip()
+        if args.rejected.strip():
+            metadata["rejectedAlternatives"] = args.rejected.strip()
+        if args.verification_target.strip():
+            metadata["verificationTarget"] = args.verification_target.strip()
         payload: dict = {
             "title": args.title,
             "summary": args.summary,
             "actionType": args.action,
             "status": args.status,
             "filesChanged": args.files,
+            "authorEmail": resolved_author,
         }
         if metadata:
             payload["metadata"] = metadata
-        if resolved_author:
-            payload["authorEmail"] = resolved_author
         res = _bridge_request("POST", "/internal/mem-dbos/session-events", payload)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "leases":
+        qs = {}
+        if args.author.strip():
+            qs["ownerEmail"] = args.author.strip()
+        if args.file.strip():
+            qs["filePath"] = args.file.strip()
+        suffix = f"?{urllib.parse.urlencode(qs)}" if qs else ""
+        res = _bridge_request("GET", f"/internal/mem-dbos/leases{suffix}")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "lease-claim":
+        resolved_author = (
+            args.author.strip()
+            or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
+        )
+        if not resolved_author:
+            err = {
+                "ok": False,
+                "error": "Explicit --author <session-account-email> or EXONOVEL_SESSION_AUTHOR is required for lease-claim.",
+            }
+            print(json.dumps(err, indent=2), file=sys.stderr)
+            return 1
+        res = _bridge_request(
+            "POST",
+            "/internal/mem-dbos/leases/claim",
+            {
+                "files": args.files,
+                "ownerEmail": resolved_author,
+                "reason": args.reason.strip(),
+                "ttlMinutes": args.ttl_minutes,
+                "force": bool(args.force),
+            },
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    elif args.cmd == "lease-release":
+        resolved_author = (
+            args.author.strip()
+            or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
+        )
+        if not resolved_author:
+            err = {
+                "ok": False,
+                "error": "Explicit --author <session-account-email> or EXONOVEL_SESSION_AUTHOR is required for lease-release.",
+            }
+            print(json.dumps(err, indent=2), file=sys.stderr)
+            return 1
+        res = _bridge_request(
+            "POST",
+            "/internal/mem-dbos/leases/release",
+            {
+                "files": args.files,
+                "ownerEmail": resolved_author,
+                "force": bool(args.force),
+            },
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     elif args.cmd == "session-sql":
@@ -504,6 +664,7 @@ def main() -> int:
             )
         )
     elif args.cmd == "decide":
+        started = time.monotonic()
         req = urllib.request.Request(
             f"{DECISION_BASE}/decide",
             method="POST",
@@ -517,8 +678,16 @@ def main() -> int:
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=15.0) as r:
-            print(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=15.0) as r:
+                body = r.read().decode("utf-8")
+            duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+            _record_op_event("decision-model", "decide", args.question, "ok", duration_ms)
+            print(body)
+        except Exception as exc:
+            duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+            _record_op_event("decision-model", "decide", args.question, "error", duration_ms, str(exc))
+            raise
     elif args.cmd == "opencode-run":
         if not OPENCODE_BIN.is_file():
             print("OpenCode is not installed; run `python3 scripts/memory/mem.py ensure`", file=sys.stderr)

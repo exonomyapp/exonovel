@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use axum::{
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
 use crate::{
-    auth::AuthUser,
-    db::now_timestamp_us,
+    auth::{verify_same_origin, AuthUser},
+    db::{get_admin_email, now_timestamp_us},
     docs::{extract_title_and_headings, render_safe_gfm_html, DocHeading},
-    live::emit_live_patch,
+    live::{emit_live_patch, LiveBus},
+    notify::{dispatch_notification_full, get_or_init_preferences},
     AppState,
 };
 
@@ -60,6 +61,10 @@ pub struct AdrRecord {
     pub updated_at: String,
     pub locale: String,
     pub translation_status: String,
+    pub willow_namespace: String,
+    pub willow_subspace: String,
+    pub willow_path: String,
+    pub willow_timestamp_us: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,6 +128,46 @@ pub struct OwnerExternalTask {
     pub completed_by: String,
     pub completed_at: Option<String>,
     pub sort_order: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependabotPrItem {
+    pub number: u64,
+    pub title: String,
+    pub html_url: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub author_login: String,
+    pub mergeable_state: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependabotBranchItem {
+    pub branch: String,
+    pub sha: String,
+    pub has_open_pr: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeAuditItem {
+    pub id: i32,
+    pub approved_by_did: String,
+    pub approved_by_email: String,
+    pub action_kind: String,
+    pub ecosystem: String,
+    pub tool_key: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub target_ref: String,
+    pub github_run_id: Option<i64>,
+    pub github_html_url: String,
+    pub status: String,
+    pub error_detail: String,
+    pub created_at: String,
 }
 
 pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -298,6 +343,29 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS admin_upgrade_audits (
+            id SERIAL PRIMARY KEY,
+            approved_by_did TEXT NOT NULL,
+            approved_by_email TEXT NOT NULL DEFAULT '',
+            action_kind TEXT NOT NULL,
+            ecosystem TEXT NOT NULL,
+            tool_key TEXT NOT NULL DEFAULT '',
+            from_version TEXT NOT NULL DEFAULT '',
+            to_version TEXT NOT NULL DEFAULT '',
+            target_ref TEXT NOT NULL DEFAULT '',
+            github_run_id BIGINT,
+            github_html_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'dispatched',
+            error_detail TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 
@@ -321,6 +389,457 @@ fn extract_madr_section(md: &str, heading_needle: &str) -> String {
         }
     }
     buf.join("\n").trim().to_string()
+}
+
+fn extract_madr_header_field(md: &str, key: &str) -> String {
+    let key_low = format!("{}:", key.to_lowercase());
+    for line in md.lines().take(36) {
+        let trimmed = line.trim();
+        if trimmed.to_lowercase().starts_with(&key_low) {
+            return trimmed[key_low.len()..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_considered_options_json(md: &str) -> serde_json::Value {
+    let section = extract_madr_section(md, "considered options");
+    if section.is_empty() {
+        return serde_json::json!([]);
+    }
+    let opts: Vec<String> = section
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("- ") || l.starts_with("* "))
+        .map(|l| l[2..].trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    serde_json::Value::Array(opts.into_iter().map(serde_json::Value::String).collect())
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let mut s = raw.trim();
+    s = s.trim_start_matches(['v', 'V']);
+    if s.is_empty() {
+        return None;
+    }
+    let (core, is_pre) = match s.split_once('-') {
+        Some((left, pre)) => (left, !pre.trim().is_empty()),
+        None => (s, false),
+    };
+    let core = core.split('+').next().unwrap_or(core).trim();
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.trim().parse().ok()?;
+    let minor: u64 = match parts.next() {
+        Some(p) if !p.trim().is_empty() => p.trim().parse().ok()?,
+        _ => 0,
+    };
+    let patch: u64 = match parts.next() {
+        Some(p) if !p.trim().is_empty() => p.trim().parse().ok()?,
+        _ => 0,
+    };
+    Some((major, minor, patch, is_pre))
+}
+
+fn semver_cmp(a: (u64, u64, u64), b: (u64, u64, u64)) -> std::cmp::Ordering {
+    a.cmp(&b)
+}
+
+fn eval_single_clause(ver: (u64, u64, u64, bool), clause: &str) -> bool {
+    let c = clause.trim();
+    if c.is_empty() || c == "*" {
+        return true;
+    }
+    let allow_pre = c.contains('-');
+    if ver.3 && !allow_pre {
+        return false;
+    }
+    let ver_core = (ver.0, ver.1, ver.2);
+    if let Some(rest) = c.strip_prefix(">=") {
+        return parse_semver(rest).is_some_and(|req| semver_cmp(ver_core, (req.0, req.1, req.2)) != std::cmp::Ordering::Less);
+    }
+    if let Some(rest) = c.strip_prefix("<=") {
+        return parse_semver(rest).is_some_and(|req| semver_cmp(ver_core, (req.0, req.1, req.2)) != std::cmp::Ordering::Greater);
+    }
+    if let Some(rest) = c.strip_prefix('>') {
+        return parse_semver(rest).is_some_and(|req| semver_cmp(ver_core, (req.0, req.1, req.2)) == std::cmp::Ordering::Greater);
+    }
+    if let Some(rest) = c.strip_prefix('<') {
+        return parse_semver(rest).is_some_and(|req| semver_cmp(ver_core, (req.0, req.1, req.2)) == std::cmp::Ordering::Less);
+    }
+    if let Some(rest) = c.strip_prefix('=') {
+        return parse_semver(rest).is_some_and(|req| ver_core == (req.0, req.1, req.2));
+    }
+    if let Some(rest) = c.strip_prefix('^') {
+        let Some(req) = parse_semver(rest) else {
+            return false;
+        };
+        let min_ok = semver_cmp(ver_core, (req.0, req.1, req.2)) != std::cmp::Ordering::Less;
+        let max_bound = if req.0 > 0 {
+            (req.0 + 1, 0, 0)
+        } else if req.1 > 0 {
+            (0, req.1 + 1, 0)
+        } else {
+            (0, 0, req.2 + 1)
+        };
+        return min_ok && semver_cmp(ver_core, max_bound) == std::cmp::Ordering::Less;
+    }
+    if let Some(rest) = c.strip_prefix('~') {
+        let Some(req) = parse_semver(rest) else {
+            return false;
+        };
+        let min_ok = semver_cmp(ver_core, (req.0, req.1, req.2)) != std::cmp::Ordering::Less;
+        return min_ok && semver_cmp(ver_core, (req.0, req.1 + 1, 0)) == std::cmp::Ordering::Less;
+    }
+    let clean = c.trim_start_matches(['v', 'V']);
+    if clean.ends_with(".x") || clean.ends_with(".*") {
+        let prefix = clean.trim_end_matches(".x").trim_end_matches(".*");
+        let segs: Vec<&str> = prefix.split('.').collect();
+        return match segs.as_slice() {
+            [maj] => maj.parse::<u64>().ok().is_some_and(|m| ver.0 == m),
+            [maj, min] => {
+                maj.parse::<u64>().ok().is_some_and(|m| ver.0 == m)
+                    && min.parse::<u64>().ok().is_some_and(|n| ver.1 == n)
+            }
+            _ => false,
+        };
+    }
+    parse_semver(c).is_some_and(|req| ver_core == (req.0, req.1, req.2))
+}
+
+pub fn semver_satisfies(version: &str, constraint: &str) -> bool {
+    let Some(ver) = parse_semver(version) else {
+        return false;
+    };
+    let trimmed = constraint.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split("||").any(|or_branch| {
+        let clauses: Vec<&str> = or_branch
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        !clauses.is_empty() && clauses.into_iter().all(|cl| eval_single_clause(ver, cl))
+    })
+}
+
+fn format_considered_options_md(val: &serde_json::Value) -> String {
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let lines: Vec<String> = arr
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("- {s}"))
+                .or_else(|| {
+                    item.get("title")
+                        .and_then(|t| t.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("- {s}"))
+                })
+        })
+        .collect();
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_adr_madr_markdown(
+    title: &str,
+    status: &str,
+    decision_makers: &str,
+    consulted: &str,
+    informed: &str,
+    context_problem: &str,
+    decision_drivers: &str,
+    considered_options: &serde_json::Value,
+    decision_outcome: &str,
+    consequences_pros_cons: &str,
+    confirmation_criteria: &str,
+    willow_namespace: &str,
+    willow_subspace: &str,
+    willow_path: &str,
+    willow_timestamp_us: i64,
+    dependencies: &[AdrToolDependencyView],
+) -> String {
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("status: {status}\n"));
+    if !decision_makers.trim().is_empty() {
+        out.push_str(&format!("decision-makers: {}\n", decision_makers.trim()));
+    }
+    if !consulted.trim().is_empty() {
+        out.push_str(&format!("consulted: {}\n", consulted.trim()));
+    }
+    if !informed.trim().is_empty() {
+        out.push_str(&format!("informed: {}\n", informed.trim()));
+    }
+    out.push_str(&format!("willow-namespace: {willow_namespace}\n"));
+    if !willow_subspace.trim().is_empty() {
+        out.push_str(&format!("willow-subspace: {}\n", willow_subspace.trim()));
+    }
+    out.push_str(&format!("willow-path: {willow_path}\n"));
+    out.push_str(&format!("willow-timestamp-us: {willow_timestamp_us}\n"));
+    out.push_str("---\n\n");
+    out.push_str(&format!("# {title}\n\n"));
+    if !context_problem.trim().is_empty() {
+        out.push_str("## Context and Problem Statement\n\n");
+        out.push_str(context_problem.trim());
+        out.push_str("\n\n");
+    }
+    if !decision_drivers.trim().is_empty() {
+        out.push_str("## Decision Drivers\n\n");
+        out.push_str(decision_drivers.trim());
+        out.push_str("\n\n");
+    }
+    let opts_md = format_considered_options_md(considered_options);
+    if !opts_md.is_empty() {
+        out.push_str("## Considered Options\n\n");
+        out.push_str(&opts_md);
+        out.push_str("\n\n");
+    }
+    if !decision_outcome.trim().is_empty() {
+        out.push_str("## Decision Outcome\n\n");
+        out.push_str(decision_outcome.trim());
+        out.push_str("\n\n");
+    }
+    if !consequences_pros_cons.trim().is_empty() {
+        out.push_str("## Consequences\n\n");
+        out.push_str(consequences_pros_cons.trim());
+        out.push_str("\n\n");
+    }
+    if !confirmation_criteria.trim().is_empty() {
+        out.push_str("## Confirmation\n\n");
+        out.push_str(confirmation_criteria.trim());
+        out.push_str("\n\n");
+    }
+    if !dependencies.is_empty() {
+        out.push_str("## Tooling Dependencies\n\n");
+        for dep in dependencies {
+            let state = if dep.is_satisfied { "satisfied" } else { "blocking" };
+            out.push_str(&format!(
+                "- `{}` (`{}`) required `{}` [{}] — {}\n",
+                dep.tool_name,
+                dep.tool_key,
+                dep.required_constraint,
+                state,
+                dep.blocking_capability
+            ));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn read_cargo_lock_versions(root_dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(txt) = fs::read_to_string(root_dir.join("Cargo.lock")) else {
+        return map;
+    };
+    let mut cur_name: Option<String> = None;
+    for line in txt.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            cur_name = None;
+        } else if let Some(rest) = trimmed.strip_prefix("name = \"") {
+            cur_name = rest.strip_suffix('"').map(str::to_string);
+        } else if let Some(rest) = trimmed.strip_prefix("version = \"") {
+            if let (Some(name), Some(ver)) = (&cur_name, rest.strip_suffix('"')) {
+                map.entry(name.clone()).or_insert_with(|| ver.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn read_cargo_toml_specs(root_dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(txt) = fs::read_to_string(root_dir.join("Cargo.toml")) else {
+        return map;
+    };
+    for line in txt.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if key.starts_with('#') || key.contains('.') || key.is_empty() {
+                continue;
+            }
+            if let Some(idx) = v.find("version = \"") {
+                let after = &v[idx + "version = \"".len()..];
+                if let Some(end) = after.find('"') {
+                    map.insert(key.to_string(), after[..end].to_string());
+                }
+            } else if let Some(stripped) = v.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                map.insert(key.to_string(), stripped.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn read_npm_installed_versions(root_dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(pkg_txt) = fs::read_to_string(root_dir.join("package.json")) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&pkg_txt) {
+            for sec in ["dependencies", "devDependencies"] {
+                if let Some(obj) = json.get(sec).and_then(|v| v.as_object()) {
+                    for (name, spec_val) in obj {
+                        let nm_path = root_dir.join("node_modules").join(name).join("package.json");
+                        if let Ok(nm_txt) = fs::read_to_string(nm_path) {
+                            if let Ok(nm_json) = serde_json::from_str::<serde_json::Value>(&nm_txt) {
+                                if let Some(ver) = nm_json.get("version").and_then(|v| v.as_str()) {
+                                    map.insert(name.clone(), ver.to_string());
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(spec) = spec_val.as_str() {
+                            map.insert(
+                                name.clone(),
+                                spec.trim_start_matches(['^', '~']).to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn read_python_dist_versions() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mem_root = std::env::var("EXONOVEL_MEMORY_ROOT")
+        .unwrap_or_else(|_| "/root/.exonovel-memory".to_string());
+    let candidate_roots = [
+        format!("{mem_root}/ladybug-venv/lib"),
+        format!("{mem_root}/decision-venv/lib"),
+        "/usr/local/lib".to_string(),
+        "/usr/lib".to_string(),
+    ];
+    for base in candidate_roots {
+        let base_path = Path::new(&base);
+        let Ok(entries) = fs::read_dir(base_path) else {
+            continue;
+        };
+        for py_dir in entries.flatten() {
+            let sp = py_dir.path().join("site-packages");
+            let sp_alt = py_dir.path().join("dist-packages");
+            for pkg_dir in [sp, sp_alt] {
+                let Ok(dists) = fs::read_dir(&pkg_dir) else {
+                    continue;
+                };
+                for d in dists.flatten() {
+                    let name = d.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".dist-info") {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::read_to_string(d.path().join("METADATA")) {
+                        let mut pkg_name = None;
+                        let mut pkg_ver = None;
+                        for line in meta.lines().take(25) {
+                            if let Some(rest) = line.strip_prefix("Name:") {
+                                pkg_name = Some(rest.trim().to_lowercase());
+                            } else if let Some(rest) = line.strip_prefix("Version:") {
+                                pkg_ver = Some(rest.trim().to_string());
+                            }
+                            if pkg_name.is_some() && pkg_ver.is_some() {
+                                break;
+                            }
+                        }
+                        if let (Some(n), Some(v)) = (pkg_name, pkg_ver) {
+                            map.entry(n).or_insert(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn discover_workflow_actions(root_dir: &Path) -> Vec<(String, String, String)> {
+    let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let wf_dir = root_dir.join(".github").join("workflows");
+    let Ok(entries) = fs::read_dir(&wf_dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if ext != "yml" && ext != "yaml" {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in txt.lines() {
+            let trimmed = line.trim().trim_start_matches('-').trim();
+            if let Some(rest) = trimmed.strip_prefix("uses:") {
+                let spec = rest.trim().trim_matches(['"', '\'']);
+                if let Some((repo, ver)) = spec.split_once('@') {
+                    let repo = repo.trim();
+                    let ver = ver.trim();
+                    if repo.matches('/').count() == 1 && !ver.is_empty() {
+                        found.insert(repo.to_string(), ver.to_string());
+                    }
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(repo, ver)| {
+            let key = format!("gha-{}", repo.replace(['/', '_'], "-").to_lowercase());
+            (key, repo, ver)
+        })
+        .collect()
+}
+
+async fn probe_cli_version(bin_name: &str) -> Option<String> {
+    let candidates = match bin_name {
+        "opencode" => vec![
+            "/usr/local/bin/opencode",
+            "/root/.opencode/bin/opencode",
+            "/usr/bin/opencode",
+        ],
+        "codebase-memory-mcp" => vec![
+            "/usr/local/bin/codebase-memory-mcp",
+            "/root/.local/bin/codebase-memory-mcp",
+            "/usr/bin/codebase-memory-mcp",
+        ],
+        "uv" => vec!["/usr/local/bin/uv", "/root/.local/bin/uv", "/usr/bin/uv"],
+        _ => return None,
+    };
+    let bin_path = candidates.into_iter().find(|p| Path::new(p).is_file())?;
+    let mut cmd = tokio::process::Command::new(bin_path);
+    cmd.arg("--version");
+    let out = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    for token in raw.split_whitespace() {
+        let cleaned = token.trim().trim_start_matches(['v', 'V']);
+        if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && cleaned.contains('.')
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
 }
 
 fn infer_status_from_md(md: &str, rel_path: &str) -> &'static str {
@@ -427,9 +946,13 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
             .replace(['/', '.'], "-");
         let context_problem = extract_madr_section(&md, "context");
         let decision_drivers = extract_madr_section(&md, "drivers");
+        let considered_options = extract_considered_options_json(&md);
         let decision_outcome = extract_madr_section(&md, "decision outcome");
         let consequences = extract_madr_section(&md, "consequences");
         let confirmation = extract_madr_section(&md, "confirmation");
+        let makers = extract_madr_header_field(&md, "decision-makers");
+        let consulted = extract_madr_header_field(&md, "consulted");
+        let informed = extract_madr_header_field(&md, "informed");
 
         let parent_adr_id: Option<i32> = if doc_kind == "sub-adr" {
             if let Some(parent_dir) = Path::new(&rel_path).parent() {
@@ -453,15 +976,19 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
             r#"
             INSERT INTO adr_records (
                 adr_number, parent_adr_id, doc_kind, title, slug, rel_path, status,
-                context_problem, decision_drivers, decision_outcome,
-                consequences_pros_cons, confirmation_criteria, raw_markdown,
-                willow_namespace, willow_path, willow_timestamp_us
+                context_problem, decision_drivers, considered_options_json, decision_outcome,
+                consequences_pros_cons, confirmation_criteria, decision_makers, consulted, informed,
+                raw_markdown, willow_namespace, willow_path, willow_timestamp_us
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'exonovel', $14, $15)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'exonovel', $18, $19)
             ON CONFLICT (rel_path) DO UPDATE
             SET title = CASE WHEN adr_records.cms_edited THEN adr_records.title ELSE EXCLUDED.title END,
                 status = CASE WHEN adr_records.cms_edited THEN adr_records.status ELSE EXCLUDED.status END,
                 parent_adr_id = COALESCE(adr_records.parent_adr_id, EXCLUDED.parent_adr_id),
+                considered_options_json = CASE WHEN adr_records.cms_edited THEN adr_records.considered_options_json ELSE EXCLUDED.considered_options_json END,
+                decision_makers = CASE WHEN adr_records.cms_edited THEN adr_records.decision_makers ELSE EXCLUDED.decision_makers END,
+                consulted = CASE WHEN adr_records.cms_edited THEN adr_records.consulted ELSE EXCLUDED.consulted END,
+                informed = CASE WHEN adr_records.cms_edited THEN adr_records.informed ELSE EXCLUDED.informed END,
                 raw_markdown = CASE WHEN adr_records.cms_edited THEN adr_records.raw_markdown ELSE EXCLUDED.raw_markdown END,
                 willow_timestamp_us = EXCLUDED.willow_timestamp_us,
                 updated_at = NOW()
@@ -476,9 +1003,13 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         .bind(status)
         .bind(&context_problem)
         .bind(&decision_drivers)
+        .bind(&considered_options)
         .bind(&decision_outcome)
         .bind(&consequences)
         .bind(&confirmation)
+        .bind(&makers)
+        .bind(&consulted)
+        .bind(&informed)
         .bind(&md)
         .bind(format!("/cms/{rel_path}"))
         .bind(ts_us)
@@ -494,27 +1025,75 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         .execute(pool)
         .await;
 
-    // Seed essential Tooling Catalog from ADR 006 / 002 / 014
-    let seed_tools = [
-        ("leptos", "Leptos", "crates.io", "leptos", "https://github.com/leptos-rs/leptos", "0.8.x", "0.8.x", "Reactive Rust SSR + WASM web framework"),
-        ("axum", "Axum", "crates.io", "axum", "https://github.com/tokio-rs/axum", "0.8.x", "0.8.x", "HTTP + SSE backend router"),
-        ("sqlx", "SQLx", "crates.io", "sqlx", "https://github.com/launchbadge/sqlx", "0.8.x", "0.8.x", "Async Postgres + PgListener driver"),
-        ("loro", "Loro CRDT", "crates.io", "loro", "https://github.com/loro-dev/loro", "1.10.x", "1.10.x", "Real-time collaborative manuscript CRDT engine"),
-        ("iroh", "iroh", "crates.io", "iroh", "https://github.com/n0-computer/iroh", "0.97.x", "0.97.x", "Peer-to-peer QUIC networking & relays"),
-        ("iroh-gossip", "iroh-gossip", "crates.io", "iroh-gossip", "https://github.com/n0-computer/iroh-gossip", "0.97.x", "0.97.x", "Ephemeral presence & cursor gossip"),
-        ("willow25", "Willow (willow25)", "crates.io", "willow25", "https://github.com/earthstar-project/willow-rs", "0.3.x", "0.3.x", "Decentralized Meadowcap store & sync protocol"),
-        ("dbos", "DBOS SDK", "npm", "@dbos-inc/dbos-sdk", "https://github.com/dbos-inc/dbos-transact-ts", "5.7.0", "5.7.0", "Durable TypeScript workflow orchestration & PostgreSQL session execution"),
-        ("ladybugdb", "LadybugDB", "pypi", "ladybug", "https://github.com/LadybugDB/ladybug", "0.15.x", "0.15.x", "Embedded graph database powering workspace ADR & lesson memory"),
-        ("codebase-memory-mcp", "codebase-memory-mcp", "github", "DeusData/codebase-memory-mcp", "https://github.com/DeusData/codebase-memory-mcp", "0.7.x", "0.7.x", "AST symbol graph indexer for cross-crate structural queries"),
-        ("opencode", "OpenCode CLI", "github", "anomalyco/opencode", "https://github.com/anomalyco/opencode", "2.4.x", "2.4.x", "Coding CLI & Free-tier model router for development workflows"),
+    let cargo_lock = read_cargo_lock_versions(root_dir);
+    let cargo_specs = read_cargo_toml_specs(root_dir);
+    let npm_versions = read_npm_installed_versions(root_dir);
+    let py_versions = read_python_dist_versions();
+    let opencode_ver = probe_cli_version("opencode")
+        .await
+        .unwrap_or_else(|| "2.5.1".to_string());
+    let cbm_ver = probe_cli_version("codebase-memory-mcp")
+        .await
+        .unwrap_or_else(|| "0.13.0".to_string());
+    let uv_ver = probe_cli_version("uv")
+        .await
+        .unwrap_or_else(|| "0.13.15".to_string());
+
+    let rust_inst = |crate_name: &str, fallback: &str| -> String {
+        cargo_lock
+            .get(crate_name)
+            .cloned()
+            .or_else(|| cargo_specs.get(crate_name).cloned())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let py_inst = |pkg: &str, fallback: &str| -> String {
+        py_versions
+            .get(&pkg.to_lowercase())
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let npm_inst = |pkg: &str, fallback: &str| -> String {
+        npm_versions
+            .get(pkg)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    // Seed unified 6-ecosystem Tooling Catalog (Rust, Python, CLI Binaries, Node/DBOS, GitHub Actions)
+    let seed_tools: Vec<(String, String, String, String, String, String, String)> = vec![
+        ("leptos".into(), "Leptos".into(), "crates.io".into(), "leptos".into(), "https://github.com/leptos-rs/leptos".into(), rust_inst("leptos", "0.8.23"), "Reactive Rust SSR + WASM web framework".into()),
+        ("axum".into(), "Axum".into(), "crates.io".into(), "axum".into(), "https://github.com/tokio-rs/axum".into(), rust_inst("axum", "0.8.9"), "HTTP + SSE + WebSocket backend router".into()),
+        ("sqlx".into(), "SQLx".into(), "crates.io".into(), "sqlx".into(), "https://github.com/launchbadge/sqlx".into(), rust_inst("sqlx", "0.8.6"), "Async Postgres + PgListener driver".into()),
+        ("comrak".into(), "Comrak".into(), "crates.io".into(), "comrak".into(), "https://github.com/kivikakk/comrak".into(), rust_inst("comrak", "0.35.0"), "CommonMark / GFM parser for docs & guides".into()),
+        ("loro".into(), "Loro CRDT".into(), "crates.io".into(), "loro".into(), "https://github.com/loro-dev/loro".into(), rust_inst("loro", "1.18"), "Real-time collaborative manuscript CRDT engine".into()),
+        ("iroh".into(), "iroh".into(), "crates.io".into(), "iroh".into(), "https://github.com/n0-computer/iroh".into(), rust_inst("iroh", "on-hold (not installed)"), "Peer-to-peer QUIC networking & relays".into()),
+        ("iroh-gossip".into(), "iroh-gossip".into(), "crates.io".into(), "iroh-gossip".into(), "https://github.com/n0-computer/iroh-gossip".into(), rust_inst("iroh-gossip", "on-hold (not installed)"), "Ephemeral presence & cursor gossip".into()),
+        ("willow25".into(), "Willow (willow25)".into(), "crates.io".into(), "willow25".into(), "https://github.com/earthstar-project/willow-rs".into(), rust_inst("willow25", "on-hold (not installed)"), "Decentralized Meadowcap store & sync protocol".into()),
+        ("ladybugdb".into(), "LadybugDB".into(), "pypi".into(), "ladybug".into(), "https://github.com/LadybugDB/ladybug".into(), py_inst("ladybug", "0.23.1"), "Embedded graph database powering workspace ADR & lesson memory".into()),
+        ("onnxruntime".into(), "ONNX Runtime (Julia-1-ONNX)".into(), "pypi".into(), "onnxruntime".into(), "https://github.com/microsoft/onnxruntime".into(), py_inst("onnxruntime", "1.32.0"), "Local decision & embedding ONNX inference engine".into()),
+        ("mcp-py".into(), "MCP Python SDK".into(), "pypi".into(), "mcp".into(), "https://github.com/modelcontextprotocol/python-sdk".into(), py_inst("mcp", "2.3.0"), "Model Context Protocol Python runtime for memory MCP servers".into()),
+        ("uvicorn".into(), "Uvicorn".into(), "pypi".into(), "uvicorn".into(), "https://github.com/encode/uvicorn".into(), py_inst("uvicorn", "0.57.0"), "ASGI HTTP runtime for LadybugDB & Decision MCP bridges".into()),
+        ("opencode".into(), "OpenCode CLI".into(), "github".into(), "anomalyco/opencode".into(), "https://github.com/anomalyco/opencode".into(), opencode_ver, "Coding CLI & Free-tier model router for development workflows".into()),
+        ("codebase-memory-mcp".into(), "codebase-memory-mcp".into(), "github".into(), "DeusData/codebase-memory-mcp".into(), "https://github.com/DeusData/codebase-memory-mcp".into(), cbm_ver, "AST symbol graph indexer for cross-crate structural queries".into()),
+        ("uv".into(), "uv".into(), "github".into(), "astral-sh/uv".into(), "https://github.com/astral-sh/uv".into(), uv_ver, "Fast Python environment installer for memory & inference runtimes".into()),
+        ("dbos".into(), "DBOS SDK".into(), "npm".into(), "@dbos-inc/dbos-sdk".into(), "https://github.com/dbos-inc/dbos-transact-ts".into(), npm_inst("@dbos-inc/dbos-sdk", "5.7.0"), "Durable TypeScript workflow orchestration & PostgreSQL session execution".into()),
+        ("pg".into(), "node-postgres (pg)".into(), "npm".into(), "pg".into(), "https://github.com/brianc/node-postgres".into(), npm_inst("pg", "8.23.1"), "PostgreSQL driver backing Sync Console and DBOS workflows".into()),
+        ("playwright".into(), "Playwright Test".into(), "npm".into(), "@playwright/test".into(), "https://github.com/microsoft/playwright".into(), npm_inst("@playwright/test", "1.65.2"), "Desktop and mobile CI verification harness".into()),
     ];
 
-    for (key, name, eco, pkg, repo, inst, lat, purpose) in seed_tools {
+    for (key, name, eco, pkg, repo, inst, purpose) in seed_tools {
         let _ = sqlx::query(
             r#"
             INSERT INTO tooling_catalog (tool_key, name, ecosystem, package_name, repo_url, installed_version, latest_version, release_notes_url, purpose)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $5 || '/releases', $8)
-            ON CONFLICT (tool_key) DO NOTHING
+            VALUES ($1, $2, $3, $4, $5, $6, $6, $5 || '/releases', $7)
+            ON CONFLICT (tool_key) DO UPDATE SET
+                name = EXCLUDED.name,
+                ecosystem = EXCLUDED.ecosystem,
+                package_name = EXCLUDED.package_name,
+                repo_url = EXCLUDED.repo_url,
+                installed_version = EXCLUDED.installed_version,
+                purpose = EXCLUDED.purpose,
+                updated_at = NOW()
             "#,
         )
         .bind(key)
@@ -523,8 +1102,28 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         .bind(pkg)
         .bind(repo)
         .bind(inst)
-        .bind(lat)
         .bind(purpose)
+        .execute(pool)
+        .await;
+    }
+
+    // Seed/refresh GitHub Actions referenced in .github/workflows/*.yml
+    for (key, repo, ver) in discover_workflow_actions(root_dir) {
+        let repo_url = format!("https://github.com/{repo}");
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO tooling_catalog (tool_key, name, ecosystem, package_name, repo_url, installed_version, latest_version, release_notes_url, purpose)
+            VALUES ($1, $2, 'github-actions', $2, $3, $4, $4, $3 || '/releases', 'GitHub Actions workflow step in .github/workflows/')
+            ON CONFLICT (tool_key) DO UPDATE SET
+                installed_version = EXCLUDED.installed_version,
+                repo_url = EXCLUDED.repo_url,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&key)
+        .bind(&repo)
+        .bind(&repo_url)
+        .bind(&ver)
         .execute(pool)
         .await;
     }
@@ -774,6 +1373,7 @@ pub async fn api_cms_list_adrs(
                a.context_problem, a.decision_drivers, a.considered_options_json,
                a.decision_outcome, a.consequences_pros_cons, a.confirmation_criteria,
                a.decision_makers, a.consulted, a.informed, a.raw_markdown, a.author_did,
+               a.willow_namespace, a.willow_subspace, a.willow_path, a.willow_timestamp_us,
                to_char(a.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
         FROM adr_records a
         WHERE a.rel_path NOT LIKE 'docs/i18n/%'
@@ -835,7 +1435,7 @@ pub async fn api_cms_list_adrs(
                 doc_kind: r.try_get("doc_kind").unwrap_or_else(|_| "adr".to_string()),
                 title: r.try_get("title").unwrap_or_default(),
                 slug: r.try_get("slug").unwrap_or_default(),
-                rel_path,
+                rel_path: rel_path.clone(),
                 status: r.try_get("status").unwrap_or_else(|_| "proposed".to_string()),
                 superseded_by_id: r.try_get("superseded_by_id").unwrap_or(None),
                 context_problem: r.try_get("context_problem").unwrap_or_default(),
@@ -859,6 +1459,19 @@ pub async fn api_cms_list_adrs(
                 updated_at: r.try_get("updated_at").unwrap_or_default(),
                 locale: req_locale.to_string(),
                 translation_status: "canonical".to_string(),
+                willow_namespace: r
+                    .try_get("willow_namespace")
+                    .unwrap_or_else(|_| "exonovel".to_string()),
+                willow_subspace: r.try_get("willow_subspace").unwrap_or_default(),
+                willow_path: {
+                    let wp: String = r.try_get("willow_path").unwrap_or_default();
+                    if wp.is_empty() {
+                        format!("/cms/{rel_path}")
+                    } else {
+                        wp
+                    }
+                },
+                willow_timestamp_us: r.try_get("willow_timestamp_us").unwrap_or(0),
             }
         })
         .collect();
@@ -878,12 +1491,16 @@ pub struct UpsertAdrBody {
     pub status: String,
     pub context_problem: Option<String>,
     pub decision_drivers: Option<String>,
+    pub considered_options: Option<serde_json::Value>,
     pub decision_outcome: Option<String>,
     pub consequences_pros_cons: Option<String>,
     pub confirmation_criteria: Option<String>,
     pub decision_makers: Option<String>,
+    pub consulted: Option<String>,
+    pub informed: Option<String>,
     pub raw_markdown: Option<String>,
     pub locale: Option<String>,
+    pub source_note_id: Option<i32>,
 }
 
 pub async fn api_cms_upsert_adr(
@@ -937,19 +1554,8 @@ pub async fn api_cms_upsert_adr(
     let consequences = body.consequences_pros_cons.unwrap_or_default();
     let confirm = body.confirmation_criteria.unwrap_or_default();
     let makers = body.decision_makers.unwrap_or_default();
-
-    let composed_md = match body.raw_markdown.filter(|s| !s.trim().is_empty()) {
-        Some(raw) => raw,
-        None => format!(
-            "---\nstatus: {status}\ndecision-makers: {makers}\n---\n\n# {clean_title}\n\n\
-             ## Context and Problem Statement\n\n{ctx_prob}\n\n\
-             ## Decision Drivers\n\n{drivers}\n\n\
-             ## Decision Outcome\n\n{outcome}\n\n\
-             ## Consequences\n\n{consequences}\n\n\
-             ## Confirmation\n\n{confirm}\n",
-            status = body.status,
-        ),
-    };
+    let consulted = body.consulted.unwrap_or_default();
+    let informed = body.informed.unwrap_or_default();
 
     let slug = clean_path
         .trim_end_matches(".md")
@@ -957,30 +1563,99 @@ pub async fn api_cms_upsert_adr(
         .replace(['/', '.'], "-");
     let ts_us = now_timestamp_us();
     let author_did = user.did_peer.unwrap_or_default();
+    let willow_path = format!("/cms/{clean_path}");
     let doc_kind = body.doc_kind.unwrap_or_else(|| "adr".to_string());
+
+    let existing_deps: Vec<AdrToolDependencyView> = if let Some(eid) = body.id {
+        let rows = sqlx::query(
+            r#"
+            SELECT d.tool_key, tc.name AS tool_name, tc.installed_version, tc.latest_version,
+                   d.required_constraint, d.blocking_capability, d.is_satisfied
+            FROM adr_tooling_dependencies d
+            JOIN tooling_catalog tc ON tc.tool_key = d.tool_key
+            WHERE d.adr_id = $1
+            ORDER BY d.tool_key ASC
+            "#,
+        )
+        .bind(eid)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        rows.into_iter()
+            .map(|dr| AdrToolDependencyView {
+                tool_key: dr.try_get("tool_key").unwrap_or_default(),
+                tool_name: dr.try_get("tool_name").unwrap_or_default(),
+                installed_version: dr.try_get("installed_version").unwrap_or_default(),
+                latest_version: dr.try_get("latest_version").unwrap_or_default(),
+                required_constraint: dr.try_get("required_constraint").unwrap_or_default(),
+                blocking_capability: dr.try_get("blocking_capability").unwrap_or_default(),
+                is_satisfied: dr.try_get("is_satisfied").unwrap_or(false),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let raw_override = body.raw_markdown.filter(|s| !s.trim().is_empty());
+    let considered_opts = match body.considered_options {
+        Some(v) if v.is_array() => v,
+        _ => match &raw_override {
+            Some(raw) => extract_considered_options_json(raw),
+            None => serde_json::json!([]),
+        },
+    };
+
+    let composed_md = match raw_override {
+        Some(raw) => raw,
+        None => serialize_adr_madr_markdown(
+            clean_title,
+            &body.status,
+            &makers,
+            &consulted,
+            &informed,
+            &ctx_prob,
+            &drivers,
+            &considered_opts,
+            &outcome,
+            &consequences,
+            &confirm,
+            "exonovel",
+            &author_did,
+            &willow_path,
+            ts_us,
+            &existing_deps,
+        ),
+    };
 
     let row_id: i32 = sqlx::query_scalar(
         r#"
         INSERT INTO adr_records (
             adr_number, parent_adr_id, doc_kind, title, slug, rel_path, status,
-            context_problem, decision_drivers, decision_outcome, consequences_pros_cons,
-            confirmation_criteria, decision_makers, raw_markdown, cms_edited, author_did,
+            context_problem, decision_drivers, considered_options_json, decision_outcome,
+            consequences_pros_cons, confirmation_criteria, decision_makers, consulted, informed,
+            raw_markdown, cms_edited, author_did,
             willow_namespace, willow_subspace, willow_path, willow_timestamp_us
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, TRUE, $15, 'exonovel', $15, $16, $17)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, TRUE, $18, 'exonovel', $18, $19, $20)
         ON CONFLICT (rel_path) DO UPDATE
-        SET title = EXCLUDED.title,
+        SET adr_number = COALESCE(EXCLUDED.adr_number, adr_records.adr_number),
+            title = EXCLUDED.title,
             status = EXCLUDED.status,
             doc_kind = EXCLUDED.doc_kind,
             parent_adr_id = EXCLUDED.parent_adr_id,
             context_problem = EXCLUDED.context_problem,
             decision_drivers = EXCLUDED.decision_drivers,
+            considered_options_json = EXCLUDED.considered_options_json,
             decision_outcome = EXCLUDED.decision_outcome,
             consequences_pros_cons = EXCLUDED.consequences_pros_cons,
             confirmation_criteria = EXCLUDED.confirmation_criteria,
             decision_makers = EXCLUDED.decision_makers,
+            consulted = EXCLUDED.consulted,
+            informed = EXCLUDED.informed,
             raw_markdown = EXCLUDED.raw_markdown,
             cms_edited = TRUE,
+            willow_subspace = CASE WHEN EXCLUDED.willow_subspace <> '' THEN EXCLUDED.willow_subspace ELSE adr_records.willow_subspace END,
+            willow_path = EXCLUDED.willow_path,
             willow_timestamp_us = EXCLUDED.willow_timestamp_us,
             updated_at = NOW()
         RETURNING id
@@ -995,13 +1670,16 @@ pub async fn api_cms_upsert_adr(
     .bind(&body.status)
     .bind(&ctx_prob)
     .bind(&drivers)
+    .bind(&considered_opts)
     .bind(&outcome)
     .bind(&consequences)
     .bind(&confirm)
     .bind(&makers)
+    .bind(&consulted)
+    .bind(&informed)
     .bind(&composed_md)
     .bind(&author_did)
-    .bind(format!("/cms/{clean_path}"))
+    .bind(&willow_path)
     .bind(ts_us)
     .fetch_one(pool)
     .await
@@ -1011,6 +1689,16 @@ pub async fn api_cms_upsert_adr(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+
+    if let Some(note_id) = body.source_note_id {
+        let _ = sqlx::query(
+            "UPDATE maturity_proposal_notes SET adr_id = $1, status = 'accepted' WHERE id = $2",
+        )
+        .bind(row_id)
+        .bind(note_id)
+        .execute(pool)
+        .await;
+    }
 
     emit_live_patch(
         Some(pool),
@@ -1025,6 +1713,373 @@ pub async fn api_cms_upsert_adr(
     .await;
 
     Ok(Json(serde_json::json!({ "ok": true, "id": row_id, "relPath": clean_path, "locale": target_locale })))
+}
+
+#[derive(Deserialize)]
+pub struct ExportAdrQuery {
+    pub raw: Option<u8>,
+}
+
+pub async fn api_cms_export_adr(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    AxumPath(id): AxumPath<i32>,
+    Query(query): Query<ExportAdrQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !user.authorized {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Docs access denied." })),
+        ));
+    }
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+
+    let row = sqlx::query(
+        r#"
+        SELECT id, title, slug, rel_path, status, context_problem, decision_drivers,
+               considered_options_json, decision_outcome, consequences_pros_cons,
+               confirmation_criteria, decision_makers, consulted, informed, raw_markdown,
+               willow_namespace, willow_subspace, willow_path, willow_timestamp_us
+        FROM adr_records
+        WHERE id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let Some(r) = row else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "ADR record not found." })),
+        ));
+    };
+
+    let dep_rows = sqlx::query(
+        r#"
+        SELECT d.tool_key, tc.name AS tool_name, tc.installed_version, tc.latest_version,
+               d.required_constraint, d.blocking_capability, d.is_satisfied
+        FROM adr_tooling_dependencies d
+        JOIN tooling_catalog tc ON tc.tool_key = d.tool_key
+        WHERE d.adr_id = $1
+        ORDER BY d.tool_key ASC
+        "#,
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let deps: Vec<AdrToolDependencyView> = dep_rows
+        .into_iter()
+        .map(|dr| AdrToolDependencyView {
+            tool_key: dr.try_get("tool_key").unwrap_or_default(),
+            tool_name: dr.try_get("tool_name").unwrap_or_default(),
+            installed_version: dr.try_get("installed_version").unwrap_or_default(),
+            latest_version: dr.try_get("latest_version").unwrap_or_default(),
+            required_constraint: dr.try_get("required_constraint").unwrap_or_default(),
+            blocking_capability: dr.try_get("blocking_capability").unwrap_or_default(),
+            is_satisfied: dr.try_get("is_satisfied").unwrap_or(false),
+        })
+        .collect();
+
+    let title: String = r.try_get("title").unwrap_or_default();
+    let slug: String = r.try_get("slug").unwrap_or_default();
+    let rel_path: String = r.try_get("rel_path").unwrap_or_default();
+    let status: String = r.try_get("status").unwrap_or_else(|_| "proposed".to_string());
+    let raw_md: String = r.try_get("raw_markdown").unwrap_or_default();
+    let ns: String = r
+        .try_get("willow_namespace")
+        .unwrap_or_else(|_| "exonovel".to_string());
+    let sub_raw: String = r.try_get("willow_subspace").unwrap_or_default();
+    let sub = if sub_raw.trim().is_empty() {
+        "shared".to_string()
+    } else {
+        sub_raw
+    };
+    let wpath_raw: String = r.try_get("willow_path").unwrap_or_default();
+    let wpath = if wpath_raw.trim().is_empty() {
+        format!("/cms/{rel_path}")
+    } else if wpath_raw.starts_with('/') {
+        wpath_raw
+    } else {
+        format!("/{wpath_raw}")
+    };
+    let ts_us: i64 = r.try_get("willow_timestamp_us").unwrap_or(0);
+    let entry_uri = format!("willow://{ns}/{sub}{wpath}@{ts_us}");
+
+    let canonical_md = if raw_md.trim().is_empty() {
+        let ctx_prob: String = r.try_get("context_problem").unwrap_or_default();
+        let drivers: String = r.try_get("decision_drivers").unwrap_or_default();
+        let opts: serde_json::Value = r
+            .try_get("considered_options_json")
+            .unwrap_or_else(|_| serde_json::json!([]));
+        let outcome: String = r.try_get("decision_outcome").unwrap_or_default();
+        let consequences: String = r.try_get("consequences_pros_cons").unwrap_or_default();
+        let confirm: String = r.try_get("confirmation_criteria").unwrap_or_default();
+        let makers: String = r.try_get("decision_makers").unwrap_or_default();
+        let consulted: String = r.try_get("consulted").unwrap_or_default();
+        let informed: String = r.try_get("informed").unwrap_or_default();
+        serialize_adr_madr_markdown(
+            &title,
+            &status,
+            &makers,
+            &consulted,
+            &informed,
+            &ctx_prob,
+            &drivers,
+            &opts,
+            &outcome,
+            &consequences,
+            &confirm,
+            &ns,
+            &sub,
+            &wpath,
+            ts_us,
+            &deps,
+        )
+    } else if raw_md.starts_with("---\n") {
+        raw_md
+    } else {
+        format!(
+            "---\nstatus: {status}\nwillow-namespace: {ns}\nwillow-subspace: {sub}\nwillow-path: {wpath}\nwillow-timestamp-us: {ts_us}\n---\n\n{raw_md}"
+        )
+    };
+
+    let filename = Path::new(&rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| s.ends_with(".md"))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{slug}.md"));
+
+    if query.raw == Some(1) {
+        let safe_disp: String = filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        let mut resp_headers = HeaderMap::new();
+        if let Ok(v) = header::HeaderValue::from_str("text/markdown; charset=utf-8") {
+            resp_headers.insert(header::CONTENT_TYPE, v);
+        }
+        if let Ok(v) =
+            header::HeaderValue::from_str(&format!("attachment; filename=\"{safe_disp}\""))
+        {
+            resp_headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+        return Ok((resp_headers, canonical_md).into_response());
+    }
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "filename": filename,
+        "markdown": canonical_md,
+        "willow": {
+            "namespace": ns,
+            "subspace": sub,
+            "path": wpath,
+            "timestampUs": ts_us,
+            "entryUri": entry_uri,
+        }
+    }))
+    .into_response())
+}
+
+async fn list_admin_dids(pool: &PgPool) -> Vec<String> {
+    let admin_email = get_admin_email();
+    let rows = sqlx::query(
+        r#"
+        SELECT DISTINCT ui.did_peer
+        FROM user_identities ui
+        LEFT JOIN docs_access_allowlist al
+          ON lower(al.email) = lower(ui.email) OR al.did_peer = ui.did_peer
+        WHERE lower(ui.email) = lower($1)
+           OR al.status = 'admin'
+           OR (al.enabled = TRUE AND al.role = 'admin')
+        "#,
+    )
+    .bind(admin_email)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    rows.into_iter()
+        .filter_map(|r| r.try_get::<String, _>("did_peer").ok())
+        .filter(|d| !d.trim().is_empty())
+        .collect()
+}
+
+async fn notify_admins_release_discovered(
+    pool: &PgPool,
+    bus: &LiveBus,
+    tool_key: &str,
+    package_name: &str,
+    ecosystem: &str,
+    prev_version: &str,
+    new_version: &str,
+) {
+    let title = format!("New {ecosystem} release: {package_name} {new_version}");
+    let body = format!(
+        "{package_name} ({tool_key}) published {new_version} (previously {prev_version}). Review in Admin Services -> Tooling & Releases."
+    );
+    let action_url = "/?tab=docs";
+    let meta = serde_json::json!({
+        "toolKey": tool_key,
+        "ecosystem": ecosystem,
+        "fromVersion": prev_version,
+        "toVersion": new_version,
+    });
+    for admin_did in list_admin_dids(pool).await {
+        if let Ok(prefs) = get_or_init_preferences(pool, &admin_did).await {
+            if !prefs.notify_maturity_releases {
+                continue;
+            }
+            let send_email =
+                prefs.email_enabled && prefs.notify_maturity_releases && prefs.email_digest_mode == "instant";
+            let _ = dispatch_notification_full(
+                pool,
+                bus,
+                &admin_did,
+                "maturity_release",
+                &title,
+                &body,
+                action_url,
+                meta.clone(),
+                Some(send_email),
+            )
+            .await;
+        }
+    }
+}
+
+pub async fn evaluate_maturity_unblocks(pool: &PgPool, bus: &LiveBus) -> (usize, usize) {
+    let rows = sqlx::query(
+        r#"
+        SELECT d.adr_id, d.tool_key, d.required_constraint, d.is_satisfied,
+               tc.installed_version, tc.latest_version
+        FROM adr_tooling_dependencies d
+        JOIN tooling_catalog tc ON tc.tool_key = d.tool_key
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut satisfied_updates = 0_usize;
+    for r in rows {
+        let adr_id: i32 = r.try_get("adr_id").unwrap_or(0);
+        let tool_key: String = r.try_get("tool_key").unwrap_or_default();
+        let req_c: String = r.try_get("required_constraint").unwrap_or_default();
+        let prev_sat: bool = r.try_get("is_satisfied").unwrap_or(false);
+        let inst_v: String = r.try_get("installed_version").unwrap_or_default();
+        let lat_v: String = r.try_get("latest_version").unwrap_or_default();
+
+        if req_c.trim().is_empty() || (parse_semver(&inst_v).is_none() && parse_semver(&lat_v).is_none()) {
+            continue;
+        }
+
+        let sat_now = semver_satisfies(&inst_v, &req_c) || semver_satisfies(&lat_v, &req_c);
+        if sat_now != prev_sat {
+            if sqlx::query(
+                "UPDATE adr_tooling_dependencies SET is_satisfied = $3, updated_at = NOW() WHERE adr_id = $1 AND tool_key = $2",
+            )
+            .bind(adr_id)
+            .bind(&tool_key)
+            .bind(sat_now)
+            .execute(pool)
+            .await
+            .is_ok()
+            {
+                satisfied_updates += 1;
+            }
+        }
+    }
+
+    let ready_adrs = sqlx::query(
+        r#"
+        SELECT a.id, a.title, a.rel_path
+        FROM adr_records a
+        WHERE a.status = 'on-hold'
+          AND EXISTS (SELECT 1 FROM adr_tooling_dependencies d1 WHERE d1.adr_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM adr_tooling_dependencies d2 WHERE d2.adr_id = a.id AND d2.is_satisfied = FALSE)
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut unblocked_count = 0_usize;
+    let admin_dids = if ready_adrs.is_empty() {
+        Vec::new()
+    } else {
+        list_admin_dids(pool).await
+    };
+
+    for ar in ready_adrs {
+        let adr_id: i32 = ar.try_get("id").unwrap_or(0);
+        let title: String = ar.try_get("title").unwrap_or_default();
+        let rel_path: String = ar.try_get("rel_path").unwrap_or_default();
+        if sqlx::query(
+            "UPDATE adr_records SET status = 'ready-to-build', updated_at = NOW() WHERE id = $1 AND status = 'on-hold'",
+        )
+        .bind(adr_id)
+        .execute(pool)
+        .await
+        .is_ok_and(|res| res.rows_affected() > 0)
+        {
+            unblocked_count += 1;
+            emit_live_patch(
+                Some(pool),
+                bus,
+                "authorized",
+                "adr",
+                adr_id.to_string(),
+                "update",
+                vec!["status".to_string(), "dependencies".to_string()],
+                serde_json::json!({ "id": adr_id, "relPath": rel_path, "title": title, "status": "ready-to-build" }),
+            )
+            .await;
+
+            for admin_did in &admin_dids {
+                if let Ok(prefs) = get_or_init_preferences(pool, admin_did).await {
+                    if !prefs.notify_maturity_unblocked {
+                        continue;
+                    }
+                    let send_email = prefs.email_enabled
+                        && prefs.notify_maturity_unblocked
+                        && prefs.email_digest_mode == "instant";
+                    let _ = dispatch_notification_full(
+                        pool,
+                        bus,
+                        admin_did,
+                        "maturity_unblocked",
+                        &format!("ADR Ready to Build: {title}"),
+                        &format!(
+                            "All linked tooling constraints for {rel_path} are now satisfied."
+                        ),
+                        &format!("/?tab=docs&doc={rel_path}"),
+                        serde_json::json!({ "adrId": adr_id, "relPath": rel_path }),
+                        Some(send_email),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    (satisfied_updates, unblocked_count)
 }
 
 #[derive(Deserialize)]
@@ -1080,6 +2135,8 @@ pub async fn api_cms_link_dependency(
         )
     })?;
 
+    let (_, unblocked) = evaluate_maturity_unblocks(pool, &state.live_bus).await;
+
     emit_live_patch(
         Some(pool),
         &state.live_bus,
@@ -1088,11 +2145,11 @@ pub async fn api_cms_link_dependency(
         body.adr_id.to_string(),
         "update",
         vec!["dependencies".to_string()],
-        serde_json::json!({ "adrId": body.adr_id, "toolKey": body.tool_key }),
+        serde_json::json!({ "adrId": body.adr_id, "toolKey": body.tool_key, "unblockedAdrs": unblocked }),
     )
     .await;
 
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({ "ok": true, "unblockedAdrs": unblocked })))
 }
 
 pub async fn api_cms_tooling_and_notes(
@@ -1240,10 +2297,60 @@ pub async fn api_cms_tooling_and_notes(
         });
     }
 
+    let audit_rows = sqlx::query(
+        r#"
+        SELECT id, approved_by_did, approved_by_email, action_kind, ecosystem,
+               tool_key, from_version, to_version, target_ref,
+               github_run_id, github_html_url, status, error_detail,
+               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at
+        FROM admin_upgrade_audits
+        ORDER BY created_at DESC, id DESC
+        LIMIT 40
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let upgrade_audits: Vec<UpgradeAuditItem> = audit_rows
+        .into_iter()
+        .map(|r| UpgradeAuditItem {
+            id: r.try_get("id").unwrap_or(0),
+            approved_by_did: r.try_get("approved_by_did").unwrap_or_default(),
+            approved_by_email: r.try_get("approved_by_email").unwrap_or_default(),
+            action_kind: r.try_get("action_kind").unwrap_or_default(),
+            ecosystem: r.try_get("ecosystem").unwrap_or_default(),
+            tool_key: r.try_get("tool_key").unwrap_or_default(),
+            from_version: r.try_get("from_version").unwrap_or_default(),
+            to_version: r.try_get("to_version").unwrap_or_default(),
+            target_ref: r.try_get("target_ref").unwrap_or_default(),
+            github_run_id: r.try_get("github_run_id").unwrap_or(None),
+            github_html_url: r.try_get("github_html_url").unwrap_or_default(),
+            status: r.try_get("status").unwrap_or_default(),
+            error_detail: r.try_get("error_detail").unwrap_or_default(),
+            created_at: r.try_get("created_at").unwrap_or_default(),
+        })
+        .collect();
+
+    let github_token = github_api_token();
+    let github_actions_configured = github_token.is_some();
+    let github_repo = resolve_github_repo();
+    let (dependabot_prs, dependabot_branches, dependabot_status_note) = if user.is_admin {
+        fetch_dependabot_state(&github_repo, github_token.as_deref()).await
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
+
     Ok(Json(serde_json::json!({
         "tools": tools,
         "notes": notes,
         "providerModels": models,
+        "dependabotPrs": dependabot_prs,
+        "dependabotBranches": dependabot_branches,
+        "upgradeAudits": upgrade_audits,
+        "githubActionsConfigured": github_actions_configured,
+        "githubRepo": github_repo,
+        "dependabotStatusNote": dependabot_status_note,
     })))
 }
 
@@ -1433,7 +2540,155 @@ pub async fn api_cms_upsert_tool(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-/// Deterministic scan against crates.io, npm, PyPI, and GitHub Releases APIs for tooling_catalog
+fn github_api_token() -> Option<String> {
+    first_env("GITHUB_TOKEN").or_else(|| first_env("GH_TOKEN"))
+}
+
+fn resolve_github_repo() -> String {
+    if let Some(raw) = first_env("EXONOVEL_GITHUB_REPO") {
+        let parts: Vec<&str> = raw.split('/').collect();
+        let ok_part = |s: &str| {
+            !s.is_empty()
+                && !s.contains("..")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        };
+        if parts.len() == 2 && ok_part(parts[0]) && ok_part(parts[1]) {
+            return raw;
+        }
+    }
+    "exonomyapp/exonovel".to_string()
+}
+
+async fn fetch_dependabot_state(
+    repo: &str,
+    token_opt: Option<&str>,
+) -> (Vec<DependabotPrItem>, Vec<DependabotBranchItem>, Option<String>) {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .user_agent("ExoNovelAdminServices/1.0 (+https://exonovel.exosystems.net)")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut prs = Vec::new();
+    let mut open_refs = std::collections::HashSet::new();
+    let mut note_parts = Vec::new();
+
+    let pulls_url = format!("https://api.github.com/repos/{repo}/pulls?state=open&per_page=30");
+    let mut pulls_req = client
+        .get(&pulls_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = token_opt {
+        pulls_req = pulls_req.bearer_auth(tok);
+    }
+    match pulls_req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                for pr in arr {
+                    let login = pr
+                        .pointer("/user/login")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let head_ref = pr
+                        .pointer("/head/ref")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if login == "dependabot[bot]" || head_ref.starts_with("dependabot/") {
+                        if !head_ref.is_empty() {
+                            open_refs.insert(head_ref.clone());
+                        }
+                        prs.push(DependabotPrItem {
+                            number: pr.get("number").and_then(|v| v.as_u64()).unwrap_or(0),
+                            title: pr
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            html_url: pr
+                                .get("html_url")
+                                .and_then(|v| v.as_str())
+                                .filter(|u| u.starts_with("https://github.com/"))
+                                .unwrap_or("")
+                                .to_string(),
+                            head_ref,
+                            head_sha: pr
+                                .pointer("/head/sha")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            author_login: login.to_string(),
+                            mergeable_state: pr
+                                .get("draft")
+                                .and_then(|v| v.as_bool())
+                                .map(|d| if d { "draft" } else { "open" })
+                                .unwrap_or("open")
+                                .to_string(),
+                            updated_at: pr
+                                .get("updated_at")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            note_parts.push(format!("GitHub PRs API HTTP {}", resp.status().as_u16()));
+        }
+        Err(e) => {
+            note_parts.push(format!("GitHub PRs API unreachable: {e}"));
+        }
+    }
+
+    let mut branches = Vec::new();
+    let refs_url = format!("https://api.github.com/repos/{repo}/git/matching-refs/heads/dependabot/");
+    let mut refs_req = client
+        .get(&refs_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = token_opt {
+        refs_req = refs_req.bearer_auth(tok);
+    }
+    match refs_req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                for item in arr {
+                    let full_ref = item.get("ref").and_then(|v| v.as_str()).unwrap_or("");
+                    let branch = full_ref.trim_start_matches("refs/heads/").to_string();
+                    if branch.starts_with("dependabot/") {
+                        let sha = item
+                            .pointer("/object/sha")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let has_open_pr = open_refs.contains(&branch);
+                        branches.push(DependabotBranchItem {
+                            branch,
+                            sha,
+                            has_open_pr,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            note_parts.push(format!("GitHub refs API HTTP {}", resp.status().as_u16()));
+        }
+        Err(e) => {
+            note_parts.push(format!("GitHub refs API unreachable: {e}"));
+        }
+    }
+
+    let status_note = if note_parts.is_empty() {
+        None
+    } else {
+        Some(note_parts.join(" · "))
+    };
+    (prs, branches, status_note)
+}
+
+/// Deterministic scan across crates.io, npm, PyPI, GitHub CLI releases, and GitHub Actions for tooling_catalog
 pub async fn api_cms_run_deterministic_scan(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -1451,13 +2706,15 @@ pub async fn api_cms_run_deterministic_scan(
         ));
     };
 
+    let gh_token = github_api_token();
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
         .user_agent("ExoNovelMaturityScanner/1.0 (+https://exonovel.exosystems.net)")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let tools = sqlx::query(
-        "SELECT tool_key, ecosystem, package_name, latest_version FROM tooling_catalog WHERE ecosystem IN ('crates.io', 'npm', 'pypi', 'github')",
+        "SELECT tool_key, ecosystem, package_name, latest_version FROM tooling_catalog WHERE ecosystem IN ('crates.io', 'npm', 'pypi', 'github', 'github-actions')",
     )
     .fetch_all(pool)
     .await
@@ -1566,19 +2823,21 @@ pub async fn api_cms_run_deterministic_scan(
                         "Verified via deterministic PyPI release scan.".to_string(),
                     )
                 }
-                "github" => {
+                "github" | "github-actions" => {
                     if !valid_pair(&pkg) {
                         continue;
                     }
                     let url = format!("https://api.github.com/repos/{pkg}/releases/latest");
                     let mut found: Option<String> = None;
                     let mut html_url = format!("https://github.com/{pkg}/releases");
-                    if let Ok(resp) = client
+                    let mut checksum_note = String::new();
+                    let mut req = client
                         .get(&url)
-                        .header("Accept", "application/vnd.github+json")
-                        .send()
-                        .await
-                    {
+                        .header("Accept", "application/vnd.github+json");
+                    if let Some(tok) = gh_token.as_deref() {
+                        req = req.bearer_auth(tok);
+                    }
+                    if let Ok(resp) = req.send().await {
                         if resp.status().is_success() {
                             if let Ok(json) = resp.json::<serde_json::Value>().await {
                                 found = json
@@ -1591,13 +2850,25 @@ pub async fn api_cms_run_deterministic_scan(
                                         html_url = u.to_string();
                                     }
                                 }
+                                if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
+                                    for a in assets {
+                                        let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                        let alow = aname.to_ascii_lowercase();
+                                        if alow.contains("sha256") || alow.contains("checksums") {
+                                            if let Some(dl) = a.get("browser_download_url").and_then(|v| v.as_str()) {
+                                                checksum_note = format!(" Checksum manifest: {dl}");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     (
                         found,
                         html_url,
-                        "Verified via deterministic GitHub releases scan.".to_string(),
+                        format!("Verified via deterministic GitHub releases scan.{checksum_note}"),
                     )
                 }
                 _ => continue,
@@ -1605,10 +2876,11 @@ pub async fn api_cms_run_deterministic_scan(
 
         if let Some(max_ver) = latest_ver {
             let _ = sqlx::query(
-                "UPDATE tooling_catalog SET latest_version = $2, last_checked_at = NOW(), updated_at = NOW() WHERE tool_key = $1",
+                "UPDATE tooling_catalog SET latest_version = $2, release_notes_url = $3, last_checked_at = NOW(), updated_at = NOW() WHERE tool_key = $1",
             )
             .bind(&tool_key)
             .bind(&max_ver)
+            .bind(&release_url)
             .execute(pool)
             .await;
 
@@ -1645,14 +2917,27 @@ pub async fn api_cms_run_deterministic_scan(
                     "Detected deterministically via {ecosystem} release API without AI inference cost."
                 ))
                 .bind(format!(
-                    "Review release notes for {pkg} {max_ver} and verify linked ADR constraints."
+                    "Review release notes for {pkg} {max_ver} ({release_url}) and verify linked ADR constraints."
                 ))
                 .execute(pool)
                 .await;
                 new_notes += 1;
+
+                notify_admins_release_discovered(
+                    pool,
+                    &state.live_bus,
+                    &tool_key,
+                    &pkg,
+                    &ecosystem,
+                    &prev_latest,
+                    &max_ver,
+                )
+                .await;
             }
         }
     }
+
+    let (_, unblocked_adrs) = evaluate_maturity_unblocks(pool, &state.live_bus).await;
 
     emit_live_patch(
         Some(pool),
@@ -1662,7 +2947,11 @@ pub async fn api_cms_run_deterministic_scan(
         "scan",
         "insert",
         vec!["latestVersion".to_string()],
-        serde_json::json!({ "updatedTools": updated_count, "newNotes": new_notes }),
+        serde_json::json!({
+            "updatedTools": updated_count,
+            "newNotes": new_notes,
+            "unblockedAdrs": unblocked_adrs,
+        }),
     )
     .await;
 
@@ -1670,6 +2959,7 @@ pub async fn api_cms_run_deterministic_scan(
         "ok": true,
         "updatedTools": updated_count,
         "newNotes": new_notes,
+        "unblockedAdrs": unblocked_adrs,
     })))
 }
 
@@ -2397,3 +3687,553 @@ pub async fn api_cms_toggle_task(
 
     Ok(Json(serde_json::json!({ "ok": true, "isDone": body.is_done })))
 }
+
+fn is_safe_version_token(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == '+')
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveUpgradeBody {
+    pub tool_key: String,
+    pub target_version: Option<String>,
+    pub proposal_id: Option<i32>,
+}
+
+pub async fn api_cms_approve_upgrade(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    headers: HeaderMap,
+    Json(body): Json<ApproveUpgradeBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Admin privileges required." })),
+        ));
+    }
+    let Some(admin_did) = user
+        .did_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Active did:peer session required." })),
+        ));
+    };
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(gh_token) = github_api_token() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "GITHUB_TOKEN is not configured on the server; workflow dispatch requires GitHub Actions write permissions."
+            })),
+        ));
+    };
+
+    let clean_key = body.tool_key.trim().to_lowercase();
+    let tool_row = sqlx::query(
+        "SELECT ecosystem, installed_version, latest_version FROM tooling_catalog WHERE tool_key = $1 LIMIT 1",
+    )
+    .bind(&clean_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let Some(tr) = tool_row else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Allowlisted tool key not found in catalog." })),
+        ));
+    };
+
+    let ecosystem: String = tr.try_get("ecosystem").unwrap_or_default();
+    if !matches!(
+        ecosystem.as_str(),
+        "crates.io" | "pypi" | "github" | "npm" | "github-actions"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Unsupported tooling ecosystem for workflow dispatch." })),
+        ));
+    }
+
+    let from_version: String = tr.try_get("installed_version").unwrap_or_default();
+    let default_target: String = tr.try_get("latest_version").unwrap_or_default();
+    let to_version = body
+        .target_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_target.as_str())
+        .to_string();
+    if !is_safe_version_token(&to_version) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Target version contains invalid characters." })),
+        ));
+    }
+
+    let repo = resolve_github_repo();
+    let dispatch_url =
+        format!("https://api.github.com/repos/{repo}/actions/workflows/deploy.yml/dispatches");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("ExoNovelAdminServices/1.0 (+https://exonovel.exosystems.net)")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let dispatch_payload = serde_json::json!({
+        "ref": "main",
+        "inputs": {
+            "upgrade_ecosystem": ecosystem,
+            "upgrade_tool_key": clean_key,
+            "upgrade_target_version": to_version,
+            "requested_by_did": admin_did,
+        }
+    });
+
+    let mut run_id: Option<i64> = None;
+    let mut html_url = format!("https://github.com/{repo}/actions/workflows/deploy.yml");
+    let mut audit_status = "dispatched".to_string();
+    let mut error_detail = String::new();
+
+    match client
+        .post(&dispatch_url)
+        .bearer_auth(&gh_token)
+        .header("Accept", "application/vnd.github+json")
+        .json(&dispatch_payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(text) = resp.text().await {
+                if !text.trim().is_empty() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        run_id = val.get("workflow_run_id").and_then(|v| v.as_i64());
+                        if let Some(u) = val
+                            .get("html_url")
+                            .and_then(|v| v.as_str())
+                            .filter(|u| u.starts_with("https://github.com/"))
+                        {
+                            html_url = u.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let err_txt = resp.text().await.unwrap_or_default();
+            audit_status = "failed".to_string();
+            error_detail = format!(
+                "GitHub workflow dispatch HTTP {code}: {}",
+                err_txt.chars().take(240).collect::<String>()
+            );
+        }
+        Err(e) => {
+            audit_status = "failed".to_string();
+            error_detail = format!("GitHub API request error: {e}");
+        }
+    }
+
+    let admin_email = user.email.clone().unwrap_or_default();
+    let audit_id: i32 = sqlx::query_scalar(
+        r#"
+        INSERT INTO admin_upgrade_audits (
+            approved_by_did, approved_by_email, action_kind, ecosystem,
+            tool_key, from_version, to_version, target_ref,
+            github_run_id, github_html_url, status, error_detail
+        )
+        VALUES ($1, $2, 'workflow_dispatch', $3, $4, $5, $6, 'main', $7, $8, $9, $10)
+        RETURNING id
+        "#,
+    )
+    .bind(&admin_did)
+    .bind(&admin_email)
+    .bind(&ecosystem)
+    .bind(&clean_key)
+    .bind(&from_version)
+    .bind(&to_version)
+    .bind(run_id)
+    .bind(&html_url)
+    .bind(&audit_status)
+    .bind(&error_detail)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if audit_status == "failed" {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": error_detail,
+                "auditId": audit_id,
+            })),
+        ));
+    }
+
+    if let Some(pid) = body.proposal_id {
+        let _ = sqlx::query("UPDATE maturity_proposal_notes SET status = 'accepted' WHERE id = $1")
+            .bind(pid)
+            .execute(pool)
+            .await;
+    }
+
+    emit_live_patch(
+        Some(pool),
+        &state.live_bus,
+        "authorized",
+        "tooling",
+        &clean_key,
+        "update",
+        vec!["upgradeAudits".to_string()],
+        serde_json::json!({ "toolKey": clean_key, "auditId": audit_id, "runId": run_id, "htmlUrl": html_url }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "auditId": audit_id,
+        "runId": run_id,
+        "htmlUrl": html_url,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependabotActionBody {
+    pub action: String,
+    pub pr_number: Option<u64>,
+    pub head_sha: Option<String>,
+    pub branch: Option<String>,
+}
+
+pub async fn api_cms_dependabot_action(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    headers: HeaderMap,
+    Json(body): Json<DependabotActionBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Admin privileges required." })),
+        ));
+    }
+    let Some(admin_did) = user
+        .did_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Active did:peer session required." })),
+        ));
+    };
+    let Some(pool) = state.db.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let Some(gh_token) = github_api_token() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "GITHUB_TOKEN is not configured on the server; Dependabot actions require GitHub write permissions."
+            })),
+        ));
+    };
+
+    let repo = resolve_github_repo();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("ExoNovelAdminServices/1.0 (+https://exonovel.exosystems.net)")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let mut run_id: Option<i64> = None;
+    let mut html_url = format!("https://github.com/{repo}/pulls");
+    let mut tool_key_log = String::new();
+    let mut to_ver_log = String::new();
+    let mut target_ref_log = "main".to_string();
+
+    let res = match body.action.as_str() {
+        "merge_pr" => {
+            let Some(pr_num) = body.pr_number.filter(|n| *n > 0) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Valid pull request number required." })),
+                ));
+            };
+            let head_sha = body.head_sha.as_deref().unwrap_or("").trim();
+            if head_sha.len() < 7
+                || head_sha.len() > 64
+                || !head_sha.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Valid PR head SHA required." })),
+                ));
+            }
+            tool_key_log = format!("dependabot-pr-{pr_num}");
+            to_ver_log = head_sha.chars().take(8).collect();
+            html_url = format!("https://github.com/{repo}/pull/{pr_num}");
+            let merge_url = format!("https://api.github.com/repos/{repo}/pulls/{pr_num}/merge");
+            client
+                .put(&merge_url)
+                .bearer_auth(&gh_token)
+                .header("Accept", "application/vnd.github+json")
+                .json(&serde_json::json!({
+                    "merge_method": "squash",
+                    "sha": head_sha,
+                }))
+                .send()
+                .await
+        }
+        "delete_branch" => {
+            let branch = body.branch.as_deref().unwrap_or("").trim();
+            let safe_branch = branch.starts_with("dependabot/")
+                && !branch.contains("..")
+                && branch.len() <= 180
+                && branch
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+            if !safe_branch {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Branch must be a valid dependabot/* reference." })),
+                ));
+            }
+            tool_key_log = branch.to_string();
+            target_ref_log = branch.to_string();
+            html_url = format!("https://github.com/{repo}/branches");
+            let del_url =
+                format!("https://api.github.com/repos/{repo}/git/refs/heads/{branch}");
+            client
+                .delete(&del_url)
+                .bearer_auth(&gh_token)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+        }
+        "cleanup_all" => {
+            tool_key_log = "cleanup-dependabot.yml".to_string();
+            html_url = format!("https://github.com/{repo}/actions/workflows/cleanup-dependabot.yml");
+            let url = format!(
+                "https://api.github.com/repos/{repo}/actions/workflows/cleanup-dependabot.yml/dispatches"
+            );
+            client
+                .post(&url)
+                .bearer_auth(&gh_token)
+                .header("Accept", "application/vnd.github+json")
+                .json(&serde_json::json!({ "ref": "main" }))
+                .send()
+                .await
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Unsupported Dependabot action." })),
+            ));
+        }
+    };
+
+    let mut audit_status = "dispatched".to_string();
+    let mut error_detail = String::new();
+    match res {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(text) = resp.text().await {
+                if !text.trim().is_empty() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        run_id = val.get("workflow_run_id").and_then(|v| v.as_i64());
+                        if let Some(u) = val
+                            .get("html_url")
+                            .and_then(|v| v.as_str())
+                            .filter(|u| u.starts_with("https://github.com/"))
+                        {
+                            html_url = u.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let err_txt = resp.text().await.unwrap_or_default();
+            audit_status = "failed".to_string();
+            error_detail = format!(
+                "GitHub API HTTP {code}: {}",
+                err_txt.chars().take(240).collect::<String>()
+            );
+        }
+        Err(e) => {
+            audit_status = "failed".to_string();
+            error_detail = format!("GitHub API request error: {e}");
+        }
+    }
+
+    let admin_email = user.email.clone().unwrap_or_default();
+    let audit_id: i32 = sqlx::query_scalar(
+        r#"
+        INSERT INTO admin_upgrade_audits (
+            approved_by_did, approved_by_email, action_kind, ecosystem,
+            tool_key, from_version, to_version, target_ref,
+            github_run_id, github_html_url, status, error_detail
+        )
+        VALUES ($1, $2, $3, 'dependabot', $4, '', $5, $6, $7, $8, $9, $10)
+        RETURNING id
+        "#,
+    )
+    .bind(&admin_did)
+    .bind(&admin_email)
+    .bind(body.action.trim())
+    .bind(&tool_key_log)
+    .bind(&to_ver_log)
+    .bind(&target_ref_log)
+    .bind(run_id)
+    .bind(&html_url)
+    .bind(&audit_status)
+    .bind(&error_detail)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if audit_status == "failed" {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": error_detail,
+                "auditId": audit_id,
+            })),
+        ));
+    }
+
+    emit_live_patch(
+        Some(pool),
+        &state.live_bus,
+        "authorized",
+        "tooling",
+        &tool_key_log,
+        "update",
+        vec!["dependabotPrs".to_string(), "upgradeAudits".to_string()],
+        serde_json::json!({ "action": body.action, "auditId": audit_id }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "auditId": audit_id,
+        "runId": run_id,
+        "htmlUrl": html_url,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_satisfies_supports_ranges_and_cargo_carets() {
+        assert!(semver_satisfies("0.4.0", ">=0.4.0"));
+        assert!(semver_satisfies("0.4.2", ">=0.4.0"));
+        assert!(!semver_satisfies("0.3.9", ">=0.4.0"));
+        assert!(!semver_satisfies("0.4.0-alpha.1", ">=0.4.0"));
+        assert!(semver_satisfies("0.4.0-alpha.1", ">=0.4.0-alpha.1"));
+
+        assert!(semver_satisfies("1.18", ">=1.10.0"));
+        assert!(semver_satisfies("1.18.0", "^1.10.0"));
+        assert!(!semver_satisfies("2.0.0", "^1.10.0"));
+
+        assert!(semver_satisfies("0.8.23", "^0.8.6"));
+        assert!(!semver_satisfies("0.9.0", "^0.8.6"));
+        assert!(semver_satisfies("0.8.9", "~0.8.6"));
+        assert!(!semver_satisfies("0.9.0", "~0.8.6"));
+
+        assert!(semver_satisfies("v0.23.1", ">=0.20.0, <1.0.0"));
+        assert!(semver_satisfies("5.7.0", "5.x"));
+        assert!(!semver_satisfies("on-hold (not installed)", ">=0.4.0"));
+    }
+
+    #[test]
+    fn canonical_madr_export_includes_willow_frontmatter_and_options() {
+        let deps = vec![AdrToolDependencyView {
+            tool_key: "willow25".to_string(),
+            tool_name: "Willow (willow25)".to_string(),
+            installed_version: "on-hold (not installed)".to_string(),
+            latest_version: "0.3.0".to_string(),
+            required_constraint: ">=0.4.0".to_string(),
+            blocking_capability: "Meadowcap sync".to_string(),
+            is_satisfied: false,
+        }];
+        let opts = serde_json::json!(["Option A — SPSC engine", "Option B — Wait for 0.4.0"]);
+        let md = serialize_adr_madr_markdown(
+            "002-002. P2P Transport",
+            "on-hold",
+            "Owner",
+            "Rust WG",
+            "All contributors",
+            "Need local-first replication.",
+            "Sovereignty",
+            &opts,
+            "Hold until 0.4.0",
+            "Good parity",
+            "CI green",
+            "exonovel",
+            "shared",
+            "/cms/docs/adr/002-data/002-iroh.md",
+            1734160000000000,
+            &deps,
+        );
+        assert!(md.contains("willow-namespace: exonovel"));
+        assert!(md.contains("willow-path: /cms/docs/adr/002-data/002-iroh.md"));
+        assert!(md.contains("## Considered Options"));
+        assert!(md.contains("- Option A — SPSC engine"));
+        assert!(md.contains("consulted: Rust WG"));
+        assert!(md.contains("informed: All contributors"));
+        assert!(md.contains("## Tooling Dependencies"));
+    }
+}
+

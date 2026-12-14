@@ -912,6 +912,34 @@ export async function scanToolUpgradesAndNews(triggerSource = 'manual'): Promise
   return activeScanPromise;
 }
 
+export async function scanToolUpgradesIfStale(
+  maxAgeMs = 6 * 60 * 60 * 1000,
+  triggerSource = 'startup'
+): Promise<{
+  tools: ToolUpgradeRecord[];
+  createdProposals: ToolUpgradeProposalRecord[];
+  workflowId: string | null;
+  skippedFresh: boolean;
+}> {
+  const status = await getToolUpgradeMonitorStatus().catch(() => null);
+  if (status && status.tools.length >= 6 && status.lastScanAt) {
+    const parsedMs = Date.parse(status.lastScanAt);
+    if (Number.isFinite(parsedMs) && Date.now() - parsedMs < maxAgeMs) {
+      return {
+        tools: status.tools,
+        createdProposals: [],
+        workflowId: null,
+        skippedFresh: true,
+      };
+    }
+  }
+  const fresh = await scanToolUpgradesAndNews(triggerSource);
+  return {
+    ...fresh,
+    skippedFresh: false,
+  };
+}
+
 export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]): Array<{
   proposalId: string;
   toolKey: string;

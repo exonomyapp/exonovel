@@ -1300,35 +1300,62 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
 
     const updated = await neonDb.updateSyncConsoleUiPrefsInDb({
       memSubTab: 'sessions',
-      memTimeWindow: '24h',
+      memTimeWindows: {
+        latency: '1h',
+        sessionEvents: '24h',
+        toolProposals: '7d',
+      },
       memExpandedServers: { 'ladybug-memory': true },
       memExpandedSessionEvents: { 'evt-1': true },
       indexedDocListCollapsed: true,
       indexedDocMode: 'edit',
+      indexedDocSplitPct: 38,
       memSelectedCrate: 'exonovel-server',
       ghExpandedCheckId: null,
       collapsedPanels: { 'panel-top-summary': true },
       openHelpPanels: { 'panel-top-summary': true },
     });
     assert.equal(updated.memSubTab, 'sessions');
-    assert.equal(updated.memTimeWindow, '24h');
+    assert.deepEqual(updated.memTimeWindows, {
+      services: 'all',
+      latency: '1h',
+      recentOps: 'all',
+      toolProposals: '7d',
+      sessionEvents: '24h',
+    });
     assert.deepEqual(updated.memExpandedServers, { 'ladybug-memory': true });
     assert.deepEqual(updated.memExpandedSessionEvents, { 'evt-1': true });
     assert.equal(updated.indexedDocListCollapsed, true);
     assert.equal(updated.indexedDocMode, 'edit');
+    assert.equal(updated.indexedDocSplitPct, 38);
     assert.equal(updated.memSelectedCrate, 'exonovel-server');
     assert.equal(updated.ghExpandedCheckId, null);
 
     const hydrated = await neonDb.getSyncConsoleUiPrefsFromDb();
     assert.equal(hydrated.memSubTab, 'sessions');
-    assert.equal(hydrated.memTimeWindow, '24h');
+    assert.deepEqual(hydrated.memTimeWindows, {
+      services: 'all',
+      latency: '1h',
+      recentOps: 'all',
+      toolProposals: '7d',
+      sessionEvents: '24h',
+    });
     assert.equal(hydrated.indexedDocMode, 'edit');
+    assert.equal(hydrated.indexedDocSplitPct, 38);
     assert.equal(hydrated.ghExpandedCheckId, null);
 
     const updatedWithCheck = await neonDb.updateSyncConsoleUiPrefsInDb({
       ghExpandedCheckId: 987654,
+      indexedDocSplitPct: 92,
+      memTimeWindows: {
+        recentOps: '30d',
+      },
     });
     assert.equal(updatedWithCheck.ghExpandedCheckId, 987654);
+    assert.equal(updatedWithCheck.indexedDocSplitPct, 75);
+    assert.equal(updatedWithCheck.memTimeWindows.latency, '1h');
+    assert.equal(updatedWithCheck.memTimeWindows.recentOps, '30d');
+    assert.equal(updatedWithCheck.memTimeWindows.sessionEvents, '24h');
 
     assert.equal(memoryBridge.resolveTimeWindowSinceIso('all'), null);
     const since1h = memoryBridge.resolveTimeWindowSinceIso('1h');
@@ -1380,6 +1407,286 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     } finally {
       fs.rmSync(infoDir, { recursive: true, force: true });
     }
+  });
+
+  it('persists durable engine operation history and coordinates concurrent DBOS file edit leases', async () => {
+    const neonDb = await import('../neonDb.js');
+    const sessionDbos = await import('../sessionDbos.js');
+
+    const opStore = new Map<string, Record<string, unknown>>();
+    const leaseStore = new Map<string, Record<string, unknown>>();
+    const sessionInserts: unknown[][] = [];
+
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('to_regclass')) {
+          return { rows: [{ reg: 'sync_console.session_events' }] };
+        }
+        if (sql.includes('INSERT INTO sync_console.memory_op_events')) {
+          const keys = (params[0] as string[]) || [];
+          const servers = (params[1] as string[]) || [];
+          const timestamps = (params[2] as string[]) || [];
+          const ops = (params[3] as string[]) || [];
+          const targets = (params[4] as string[]) || [];
+          const statuses = (params[5] as string[]) || [];
+          const durations = (params[6] as number[]) || [];
+          const details = (params[7] as Array<string | null>) || [];
+          let inserted = 0;
+          for (let i = 0; i < keys.length; i += 1) {
+            if (!opStore.has(keys[i])) {
+              opStore.set(keys[i], {
+                event_key: keys[i],
+                server: servers[i],
+                ts: timestamps[i],
+                op: ops[i],
+                target: targets[i],
+                status: statuses[i],
+                duration_ms: durations[i],
+                detail: details[i],
+              });
+              inserted += 1;
+            }
+          }
+          return { rows: [], rowCount: inserted };
+        }
+        if (sql.includes('FROM sync_console.memory_op_events')) {
+          return { rows: Array.from(opStore.values()).reverse() };
+        }
+        if (sql.includes('DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()')) {
+          return { rows: [] };
+        }
+        if (
+          sql.includes('SELECT') &&
+          sql.includes('FROM sync_console.file_leases') &&
+          sql.includes('file_path = ANY')
+        ) {
+          const requested = (params[0] as string[]) || [];
+          const rows = requested
+            .map((fp) => leaseStore.get(fp))
+            .filter((r): r is Record<string, unknown> => Boolean(r));
+          return { rows };
+        }
+        if (sql.includes('INSERT INTO sync_console.file_leases')) {
+          const files = (params[0] as string[]) || [];
+          const ownerEmail = String(params[1] || '');
+          const sessionId = String(params[2] || '');
+          const reason = String(params[3] || '');
+          const workflowId = params[4] ? String(params[4]) : null;
+          const expiresAt = String(params[5] || '');
+          const nowIso = new Date().toISOString();
+          const out: Record<string, unknown>[] = [];
+          for (const fp of files) {
+            const rec = {
+              file_path: fp,
+              owner_email: ownerEmail,
+              session_id: sessionId,
+              reason,
+              workflow_id: workflowId,
+              acquired_at: nowIso,
+              expires_at: expiresAt,
+            };
+            leaseStore.set(fp, rec);
+            out.push(rec);
+          }
+          return { rows: out };
+        }
+        if (sql.includes('DELETE FROM sync_console.file_leases')) {
+          const files = (params[0] as string[]) || [];
+          const ownerFilter = typeof params[1] === 'string' ? params[1].toLowerCase() : null;
+          const deleted: Array<{ file_path: string }> = [];
+          for (const fp of files) {
+            const cur = leaseStore.get(fp);
+            if (!cur) continue;
+            if (!ownerFilter || String(cur.owner_email || '').toLowerCase() === ownerFilter) {
+              leaseStore.delete(fp);
+              deleted.push({ file_path: fp });
+            }
+          }
+          return { rows: deleted };
+        }
+        if (sql.includes('FROM sync_console.file_leases')) {
+          return { rows: Array.from(leaseStore.values()) };
+        }
+        if (sql.includes('INSERT INTO sync_console.session_events')) {
+          sessionInserts.push(params);
+          return {
+            rows: [
+              {
+                id: sessionInserts.length,
+                event_id: params[0],
+                workflow_id: params[1],
+                author_email: params[2],
+                session_id: params[3],
+                action_type: params[4],
+                title: params[5],
+                summary: params[6],
+                files_changed: params[7],
+                status: params[9],
+                metadata: JSON.parse(String(params[10] || '{}')),
+                created_at: new Date().toISOString(),
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    } as never);
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+
+    const upsertedCount = await neonDb.upsertMemoryOpEventsInDb([
+      {
+        id: 'op-sync-1',
+        server: 'codebase-memory',
+        op: 'search_graph',
+        target: '.*Sync.*',
+        status: 'ok',
+        durationMs: 24,
+        ts: '2026-12-13T12:00:00.000Z',
+      },
+      {
+        id: 'op-sync-2',
+        server: 'codebase-memory',
+        op: 'search_graph',
+        target: '.*Sync.*',
+        status: 'ok',
+        durationMs: 24,
+        ts: '2026-12-13T12:00:00.000Z',
+      },
+    ]);
+    assert.equal(upsertedCount, 1);
+    const storedOps = await neonDb.listMemoryOpEventsFromDb(null, 50);
+    assert.equal(storedOps.length, 1);
+    assert.equal(storedOps[0]?.op, 'search_graph');
+    assert.equal(storedOps[0]?.target, '.*Sync.*');
+
+    const failNorm = sessionDbos.normalizeSessionEventInput({
+      authorEmail: 'tamiroslaw@gmail.com',
+      actionType: 'failed-attempt',
+      status: 'failed',
+      title: 'cargo check failure',
+      summary: 'Mismatched signal move before cloning Signal.',
+      metadata: { errorOutput: 'borrow of moved value' },
+    });
+    assert.equal(failNorm.actionType, 'failed-attempt');
+    assert.equal(failNorm.status, 'failed');
+
+    const claimed = await sessionDbos.acquireFileLease({
+      files: ['./crates/app/src/lib.rs', '/sync-console/src/App.tsx'],
+      ownerEmail: 'tamiroslaw@gmail.com',
+      reason: 'Split resize work',
+    });
+    assert.equal(claimed.leases.length, 2);
+    assert.equal(claimed.leases[0]?.filePath, 'crates/app/src/lib.rs');
+
+    await assert.rejects(
+      () =>
+        sessionDbos.acquireFileLease({
+          files: ['crates/app/src/lib.rs'],
+          ownerEmail: 'sibling@example.com',
+          reason: 'Conflicting edit',
+        }),
+      (err: unknown) =>
+        err instanceof sessionDbos.FileLeaseConflictError &&
+        err.statusCode === 409 &&
+        err.conflicts.length === 1
+    );
+
+    const active = await sessionDbos.listActiveFileLeases();
+    assert.equal(active.length, 2);
+
+    const released = await sessionDbos.releaseFileLease({
+      files: ['crates/app/src/lib.rs'],
+      ownerEmail: 'tamiroslaw@gmail.com',
+    });
+    assert.deepEqual(released.releasedPaths, ['crates/app/src/lib.rs']);
+    assert.equal((await sessionDbos.listActiveFileLeases()).length, 1);
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+  });
+
+  it('short-circuits ready schema checks, throttles non-forced lesson syncs, and skips fresh tool scans', async () => {
+    const neonDb = await import('../neonDb.ts');
+    const sessionDbos = await import('../sessionDbos.ts');
+    const memoryBridge = await import('../memoryBridge.ts');
+    const toolMonitor = await import('../toolMonitor.ts');
+
+    let ddlCount = 0;
+    let regclassCount = 0;
+    let lessonSelectCount = 0;
+    const nowIso = new Date().toISOString();
+    const freshTools = [
+      'dbos',
+      'ladybugdb',
+      'codebase-memory-mcp',
+      'opencode',
+      'pg',
+      'excalidraw-rs',
+    ].map((toolKey) => ({
+      tool_key: toolKey,
+      display_name: toolKey,
+      ecosystem: 'npm',
+      installed_version: '1.0.0',
+      installed_date: nowIso,
+      installed_commit: null,
+      latest_version: '1.0.0',
+      latest_date: nowIso,
+      latest_commit: null,
+      release_url: null,
+      release_title: null,
+      release_published_at: nowIso,
+      release_news: null,
+      upgrade_available: false,
+      checked_at: nowIso,
+    }));
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+    memoryBridge.__resetLessonSyncThrottleForTests();
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string) {
+        if (sql.includes('CREATE TABLE IF NOT EXISTS sync_console.session_events')) {
+          ddlCount += 1;
+          return { rows: [] };
+        }
+        if (sql.includes("to_regclass('dbos.workflow_status')")) {
+          regclassCount += 1;
+          return { rows: [{ reg: 'dbos.workflow_status' }] };
+        }
+        if (sql.includes('CREATE OR REPLACE VIEW sync_console.session_events_view')) {
+          return { rows: [] };
+        }
+        if (sql.includes('FROM sync_console.memory_lessons')) {
+          lessonSelectCount += 1;
+          return { rows: [] };
+        }
+        if (sql.includes('FROM sync_console.tool_upgrades')) {
+          return { rows: freshTools };
+        }
+        return { rows: [] };
+      },
+    } as never);
+
+    await sessionDbos.ensureSessionEventsSchema();
+    await sessionDbos.ensureSessionEventsSchema();
+    await sessionDbos.ensureSessionEventsSchema();
+    assert.equal(ddlCount, 1);
+    assert.equal(regclassCount, 1);
+
+    await memoryBridge.reconcileMemoryLessons(false);
+    await memoryBridge.reconcileMemoryLessons(false);
+    assert.equal(lessonSelectCount, 1);
+
+    await memoryBridge.reconcileMemoryLessons(true);
+    assert.equal(lessonSelectCount, 2);
+
+    const freshScan = await toolMonitor.scanToolUpgradesIfStale(6 * 60 * 60 * 1000, 'startup');
+    assert.equal(freshScan.skippedFresh, true);
+    assert.equal(freshScan.tools.length, 6);
+
+    memoryBridge.__resetLessonSyncThrottleForTests();
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
   });
 });
 

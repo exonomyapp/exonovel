@@ -5,8 +5,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import {
@@ -23,8 +25,10 @@ import {
   FileCode,
   FileText,
   GitBranch,
+  GripVertical,
   Image as ImageIcon,
   Layers,
+  Lock,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -329,9 +333,42 @@ export interface SessionEventsRuntimeStatus {
   lastError: string | null;
 }
 
+export interface FileLeaseRecord {
+  filePath: string;
+  ownerEmail: string;
+  sessionId: string;
+  reason: string;
+  workflowId: string | null;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
 type MemorySubTab = 'activity' | 'architecture' | 'docs' | 'lessons' | 'sessions';
 export type SyncConsoleTimeWindow = '1h' | '24h' | '7d' | '30d' | 'all';
+export const TIME_WINDOW_BLOCK_KEYS = [
+  'services',
+  'latency',
+  'recentOps',
+  'toolProposals',
+  'sessionEvents',
+] as const;
+export type SyncConsoleTimeWindowBlock = (typeof TIME_WINDOW_BLOCK_KEYS)[number];
+export type SyncConsoleTimeWindowsMap = Record<SyncConsoleTimeWindowBlock, SyncConsoleTimeWindow>;
 export type SyncConsoleDocMode = 'rendered' | 'raw' | 'edit';
+
+export const DEFAULT_TIME_WINDOWS: SyncConsoleTimeWindowsMap = {
+  services: 'all',
+  latency: 'all',
+  recentOps: 'all',
+  toolProposals: 'all',
+  sessionEvents: 'all',
+};
+
+function clampDocSplitPct(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 50;
+  return Math.max(25, Math.min(75, Math.round(num)));
+}
 
 const TIME_WINDOW_OPTIONS: Array<{ id: SyncConsoleTimeWindow; label: string }> = [
   { id: '1h', label: '1h' },
@@ -341,6 +378,26 @@ const TIME_WINDOW_OPTIONS: Array<{ id: SyncConsoleTimeWindow; label: string }> =
   { id: 'all', label: 'All' },
 ];
 
+function sanitizeTimeWindow(raw: unknown): SyncConsoleTimeWindow {
+  if (raw === '1h' || raw === '24h' || raw === '7d' || raw === '30d' || raw === 'all') {
+    return raw;
+  }
+  return 'all';
+}
+
+export function sanitizeTimeWindowsMap(raw: unknown): SyncConsoleTimeWindowsMap {
+  const out: SyncConsoleTimeWindowsMap = { ...DEFAULT_TIME_WINDOWS };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const src = raw as Record<string, unknown>;
+    for (const key of TIME_WINDOW_BLOCK_KEYS) {
+      if (key in src) {
+        out[key] = sanitizeTimeWindow(src[key]);
+      }
+    }
+  }
+  return out;
+}
+
 function resolveTimeWindowSinceMs(win: SyncConsoleTimeWindow): number | null {
   const now = Date.now();
   if (win === '1h') return now - 60 * 60 * 1000;
@@ -348,6 +405,56 @@ function resolveTimeWindowSinceMs(win: SyncConsoleTimeWindow): number | null {
   if (win === '7d') return now - 7 * 24 * 60 * 60 * 1000;
   if (win === '30d') return now - 30 * 24 * 60 * 60 * 1000;
   return null;
+}
+
+function filterEventsByTimeWindow(
+  events: McpActivityEvent[],
+  win: SyncConsoleTimeWindow
+): McpActivityEvent[] {
+  const sinceMs = resolveTimeWindowSinceMs(win);
+  if (!sinceMs) return events;
+  return events.filter((ev) => {
+    const ts = Date.parse(ev.ts || '');
+    return !Number.isNaN(ts) && ts >= sinceMs;
+  });
+}
+
+function TimeWindowSwitch({
+  value,
+  onChange,
+  label,
+}: {
+  value: SyncConsoleTimeWindow;
+  onChange: (next: SyncConsoleTimeWindow) => void;
+  label: string;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      onClick={(e) => e.stopPropagation()}
+      className="inline-flex items-center p-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] shrink-0"
+    >
+      {TIME_WINDOW_OPTIONS.map((opt) => {
+        const active = value === opt.id;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onChange(opt.id)}
+            className={`px-1.5 py-0.5 text-[10px] font-mono leading-none rounded transition-colors whitespace-nowrap shrink-0 ${
+              active
+                ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1D4ED8] dark:text-[#60A5FA] font-semibold shadow-xs'
+                : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 function formatToolDateAndCommit(
@@ -366,7 +473,7 @@ function formatToolDateAndCommit(
 
 export interface IndexedDocPrefs {
   memSubTab?: MemorySubTab;
-  memTimeWindow?: SyncConsoleTimeWindow;
+  memTimeWindows?: Partial<SyncConsoleTimeWindowsMap>;
   memExpandedServers?: Record<string, boolean>;
   memExpandedSessionEvents?: Record<string, boolean>;
   indexedDocPath: string | null;
@@ -375,6 +482,7 @@ export interface IndexedDocPrefs {
   indexedDocPaneOpen: boolean;
   indexedDocListCollapsed?: boolean;
   indexedDocMode?: SyncConsoleDocMode;
+  indexedDocSplitPct?: number;
   memSelectedCrate?: string;
   memQueryOpen?: boolean;
   memQueryEngine?: 'code' | 'docs';
@@ -573,6 +681,7 @@ interface CollapsibleSectionCardProps {
   title: string;
   headingLevel?: 'h2' | 'h3';
   titleClassName?: string;
+  leftAction?: ReactNode;
   icon?: ReactNode;
   rightMeta?: ReactNode;
   explanation: string;
@@ -580,6 +689,7 @@ interface CollapsibleSectionCardProps {
   helpOpen: boolean;
   onToggleCollapse: () => void;
   onToggleHelp: () => void;
+  layoutBreakpoint?: 'md' | 'lg';
   className?: string;
   expandedClassName?: string;
   children: ReactNode;
@@ -590,6 +700,7 @@ function CollapsibleSectionCard({
   title,
   headingLevel = 'h3',
   titleClassName = 'text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2]',
+  leftAction,
   icon,
   rightMeta,
   explanation,
@@ -597,16 +708,27 @@ function CollapsibleSectionCard({
   helpOpen,
   onToggleCollapse,
   onToggleHelp,
+  layoutBreakpoint = 'lg',
   className = '',
   expandedClassName = '',
   children,
 }: CollapsibleSectionCardProps) {
   const showDivider = helpOpen || !collapsed;
   const HeadingTag = headingLevel;
+  const selfStartClass = layoutBreakpoint === 'md' ? 'md:self-start' : 'lg:self-start';
+  const expandedLayoutClass =
+    layoutBreakpoint === 'md'
+      ? `${expandedClassName || 'md:h-full'} md:flex md:flex-col`
+      : `${expandedClassName || 'lg:h-full'} lg:flex lg:flex-col`;
+  const bodyFlexClass =
+    layoutBreakpoint === 'md'
+      ? 'min-w-0 flex-1 flex flex-col min-h-0'
+      : 'min-w-0 lg:flex-1 lg:flex lg:flex-col';
   return (
     <section
-      className={`rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-visible ${
-        collapsed ? 'lg:self-start' : `lg:h-full lg:flex lg:flex-col ${expandedClassName}`
+      id={id}
+      className={`min-w-0 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-visible ${
+        collapsed ? selfStartClass : expandedLayoutClass
       } ${className}`}
     >
       <div
@@ -614,7 +736,15 @@ function CollapsibleSectionCard({
           showDivider ? 'border-b border-[#E5E0D5] dark:border-[#262B36]' : 'rounded-b-lg'
         }`}
       >
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          {leftAction && (
+            <div
+              className="relative z-10 shrink-0 flex items-center"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {leftAction}
+            </div>
+          )}
           {icon}
           <HeadingTag className="min-w-0 flex items-center">
             <button
@@ -646,7 +776,7 @@ function CollapsibleSectionCard({
           </button>
         </div>
 
-        {rightMeta && <div className="relative z-10 shrink-0">{rightMeta}</div>}
+        {rightMeta && <div className="relative z-10 min-w-0 max-w-full shrink-0">{rightMeta}</div>}
       </div>
 
       {helpOpen && (
@@ -663,7 +793,7 @@ function CollapsibleSectionCard({
       )}
 
       {!collapsed && (
-        <div id={`${id}-body`} className="min-w-0 lg:flex-1 lg:flex lg:flex-col">
+        <div id={`${id}-body`} className={bodyFlexClass}>
           {children}
         </div>
       )}
@@ -682,8 +812,8 @@ export function MemoryToolingPanel({
   onPatchIndexedDocPrefs,
 }: MemoryToolingPanelProps) {
   const [subTab, setSubTab] = useState<MemorySubTab>(indexedDocPrefs.memSubTab || 'activity');
-  const [timeWindow, setTimeWindow] = useState<SyncConsoleTimeWindow>(
-    indexedDocPrefs.memTimeWindow || 'all'
+  const [blockWindows, setBlockWindows] = useState<SyncConsoleTimeWindowsMap>(() =>
+    sanitizeTimeWindowsMap(indexedDocPrefs.memTimeWindows)
   );
   const [status, setStatus] = useState<MemoryStatusSnapshot | null>(null);
   const [graph, setGraph] = useState<MemoryGraphPayload | null>(null);
@@ -716,6 +846,13 @@ export function MemoryToolingPanel({
   const [docListCollapsed, setDocListCollapsed] = useState<boolean>(
     Boolean(indexedDocPrefs.indexedDocListCollapsed)
   );
+  const [docSplitPct, setDocSplitPct] = useState<number>(() =>
+    clampDocSplitPct(indexedDocPrefs.indexedDocSplitPct)
+  );
+  const docSplitPctRef = useRef<number>(docSplitPct);
+  const docsSplitContainerRef = useRef<HTMLDivElement | null>(null);
+  const subTabRefs = useRef<Partial<Record<MemorySubTab, HTMLButtonElement | null>>>({});
+  const [draggingDocSplit, setDraggingDocSplit] = useState(false);
   const [openDoc, setOpenDoc] = useState<{
     path: string;
     content: string;
@@ -772,10 +909,13 @@ export function MemoryToolingPanel({
     [onPatchIndexedDocPrefs]
   );
 
-  const selectTimeWindow = useCallback(
-    (next: SyncConsoleTimeWindow) => {
-      setTimeWindow(next);
-      onPatchIndexedDocPrefs({ memTimeWindow: next });
+  const selectBlockTimeWindow = useCallback(
+    (block: SyncConsoleTimeWindowBlock, next: SyncConsoleTimeWindow) => {
+      setBlockWindows((prev) => {
+        const updated = { ...prev, [block]: next };
+        onPatchIndexedDocPrefs({ memTimeWindows: updated });
+        return updated;
+      });
     },
     [onPatchIndexedDocPrefs]
   );
@@ -892,7 +1032,16 @@ export function MemoryToolingPanel({
   const [newEventTitle, setNewEventTitle] = useState('');
   const [newEventSummary, setNewEventSummary] = useState('');
   const [newEventFiles, setNewEventFiles] = useState('');
+  const [newEventErrorOutput, setNewEventErrorOutput] = useState('');
+  const [newEventRejected, setNewEventRejected] = useState('');
+  const [newEventVerificationTarget, setNewEventVerificationTarget] = useState('');
   const [savingSessionEvent, setSavingSessionEvent] = useState(false);
+  const [activeLeases, setActiveLeases] = useState<FileLeaseRecord[]>([]);
+  const [leasesLoading, setLeasesLoading] = useState(false);
+  const [leaseFilePathInput, setLeaseFilePathInput] = useState('');
+  const [leaseReasonInput, setLeaseReasonInput] = useState('');
+  const [claimingLease, setClaimingLease] = useState(false);
+  const [releasingLeasePath, setReleasingLeasePath] = useState<string | null>(null);
   const [sqlInput, setSqlInput] = useState(
     `SELECT id, author_email, action_type, title, status, workflow_id, dbos_workflow_status, created_at\nFROM sync_console.session_events_view\nORDER BY created_at DESC;`
   );
@@ -998,7 +1147,7 @@ export function MemoryToolingPanel({
         const actions = opts?.actionTypes ?? sessionSelectedActions;
         const q = opts?.q ?? sessionSearchQuery;
         const sort = opts?.sort ?? sessionSort;
-        const win = opts?.window ?? timeWindow;
+        const win = opts?.window ?? blockWindows.sessionEvents;
         if (author.trim()) params.set('authorEmail', author.trim());
         if (actions.length > 0) params.set('actionType', actions.join(','));
         if (q.trim()) params.set('q', q.trim());
@@ -1040,8 +1189,102 @@ export function MemoryToolingPanel({
         // Handled cleanly in session panel
       }
     },
-    [authFetch, sessionAuthorFilter, sessionSearchQuery, sessionSelectedActions, sessionSort, timeWindow]
+    [
+      authFetch,
+      sessionAuthorFilter,
+      sessionSearchQuery,
+      sessionSelectedActions,
+      sessionSort,
+      blockWindows.sessionEvents,
+    ]
   );
+
+  const loadActiveLeases = useCallback(async () => {
+    setLeasesLoading(true);
+    try {
+      const res = await authFetch('/api/admin/memory/leases', { cache: 'no-store' });
+      if (!mountedRef.current || !res.ok) return;
+      const data = await tryReadJsonSafe<{ ok?: boolean; leases?: FileLeaseRecord[] }>(res);
+      if (data?.ok && Array.isArray(data.leases) && mountedRef.current) {
+        setActiveLeases(data.leases);
+      }
+    } catch {
+      // Non-fatal lease refresh
+    } finally {
+      if (mountedRef.current) setLeasesLoading(false);
+    }
+  }, [authFetch]);
+
+  const handleClaimLease = async (e: FormEvent) => {
+    e.preventDefault();
+    const files = leaseFilePathInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (claimingLease || files.length === 0) return;
+    setClaimingLease(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/admin/memory/leases/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files,
+          ownerEmail: (newEventAuthor || defaultAuthorEmail || '').trim() || undefined,
+          reason: leaseReasonInput.trim(),
+        }),
+      });
+      const data =
+        (await tryReadJsonSafe<{ ok?: boolean; leases?: FileLeaseRecord[]; error?: string }>(
+          res
+        )) || {};
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Unable to claim edit lease.');
+      }
+      setLeaseFilePathInput('');
+      setLeaseReasonInput('');
+      setNotice(
+        `Reserved ${files.length} edit ${files.length === 1 ? 'lease' : 'leases'} cleanly.`
+      );
+      await Promise.all([loadActiveLeases(), loadSessionEvents({ silent: true })]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to acquire edit lease.');
+    } finally {
+      setClaimingLease(false);
+    }
+  };
+
+  const handleReleaseLease = async (filePath: string, ownerEmail?: string) => {
+    if (releasingLeasePath) return;
+    setReleasingLeasePath(filePath);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/admin/memory/leases/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files: [filePath],
+          ownerEmail: ownerEmail || newEventAuthor || defaultAuthorEmail || undefined,
+          force: true,
+        }),
+      });
+      const data =
+        (await tryReadJsonSafe<{ ok?: boolean; releasedPaths?: string[]; error?: string }>(
+          res
+        )) || {};
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Unable to release edit lease.');
+      }
+      setNotice(`Released edit lease on ${filePath}.`);
+      await Promise.all([loadActiveLeases(), loadSessionEvents({ silent: true })]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to release edit lease.');
+    } finally {
+      setReleasingLeasePath(null);
+    }
+  };
 
   // Close actions multi-select menu on outside click or Escape
   useEffect(() => {
@@ -1087,7 +1330,7 @@ export function MemoryToolingPanel({
         const [statusRes, graphRes, actRes, toolsRes] = await Promise.all([
           authFetch('/api/admin/memory/status', { cache: 'no-store' }),
           authFetch('/api/admin/memory/graph', { cache: 'no-store' }),
-          authFetch(`/api/admin/memory/activity?window=${encodeURIComponent(timeWindow)}`, {
+          authFetch('/api/admin/memory/activity?window=all', {
             cache: 'no-store',
           }),
           authFetch('/api/admin/memory/tool-upgrades', { cache: 'no-store' }),
@@ -1141,19 +1384,21 @@ export function MemoryToolingPanel({
         setError(err instanceof Error ? err.message : 'Unable to load memory telemetry.');
       }
     },
-    [authFetch, indexedDocPrefs.memSelectedCrate, timeWindow]
+    [authFetch, indexedDocPrefs.memSelectedCrate]
   );
 
   useEffect(() => {
     if (!visible) return;
     void loadAll(false);
     void loadSessionEvents({ silent: true });
-  }, [visible, refreshTrigger, loadAll, loadSessionEvents]);
+    void loadActiveLeases();
+  }, [visible, refreshTrigger, loadAll, loadSessionEvents, loadActiveLeases]);
 
   useEffect(() => {
     if (!visible || subTab !== 'sessions') return;
     void loadSessionEvents({ silent: true });
-  }, [visible, subTab, loadSessionEvents]);
+    void loadActiveLeases();
+  }, [visible, subTab, loadSessionEvents, loadActiveLeases]);
 
   useEffect(() => {
     if (!visible) return;
@@ -1161,6 +1406,7 @@ export function MemoryToolingPanel({
       if (document.hidden) return;
       void loadAll(true);
       void loadSessionEvents({ silent: true });
+      void loadActiveLeases();
     };
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('focus', handleVisibilityOrFocus);
@@ -1169,6 +1415,7 @@ export function MemoryToolingPanel({
       void loadAll(true);
       if (subTab === 'sessions') {
         void loadSessionEvents({ silent: true });
+        void loadActiveLeases();
       }
     }, 30_000);
     return () => {
@@ -1176,7 +1423,7 @@ export function MemoryToolingPanel({
       window.removeEventListener('focus', handleVisibilityOrFocus);
       window.clearInterval(timer);
     };
-  }, [visible, subTab, loadAll, loadSessionEvents]);
+  }, [visible, subTab, loadAll, loadSessionEvents, loadActiveLeases]);
 
   // Listen to SSE memory progress & workspace change updates when this panel is visible
   useEffect(() => {
@@ -1228,6 +1475,7 @@ export function MemoryToolingPanel({
               } else if (currentEvent === 'update') {
                 void loadAll(true);
                 void loadSessionEvents({ silent: true });
+                void loadActiveLeases();
               }
               currentEvent = 'message';
               dataLines = [];
@@ -1249,7 +1497,7 @@ export function MemoryToolingPanel({
       active = false;
       controller.abort();
     };
-  }, [visible, getToken, loadAll, loadSessionEvents]);
+  }, [visible, getToken, loadAll, loadSessionEvents, loadActiveLeases]);
 
   const handleManualSync = async () => {
     if (syncing) return;
@@ -1330,6 +1578,16 @@ export function MemoryToolingPanel({
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const metadata: Record<string, string> = {};
+      if (newEventErrorOutput.trim()) {
+        metadata.errorOutput = newEventErrorOutput.trim();
+      }
+      if (newEventRejected.trim()) {
+        metadata.rejectedAlternatives = newEventRejected.trim();
+      }
+      if (newEventVerificationTarget.trim()) {
+        metadata.verificationTarget = newEventVerificationTarget.trim();
+      }
       const res = await authFetch('/api/admin/memory/session-events', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1340,6 +1598,7 @@ export function MemoryToolingPanel({
           title: newEventTitle.trim(),
           summary: newEventSummary.trim(),
           filesChanged,
+          ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
         }),
       });
       const data =
@@ -1355,6 +1614,9 @@ export function MemoryToolingPanel({
       setNewEventTitle('');
       setNewEventSummary('');
       setNewEventFiles('');
+      setNewEventErrorOutput('');
+      setNewEventRejected('');
+      setNewEventVerificationTarget('');
       setNotice(
         data.workflowId
           ? `Recorded session event via DBOS workflow ${data.workflowId}.`
@@ -1483,8 +1745,8 @@ export function MemoryToolingPanel({
     if (indexedDocPrefs.memSubTab) {
       setSubTab(indexedDocPrefs.memSubTab);
     }
-    if (indexedDocPrefs.memTimeWindow) {
-      setTimeWindow(indexedDocPrefs.memTimeWindow);
+    if (indexedDocPrefs.memTimeWindows) {
+      setBlockWindows(sanitizeTimeWindowsMap(indexedDocPrefs.memTimeWindows));
     }
     if (
       indexedDocPrefs.memExpandedServers &&
@@ -1506,6 +1768,11 @@ export function MemoryToolingPanel({
     }
     if (indexedDocPrefs.indexedDocMode) {
       setDocMode(indexedDocPrefs.indexedDocMode);
+    }
+    if (typeof indexedDocPrefs.indexedDocSplitPct === 'number') {
+      const nextPct = clampDocSplitPct(indexedDocPrefs.indexedDocSplitPct);
+      docSplitPctRef.current = nextPct;
+      setDocSplitPct(nextPct);
     }
     if (typeof indexedDocPrefs.memSelectedCrate === 'string' && indexedDocPrefs.memSelectedCrate) {
       setSelectedCrate(indexedDocPrefs.memSelectedCrate);
@@ -1546,6 +1813,69 @@ export function MemoryToolingPanel({
     };
   }, []);
 
+  const commitDocSplitPct = useCallback(
+    (nextPct: number) => {
+      const clamped = clampDocSplitPct(nextPct);
+      docSplitPctRef.current = clamped;
+      setDocSplitPct(clamped);
+      onPatchIndexedDocPrefs({ indexedDocSplitPct: clamped });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const handleDocsSplitPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const container = docsSplitContainerRef.current;
+      if (!container) return;
+      e.preventDefault();
+      setDraggingDocSplit(true);
+
+      const updateFromClientX = (clientX: number) => {
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const rawPct = ((clientX - rect.left) / rect.width) * 100;
+        const clamped = clampDocSplitPct(rawPct);
+        docSplitPctRef.current = clamped;
+        setDocSplitPct(clamped);
+      };
+
+      updateFromClientX(e.clientX);
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        updateFromClientX(moveEvent.clientX);
+      };
+      const onPointerUp = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        setDraggingDocSplit(false);
+        onPatchIndexedDocPrefs({ indexedDocSplitPct: docSplitPctRef.current });
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const handleDocsSplitKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        commitDocSplitPct(docSplitPctRef.current - 2);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        commitDocSplitPct(docSplitPctRef.current + 2);
+      } else if (e.key === 'Home' || e.key === 'End' || e.key === 'Enter') {
+        e.preventDefault();
+        commitDocSplitPct(50);
+      }
+    },
+    [commitDocSplitPct]
+  );
+
   const handleDocSearchChange = (value: string) => {
     setDocSearch(value);
     if (docSearchTimerRef.current !== null) {
@@ -1563,12 +1893,56 @@ export function MemoryToolingPanel({
     onPatchIndexedDocPrefs({ indexedDocKind: nextKind });
   };
 
+  const ensureDocPanelsExpanded = useCallback(
+    (targets: { docsList?: boolean; docViewer?: boolean }): Partial<IndexedDocPrefs> => {
+      let changed = false;
+      const next = { ...collapsedPanels };
+      if (targets.docsList && next['docsList']) {
+        next['docsList'] = false;
+        changed = true;
+      }
+      if (targets.docViewer && next['docViewer']) {
+        next['docViewer'] = false;
+        changed = true;
+      }
+      if (!changed) return {};
+      setCollapsedPanels(next);
+      return { collapsedPanels: next };
+    },
+    [collapsedPanels]
+  );
+
   const loadDocImmediate = useCallback(
     async (
       docPath: string,
       opts?: { preserveCollapsed?: boolean; openPane?: boolean; persistSelection?: boolean }
     ) => {
-      if (inFlightDocPathRef.current === docPath) return;
+      const panelPatch = opts?.openPane
+        ? ensureDocPanelsExpanded({
+            docViewer: true,
+            docsList: !opts?.preserveCollapsed,
+          })
+        : {};
+      if (inFlightDocPathRef.current === docPath) {
+        if (opts?.openPane) {
+          setSelectedDocPath(docPath);
+          setDocPaneOpen(true);
+          if (!opts?.preserveCollapsed) {
+            setDocListCollapsed(false);
+          }
+          if (opts?.persistSelection !== false) {
+            onPatchIndexedDocPrefs({
+              indexedDocPath: docPath,
+              indexedDocPaneOpen: true,
+              ...(!opts?.preserveCollapsed ? { indexedDocListCollapsed: false } : {}),
+              ...panelPatch,
+            });
+          } else if (Object.keys(panelPatch).length > 0) {
+            onPatchIndexedDocPrefs(panelPatch);
+          }
+        }
+        return;
+      }
       inFlightDocPathRef.current = docPath;
       setLoadingDoc(true);
       setError(null);
@@ -1580,13 +1954,17 @@ export function MemoryToolingPanel({
         setDocPaneOpen(true);
       }
       if (!opts?.preserveCollapsed) {
-        updateDocListCollapsed(false);
+        setDocListCollapsed(false);
       }
       if (opts?.persistSelection !== false) {
         onPatchIndexedDocPrefs({
           indexedDocPath: docPath,
           ...(opts?.openPane ? { indexedDocPaneOpen: true } : {}),
+          ...(!opts?.preserveCollapsed ? { indexedDocListCollapsed: false } : {}),
+          ...panelPatch,
         });
+      } else if (Object.keys(panelPatch).length > 0) {
+        onPatchIndexedDocPrefs(panelPatch);
       }
       try {
         const res = await authFetch(
@@ -1619,20 +1997,47 @@ export function MemoryToolingPanel({
         setLoadingDoc(false);
       }
     },
-    [authFetch, onPatchIndexedDocPrefs, updateDocListCollapsed]
+    [authFetch, ensureDocPanelsExpanded, onPatchIndexedDocPrefs]
   );
+
+  const closeDocViewerPane = useCallback(() => {
+    const panelPatch = ensureDocPanelsExpanded({ docsList: true });
+    setPendingDocAction(null);
+    setDocSaveNotice(null);
+    setDocSaveError(null);
+    setDocListCollapsed(false);
+    setDocPaneOpen(false);
+    onPatchIndexedDocPrefs({
+      indexedDocPaneOpen: false,
+      indexedDocListCollapsed: false,
+      ...panelPatch,
+    });
+  }, [ensureDocPanelsExpanded, onPatchIndexedDocPrefs]);
 
   const handleRequestCloseDoc = () => {
     if (isDocDirty) {
       setPendingDocAction({ type: 'close' });
       return;
     }
-    setPendingDocAction(null);
-    setDocSaveNotice(null);
-    setDocSaveError(null);
-    updateDocListCollapsed(false);
-    setDocPaneOpen(false);
-    onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
+    closeDocViewerPane();
+  };
+
+  const handleExpandDocsListSplit = () => {
+    const panelPatch = ensureDocPanelsExpanded({ docsList: true, docViewer: true });
+    setDocListCollapsed(false);
+    onPatchIndexedDocPrefs({
+      indexedDocListCollapsed: false,
+      ...panelPatch,
+    });
+  };
+
+  const handleCollapseDocsList = () => {
+    const panelPatch = ensureDocPanelsExpanded({ docViewer: true });
+    setDocListCollapsed(true);
+    onPatchIndexedDocPrefs({
+      indexedDocListCollapsed: true,
+      ...panelPatch,
+    });
   };
 
   const handleOpenSelectedPane = async (targetMode?: 'rendered' | 'raw' | 'edit') => {
@@ -1642,9 +2047,16 @@ export function MemoryToolingPanel({
     if (targetMode) {
       selectDocMode(targetMode);
     }
+    const panelPatch = ensureDocPanelsExpanded({ docsList: true, docViewer: true });
     setDocPaneOpen(true);
-    updateDocListCollapsed(false);
-    onPatchIndexedDocPrefs({ indexedDocPath: targetPath, indexedDocPaneOpen: true });
+    setDocListCollapsed(false);
+    onPatchIndexedDocPrefs({
+      indexedDocPath: targetPath,
+      indexedDocPaneOpen: true,
+      indexedDocListCollapsed: false,
+      ...(targetMode ? { indexedDocMode: targetMode } : {}),
+      ...panelPatch,
+    });
     if (!openDoc || openDoc.path !== targetPath) {
       await loadDocImmediate(targetPath, { openPane: true });
     } else if (targetMode === 'edit' && !isDocDirty) {
@@ -1658,13 +2070,25 @@ export function MemoryToolingPanel({
   ) => {
     if (opts?.fromArchMap) {
       selectSubTab('docs');
-      updateDocListCollapsed(false);
+      setDocListCollapsed(false);
     }
+    const preserveListCollapse = Boolean(opts?.fromViewer && docListCollapsed);
     if (selectedDocPath === docPath && openDoc?.path === docPath) {
-      if (!docPaneOpen) {
+      const panelPatch = ensureDocPanelsExpanded({
+        docViewer: true,
+        docsList: !preserveListCollapse,
+      });
+      if (!docPaneOpen || Object.keys(panelPatch).length > 0 || (opts?.fromArchMap && docListCollapsed)) {
         setDocPaneOpen(true);
-        updateDocListCollapsed(false);
-        onPatchIndexedDocPrefs({ indexedDocPath: docPath, indexedDocPaneOpen: true });
+        if (!preserveListCollapse) {
+          setDocListCollapsed(false);
+        }
+        onPatchIndexedDocPrefs({
+          indexedDocPath: docPath,
+          indexedDocPaneOpen: true,
+          ...(!preserveListCollapse ? { indexedDocListCollapsed: false } : {}),
+          ...panelPatch,
+        });
       }
       return;
     }
@@ -1673,7 +2097,7 @@ export function MemoryToolingPanel({
       return;
     }
     await loadDocImmediate(docPath, {
-      preserveCollapsed: Boolean(opts?.fromViewer && docListCollapsed),
+      preserveCollapsed: preserveListCollapse,
       openPane: true,
     });
   };
@@ -1717,10 +2141,7 @@ export function MemoryToolingPanel({
       );
       void loadAll(true);
       if (afterAction?.type === 'close') {
-        setPendingDocAction(null);
-        updateDocListCollapsed(false);
-        setDocPaneOpen(false);
-        onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
+        closeDocViewerPane();
       } else if (afterAction?.type === 'switch') {
         setPendingDocAction(null);
         await loadDocImmediate(afterAction.path, { openPane: true });
@@ -1934,13 +2355,55 @@ export function MemoryToolingPanel({
     return { crate, deps, usedBy, upstream, governsDocs };
   }, [graph, selectedCrate]);
 
-  const opBreakdown = useMemo(() => {
+  const latencyWindowEvents = useMemo(
+    () => filterEventsByTimeWindow(activity?.events || [], blockWindows.latency),
+    [activity?.events, blockWindows.latency]
+  );
+
+  const queryBenchMetrics = useMemo<RetrievalMetrics>(() => {
     const events = activity?.events || [];
+    const memoryCalls = events.filter(
+      (e) => e.server === 'ladybug-memory' || e.server === 'codebase-memory'
+    );
+    const successfulCalls = memoryCalls.filter((e) => e.status === 'ok').length;
+    const failedCalls = memoryCalls.length - successfulCalls;
+    const decisionCallsList = events.filter(
+      (e) => e.server === 'decision-model' || (e.op || '').toLowerCase().includes('decide')
+    );
+    return {
+      totalMemoryCalls: memoryCalls.length,
+      successfulCalls,
+      failedCalls,
+      hitRatePct:
+        memoryCalls.length > 0 ? Math.round((successfulCalls / memoryCalls.length) * 100) : null,
+      decisionCalls: decisionCallsList.length,
+      decisionAvgMs:
+        decisionCallsList.length > 0
+          ? Math.round(
+              decisionCallsList.reduce((s, e) => s + (e.durationMs || 0), 0) /
+                decisionCallsList.length
+            )
+          : null,
+      avgLookupMs:
+        memoryCalls.length > 0
+          ? Math.round(
+              memoryCalls.reduce((s, e) => s + (e.durationMs || 0), 0) / memoryCalls.length
+            )
+          : null,
+    };
+  }, [activity?.events]);
+
+  const recentOpsEvents = useMemo(
+    () => filterEventsByTimeWindow(activity?.events || [], blockWindows.recentOps),
+    [activity?.events, blockWindows.recentOps]
+  );
+
+  const opBreakdown = useMemo(() => {
     let reads = 0;
     let writes = 0;
     let decisions = 0;
     let discovery = 0;
-    for (const ev of events) {
+    for (const ev of latencyWindowEvents) {
       const op = ev.op.toLowerCase();
       if (ev.server === 'decision-model' || op.includes('decide')) {
         decisions += 1;
@@ -1953,25 +2416,33 @@ export function MemoryToolingPanel({
       }
     }
     const total = Math.max(1, reads + writes + decisions + discovery);
-    return { reads, writes, decisions, discovery, total, hasAny: events.length > 0 };
-  }, [activity?.events]);
+    return { reads, writes, decisions, discovery, total, hasAny: latencyWindowEvents.length > 0 };
+  }, [latencyWindowEvents]);
 
   const subTabs: Array<{ id: MemorySubTab; label: string; count?: number }> = [
     { id: 'activity', label: 'Activity & Services' },
-    { id: 'architecture', label: 'Architecture Map', count: graph?.crates.length },
-    { id: 'docs', label: 'Indexed Docs', count: graph?.docs.length },
-    { id: 'lessons', label: 'Lessons & Cross-Account', count: graph?.lessons.length },
+    { id: 'architecture', label: 'Architecture Map', count: graph?.crates?.length },
+    { id: 'docs', label: 'Indexed Docs', count: graph?.docs?.length },
+    { id: 'lessons', label: 'Lessons & Cross-Account', count: graph?.lessons?.length },
     { id: 'sessions', label: 'Session History', count: sessionEvents.length },
   ];
 
   const handleSubTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let targetIdx: number | null = null;
     if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      selectSubTab(subTabs[(idx + 1) % subTabs.length].id);
+      targetIdx = (idx + 1) % subTabs.length;
     } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      selectSubTab(subTabs[(idx - 1 + subTabs.length) % subTabs.length].id);
+      targetIdx = (idx - 1 + subTabs.length) % subTabs.length;
+    } else if (e.key === 'Home') {
+      targetIdx = 0;
+    } else if (e.key === 'End') {
+      targetIdx = subTabs.length - 1;
     }
+    if (targetIdx === null) return;
+    e.preventDefault();
+    const nextTabId = subTabs[targetIdx].id;
+    selectSubTab(nextTabId);
+    subTabRefs.current[nextTabId]?.focus();
   };
 
   const progress = status?.progress;
@@ -1983,8 +2454,8 @@ export function MemoryToolingPanel({
   );
   const tiers = status?.modelTiers || {};
   const latencyEvents = useMemo(
-    () => (activity?.events || []).slice(0, 16).reverse(),
-    [activity?.events]
+    () => latencyWindowEvents.slice(0, 16).reverse(),
+    [latencyWindowEvents]
   );
   const maxLatencyMs = Math.max(
     1,
@@ -2082,6 +2553,11 @@ export function MemoryToolingPanel({
       'decision',
       'discussion',
       'work',
+      'failed-attempt',
+      'troubleshooting',
+      'verification',
+      'lease-claim',
+      'lease-release',
       'schema',
       'doc-edit',
       'sync-push',
@@ -2449,34 +2925,6 @@ export function MemoryToolingPanel({
                       </span>
                     )}
                   </span>
-                  <span>·</span>
-                  <span className="inline-flex items-center gap-1">
-                    <span>Window:</span>
-                    <span
-                      role="group"
-                      aria-label="Global telemetry time window"
-                      className="inline-flex items-center rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] p-0.5"
-                    >
-                      {TIME_WINDOW_OPTIONS.map((opt) => {
-                        const active = timeWindow === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => selectTimeWindow(opt.id)}
-                            className={`px-1.5 py-0.5 text-[10px] leading-none rounded transition-colors ${
-                              active
-                                ? 'bg-[#1D4ED8] text-white font-semibold'
-                                : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </span>
-                  </span>
                   {sessionRuntime?.lastError && (
                     <>
                       <span>·</span>
@@ -2536,6 +2984,9 @@ export function MemoryToolingPanel({
           return (
             <button
               key={t.id}
+              ref={(el) => {
+                subTabRefs.current[t.id] = el;
+              }}
               id={`mem-subtab-${t.id}`}
               role="tab"
               type="button"
@@ -2575,9 +3026,16 @@ export function MemoryToolingPanel({
           title="Active Knowledge, Symbol & Decision Services"
           icon={<Activity className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
           rightMeta={
-            <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-              Checked {formatClock(activity?.checkedAt)}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                Checked {formatClock(activity?.checkedAt)}
+              </span>
+              <TimeWindowSwitch
+                value={blockWindows.services}
+                onChange={(next) => selectBlockTimeWindow('services', next)}
+                label="Active services telemetry time window"
+              />
+            </div>
           }
           explanation="Tracks live agent engagement and runtime readiness across the docs graph, source symbol indexer, and local decision classifier. Comparing last operation timestamps and execution durations distinguishes agents actively querying structural memory from stalled tooling that forces agents back to slow trial-and-error file scans."
           collapsed={Boolean(collapsedPanels['engines'])}
@@ -2593,6 +3051,17 @@ export function MemoryToolingPanel({
                 status?.toolVersions || activity?.toolVersions,
                 activity?.servers
               );
+              const srvBaseEvents =
+                srv.recentEvents.length > 0
+                  ? srv.recentEvents
+                  : srv.lastEvent
+                    ? [srv.lastEvent]
+                    : [];
+              const srvWindowEvents = filterEventsByTimeWindow(
+                srvBaseEvents,
+                blockWindows.services
+              );
+              const srvLastEvent = srvWindowEvents[0] ?? null;
               return (
                 <div key={srv.name} className="text-xs">
                   <button
@@ -2622,9 +3091,11 @@ export function MemoryToolingPanel({
                     </div>
 
                     <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap shrink-0">
-                      {srv.lastEvent
-                        ? `${srv.lastEvent.op} · ${srv.lastEvent.durationMs}ms · ${formatClock(srv.lastEvent.ts)}`
-                        : 'standing by'}
+                      {srvLastEvent
+                        ? `${srvLastEvent.op} · ${srvLastEvent.durationMs}ms · ${formatClock(srvLastEvent.ts)}`
+                        : blockWindows.services === 'all'
+                          ? 'standing by'
+                          : `no ops in ${blockWindows.services}`}
                     </span>
                   </button>
 
@@ -2651,12 +3122,13 @@ export function MemoryToolingPanel({
                           </span>
                         </div>
                       </div>
-                      {srv.recentEvents.length > 0 && (
+                      {srvWindowEvents.length > 0 ? (
                         <div className="pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 space-y-1">
                           <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
                             Recent {engineMeta.operationalLabel} operations
+                            {blockWindows.services !== 'all' ? ` (${blockWindows.services})` : ''}
                           </div>
-                          {srv.recentEvents.slice(0, 5).map((ev) => (
+                          {srvWindowEvents.slice(0, 5).map((ev) => (
                             <div
                               key={ev.id}
                               className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
@@ -2676,6 +3148,12 @@ export function MemoryToolingPanel({
                             </div>
                           ))}
                         </div>
+                      ) : (
+                        blockWindows.services !== 'all' && (
+                          <div className="pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                            No operations recorded within the last {blockWindows.services}.
+                          </div>
+                        )
                       )}
                     </div>
                   )}
@@ -2840,10 +3318,16 @@ export function MemoryToolingPanel({
             id="panel-latency"
             title="Live Operation Latency & Intent Mix"
             rightMeta={
-              <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                Last {Math.min(16, activity?.events.length ?? 0)} ops
-                {timeWindow !== 'all' ? ` · ${timeWindow}` : ''}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                  Last {Math.min(16, latencyWindowEvents.length)} ops
+                </span>
+                <TimeWindowSwitch
+                  value={blockWindows.latency}
+                  onChange={(next) => selectBlockTimeWindow('latency', next)}
+                  label="Live operation latency time window"
+                />
+              </div>
             }
             explanation="Diagnostic profile of how coding agents actually interact with memory tools rather than passive uptime. A healthy Reads-and-Decisions share shows agents verifying call paths, checking docs, and offloading binary routing before writing code, while Write-heavy bursts indicate index churn and millisecond latency spikes expose tool bottlenecks slowing multi-step agent turns."
             collapsed={Boolean(collapsedPanels['latency'])}
@@ -2854,7 +3338,9 @@ export function MemoryToolingPanel({
             <div className="p-3.5 space-y-3 lg:flex-1 lg:flex lg:flex-col">
               {latencyEvents.length === 0 ? (
                 <div className="py-10 lg:flex-1 flex items-center justify-center text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                  No live operations recorded yet in this container session.
+                  {blockWindows.latency === 'all'
+                    ? 'No live operations recorded yet in this container session.'
+                    : `No operations recorded within the last ${blockWindows.latency}.`}
                 </div>
               ) : (
                 <div className="space-y-3 lg:flex-1 lg:flex lg:flex-col">
@@ -2962,9 +3448,9 @@ export function MemoryToolingPanel({
                       </div>
                     </div>
 
-                    <div className="mt-1.5 pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
+                    <div className="mt-1.5 pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
                       <span className="shrink-0">Peak {maxLatencyMs}ms</span>
-                      <div className="flex items-center gap-3 min-w-0 whitespace-nowrap">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
                         <span className="inline-flex items-center gap-1.5 shrink-0">
                           <span
                             className="inline-block w-2 h-2 rounded-full bg-[#059669]"
@@ -3179,13 +3665,16 @@ export function MemoryToolingPanel({
             title="Decision & Live Query Bench"
             icon={<Search className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
             rightMeta={
-              <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                Hit rate{' '}
-                {activity?.retrievalMetrics.hitRatePct !== null &&
-                activity?.retrievalMetrics.hitRatePct !== undefined
-                  ? `${activity.retrievalMetrics.hitRatePct}%`
-                  : '—'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                <span>
+                  Hit rate{' '}
+                  {queryBenchMetrics.hitRatePct !== null
+                    ? `${queryBenchMetrics.hitRatePct}%`
+                    : '—'}
+                </span>
+                <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
+                <span>All tracked lookups</span>
+              </div>
             }
             explanation="Quantifies memory retrieval effectiveness for autonomous turns and lets developers reproduce exact agent lookups. High hit rates and low lookup latency confirm agents locate symbols and rules on first attempt instead of wasting context tokens on repeated grep searches; the interactive harnesses test local classifier calibration and verify the exact query results returned to agents."
             collapsed={Boolean(collapsedPanels['queryBench'])}
@@ -3200,9 +3689,9 @@ export function MemoryToolingPanel({
                     Index Lookups
                   </div>
                   <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    {activity?.retrievalMetrics.totalMemoryCalls ?? 0}{' '}
+                    {queryBenchMetrics.totalMemoryCalls}{' '}
                     <span className="font-normal text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                      ({activity?.retrievalMetrics.successfulCalls ?? 0} ok)
+                      ({queryBenchMetrics.successfulCalls} ok)
                     </span>
                   </div>
                 </div>
@@ -3211,9 +3700,8 @@ export function MemoryToolingPanel({
                     Avg Lookup Speed
                   </div>
                   <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    {activity?.retrievalMetrics.avgLookupMs !== null &&
-                    activity?.retrievalMetrics.avgLookupMs !== undefined
-                      ? `${activity.retrievalMetrics.avgLookupMs}ms`
+                    {queryBenchMetrics.avgLookupMs !== null
+                      ? `${queryBenchMetrics.avgLookupMs}ms`
                       : '—'}
                   </div>
                 </div>
@@ -3222,11 +3710,10 @@ export function MemoryToolingPanel({
                     Decision Calls
                   </div>
                   <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                    {activity?.retrievalMetrics.decisionCalls ?? 0}{' '}
+                    {queryBenchMetrics.decisionCalls}{' '}
                     <span className="font-normal text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                      {activity?.retrievalMetrics.decisionAvgMs !== null &&
-                      activity?.retrievalMetrics.decisionAvgMs !== undefined
-                        ? `(${activity.retrievalMetrics.decisionAvgMs}ms)`
+                      {queryBenchMetrics.decisionAvgMs !== null
+                        ? `(${queryBenchMetrics.decisionAvgMs}ms)`
                         : ''}
                     </span>
                   </div>
@@ -3457,30 +3944,38 @@ export function MemoryToolingPanel({
           </CollapsibleSectionCard>
         </div>
 
-        {/* Panel 6: Recent Index & Decision Operations */}
+        {/* Panel 6: Index & Decision Operations History */}
         <CollapsibleSectionCard
           id="panel-recent-ops"
-          title="Recent Index & Decision Operations"
+          title="Index & Decision Operations History"
           icon={<Terminal className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] shrink-0" />}
           rightMeta={
-            <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-              {activity?.events.length ?? 0} events
-              {timeWindow !== 'all' ? ` · ${timeWindow}` : ''}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                {recentOpsEvents.length} events
+              </span>
+              <TimeWindowSwitch
+                value={blockWindows.recentOps}
+                onChange={(next) => selectBlockTimeWindow('recentOps', next)}
+                label="Operations history time window"
+              />
+            </div>
           }
-          explanation="Operation-level trace of how agents step through discovery, symbol tracing, docs lookup, and index syncs during active work. Inspecting op sequences, targets, and red failures confirms whether agents trace call paths before editing code and pinpoints failing or mis-scoped queries that cause agent rework."
+          explanation="Operation-level trace of how agents step through discovery, symbol tracing, docs lookup, and index syncs across restarts. Inspecting op sequences, targets, and red failures confirms whether agents trace call paths before editing code and pinpoints failing or mis-scoped queries that cause agent rework."
           collapsed={Boolean(collapsedPanels['recentOps'])}
           helpOpen={Boolean(openHelpPanels['recentOps'])}
           onToggleCollapse={() => togglePanelCollapsed('recentOps')}
           onToggleHelp={() => togglePanelHelp('recentOps')}
         >
-          {(activity?.events.length ?? 0) === 0 ? (
+          {recentOpsEvents.length === 0 ? (
             <div className="py-6 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
-              No operations recorded yet in this session.
+              {blockWindows.recentOps === 'all'
+                ? 'No operations recorded yet.'
+                : `No operations recorded within the last ${blockWindows.recentOps}.`}
             </div>
           ) : (
-            <div className="max-h-60 overflow-y-auto divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
-              {(activity?.events || []).slice(0, 20).map((ev) => {
+            <div className="max-h-72 overflow-y-auto divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
+              {recentOpsEvents.slice(0, 200).map((ev) => {
                 const engineMeta = resolveEngineDisplay(
                   ev.server,
                   status?.toolVersions || activity?.toolVersions,
@@ -3667,7 +4162,8 @@ export function MemoryToolingPanel({
 
             {/* Auto-Proposed Upgrade Queue */}
             {(() => {
-              const sinceMs = resolveTimeWindowSinceMs(timeWindow);
+              const proposalsWindow = blockWindows.toolProposals;
+              const sinceMs = resolveTimeWindowSinceMs(proposalsWindow);
               const visibleProposals = sinceMs
                 ? toolProposals.filter((p) => {
                     const ts = Date.parse(p.updatedAt || p.createdAt || '');
@@ -3680,39 +4176,20 @@ export function MemoryToolingPanel({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                       Upgrade Proposals ({openVisibleCount} open · {visibleProposals.length} shown
-                      {timeWindow !== 'all' ? ` in ${timeWindow}` : ''})
+                      {proposalsWindow !== 'all' ? ` in ${proposalsWindow}` : ''})
                     </h4>
-                    <div
-                      role="group"
-                      aria-label="Filter telemetry time window"
-                      className="inline-flex items-center p-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] shrink-0"
-                    >
-                      {TIME_WINDOW_OPTIONS.map((opt) => {
-                        const active = timeWindow === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => selectTimeWindow(opt.id)}
-                            className={`px-2 py-0.5 text-[11px] font-mono rounded transition-colors whitespace-nowrap ${
-                              active
-                                ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1D4ED8] dark:text-[#60A5FA] font-semibold shadow-xs'
-                                : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <TimeWindowSwitch
+                      value={proposalsWindow}
+                      onChange={(next) => selectBlockTimeWindow('toolProposals', next)}
+                      label="Upgrade proposals time window"
+                    />
                   </div>
 
                   {visibleProposals.length === 0 ? (
                     <div className="py-3 text-xs text-[#57534E] dark:text-[#9CA3AF]">
                       {toolProposals.length === 0
                         ? 'No upgrade proposals generated yet.'
-                        : `No upgrade proposals recorded within the last ${timeWindow}.`}
+                        : `No upgrade proposals recorded within the last ${proposalsWindow}.`}
                     </div>
                   ) : (
                     <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] border border-[#E5E0D5] dark:border-[#262B36] rounded">
@@ -4262,387 +4739,432 @@ export function MemoryToolingPanel({
         hidden={subTab !== 'docs'}
         className="space-y-3"
       >
-        <div
-          className={`grid gap-4 items-stretch ${
-            docPaneOpen && openDoc && !docListCollapsed
-              ? 'grid-cols-1 lg:grid-cols-2'
-              : 'grid-cols-1'
-          }`}
-        >
-          {(!docPaneOpen || !openDoc || !docListCollapsed) && (
-            <CollapsibleSectionCard
-              id="panel-docs-list"
-              title={`Indexed Docs (${filteredDocs.length} / ${graph?.docs.length ?? 0})`}
-              icon={<FileText className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
-              rightMeta={
-                <div
-                  className="flex items-center gap-1.5 shrink-0"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {!docPaneOpen && selectedDocPath && (
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenSelectedPane()}
-                      aria-label="Open document viewer and editor"
-                      title={`Open viewer/editor for ${selectedDocPath}`}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[11px] font-medium text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] whitespace-nowrap shrink-0"
-                    >
-                      <PanelRightOpen className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
-                      <span>Open Editor</span>
-                    </button>
-                  )}
-                  {docPaneOpen && openDoc && (
-                    <button
-                      type="button"
-                      onClick={() => updateDocListCollapsed(true)}
-                      aria-label="Collapse indexed docs list"
-                      title="Collapse docs list for full-width reading & editing"
-                      className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
-                    >
-                      <PanelLeftClose className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
+        {(() => {
+          const viewerActive = docPaneOpen && Boolean(openDoc || loadingDoc);
+          const showSplit = viewerActive && !docListCollapsed;
+          return (
+            <div
+              ref={docsSplitContainerRef}
+              style={
+                showSplit
+                  ? ({
+                      '--docs-split-cols': `minmax(220px, calc(${docSplitPct}% - 6px)) 12px minmax(260px, 1fr)`,
+                    } as CSSProperties)
+                  : undefined
               }
-              explanation="Audits the specification corpus—ADRs, user guides, skills, and architecture notes—available to ground coding agents during retrieval. Tracking category balance, status, and diagram attachments verifies that design decisions agents depend on are actually indexed and discoverable via full-text search."
-              collapsed={Boolean(collapsedPanels['docsList'])}
-              helpOpen={Boolean(openHelpPanels['docsList'])}
-              onToggleCollapse={() => togglePanelCollapsed('docsList')}
-              onToggleHelp={() => togglePanelHelp('docsList')}
-              expandedClassName={
-                docPaneOpen && openDoc ? 'lg:h-[144vh] min-h-[52rem] overflow-hidden' : ''
-              }
+              className={`grid items-stretch ${
+                showSplit
+                  ? 'gap-4 md:gap-0 grid-cols-1 md:[grid-template-columns:var(--docs-split-cols)]'
+                  : 'gap-4 grid-cols-1'
+              }`}
             >
-              <div className="flex-1 min-h-0 flex flex-col">
-
-              <div className="p-3.5 pb-2.5 space-y-2.5 border-b border-[#E5E0D5] dark:border-[#262B36]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="relative flex-1 min-w-[200px]">
-                    <Search className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={docSearch}
-                      onChange={(e) => handleDocSearchChange(e.target.value)}
-                      placeholder="Filter indexed ADRs, guides, and skills..."
-                      aria-label="Filter indexed documentation"
-                      className="w-full pl-8 pr-3 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => handleDocKindChange('all')}
-                      className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
-                        docKindFilter === 'all'
-                          ? 'bg-[#1D4ED8] text-white'
-                          : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
-                      }`}
+              {(!viewerActive || !docListCollapsed) && (
+                <CollapsibleSectionCard
+                  id="panel-docs-list"
+                  title={`Indexed Docs (${filteredDocs.length} / ${graph?.docs.length ?? 0})`}
+                  icon={<FileText className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+                  layoutBreakpoint="md"
+                  rightMeta={
+                    <div
+                      className="flex items-center gap-1.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
                     >
-                      All ({graph?.docs.length ?? 0})
-                    </button>
-                    {docKindStats.map((k) => (
-                      <button
-                        key={k.kind}
-                        type="button"
-                        onClick={() => handleDocKindChange(k.kind)}
-                        className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
-                          docKindFilter === k.kind
-                            ? 'bg-[#1D4ED8] text-white'
-                            : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
-                        }`}
-                      >
-                        {k.kind} ({k.count})
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div
-                className={`divide-y divide-[#E5E0D5] dark:divide-[#262B36] px-2 ${
-                  docPaneOpen && openDoc
-                    ? 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden'
-                    : ''
-                }`}
-              >
-                {filteredDocs.map((doc) => {
-                  const isSelected = selectedDocPath === doc.path;
-                  return (
-                    <button
-                      key={doc.path}
-                      type="button"
-                      aria-current={isSelected ? 'true' : undefined}
-                      onClick={() => void handleOpenDoc(doc.path)}
-                      className={`w-full py-2.5 px-2 rounded text-left transition-colors flex flex-wrap items-start justify-between gap-2 ${
-                        isSelected
-                          ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
-                          : 'hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]'
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center justify-between gap-2 min-w-0">
-                          <div className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5 min-w-0">
-                            <FileText
-                              className={`w-3.5 h-3.5 shrink-0 ${
-                                isSelected
-                                  ? 'text-[#1D4ED8] dark:text-[#93C5FD]'
-                                  : 'text-[#57534E] dark:text-[#9CA3AF]'
-                              }`}
-                            />
-                            <span className="truncate">{doc.title}</span>
-                          </div>
-                          {doc.hasImages && (
-                            <span
-                              title={`Contains ${doc.imageCount ?? 1} embedded ${
-                                (doc.imageCount ?? 1) === 1 ? 'image' : 'images'
-                              }`}
-                              aria-label={`Contains ${doc.imageCount ?? 1} embedded ${
-                                (doc.imageCount ?? 1) === 1 ? 'image' : 'images'
-                              }`}
-                              className="inline-flex items-center justify-center shrink-0 text-[#1D4ED8] dark:text-[#60A5FA]"
-                            >
-                              <ImageIcon className="w-3.5 h-3.5" />
-                            </span>
-                          )}
-                        </div>
-                        <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate">
-                          {doc.path} · {doc.kind} · {doc.status}
-                        </div>
-                        {doc.excerpt && (
-                          <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] line-clamp-1">
-                            {doc.excerpt}
-                          </div>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
-                {filteredDocs.length === 0 && (
-                  <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                    No indexed documents match that filter.
-                  </div>
-                )}
-              </div>
-              </div>
-            </CollapsibleSectionCard>
-          )}
-
-          {docPaneOpen && openDoc && (
-            <CollapsibleSectionCard
-              id="panel-doc-viewer"
-              title={openDoc.path}
-              icon={<BookOpen className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
-              rightMeta={
-                <div
-                  className="flex flex-wrap items-center gap-1.5 shrink-0"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {docListCollapsed && (
-                    <button
-                      type="button"
-                      onClick={() => updateDocListCollapsed(false)}
-                      aria-label="Expand indexed docs list"
-                      title="Show indexed docs list (50/50 split)"
-                      className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
-                    >
-                      <PanelLeftOpen className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                  <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0">
-                    {(openDoc.sizeBytes / 1024).toFixed(1)} KB
-                  </span>
-                  {isDocDirty && (
-                    <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
-                      · Unsaved
-                    </span>
-                  )}
-                  <div
-                    role="group"
-                    aria-label="Document view mode"
-                    className="inline-flex items-center p-0.5 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]"
-                  >
-                    {(
-                      [
-                        { id: 'rendered', label: 'Rendered', icon: Eye },
-                        { id: 'raw', label: 'Raw', icon: FileCode },
-                        { id: 'edit', label: 'Edit', icon: Edit3 },
-                      ] as const
-                    ).map((item) => {
-                      const Icon = item.icon;
-                      const active = docMode === item.id;
-                      return (
+                      {!docPaneOpen && (selectedDocPath || filteredDocs[0]?.path || graph?.docs[0]?.path) && (
                         <button
-                          key={item.id}
                           type="button"
-                          aria-pressed={active}
-                          onClick={() => {
-                            if (item.id === 'edit' && !isDocDirty) {
-                              setDocDraft(openDoc.content);
-                            }
-                            selectDocMode(item.id);
-                          }}
-                          className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                            active
-                              ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] shadow-xs'
-                              : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
-                          }`}
+                          onClick={() => void handleOpenSelectedPane()}
+                          aria-label="Open document viewer and editor"
+                          title={`Open viewer/editor for ${selectedDocPath || filteredDocs[0]?.path || graph?.docs[0]?.path}`}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[11px] font-medium text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] whitespace-nowrap shrink-0"
                         >
-                          <Icon className="w-3 h-3" />
-                          <span>{item.label}</span>
+                          <PanelRightOpen className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                          <span>Open Editor</span>
                         </button>
-                      );
-                    })}
-                  </div>
+                      )}
+                      {viewerActive && (
+                        <button
+                          type="button"
+                          onClick={handleCollapseDocsList}
+                          aria-label="Collapse indexed docs list"
+                          title="Collapse docs list for full-width reading & editing"
+                          className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                        >
+                          <PanelLeftClose className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  }
+                  explanation="Audits the specification corpus—ADRs, user guides, skills, and architecture notes—available to ground coding agents during retrieval. Tracking category balance, status, and diagram attachments verifies that design decisions agents depend on are actually indexed and discoverable via full-text search."
+                  collapsed={Boolean(collapsedPanels['docsList'])}
+                  helpOpen={Boolean(openHelpPanels['docsList'])}
+                  onToggleCollapse={() => togglePanelCollapsed('docsList')}
+                  onToggleHelp={() => togglePanelHelp('docsList')}
+                  expandedClassName={
+                    viewerActive ? 'md:h-[144vh] min-h-[46rem] overflow-hidden' : ''
+                  }
+                >
+                  <div className="flex-1 min-h-0 flex flex-col">
+                    <div className="p-3.5 pb-2.5 space-y-2.5 border-b border-[#E5E0D5] dark:border-[#262B36] shrink-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="relative flex-1 min-w-[200px]">
+                          <Search className="w-3.5 h-3.5 text-[#57534E] dark:text-[#9CA3AF] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={docSearch}
+                            onChange={(e) => handleDocSearchChange(e.target.value)}
+                            placeholder="Filter indexed ADRs, guides, and skills..."
+                            aria-label="Filter indexed documentation"
+                            className="w-full pl-8 pr-3 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]"
+                          />
+                        </div>
 
-                  {docMode === 'edit' && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={!isDocDirty || savingDoc}
-                        onClick={() => {
-                          setDocDraft(openDoc.content);
-                          setDocSaveNotice(null);
-                          setDocSaveError(null);
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        <span>Discard</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!isDocDirty || savingDoc}
-                        onClick={() => void handleSaveDoc()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] hover:bg-[#1E40AF] text-white disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <Save className="w-3 h-3" />
-                        <span>{savingDoc ? 'Saving...' : 'Save & Sync'}</span>
-                      </button>
-                    </>
-                  )}
+                        <div className="flex flex-wrap items-center gap-1 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => handleDocKindChange('all')}
+                            className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                              docKindFilter === 'all'
+                                ? 'bg-[#1D4ED8] text-white'
+                                : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
+                            }`}
+                          >
+                            All ({graph?.docs.length ?? 0})
+                          </button>
+                          {docKindStats.map((k) => (
+                            <button
+                              key={k.kind}
+                              type="button"
+                              onClick={() => handleDocKindChange(k.kind)}
+                              className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                                docKindFilter === k.kind
+                                  ? 'bg-[#1D4ED8] text-white'
+                                  : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
+                              }`}
+                            >
+                              {k.kind} ({k.count})
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
 
-                  <button
-                    type="button"
-                    onClick={handleRequestCloseDoc}
-                    aria-label="Collapse document editor"
-                    title="Collapse editor and restore full-width docs list"
-                    className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
-                  >
-                    <PanelRightClose className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              }
-              explanation="Inspects and refines the exact Markdown and architectural diagrams indexed into agent memory without breaking synchronization. Editing outdated ambiguity out of high-traffic specs immediately updates the Docs Graph so subsequent agent queries enforce corrected rules on the next turn."
-              collapsed={Boolean(collapsedPanels['docViewer'])}
-              helpOpen={Boolean(openHelpPanels['docViewer'])}
-              onToggleCollapse={() => togglePanelCollapsed('docViewer')}
-              onToggleHelp={() => togglePanelHelp('docViewer')}
-              expandedClassName="lg:h-[144vh] min-h-[56rem] overflow-hidden"
-            >
-
-              {pendingDocAction && (
-                <div className="px-3.5 py-2 border-b border-amber-300 dark:border-amber-700/50 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
-                  <span>Unsaved edits in {openDoc.path}.</span>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveDoc(pendingDocAction)}
-                      className="px-2.5 py-1 rounded bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium whitespace-nowrap"
+                    <div
+                      className={`divide-y divide-[#E5E0D5] dark:divide-[#262B36] px-2 ${
+                        viewerActive
+                          ? 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden'
+                          : ''
+                      }`}
                     >
-                      {pendingDocAction.type === 'close' ? 'Save & Close' : 'Save & Switch'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const act = pendingDocAction;
-                        setPendingDocAction(null);
-                        if (act.type === 'close') {
-                          setDocDraft(openDoc.content);
-                          updateDocListCollapsed(false);
-                          setDocPaneOpen(false);
-                          onPatchIndexedDocPrefs({ indexedDocPaneOpen: false });
-                        } else {
-                          void loadDocImmediate(act.path, { openPane: true });
-                        }
-                      }}
-                      className="px-2.5 py-1 rounded border border-amber-400/60 hover:bg-amber-100 dark:hover:bg-amber-900/40 whitespace-nowrap"
-                    >
-                      {pendingDocAction.type === 'close' ? 'Discard & Close' : 'Discard & Switch'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPendingDocAction(null)}
-                      className="px-2 py-1 text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] whitespace-nowrap"
-                    >
-                      Stay
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {docSaveNotice && (
-                <div className="px-3.5 py-2 border-b border-emerald-300 dark:border-emerald-800/50 bg-emerald-50 dark:bg-emerald-950/30 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
-                  <Check className="w-3.5 h-3.5 shrink-0" />
-                  <span>{docSaveNotice}</span>
-                </div>
-              )}
-
-              {docSaveError && (
-                <div className="px-3.5 py-2 border-b border-red-300 dark:border-red-800/50 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300">
-                  {docSaveError}
-                </div>
-              )}
-
-              <div className="p-4 flex-1 overflow-y-auto min-h-0 flex flex-col">
-                {loadingDoc ? (
-                  <p className="text-xs text-[#57534E] dark:text-[#9CA3AF]">
-                    Loading document...
-                  </p>
-                ) : docMode === 'edit' ? (
-                  <div className="space-y-2 flex-1 flex flex-col min-h-0">
-                    <textarea
-                      value={docDraft}
-                      onChange={(e) => {
-                        setDocDraft(e.target.value);
-                        setDocSaveNotice(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                          e.preventDefault();
-                          if (isDocDirty && !savingDoc) void handleSaveDoc();
-                        }
-                      }}
-                      spellCheck={false}
-                      aria-label={`Edit ${openDoc.path}`}
-                      className="w-full flex-1 min-h-[40rem] p-3.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs font-mono text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed focus:outline-none focus:border-[#1D4ED8] resize-none"
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#9CA3AF] tabular-nums shrink-0">
-                      <span>
-                        Saving updates workspace file, Architecture &amp; Docs Graph, Source Symbol
-                        Graph, and Sync Console changes.
-                      </span>
-                      <span>{docDraft.split('\n').length} lines · Ctrl/Cmd+S to save</span>
+                      {filteredDocs.map((doc) => {
+                        const isSelected = selectedDocPath === doc.path;
+                        return (
+                          <button
+                            key={doc.path}
+                            type="button"
+                            aria-current={isSelected ? 'true' : undefined}
+                            onClick={() => void handleOpenDoc(doc.path)}
+                            className={`w-full py-2.5 px-2 rounded text-left transition-colors flex flex-wrap items-start justify-between gap-2 ${
+                              isSelected
+                                ? 'bg-[#EFF6FF] dark:bg-[#1E293B]'
+                                : 'hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-center justify-between gap-2 min-w-0">
+                                <div className="text-xs font-semibold text-[#1C1917] dark:text-[#ECEEF2] flex items-center gap-1.5 min-w-0">
+                                  <FileText
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      isSelected
+                                        ? 'text-[#1D4ED8] dark:text-[#93C5FD]'
+                                        : 'text-[#57534E] dark:text-[#9CA3AF]'
+                                    }`}
+                                  />
+                                  <span className="truncate">{doc.title}</span>
+                                </div>
+                                {doc.hasImages && (
+                                  <span
+                                    title={`Contains ${doc.imageCount ?? 1} embedded ${
+                                      (doc.imageCount ?? 1) === 1 ? 'image' : 'images'
+                                    }`}
+                                    aria-label={`Contains ${doc.imageCount ?? 1} embedded ${
+                                      (doc.imageCount ?? 1) === 1 ? 'image' : 'images'
+                                    }`}
+                                    className="inline-flex items-center justify-center shrink-0 text-[#1D4ED8] dark:text-[#60A5FA]"
+                                  >
+                                    <ImageIcon className="w-3.5 h-3.5" />
+                                  </span>
+                                )}
+                              </div>
+                              <div className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] truncate">
+                                {doc.path} · {doc.kind} · {doc.status}
+                              </div>
+                              {doc.excerpt && (
+                                <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] line-clamp-1">
+                                  {doc.excerpt}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                      {filteredDocs.length === 0 && (
+                        <div className="py-8 text-center text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                          No indexed documents match that filter.
+                        </div>
+                      )}
                     </div>
                   </div>
-                ) : docMode === 'raw' ? (
-                  <pre className="font-mono text-xs leading-relaxed text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap">
-                    {openDoc.content}
-                  </pre>
-                ) : (
-                  <MarkdownViewer
-                    content={openDoc.content}
-                    docPath={openDoc.path}
-                    onNavigateDoc={(nextPath) =>
-                      void handleOpenDoc(nextPath, { fromViewer: true })
-                    }
-                    authFetch={authFetch}
-                  />
-                )}
-              </div>
-            </CollapsibleSectionCard>
-          )}
-        </div>
+                </CollapsibleSectionCard>
+              )}
+
+              {showSplit && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize indexed docs list and editor panels"
+                  aria-valuemin={25}
+                  aria-valuemax={75}
+                  aria-valuenow={docSplitPct}
+                  tabIndex={0}
+                  title={`Drag divider to resize (${docSplitPct}% / ${100 - docSplitPct}%). Double-click to reset.`}
+                  onPointerDown={handleDocsSplitPointerDown}
+                  onKeyDown={handleDocsSplitKeyDown}
+                  onDoubleClick={() => commitDocSplitPct(50)}
+                  className={`hidden md:flex items-center justify-center cursor-col-resize select-none touch-none group focus:outline-none ${
+                    draggingDocSplit ? 'opacity-100' : ''
+                  }`}
+                >
+                  <div
+                    className={`w-1 rounded-full transition-colors flex items-center justify-center ${
+                      draggingDocSplit
+                        ? 'h-full bg-[#1D4ED8] dark:bg-[#60A5FA]'
+                        : 'h-24 bg-[#D6D3D1] dark:bg-[#262B36] group-hover:bg-[#1D4ED8] group-focus-visible:bg-[#1D4ED8] dark:group-hover:bg-[#60A5FA] dark:group-focus-visible:bg-[#60A5FA] group-hover:h-40'
+                    }`}
+                  >
+                    <GripVertical className="w-3 h-3 text-[#57534E] dark:text-[#9CA3AF] opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
+                  </div>
+                </div>
+              )}
+
+              {viewerActive && (
+                <CollapsibleSectionCard
+                  id="panel-doc-viewer"
+                  title={openDoc?.path || selectedDocPath || 'Document'}
+                  layoutBreakpoint="md"
+                  leftAction={
+                    docListCollapsed ? (
+                      <button
+                        type="button"
+                        onClick={handleExpandDocsListSplit}
+                        aria-label="Expand indexed docs list"
+                        title="Show indexed docs list (50/50 split)"
+                        className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                      >
+                        <PanelLeftOpen className="w-3.5 h-3.5" />
+                      </button>
+                    ) : undefined
+                  }
+                  icon={<BookOpen className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+                  rightMeta={
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {openDoc && (
+                        <span className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0">
+                          {(openDoc.sizeBytes / 1024).toFixed(1)} KB
+                        </span>
+                      )}
+                      {isDocDirty && (
+                        <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
+                          · Unsaved
+                        </span>
+                      )}
+                      <div
+                        role="group"
+                        aria-label="Document view mode"
+                        className="inline-flex items-center p-0.5 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317]"
+                      >
+                        {(
+                          [
+                            { id: 'rendered', label: 'Rendered', icon: Eye },
+                            { id: 'raw', label: 'Raw', icon: FileCode },
+                            { id: 'edit', label: 'Edit', icon: Edit3 },
+                          ] as const
+                        ).map((item) => {
+                          const Icon = item.icon;
+                          const active = docMode === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => {
+                                if (item.id === 'edit' && openDoc && !isDocDirty) {
+                                  setDocDraft(openDoc.content);
+                                }
+                                selectDocMode(item.id);
+                              }}
+                              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                                active
+                                  ? 'bg-[#FFFFFF] dark:bg-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] shadow-xs'
+                                  : 'text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                              }`}
+                            >
+                              <Icon className="w-3 h-3" />
+                              <span>{item.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {docMode === 'edit' && openDoc && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={!isDocDirty || savingDoc}
+                            onClick={() => {
+                              setDocDraft(openDoc.content);
+                              setDocSaveNotice(null);
+                              setDocSaveError(null);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Discard</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isDocDirty || savingDoc}
+                            onClick={() => void handleSaveDoc()}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] hover:bg-[#1E40AF] text-white disabled:opacity-40 whitespace-nowrap"
+                          >
+                            <Save className="w-3 h-3" />
+                            <span>{savingDoc ? 'Saving...' : 'Save & Sync'}</span>
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleRequestCloseDoc}
+                        aria-label="Collapse document editor"
+                        title="Collapse editor and restore full-width docs list"
+                        className="inline-flex items-center justify-center p-1.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#111317] shrink-0"
+                      >
+                        <PanelRightClose className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  }
+                  explanation="Inspects and refines the exact Markdown and architectural diagrams indexed into agent memory without breaking synchronization. Editing outdated ambiguity out of high-traffic specs immediately updates the Docs Graph so subsequent agent queries enforce corrected rules on the next turn."
+                  collapsed={Boolean(collapsedPanels['docViewer'])}
+                  helpOpen={Boolean(openHelpPanels['docViewer'])}
+                  onToggleCollapse={() => togglePanelCollapsed('docViewer')}
+                  onToggleHelp={() => togglePanelHelp('docViewer')}
+                  expandedClassName="md:h-[144vh] min-h-[46rem] overflow-hidden"
+                >
+                  {pendingDocAction && openDoc && (
+                    <div className="px-3.5 py-2 border-b border-amber-300 dark:border-amber-700/50 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                      <span>Unsaved edits in {openDoc.path}.</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveDoc(pendingDocAction)}
+                          className="px-2.5 py-1 rounded bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium whitespace-nowrap"
+                        >
+                          {pendingDocAction.type === 'close' ? 'Save & Close' : 'Save & Switch'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const act = pendingDocAction;
+                            setPendingDocAction(null);
+                            if (act.type === 'close') {
+                              setDocDraft(openDoc.content);
+                              closeDocViewerPane();
+                            } else {
+                              void loadDocImmediate(act.path, { openPane: true });
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded border border-amber-400/60 hover:bg-amber-100 dark:hover:bg-amber-900/40 whitespace-nowrap"
+                        >
+                          {pendingDocAction.type === 'close' ? 'Discard & Close' : 'Discard & Switch'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingDocAction(null)}
+                          className="px-2 py-1 text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] whitespace-nowrap"
+                        >
+                          Stay
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {docSaveNotice && (
+                    <div className="px-3.5 py-2 border-b border-emerald-300 dark:border-emerald-800/50 bg-emerald-50 dark:bg-emerald-950/30 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>{docSaveNotice}</span>
+                    </div>
+                  )}
+
+                  {docSaveError && (
+                    <div className="px-3.5 py-2 border-b border-red-300 dark:border-red-800/50 bg-red-50 dark:bg-red-950/30 text-xs text-red-800 dark:text-red-300">
+                      {docSaveError}
+                    </div>
+                  )}
+
+                  <div className="p-4 flex-1 overflow-y-auto overflow-x-hidden min-h-0 min-w-0 flex flex-col">
+                    {loadingDoc || !openDoc ? (
+                      <p className="text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                        Loading document...
+                      </p>
+                    ) : docMode === 'edit' ? (
+                      <div className="space-y-2 flex-1 flex flex-col min-h-0">
+                        <textarea
+                          value={docDraft}
+                          onChange={(e) => {
+                            setDocDraft(e.target.value);
+                            setDocSaveNotice(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                              e.preventDefault();
+                              if (isDocDirty && !savingDoc) void handleSaveDoc();
+                            }
+                          }}
+                          spellCheck={false}
+                          aria-label={`Edit ${openDoc.path}`}
+                          className="w-full flex-1 min-h-[32rem] p-3.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs font-mono text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed focus:outline-none focus:border-[#1D4ED8] resize-none"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57534E] dark:text-[#9CA3AF] tabular-nums shrink-0">
+                          <span>
+                            Saving updates workspace file, Architecture &amp; Docs Graph, Source Symbol
+                            Graph, and Sync Console changes.
+                          </span>
+                          <span>{docDraft.split('\n').length} lines · Ctrl/Cmd+S to save</span>
+                        </div>
+                      </div>
+                    ) : docMode === 'raw' ? (
+                      <pre className="font-mono text-xs leading-relaxed text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-w-full">
+                        {openDoc.content}
+                      </pre>
+                    ) : (
+                      <MarkdownViewer
+                        content={openDoc.content}
+                        docPath={openDoc.path}
+                        onNavigateDoc={(nextPath) =>
+                          void handleOpenDoc(nextPath, { fromViewer: true })
+                        }
+                        authFetch={authFetch}
+                      />
+                    )}
+                  </div>
+                </CollapsibleSectionCard>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Sub-Tab 4: Lessons & Cross-Account Sync */}
@@ -4819,6 +5341,9 @@ export function MemoryToolingPanel({
                     <option value="chat-turn">chat-turn</option>
                     <option value="decision">decision</option>
                     <option value="discussion">discussion</option>
+                    <option value="failed-attempt">failed-attempt</option>
+                    <option value="troubleshooting">troubleshooting</option>
+                    <option value="verification">verification</option>
                     <option value="schema">schema</option>
                     <option value="doc-edit">doc-edit</option>
                     <option value="sync-push">sync-push</option>
@@ -4863,6 +5388,36 @@ export function MemoryToolingPanel({
                 aria-label="Session event summary"
                 className="w-full flex-1 min-h-[120px] px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] resize-y"
               />
+              {newEventAction === 'failed-attempt' && (
+                <input
+                  type="text"
+                  value={newEventErrorOutput}
+                  onChange={(e) => setNewEventErrorOutput(e.target.value)}
+                  placeholder="Error output or failure stack snippet..."
+                  aria-label="Failed attempt error output"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] shrink-0"
+                />
+              )}
+              {newEventAction === 'troubleshooting' && (
+                <input
+                  type="text"
+                  value={newEventRejected}
+                  onChange={(e) => setNewEventRejected(e.target.value)}
+                  placeholder="Rejected alternatives & root cause rationale..."
+                  aria-label="Rejected alternatives"
+                  className="w-full px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] shrink-0"
+                />
+              )}
+              {newEventAction === 'verification' && (
+                <input
+                  type="text"
+                  value={newEventVerificationTarget}
+                  onChange={(e) => setNewEventVerificationTarget(e.target.value)}
+                  placeholder="Verification target (URL, selector, command, or test suite)..."
+                  aria-label="Verification target"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] shrink-0"
+                />
+              )}
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <input
                   type="text"
@@ -5137,17 +5692,121 @@ export function MemoryToolingPanel({
           </CollapsibleSectionCard>
         </div>
 
+        {/* Active Concurrent File Edit Leases */}
+        <CollapsibleSectionCard
+          id="panel-session-leases"
+          title={`Active Concurrent Edit Leases (${activeLeases.length})`}
+          icon={<Lock className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          rightMeta={
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void loadActiveLeases();
+              }}
+              disabled={leasesLoading}
+              aria-label="Refresh active edit leases"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${leasesLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          }
+          explanation="Tracks temporary exclusive edit locks held by active contributor sessions so sibling accounts do not simultaneously modify the same files. Claiming a file warns or blocks conflicting reservations until released or expired."
+          collapsed={Boolean(collapsedPanels['sessionLeases'])}
+          helpOpen={Boolean(openHelpPanels['sessionLeases'])}
+          onToggleCollapse={() => togglePanelCollapsed('sessionLeases')}
+          onToggleHelp={() => togglePanelHelp('sessionLeases')}
+        >
+          <div className="p-3.5 space-y-3 text-xs">
+            <form onSubmit={handleClaimLease} className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={leaseFilePathInput}
+                onChange={(e) => setLeaseFilePathInput(e.target.value)}
+                placeholder="File path(s) to reserve (e.g. crates/app/src/lib.rs)"
+                aria-label="File path to reserve"
+                className="flex-1 min-w-[220px] px-2.5 py-1.5 text-xs font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
+              <input
+                type="text"
+                value={leaseReasonInput}
+                onChange={(e) => setLeaseReasonInput(e.target.value)}
+                placeholder="Reason (optional)"
+                aria-label="Edit lease reason"
+                className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
+              <button
+                type="submit"
+                disabled={claimingLease || !leaseFilePathInput.trim()}
+                className="px-3 py-1.5 text-xs font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                {claimingLease ? 'Claiming...' : 'Claim Lease'}
+              </button>
+            </form>
+
+            {activeLeases.length === 0 ? (
+              <div className="py-4 text-center text-xs text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36] rounded">
+                No active file edit leases. Files are open for claim.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] rounded border border-[#E5E0D5] dark:border-[#262B36]">
+                {activeLeases.map((lease) => (
+                  <div
+                    key={lease.filePath}
+                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-mono font-semibold text-[#1C1917] dark:text-[#ECEEF2] break-all">
+                        {lease.filePath}
+                      </div>
+                      <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2">
+                        <span className="text-[#1D4ED8] dark:text-[#60A5FA]">
+                          {lease.ownerEmail}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          expires {lease.expiresAt.replace('T', ' ').slice(0, 19)} UTC
+                        </span>
+                        {lease.reason && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-sans">{lease.reason}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={releasingLeasePath === lease.filePath}
+                      onClick={() => void handleReleaseLease(lease.filePath, lease.ownerEmail)}
+                      className="px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] shrink-0 disabled:opacity-50"
+                    >
+                      {releasingLeasePath === lease.filePath ? 'Releasing...' : 'Release'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </CollapsibleSectionCard>
+
         {/* Full-Width Chronological Session Event Stream */}
         <CollapsibleSectionCard
           id="panel-session-events"
           title={`Shared Session Events (${sessionEvents.length}${
-            timeWindow !== 'all' ? ` · ${timeWindow}` : ''
+            blockWindows.sessionEvents !== 'all' ? ` · ${blockWindows.sessionEvents}` : ''
           })`}
           rightMeta={
             <div
               className="flex flex-wrap items-center gap-2"
               onClick={(e) => e.stopPropagation()}
             >
+              <TimeWindowSwitch
+                value={blockWindows.sessionEvents}
+                onChange={(next) => selectBlockTimeWindow('sessionEvents', next)}
+                label="Shared session events time window"
+              />
               <select
                 value={sessionAuthorFilter}
                 onChange={(e) => {
@@ -5399,6 +6058,31 @@ export function MemoryToolingPanel({
                             <div className="text-[11px] text-amber-700 dark:text-amber-400">
                               <span className="font-semibold">Open Questions:</span>{' '}
                               {ev.metadata.openQuestions}
+                            </div>
+                          )}
+                        {typeof ev.metadata?.errorOutput === 'string' &&
+                          ev.metadata.errorOutput.trim() && (
+                            <div className="text-[11px] font-mono text-red-700 dark:text-red-400">
+                              <span className="font-sans font-semibold">Error Output:</span>{' '}
+                              {ev.metadata.errorOutput}
+                            </div>
+                          )}
+                        {typeof ev.metadata?.rejectedAlternatives === 'string' &&
+                          ev.metadata.rejectedAlternatives.trim() && (
+                            <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                              <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                                Rejected Alternatives:
+                              </span>{' '}
+                              {ev.metadata.rejectedAlternatives}
+                            </div>
+                          )}
+                        {typeof ev.metadata?.verificationTarget === 'string' &&
+                          ev.metadata.verificationTarget.trim() && (
+                            <div className="text-[11px] font-mono text-[#57534E] dark:text-[#9CA3AF]">
+                              <span className="font-sans font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                                Verification Target:
+                              </span>{' '}
+                              {ev.metadata.verificationTarget}
                             </div>
                           )}
                         {ev.filesChanged.length > 0 && (

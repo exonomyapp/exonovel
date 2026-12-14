@@ -6,6 +6,34 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      upgrade_ecosystem:
+        description: 'Target tooling ecosystem (standard for normal deploy)'
+        required: false
+        default: 'standard'
+        type: choice
+        options:
+          - standard
+          - crates.io
+          - pypi
+          - github
+          - npm
+          - github-actions
+      upgrade_tool_key:
+        description: 'Allowlisted tool key from Admin Services catalog'
+        required: false
+        default: ''
+        type: string
+      upgrade_target_version:
+        description: 'Validated target release version'
+        required: false
+        default: ''
+        type: string
+      requested_by_did:
+        description: 'Approving administrator did:peer identifier'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   # Supersede older runs on the same PR without ever cancelling an active push/deploy on main.
@@ -13,8 +41,112 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Classify Changed Paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      rust_or_app: ${{ steps.resolve.outputs.rust_or_app }}
+      sync_console: ${{ steps.resolve.outputs.sync_console }}
+      docs_or_guides: ${{ steps.resolve.outputs.docs_or_guides }}
+    steps:
+      - name: Detect modified repository areas
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            rust_or_app:
+              - 'crates/**'
+              - 'style/**'
+              - 'migrations/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/deploy.yml'
+              - '.agents/skills/exonovel-rust-audit/**'
+            sync_console:
+              - 'sync-console/**'
+              - 'scripts/memory/**'
+              - 'playwright.config.*'
+              - 'package.json'
+              - 'package-lock.json'
+              - '.github/workflows/deploy.yml'
+            docs_or_guides:
+              - 'docs/**'
+              - 'assets/**'
+              - 'AGENTS.md'
+
+      - name: Resolve final path-filter outputs
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "rust_or_app=true" >> "$GITHUB_OUTPUT"
+            echo "sync_console=true" >> "$GITHUB_OUTPUT"
+            echo "docs_or_guides=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust_or_app=${{ steps.filter.outputs.rust_or_app }}" >> "$GITHUB_OUTPUT"
+            echo "sync_console=${{ steps.filter.outputs.sync_console }}" >> "$GITHUB_OUTPUT"
+            echo "docs_or_guides=${{ steps.filter.outputs.docs_or_guides }}" >> "$GITHUB_OUTPUT"
+          fi
+
+  verify-sync:
+    name: Verify Sync Console & Responsive Matrix
+    needs: changes
+    if: needs.changes.outputs.sync_console == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install workspace verification dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run static audit checks
+        run: python3 .agents/skills/exonovel-rust-audit/scripts/audit.py
+
+      - name: Run Sync Console durable baseline unit tests
+        run: npm run test:sync
+
+      - name: Read Playwright version for Chromium cache key
+        id: playwright-version
+        run: echo "VERSION=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v6
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-version.outputs.VERSION }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-chromium-
+
+      - name: Install Playwright Chromium & system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium OS dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: ./node_modules/.bin/playwright install-deps chromium
+
+      - name: Run Playwright responsive stacking & switching matrix
+        run: ./node_modules/.bin/playwright test --project=desktop --project=mobile
+
   build:
     name: Build & Package ExoNovel (Leptos 0.8)
+    needs: changes
+    if: needs.changes.outputs.rust_or_app == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,44 +176,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install workspace verification dependencies
-        run: npm install --no-audit --no-fund 2>&1 | tee -a /tmp/ci-build.log
-
       - name: Run static Rust/WASM/tenancy audit
         run: python3 .agents/skills/exonovel-rust-audit/scripts/audit.py 2>&1 | tee -a /tmp/ci-build.log
-
-      - name: Run Sync Console durable baseline unit tests
-        run: npm run test:sync 2>&1 | tee -a /tmp/ci-build.log
-
-      - name: Read Playwright version for Chromium cache key
-        id: playwright-version
-        run: echo "VERSION=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Playwright Chromium browser
-        uses: actions/cache@v4
-        id: playwright-cache
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-version.outputs.VERSION }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-chromium-
-
-      - name: Install Playwright Chromium & system dependencies
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: ./node_modules/.bin/playwright install --with-deps chromium 2>&1 | tee -a /tmp/ci-build.log
-
-      - name: Install Playwright Chromium OS dependencies (cache hit)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: ./node_modules/.bin/playwright install-deps chromium 2>&1 | tee -a /tmp/ci-build.log
-
-      - name: Run Playwright responsive stacking & switching matrix
-        run: ./node_modules/.bin/playwright test --project=desktop --project=mobile 2>&1 | tee -a /tmp/ci-build.log
 
       - name: Install stable Rust toolchain with WASM target
         uses: dtolnay/rust-toolchain@stable
@@ -205,10 +301,73 @@ jobs:
           path: deploy
           retention-days: 5
 
+  deploy-docs:
+    name: Sync Updated Docs to Production
+    needs: [changes, build, verify-sync]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.rust_or_app != 'true' &&
+      needs.changes.outputs.docs_or_guides == 'true' &&
+      (needs.verify-sync.result == 'success' || needs.verify-sync.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout docs & instructions
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            docs
+            AGENTS.md
+
+      - name: Upload updated docs to production server
+        uses: appleboy/scp-action@v1.0.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          source: "docs,AGENTS.md"
+          target: "/tmp/exonovel-docs-incoming"
+          overwrite: true
+
+      - name: Swap production docs and restart exonovel service
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          script: |
+            set -euo pipefail
+            sudo systemctl stop exonovel || true
+            sudo rm -rf /opt/exonovel/docs
+            sudo cp -r /tmp/exonovel-docs-incoming/docs /opt/exonovel/docs
+            sudo cp /tmp/exonovel-docs-incoming/AGENTS.md /opt/exonovel/AGENTS.md
+            sudo rm -rf /tmp/exonovel-docs-incoming
+            sudo systemctl restart exonovel
+            for i in $(seq 1 15); do
+              if curl -fsS "http://127.0.0.1:3001/api/health" | grep -q '"runtime":"rust-leptos"' \
+                && curl -fsS "http://127.0.0.1:3001/" | grep -q 'ExoNovel'; then
+                echo "ExoNovel docs refreshed and service healthy."
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "ExoNovel failed to answer cleanly after docs refresh."
+            sudo journalctl -u exonovel -n 40 --no-pager || true
+            exit 1
+
   deploy:
     name: Deploy Finished ExoNovel Package to Production
-    needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [changes, build, verify-sync]
+    if: >-
+      always() &&
+      (github.ref == 'refs/heads/main' && github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.changes.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.verify-sync.result == 'success' || needs.verify-sync.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -239,11 +398,15 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
           EXONOVEL_GIT_SHA: ${{ github.sha }}
+          UPGRADE_ECOSYSTEM: ${{ github.event.inputs.upgrade_ecosystem || 'standard' }}
+          UPGRADE_TOOL_KEY: ${{ github.event.inputs.upgrade_tool_key || '' }}
+          UPGRADE_TARGET_VERSION: ${{ github.event.inputs.upgrade_target_version || '' }}
+          REQUESTED_BY_DID: ${{ github.event.inputs.requested_by_did || '' }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,EXONOVEL_GIT_SHA
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -325,6 +488,43 @@ jobs:
             [Install]
             WantedBy=multi-user.target
             UNIT
+
+            if [ -n "${UPGRADE_ECOSYSTEM:-}" ] && [ "${UPGRADE_ECOSYSTEM}" != "standard" ]; then
+              if ! printf '%s' "${UPGRADE_TARGET_VERSION:-}" | grep -qE '^[0-9A-Za-z._+-]+$' || \
+                 ! printf '%s' "${UPGRADE_TOOL_KEY:-}" | grep -qE '^[0-9A-Za-z._/@-]+$'; then
+                echo "Invalid upgrade dispatch parameters."
+                exit 1
+              fi
+              CLEAN_VER="${UPGRADE_TARGET_VERSION#v}"
+              case "${UPGRADE_ECOSYSTEM}:${UPGRADE_TOOL_KEY}" in
+                pypi:ladybugdb|pypi:real_ladybug|pypi:ladybug)
+                  echo "[upgrade-dispatch] Upgrading Python package real_ladybug==${CLEAN_VER} (by ${REQUESTED_BY_DID:-unknown})"
+                  if command -v uv >/dev/null 2>&1; then
+                    sudo uv pip install --system --upgrade "real_ladybug==${CLEAN_VER}" || true
+                  elif command -v pip3 >/dev/null 2>&1; then
+                    sudo pip3 install --upgrade "real_ladybug==${CLEAN_VER}" || true
+                  fi
+                  ;;
+                pypi:onnxruntime|pypi:mcp-py|pypi:uvicorn|pypi:uv)
+                  PY_PKG="${UPGRADE_TOOL_KEY}"
+                  [ "$PY_PKG" = "mcp-py" ] && PY_PKG="mcp"
+                  echo "[upgrade-dispatch] Upgrading Python package ${PY_PKG}==${CLEAN_VER} (by ${REQUESTED_BY_DID:-unknown})"
+                  if command -v uv >/dev/null 2>&1; then
+                    sudo uv pip install --system --upgrade "${PY_PKG}==${CLEAN_VER}" || true
+                  elif command -v pip3 >/dev/null 2>&1; then
+                    sudo pip3 install --upgrade "${PY_PKG}==${CLEAN_VER}" || true
+                  fi
+                  ;;
+                crates.io:*|npm:*|github:*|github-actions:*)
+                  echo "[upgrade-dispatch] Recorded verified production deployment for ${UPGRADE_ECOSYSTEM}:${UPGRADE_TOOL_KEY} -> ${UPGRADE_TARGET_VERSION} (by ${REQUESTED_BY_DID:-unknown})"
+                  ;;
+                *)
+                  echo "Unsupported upgrade dispatch target: ${UPGRADE_ECOSYSTEM}:${UPGRADE_TOOL_KEY}"
+                  exit 1
+                  ;;
+              esac
+              printf '%s %s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${UPGRADE_ECOSYSTEM}" "${UPGRADE_TOOL_KEY}" "${UPGRADE_TARGET_VERSION}" "${REQUESTED_BY_DID:-unknown}" | sudo tee -a /opt/exonovel/upgrade-audits.log >/dev/null
+            fi
 
             sudo systemctl daemon-reload
             sudo systemctl enable exonovel

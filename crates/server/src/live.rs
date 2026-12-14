@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -21,7 +21,7 @@ use futures_util::stream::StreamExt;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgListener, PgPool};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Notify, RwLock};
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 use crate::{auth::AuthUser, AppState};
@@ -58,6 +58,21 @@ pub struct LiveBus {
     tx: broadcast::Sender<LivePatchEvent>,
     seq: Arc<AtomicU64>,
     tickets: Arc<RwLock<HashMap<String, SseTicketPrincipal>>>,
+    active_sse_clients: Arc<AtomicUsize>,
+    listener_wake: Arc<Notify>,
+}
+
+pub struct SseClientGuard {
+    bus: LiveBus,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        let prev = self.bus.active_sse_clients.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            self.bus.listener_wake.notify_one();
+        }
+    }
 }
 
 impl LiveBus {
@@ -67,7 +82,35 @@ impl LiveBus {
             tx,
             seq: Arc::new(AtomicU64::new(1)),
             tickets: Arc::new(RwLock::new(HashMap::new())),
+            active_sse_clients: Arc::new(AtomicUsize::new(0)),
+            listener_wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn active_sse_count(&self) -> usize {
+        self.active_sse_clients.load(Ordering::Acquire)
+    }
+
+    pub fn has_active_sse_clients(&self) -> bool {
+        self.active_sse_count() > 0
+    }
+
+    pub fn connect_sse_guard(&self) -> SseClientGuard {
+        let prev = self.active_sse_clients.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.listener_wake.notify_one();
+        }
+        SseClientGuard { bus: self.clone() }
+    }
+
+    pub fn poke_listener(&self) {
+        if self.has_active_sse_clients() {
+            self.listener_wake.notify_one();
+        }
+    }
+
+    pub async fn wait_listener_wake(&self) {
+        self.listener_wake.notified().await;
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -153,6 +196,7 @@ pub async fn emit_live_patch(
 
     // Immediate in-process broadcast (low latency, works even on PgBouncer-pooled DATABASE_URL)
     bus.publish_event(event.clone());
+    bus.poke_listener();
 
     // Multi-instance PG NOTIFY broadcast (received via DATABASE_URL_UNPOOLED PgListener)
     if let Some(db) = pool {
@@ -197,27 +241,40 @@ pub fn spawn_pg_listener(bus: LiveBus) {
     tokio::spawn(async move {
         let mut backoff_secs = 2_u64;
         loop {
+            while !bus.has_active_sse_clients() {
+                backoff_secs = 2;
+                bus.wait_listener_wake().await;
+            }
+
+            let mut idle_disconnected = false;
             match PgListener::connect(&url).await {
                 Ok(mut listener) => {
                     if let Err(err) = listener.listen("exonovel_live").await {
                         eprintln!("PgListener listen warning: {err}");
-                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                        backoff_secs = (backoff_secs * 2).min(60);
-                        continue;
-                    }
-                    backoff_secs = 2;
-                    loop {
-                        match listener.recv().await {
-                            Ok(notification) => {
-                                if let Ok(ev) =
-                                    serde_json::from_str::<LivePatchEvent>(notification.payload())
-                                {
-                                    bus.publish_event(ev);
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("PgListener reconnect needed: {err}");
+                    } else {
+                        backoff_secs = 2;
+                        loop {
+                            if !bus.has_active_sse_clients() {
                                 break;
+                            }
+                            tokio::select! {
+                                _ = bus.wait_listener_wake(), if !bus.has_active_sse_clients() => {
+                                    break;
+                                }
+                                recv_res = listener.recv() => match recv_res {
+                                    Ok(notification) => {
+                                        if let Ok(ev) =
+                                            serde_json::from_str::<LivePatchEvent>(notification.payload())
+                                        {
+                                            bus.publish_event(ev);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!("PgListener idle/disconnect: {err}");
+                                        idle_disconnected = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -226,8 +283,24 @@ pub fn spawn_pg_listener(bus: LiveBus) {
                     eprintln!("PgListener connect warning: {err}");
                 }
             }
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(60);
+
+            if !bus.has_active_sse_clients() {
+                continue;
+            }
+            if idle_disconnected {
+                // Neon suspends idle computes after 5 minutes; stay dormant until a client
+                // reconnects or local activity pokes the listener instead of waking Neon.
+                backoff_secs = 2;
+                bus.wait_listener_wake().await;
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = bus.wait_listener_wake() => {
+                    backoff_secs = 2;
+                }
+            }
+            backoff_secs = (backoff_secs * 2).min(300);
         }
     });
 }
@@ -275,11 +348,14 @@ pub async fn api_events_stream(
     };
 
     let rx = state.live_bus.subscribe();
+    let sse_guard = Arc::new(state.live_bus.connect_sse_guard());
     let stream = BroadcastStream::new(rx);
 
     let sse_stream = stream.filter_map(move |item| {
         let p = principal.clone();
+        let _guard = sse_guard.clone();
         async move {
+            let _ = &_guard;
             match item {
                 Ok(ev) if event_matches_principal(&ev, &p) => {
                     let event = Event::default()
@@ -365,5 +441,21 @@ mod tests {
             ..other_ev
         };
         assert!(event_matches_principal(&own_ev, &user_p));
+    }
+
+    #[test]
+    fn sse_client_guard_tracks_active_count_across_drops() {
+        let bus = LiveBus::new();
+        assert!(!bus.has_active_sse_clients());
+        let g1 = bus.connect_sse_guard();
+        assert_eq!(bus.active_sse_count(), 1);
+        let g2 = bus.connect_sse_guard();
+        assert_eq!(bus.active_sse_count(), 2);
+        drop(g1);
+        assert_eq!(bus.active_sse_count(), 1);
+        assert!(bus.has_active_sse_clients());
+        drop(g2);
+        assert_eq!(bus.active_sse_count(), 0);
+        assert!(!bus.has_active_sse_clients());
     }
 }
