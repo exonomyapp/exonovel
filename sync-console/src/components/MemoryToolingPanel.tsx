@@ -519,6 +519,67 @@ function shortModelName(model?: string): string {
   return model.replace(/^opencode\//, '');
 }
 
+const HEALTHY_OP_STATUSES = new Set([
+  'ok',
+  'indexed',
+  'success',
+  'succeeded',
+  'ready',
+  'healthy',
+  'pass',
+  'passed',
+  'completed',
+  'done',
+  'cached',
+]);
+
+const FAILED_OP_STATUSES = new Set([
+  'error',
+  'err',
+  'fail',
+  'failed',
+  'failure',
+  'timeout',
+  'timed_out',
+  'denied',
+  'rejected',
+  'fatal',
+  'critical',
+  'crash',
+  'crashed',
+  'unavailable',
+  'aborted',
+]);
+
+export function isHealthyOpStatus(status?: string | null): boolean {
+  return HEALTHY_OP_STATUSES.has((status || '').trim().toLowerCase());
+}
+
+export function isFailedOpStatus(status?: string | null): boolean {
+  const normalized = (status || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return FAILED_OP_STATUSES.has(normalized) || (!isHealthyOpStatus(normalized) && normalized.includes('err'));
+}
+
+export function getOpStatusToneClass(status?: string | null): string {
+  if (isFailedOpStatus(status)) {
+    return 'text-red-700 dark:text-red-400';
+  }
+  if (isHealthyOpStatus(status)) {
+    return 'text-emerald-700 dark:text-emerald-400';
+  }
+  return 'text-[#57534E] dark:text-[#9CA3AF]';
+}
+
+export function buildOpHeaderPreview(target?: string | null, detail?: string | null): string {
+  const cleanTarget = (target || '').replace(/\s+/g, ' ').trim();
+  const cleanDetail = (detail || '').replace(/\s+/g, ' ').trim();
+  if (cleanTarget && cleanDetail && cleanDetail !== cleanTarget) {
+    return `${cleanTarget} - ${cleanDetail}`;
+  }
+  return cleanTarget || cleanDetail || '—';
+}
+
 function resolveEngineDisplay(
   serverKey: string,
   toolVersions?: MemoryToolVersions,
@@ -2378,7 +2439,7 @@ export function MemoryToolingPanel({
     const memoryCalls = events.filter(
       (e) => e.server === 'ladybug-memory' || e.server === 'codebase-memory'
     );
-    const successfulCalls = memoryCalls.filter((e) => e.status === 'ok').length;
+    const successfulCalls = memoryCalls.filter((e) => !isFailedOpStatus(e.status)).length;
     const failedCalls = memoryCalls.length - successfulCalls;
     const decisionCallsList = events.filter(
       (e) => e.server === 'decision-model' || (e.op || '').toLowerCase().includes('decide')
@@ -3152,11 +3213,7 @@ export function MemoryToolingPanel({
                                   {ev.detail ? ` — ${ev.detail}` : ''}
                                 </span>
                                 <span
-                                  className={
-                                    ev.status === 'ok'
-                                      ? 'text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap'
-                                      : 'text-red-700 dark:text-red-400 shrink-0 whitespace-nowrap'
-                                  }
+                                  className={`${getOpStatusToneClass(ev.status)} shrink-0 whitespace-nowrap`}
                                 >
                                   {ev.status} · {ev.durationMs}ms · {formatClock(ev.ts)}
                                 </span>
@@ -3414,7 +3471,7 @@ export function MemoryToolingPanel({
                               activity?.servers
                             );
                             const fill =
-                              ev.status !== 'ok'
+                              isFailedOpStatus(ev.status)
                                 ? '#DC2626'
                                 : ev.server === 'ladybug-memory'
                                   ? '#059669'
@@ -4020,6 +4077,7 @@ export function MemoryToolingPanel({
                 const isExpanded = Boolean(expandedOpEvents[rowKey]);
                 const buttonId = `${opHistoryBaseId}-btn-${idx}`;
                 const panelId = `${opHistoryBaseId}-panel-${idx}`;
+                const headerPreview = buildOpHeaderPreview(ev.target, ev.detail);
                 return (
                   <div key={rowKey} className="font-mono text-[11px] tabular-nums">
                     <button
@@ -4033,17 +4091,17 @@ export function MemoryToolingPanel({
                           [rowKey]: !prev[rowKey],
                         }))
                       }
-                      className="w-full px-3.5 py-2 flex items-start justify-between gap-3 text-left hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] transition-colors cursor-pointer"
+                      className="w-full px-3.5 py-2 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] transition-colors cursor-pointer"
                     >
-                      <div className="flex items-start gap-2 flex-1 min-w-0">
-                        <span aria-hidden="true" className="mt-0.5 text-[#57534E] dark:text-[#9CA3AF] shrink-0">
+                      <div className="flex items-center gap-2 flex-1 min-w-0">
+                        <span aria-hidden="true" className="text-[#57534E] dark:text-[#9CA3AF] shrink-0">
                           {isExpanded ? (
                             <ChevronDown className="w-3.5 h-3.5" />
                           ) : (
                             <ChevronRight className="w-3.5 h-3.5" />
                           )}
                         </span>
-                        <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0">
+                        <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0 whitespace-nowrap">
                           <OperationalBrandLabel
                             label={engineMeta.shortLabel}
                             brand={engineMeta.brand}
@@ -4052,19 +4110,16 @@ export function MemoryToolingPanel({
                           />
                         </span>
                         <span className="text-[#D6D3D1] dark:text-[#374151] shrink-0">·</span>
-                        <span className="text-[#1D4ED8] dark:text-[#60A5FA] shrink-0">{ev.op}</span>
-                        <span className="text-[#57534E] dark:text-[#9CA3AF] flex-1 min-w-0 break-words whitespace-pre-wrap">
-                          {ev.target}
+                        <span className="text-[#1D4ED8] dark:text-[#60A5FA] shrink-0 whitespace-nowrap">{ev.op}</span>
+                        <span
+                          className="text-[#57534E] dark:text-[#9CA3AF] flex-1 min-w-0 truncate"
+                          title={headerPreview}
+                        >
+                          {headerPreview}
                         </span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0 text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
-                        <span
-                          className={
-                            ev.status === 'ok'
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-red-700 dark:text-red-400'
-                          }
-                        >
+                        <span className={getOpStatusToneClass(ev.status)}>
                           {ev.status}
                         </span>
                         <span>{ev.durationMs}ms</span>
@@ -4097,13 +4152,7 @@ export function MemoryToolingPanel({
                           <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                             Outcome:{' '}
                           </span>
-                          <span
-                            className={
-                              ev.status === 'ok'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-red-700 dark:text-red-400'
-                            }
-                          >
+                          <span className={getOpStatusToneClass(ev.status)}>
                             {ev.status}
                           </span>{' '}
                           ({ev.durationMs}ms)

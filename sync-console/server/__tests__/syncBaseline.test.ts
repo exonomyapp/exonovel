@@ -1688,6 +1688,43 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     neonDb.__resetSyncBaselineTestState();
     sessionDbos.__resetSessionEventsSchemaCacheForTests();
   });
+
+  it('classifies healthy statuses like indexed accurately and formats raw codebase-memory daemon logs into plain English', async () => {
+    const memoryBridge = await import('../memoryBridge.ts');
+
+    assert.equal(memoryBridge.isHealthyOpStatus('ok'), true);
+    assert.equal(memoryBridge.isHealthyOpStatus('indexed'), true);
+    assert.equal(memoryBridge.isFailedOpStatus('indexed'), false);
+    assert.equal(memoryBridge.isFailedOpStatus('error'), true);
+    assert.equal(memoryBridge.isFailedOpStatus('failed'), true);
+
+    assert.equal(
+      memoryBridge.formatCodebaseMemoryDetail(
+        'daemon.index.result: level=info msg=daemon.index.result project=app-applet path=/app/applet status=indexed',
+        'index_repository',
+        'app-applet'
+      ),
+      'Indexed workspace source graph for app-applet (/app/applet)'
+    );
+
+    assert.equal(
+      memoryBridge.formatCodebaseMemoryDetail(
+        'mcp.request: level=warn msg=mcp.request protocol=jsonrpc method=tools/call tool=search_graph status=error duration_ms=2 cancelled=false timed_out=false',
+        'tools/call',
+        'app-applet'
+      ),
+      'Tool search_graph failed in 2ms (JSON-RPC tools/call)'
+    );
+
+    assert.equal(
+      memoryBridge.formatCodebaseMemoryDetail(
+        'daemon.start: level=info msg=daemon.start version=0.13.0 pid=2637 memory_budget_bytes=613871616',
+        'daemon.start',
+        'app-applet'
+      ),
+      'Started symbol graph daemon (v0.13.0, PID 2637, 585 MB budget)'
+    );
+  });
 });
 
 process.on('exit', () => {

@@ -967,6 +967,154 @@ function eventWithinSinceIso(ts: string | null | undefined, sinceIso: string | n
   return evMs >= sinceMs;
 }
 
+const HEALTHY_OP_STATUSES = new Set([
+  'ok',
+  'indexed',
+  'success',
+  'succeeded',
+  'ready',
+  'healthy',
+  'pass',
+  'passed',
+  'completed',
+  'done',
+  'cached',
+]);
+
+const FAILED_OP_STATUSES = new Set([
+  'error',
+  'err',
+  'fail',
+  'failed',
+  'failure',
+  'timeout',
+  'timed_out',
+  'denied',
+  'rejected',
+  'fatal',
+  'critical',
+  'crash',
+  'crashed',
+  'unavailable',
+  'aborted',
+]);
+
+export function isHealthyOpStatus(status?: string | null): boolean {
+  return HEALTHY_OP_STATUSES.has((status || '').trim().toLowerCase());
+}
+
+export function isFailedOpStatus(status?: string | null): boolean {
+  const normalized = (status || '').trim().toLowerCase();
+  if (!normalized) return false;
+  return FAILED_OP_STATUSES.has(normalized) || (!isHealthyOpStatus(normalized) && normalized.includes('err'));
+}
+
+function parseLogfmtFields(raw: string): Record<string, string> {
+  const fields: Record<string, string> = {};
+  const tokenRe = /([A-Za-z0-9_.-]+)=("([^"]*)"|[^\s]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(raw)) !== null) {
+    fields[match[1]] = match[3] !== undefined ? match[3] : match[2];
+  }
+  return fields;
+}
+
+export function formatCodebaseMemoryDetail(
+  rawDetail?: string | null,
+  fallbackOp?: string | null,
+  fallbackTarget?: string | null
+): string {
+  const text = (rawDetail || '').trim();
+  if (!text) return '';
+
+  // Leave already formatted plain-English strings untouched
+  const looksLikeRawSlog =
+    /\blevel=[^\s]+/.test(text) ||
+    /^(daemon\.index\.result|mcp\.request|daemon\.start|watcher\.start|index\.repo|cli\.command):/.test(
+      text
+    );
+  if (!looksLikeRawSlog) {
+    return text;
+  }
+
+  const colonIdx = text.indexOf(':');
+  const sourcePrefix = colonIdx > 0 && !text.slice(0, colonIdx).includes('=')
+    ? text.slice(0, colonIdx).trim()
+    : '';
+  const body = sourcePrefix ? text.slice(colonIdx + 1).trim() : text;
+  const fields = parseLogfmtFields(body);
+  const source = sourcePrefix || fields.msg || (fallbackOp || '').trim();
+  const project = fields.project || (fallbackTarget || '').trim() || 'workspace';
+  const wsPath = fields.path || '';
+  const status = (fields.status || '').trim().toLowerCase();
+  const durMs = fields.duration_ms;
+
+  if (source === 'daemon.index.result' || source === 'index.repo' || source === 'index_repository') {
+    const pathPart = wsPath ? ` (${wsPath})` : '';
+    const metrics: string[] = [];
+    if (fields.files) metrics.push(`${fields.files} files`);
+    if (fields.nodes) metrics.push(`${fields.nodes} nodes`);
+    if (fields.edges) metrics.push(`${fields.edges} edges`);
+    const statsPart = metrics.length > 0 ? ` — ${metrics.join(', ')}` : '';
+    if (!status || status === 'indexed' || status === 'ok' || status === 'success' || status === 'completed') {
+      return `Indexed workspace source graph for ${project}${pathPart}${statsPart}`;
+    }
+    if (isFailedOpStatus(status) || fields.error) {
+      const errDetail = fields.error ? `: ${fields.error}` : ` (status: ${status})`;
+      return `Source graph indexing failed for ${project}${pathPart}${errDetail}`;
+    }
+    return `Source graph index status '${status}' for ${project}${pathPart}${statsPart}`;
+  }
+
+  if (source === 'mcp.request') {
+    const method = fields.method || fallbackOp || 'request';
+    const toolName = fields.tool;
+    const subject = toolName ? `Tool ${toolName}` : `MCP ${method}`;
+    const outcomeVerb =
+      fields.timed_out === 'true'
+        ? 'timed out'
+        : fields.cancelled === 'true'
+          ? 'was cancelled'
+          : isFailedOpStatus(status)
+            ? 'failed'
+            : 'completed';
+    const durSuffix = durMs !== undefined ? ` in ${durMs}ms` : '';
+    return `${subject} ${outcomeVerb}${durSuffix} (JSON-RPC ${method})`;
+  }
+
+  if (source === 'daemon.start') {
+    const details: string[] = [];
+    if (fields.version) details.push(`v${fields.version}`);
+    if (fields.pid) details.push(`PID ${fields.pid}`);
+    if (fields.memory_budget_bytes && Number.isFinite(Number(fields.memory_budget_bytes))) {
+      const mb = Math.round(Number(fields.memory_budget_bytes) / (1024 * 1024));
+      if (mb > 0) details.push(`${mb} MB budget`);
+    }
+    return `Started symbol graph daemon${details.length ? ` (${details.join(', ')})` : ''}`;
+  }
+
+  if (source === 'watcher.start') {
+    const interval = fields.interval_ms ? ` (${fields.interval_ms} polling)` : '';
+    return `Started workspace file watcher${interval}`;
+  }
+
+  const remaining = Object.entries(fields)
+    .filter(([k]) => k !== 'level' && k !== 'msg')
+    .map(([k, v]) => `${k}=${v}`);
+  if (remaining.length > 0) {
+    return `${source || 'event'}: ${remaining.join(', ')}`;
+  }
+  return text;
+}
+
+function normalizeActivityEvent(ev: McpActivityEvent): McpActivityEvent {
+  if (ev.server !== 'codebase-memory') return ev;
+  const formattedDetail = formatCodebaseMemoryDetail(ev.detail, ev.op, ev.target);
+  return formattedDetail && formattedDetail !== ev.detail
+    ? { ...ev, detail: formattedDetail }
+    : ev;
+}
+
 async function readCodebaseMemoryActivity(sinceIso?: string | null): Promise<McpActivityEvent[]> {
   if (!fs.existsSync(CBM_ACTIVITY_DB)) return [];
   const pyScript = `
@@ -1016,7 +1164,8 @@ except Exception:
       ['-c', pyScript, CBM_ACTIVITY_DB, sinceIso || ''],
       { timeout: 2500 }
     );
-    return JSON.parse(stdout || '[]') as McpActivityEvent[];
+    const rawEvents = JSON.parse(stdout || '[]') as McpActivityEvent[];
+    return rawEvents.map((ev) => normalizeActivityEvent(ev));
   } catch {
     return [];
   }
@@ -1332,7 +1481,8 @@ export async function getMemoryActivityPayload(
   );
 
   const dedupedByKey = new Map<string, McpActivityEvent>();
-  for (const ev of [...rawLiveEvents.filter((e) => eventWithinSinceIso(e.ts, sinceIso)), ...dbEvents]) {
+  for (const rawEv of [...rawLiveEvents.filter((e) => eventWithinSinceIso(e.ts, sinceIso)), ...dbEvents]) {
+    const ev = normalizeActivityEvent(rawEv);
     const key = buildMemoryOpEventKey({
       server: ev.server,
       ts: ev.ts,
@@ -1462,7 +1612,7 @@ export async function getMemoryActivityPayload(
   const memoryCalls = mergedEvents.filter(
     (e) => e.server === 'ladybug-memory' || e.server === 'codebase-memory'
   );
-  const successfulCalls = memoryCalls.filter((e) => e.status === 'ok').length;
+  const successfulCalls = memoryCalls.filter((e) => !isFailedOpStatus(e.status)).length;
   const failedCalls = memoryCalls.length - successfulCalls;
   const decisionCallsList = mergedEvents.filter(
     (e) => e.server === 'decision-model' || (e.op || '').toLowerCase().includes('decide')
