@@ -557,6 +557,17 @@ function resolveEngineDisplay(
       tooltip: `${brand} · ${runtimeLabel}`,
     };
   }
+  if (serverKey === 'opencode') {
+    const brand = toolVersions?.codingCli.brand || 'OpenCode';
+    const version = toolVersions?.codingCli.version ?? null;
+    return {
+      operationalLabel: 'OpenCode Subagent CLI',
+      shortLabel: 'opencode',
+      brand,
+      version,
+      tooltip: `${brand}${version ? ` ${version}` : ''}`,
+    };
+  }
   const brand = matched?.brandName || toolVersions?.symbolGraph.brand || 'codebase-memory-mcp';
   const version = matched?.brandVersion ?? toolVersions?.symbolGraph.version ?? null;
   return {
@@ -3404,7 +3415,9 @@ export function MemoryToolingPanel({
                                   ? '#059669'
                                   : ev.server === 'decision-model'
                                     ? '#7C3AED'
-                                    : '#2563EB';
+                                    : ev.server === 'opencode'
+                                      ? '#D97706'
+                                      : '#2563EB';
                             return (
                               <g key={ev.id}>
                                 <rect
@@ -3502,6 +3515,23 @@ export function MemoryToolingPanel({
                                       .decisionClassifier.version
                                   }`
                                 : null
+                            }
+                            align="right"
+                          />
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 shrink-0">
+                          <span
+                            className="inline-block w-2 h-2 rounded-full bg-[#D97706]"
+                            aria-hidden="true"
+                          />
+                          <OperationalBrandLabel
+                            label="opencode"
+                            brand={
+                              (status?.toolVersions || activity?.toolVersions)?.codingCli.brand ||
+                              'OpenCode'
+                            }
+                            version={
+                              (status?.toolVersions || activity?.toolVersions)?.codingCli.version
                             }
                             align="right"
                           />

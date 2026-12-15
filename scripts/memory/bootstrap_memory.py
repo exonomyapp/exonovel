@@ -738,10 +738,29 @@ def _sync_opencode_config(
     raw_tiers = bundle.get("model_tiers") or dict(DEFAULT_MODEL_TIERS)
     resolved_tiers, repaired_tiers = _reconcile_tier_models(raw_tiers, free_models_prefixed)
 
+    opencode_agents_md = (
+        "# ExoNovel OpenCode Subagent Rules\n\n"
+        "1. **Memory-First Lookup**: Before scanning or reading raw workspace files, query connected MCP tools first:\n"
+        "   - `ladybug-memory` (`search_docs`, `crate_impact`, `list_lessons`, `query`)\n"
+        "   - `codebase-memory` (`search_graph`, `trace_call_path`, `query_graph`)\n"
+        "   - `decision-model` (`decide`) for fast binary, choice, or rubric triage.\n"
+        "2. **Rust Verification Boundary**: Never execute `rustc` or `cargo` commands locally inside `/app/applet`.\n"
+        "3. **Read-Only Default & Evidence Standard**: Stay read-only unless the task explicitly scopes file modifications. Cite verified file paths, line numbers, symbols, and ADRs with zero speculative claims (`likely`, `probably`, `maybe`).\n"
+        "4. **Prose Discipline**: Keep any `docs/`, ADR, and internal-tool text strictly impersonal, factual technical English (`lang=\"en\"`).\n"
+    )
+    agents_file = OPENCODE_CFG_DIR / "AGENTS.md"
+    agents_changed = not agents_file.is_file() or agents_file.read_text(encoding="utf-8") != opencode_agents_md
+    if agents_changed:
+        agents_file.write_text(opencode_agents_md, encoding="utf-8")
+
     cfg = {
         "$schema": "https://opencode.ai/config.json",
         "model": resolved_tiers.get("L") or free_models_prefixed[0],
         "small_model": resolved_tiers.get("S") or free_models_prefixed[0],
+        "instructions": [
+            str(APPLET_ROOT / "AGENTS.md"),
+            str(APPLET_ROOT / ".agents" / "skills" / "exonovel-memory" / "SKILL.md"),
+        ],
         "enabled_providers": ["opencode"],
         "provider": {
             "opencode": {
@@ -749,28 +768,30 @@ def _sync_opencode_config(
             }
         },
         "mcp": {
-            "ladybug-memory": {
-                "type": "remote",
-                "url": f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/mcp/",
-                "enabled": True,
-            },
-            "codebase-memory": {
-                "type": "local",
-                "command": ["/usr/local/bin/codebase-memory-mcp"],
-                "enabled": True,
-            },
-            "decision-model": {
-                "type": "remote",
-                "url": f"http://{LADYBUG_HOST}:{DECISION_PORT}/mcp/",
-                "enabled": True,
-            },
+            "servers": {
+                "ladybug-memory": {
+                    "type": "remote",
+                    "url": f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/mcp/",
+                    "disabled": False,
+                },
+                "codebase-memory": {
+                    "type": "local",
+                    "command": ["/usr/local/bin/codebase-memory-mcp"],
+                    "disabled": False,
+                },
+                "decision-model": {
+                    "type": "remote",
+                    "url": f"http://{LADYBUG_HOST}:{DECISION_PORT}/mcp/",
+                    "disabled": False,
+                },
+            }
         },
     }
     serialized = json.dumps(cfg, indent=2) + "\n"
-    changed = not OPENCODE_CFG_FILE.is_file() or OPENCODE_CFG_FILE.read_text(encoding="utf-8") != serialized
-    if changed:
+    cfg_changed = not OPENCODE_CFG_FILE.is_file() or OPENCODE_CFG_FILE.read_text(encoding="utf-8") != serialized
+    if cfg_changed:
         OPENCODE_CFG_FILE.write_text(serialized, encoding="utf-8")
-    return changed, free_models_prefixed, resolved_tiers, repaired_tiers
+    return (cfg_changed or agents_changed), free_models_prefixed, resolved_tiers, repaired_tiers
 
 
 def _ensure_ladybug_venv(

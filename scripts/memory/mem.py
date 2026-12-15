@@ -21,7 +21,8 @@ LESSONS_JSON = APPLET_ROOT / "docs" / "memory-lessons.json"
 CBM_BIN = Path("/usr/local/bin/codebase-memory-mcp")
 OPENCODE_BIN = Path("/usr/local/bin/opencode")
 MEM_ROOT = Path(os.environ.get("EXONOVEL_MEMORY_ROOT", "/root/.exonovel-memory"))
-OPENCODE_CFG_FILE = MEM_ROOT / "opencode-config" / "opencode.jsonc"
+OPENCODE_CFG_DIR = MEM_ROOT / "opencode-config"
+OPENCODE_CFG_FILE = OPENCODE_CFG_DIR / "opencode.jsonc"
 STATE_FILE = MEM_ROOT / "runtime" / "state.json"
 DBOS_BRIDGE_FILE = MEM_ROOT / "runtime" / "dbos-bridge.json"
 LADYBUG_HOST = os.environ.get("LADYBUG_HOST", "127.0.0.1")
@@ -67,10 +68,27 @@ def _mcp_post(method: str, params: dict | None = None) -> dict:
 
 
 def _call_ladybug_tool(name: str, arguments: dict) -> None:
-    res = _mcp_post("tools/call", {"name": name, "arguments": arguments})
+    started = time.monotonic()
+    target = str(
+        arguments.get("query")
+        or arguments.get("crate")
+        or arguments.get("id")
+        or arguments.get("cypher")
+        or arguments.get("limit")
+        or name
+    )
+    try:
+        res = _mcp_post("tools/call", {"name": name, "arguments": arguments})
+    except Exception as exc:
+        duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+        _record_op_event("ladybug-memory", name, target, "error", duration_ms, str(exc))
+        raise
+    duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
     if "error" in res:
+        _record_op_event("ladybug-memory", name, target, "error", duration_ms, json.dumps(res["error"]))
         print(json.dumps(res["error"], indent=2), file=sys.stderr)
         raise SystemExit(1)
+    _record_op_event("ladybug-memory", name, target, "ok", duration_ms)
     content = res.get("result", {}).get("content", [])
     printed = False
     for item in content:
@@ -405,9 +423,17 @@ def main() -> int:
     p_dec.add_argument("--options", nargs="+", required=True, help="2 to 20 candidate options")
     p_dec.add_argument("--type", default="choice", choices=["choice", "score", "noul"])
 
-    p_or = sub.add_parser("opencode-run", help="Delegate a generative task to a live-verified Free OpenCode model")
+    p_or = sub.add_parser("opencode-run", help="Delegate a task to a live-verified Free OpenCode model")
     p_or.add_argument("--model", default="", help="Free OpenCode model ID (e.g. opencode/big-pickle)")
     p_or.add_argument("--tier", default="L", help="Generative model tier L, M, or S (default: L; D is Julia-1-ONNX)")
+    p_or.add_argument("--agent", default="", help="Optional OpenCode agent profile (e.g. explore, general)")
+    p_or.add_argument("--format", default="default", choices=["default", "json"], help="Output format")
+    p_or.add_argument("--category", default="general", help="Task category for telemetry (e.g. search, audit, summarize, triage)")
+    p_or.add_argument("--timeout", type=int, default=0, help="Optional timeout in seconds (0 = unbounded natural completion)")
+    p_or.add_argument("-f", "--file", action="append", default=[], help="Attach file path(s) to the prompt")
+    p_or.add_argument("--raw-prompt", action="store_true", help="Send prompt verbatim without ExoNovel memory directive")
+    p_or.add_argument("--read-write", action="store_true", help="Allow scoped file edits instead of read-only default")
+    p_or.add_argument("--author", default="", help="Optional session author email for DBOS work logging")
     p_or.add_argument("prompt", help="Task prompt for OpenCode")
 
     p_slog = sub.add_parser("session-log", help="Query DBOS-backed shared session_events via local bridge")
@@ -713,13 +739,122 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        r = subprocess.run(
-            [str(OPENCODE_BIN), "run", "--standalone", "--model", chosen, args.prompt],
-            cwd=str(APPLET_ROOT),
-            stdin=subprocess.DEVNULL,
-            check=False,
+
+        if args.raw_prompt:
+            effective_prompt = args.prompt
+        else:
+            write_clause = (
+                "Modify ONLY the files explicitly named in [Task]; leave unrelated files untouched."
+                if args.read_write
+                else "Operate strictly READ-ONLY; do not modify files unless [Task] explicitly commands editing a named file."
+            )
+            effective_prompt = (
+                "[ExoNovel Subagent Rules]\n"
+                "1. Query MCP tools FIRST before scanning raw workspace files: "
+                "use `ladybug-memory` (`search_docs`, `crate_impact`, `list_lessons`), "
+                "`codebase-memory` (`search_graph`, `trace_call_path`, `query_graph`), "
+                "and `decision-model` (`decide`).\n"
+                "2. Never run `rustc` or `cargo` locally inside `/app/applet`.\n"
+                f"3. {write_clause}\n"
+                "4. Cite exact file paths, symbol names, line numbers, and evidence-only facts (no speculative words).\n\n"
+                f"[Task]\n{args.prompt}"
+            )
+
+        cmd = [
+            str(OPENCODE_BIN),
+            "run",
+            "--standalone",
+            "--auto",
+            "--archived",
+            "--model",
+            chosen,
+        ]
+        if args.agent.strip():
+            cmd.extend(["--agent", args.agent.strip()])
+        if args.format == "json":
+            cmd.extend(["--format", "json"])
+        for fp in args.file:
+            if fp.strip():
+                cmd.extend(["--file", fp.strip()])
+        cmd.append(effective_prompt)
+
+        child_env = dict(os.environ)
+        child_env["OPENCODE_CONFIG_DIR"] = str(OPENCODE_CFG_DIR)
+        child_env["OPENCODE_CONFIG"] = str(OPENCODE_CFG_FILE)
+        child_env.setdefault("XDG_CONFIG_HOME", "/root/.config")
+
+        timeout_sec = int(args.timeout or 0)
+        run_timeout = max(15, timeout_sec) if timeout_sec > 0 else None
+        category = (args.category or "general").strip().lower()[:32] or "general"
+        started = time.monotonic()
+        status_label = "ok"
+        detail_msg = f"{chosen} [{category}]"
+        stdout_text = ""
+        stderr_text = ""
+        rc = 0
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(APPLET_ROOT),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=run_timeout,
+                check=False,
+            )
+            rc = proc.returncode
+            stdout_text = proc.stdout or ""
+            stderr_text = proc.stderr or ""
+            if rc != 0:
+                status_label = "error"
+                detail_msg = f"{chosen} [{category}] (rc={rc}): {stderr_text.strip()[:220]}"
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            status_label = "timeout"
+            stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            stderr_text = f"opencode run timed out after {run_timeout}s"
+            detail_msg = f"{chosen} [{category}] ({stderr_text})"
+
+        duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+        if stdout_text:
+            print(stdout_text, end="" if stdout_text.endswith("\n") else "\n")
+        if stderr_text:
+            print(stderr_text, file=sys.stderr, end="" if stderr_text.endswith("\n") else "\n")
+
+        _record_op_event(
+            "opencode",
+            f"opencode-run:{tier_key}:{category}",
+            args.prompt,
+            status_label,
+            duration_ms,
+            detail=detail_msg,
         )
-        return r.returncode
+
+        resolved_author = (
+            args.author.strip()
+            or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
+        )
+        if resolved_author:
+            excerpt = (stdout_text.strip() or stderr_text.strip() or f"status={status_label}")[-600:]
+            _bridge_request(
+                "POST",
+                "/internal/mem-dbos/session-events",
+                {
+                    "title": f"OpenCode {tier_key} delegation: {args.prompt[:64]}",
+                    "summary": f"Delegated to {chosen} ({duration_ms}ms, status={status_label}).",
+                    "actionType": "work" if rc == 0 else "failed-attempt",
+                    "status": "completed" if rc == 0 else "failed",
+                    "filesChanged": [fp for fp in args.file if fp.strip()],
+                    "authorEmail": resolved_author,
+                    "metadata": {
+                        "assistantSummary": excerpt,
+                        "verificationTarget": chosen,
+                    },
+                },
+            )
+        return rc
 
     return 0
 

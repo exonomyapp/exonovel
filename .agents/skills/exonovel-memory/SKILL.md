@@ -64,9 +64,10 @@ python3 scripts/memory/mem.py ensure
   ```bash
   python3 scripts/memory/mem.py opencode-models
   ```
-- Run a focused generative prompt strictly against a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`):
+- Run a focused task on a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`). Automatically executes `--standalone --auto --archived`, propagates `OPENCODE_CONFIG_DIR` (`/root/.config/opencode/AGENTS.md` + `opencode.jsonc` linking all 3 MCP servers), enforces memory-first + read-only defaults (unless `--read-write` or `--raw-prompt` is passed), lets tasks finish naturally by default (`--timeout 0`, or explicit seconds if bounded), tags `--category` (e.g. `search`, `audit`, `summarize`, `triage`), and records `opencode` telemetry to `sync_console.memory_op_events`:
   ```bash
-  python3 scripts/memory/mem.py opencode-run --tier S "Inspect crate dependencies and summarize"
+  python3 scripts/memory/mem.py opencode-run --tier S --category audit "Query ladybug-memory and codebase-memory first, then summarize crate dependencies"
+  python3 scripts/memory/mem.py opencode-run --tier M --format json -f path/to/file.rs "Audit feature flags"
   ```
 
 ### 4. Cross-Account Lesson Persistence
