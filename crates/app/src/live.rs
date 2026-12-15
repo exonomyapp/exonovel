@@ -1,6 +1,11 @@
 use std::collections::HashMap;
 #[cfg(not(feature = "ssr"))]
 use std::rc::Rc;
+#[cfg(not(feature = "ssr"))]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use leptos::prelude::*;
 

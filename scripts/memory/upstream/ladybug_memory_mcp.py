@@ -38,7 +38,7 @@ _db_lock = threading.RLock()
 _db: lb.Database | None = None
 _conn: lb.Connection | None = None
 _activity_lock = threading.Lock()
-_activity_log: deque[dict] = deque(maxlen=40)
+_activity_log: deque[dict] = deque(maxlen=500)
 _active_op: dict | None = None
 _op_seq = 0
 
@@ -307,7 +307,7 @@ async def _handle_call_tool(name: str, arguments: dict) -> tuple[str, dict | lis
         arguments.get("crate")
         or arguments.get("query")
         or arguments.get("id")
-        or arguments.get("cypher", "")[:48]
+        or arguments.get("cypher", "")
         or "graph"
     )
     seq, t0 = _begin_op(f"tool:{name}", target)
@@ -342,12 +342,12 @@ async def _handle_call_tool(name: str, arguments: dict) -> tuple[str, dict | lis
                 lines = []
                 hits = []
                 for r in rows:
-                    excerpt = str(r.get("content", "")).replace("\n", " ")[:240]
+                    content_txt = str(r.get("content", "")).strip()
                     lines.append(
-                        f"- [{r['kind']}] {r['path']} | {r['title']} (score={float(r['score']):.3f})\n  path: {sync_mod.REPO_DIR / r['path']}\n  excerpt: {excerpt}"
+                        f"- [{r['kind']}] {r['path']} | {r['title']} (score={float(r['score']):.3f})\n  path: {sync_mod.REPO_DIR / r['path']}\n  content:\n{content_txt}"
                     )
                     hits.append(
-                        {"path": r["path"], "kind": r["kind"], "title": r["title"], "score": float(r["score"]), "excerpt": excerpt}
+                        {"path": r["path"], "kind": r["kind"], "title": r["title"], "score": float(r["score"]), "excerpt": content_txt}
                     )
                 return "\n".join(lines), {"hits": hits}
 

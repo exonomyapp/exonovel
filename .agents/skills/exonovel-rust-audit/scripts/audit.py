@@ -711,6 +711,52 @@ def check_verified_user_default(path: str, src: str) -> list[str]:
     return []
 
 
+def check_ssr_hydrate_parity(path: str, masked: str) -> list[str]:
+    """Ensure non-SSR WASM code imports all sync/timer primitives it uses and keeps `mut self` when mutating `Pin<&mut Self>`."""
+    if not path.startswith("crates/app/src/"):
+        return []
+    scan_txt = strip_cfg_tests(masked)
+    errors: list[str] = []
+
+    use_block = "\n".join(re.findall(r"(?m)^\s*(?:#\[cfg[^\]]*\]\s*)?use\s+[^;]+;", scan_txt))
+    # Verify common std::sync types & DebounceTimer referenced anywhere in client module have matching imports
+    checks = (
+        ("Arc", r"\bArc\s*(?:<|::)", r"\bstd::sync::(?:.*\bArc\b|\*)"),
+        ("Mutex", r"\bMutex\s*(?:<|::)", r"\bstd::sync::(?:.*\bMutex\b|\*)"),
+        ("AtomicBool", r"\bAtomicBool\b", r"\bAtomicBool\b"),
+        ("Ordering", r"\bOrdering::", r"\bOrdering\b"),
+        ("DebounceTimer", r"\bDebounceTimer\b", r"\bDebounceTimer\b"),
+    )
+    for sym, usage_pat, import_pat in checks:
+        if re.search(usage_pat, scan_txt):
+            # Ignore fully qualified `std::sync::...`
+            if sym in ("Arc", "Mutex") and re.search(rf"std::sync::{sym}", scan_txt):
+                continue
+            if not re.search(import_pat, scan_txt, flags=re.DOTALL):
+                m_use = re.search(usage_pat, scan_txt)
+                ln = scan_txt[: m_use.start()].count("\n") + 1 if m_use else 1
+                errors.append(
+                    f"{path}:{ln}: references `{sym}` (likely inside non-SSR hydrate target) without an active import in scope"
+                )
+
+    for m in re.finditer(r"\bfn\s+poll\s*\(\s*self\s*:\s*(?:std::pin::)?Pin<\s*&mut\s+Self\s*>", scan_txt):
+        open_brace = scan_txt.find("{", m.end())
+        if open_brace == -1:
+            continue
+        close_brace = find_matching_brace(scan_txt, open_brace, "{", "}")
+        if close_brace == -1:
+            continue
+        body = scan_txt[open_brace + 1 : close_brace]
+        if re.search(r"\bself\.[a-z_][a-zA-Z0-9_]*\s*=", body):
+            ln = scan_txt[: m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: `fn poll(self: Pin<&mut Self>, ...)` assigns to `self.<field>` and requires `mut self`"
+            )
+
+    _ = use_block
+    return errors
+
+
 def check_npm_lockfile_sync() -> list[str]:
     """Ensure package-lock.json stays synchronized with package.json, bun.lock is gitignored, and CI uses npm."""
     errors: list[str] = []
@@ -767,6 +813,7 @@ def main() -> int:
         issues.extend(check_std_sync_rc(p, masked))
         issues.extend(check_alive_guard_copy(p, raw))
         issues.extend(check_verified_user_default(p, raw))
+        issues.extend(check_ssr_hydrate_parity(p, masked))
         issues.extend(check_live_sync_state_copy(p, raw))
         issues.extend(check_tenant_tx_result_error(p, masked))
         issues.extend(check_axum_error_double_wrap(p, masked))

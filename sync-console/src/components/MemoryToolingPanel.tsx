@@ -839,6 +839,8 @@ export function MemoryToolingPanel({
     'decision-model': false,
     ...(indexedDocPrefs.memExpandedServers || {}),
   });
+  const [expandedOpEvents, setExpandedOpEvents] = useState<Record<string, boolean>>({});
+  const opHistoryBaseId = useId();
   const [selectedCrate, setSelectedCrate] = useState<string>(
     indexedDocPrefs.memSelectedCrate || ''
   );
@@ -2238,7 +2240,7 @@ export function MemoryToolingPanel({
         memQueryOpen: true,
         memQueryEngine,
         memQueryInput,
-        memQueryResultText: formattedText.slice(0, 12_000),
+        memQueryResultText: formattedText,
       });
       void loadAll(true);
     } catch (err) {
@@ -3096,7 +3098,7 @@ export function MemoryToolingPanel({
                         />
                       </span>
                       <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
-                      <span className="text-[#57534E] dark:text-[#9CA3AF] truncate">
+                      <span className="text-[#57534E] dark:text-[#9CA3AF] min-w-0 break-words">
                         {srv.stateLabel}
                       </span>
                     </div>
@@ -3134,30 +3136,33 @@ export function MemoryToolingPanel({
                         </div>
                       </div>
                       {srvWindowEvents.length > 0 ? (
-                        <div className="pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 space-y-1">
+                        <div className="pt-1.5 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 space-y-1.5">
                           <div className="text-[11px] font-medium text-[#57534E] dark:text-[#9CA3AF]">
-                            Recent {engineMeta.operationalLabel} operations
-                            {blockWindows.services !== 'all' ? ` (${blockWindows.services})` : ''}
+                            Recent {engineMeta.operationalLabel} operations ({srvWindowEvents.length}
+                            {blockWindows.services !== 'all' ? ` in ${blockWindows.services}` : ''})
                           </div>
-                          {srvWindowEvents.slice(0, 5).map((ev) => (
-                            <div
-                              key={ev.id}
-                              className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
-                            >
-                              <span className="truncate text-[#1C1917] dark:text-[#ECEEF2]">
-                                {ev.op} ({ev.target})
-                              </span>
-                              <span
-                                className={
-                                  ev.status === 'ok'
-                                    ? 'text-emerald-700 dark:text-emerald-400 shrink-0'
-                                    : 'text-red-700 dark:text-red-400 shrink-0'
-                                }
+                          <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                            {srvWindowEvents.map((ev) => (
+                              <div
+                                key={ev.id}
+                                className="flex items-start justify-between gap-2 font-mono text-[11px] tabular-nums"
                               >
-                                {ev.status} · {ev.durationMs}ms · {formatClock(ev.ts)}
-                              </span>
-                            </div>
-                          ))}
+                                <span className="min-w-0 break-words whitespace-pre-wrap text-[#1C1917] dark:text-[#ECEEF2]">
+                                  {ev.op} ({ev.target})
+                                  {ev.detail ? ` — ${ev.detail}` : ''}
+                                </span>
+                                <span
+                                  className={
+                                    ev.status === 'ok'
+                                      ? 'text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap'
+                                      : 'text-red-700 dark:text-red-400 shrink-0 whitespace-nowrap'
+                                  }
+                                >
+                                  {ev.status} · {ev.durationMs}ms · {formatClock(ev.ts)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
                       ) : (
                         blockWindows.services !== 'all' && (
@@ -4004,45 +4009,136 @@ export function MemoryToolingPanel({
                 : `No operations recorded within the last ${blockWindows.recentOps}.`}
             </div>
           ) : (
-            <div className="max-h-72 overflow-y-auto divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
-              {recentOpsEvents.slice(0, 200).map((ev) => {
+            <div className="max-h-[540px] overflow-y-auto divide-y divide-[#E5E0D5]/70 dark:divide-[#262B36]/70">
+              {recentOpsEvents.map((ev, idx) => {
                 const engineMeta = resolveEngineDisplay(
                   ev.server,
                   status?.toolVersions || activity?.toolVersions,
                   activity?.servers
                 );
+                const rowKey = ev.id || `${ev.server}:${ev.ts}:${ev.op}:${idx}`;
+                const isExpanded = Boolean(expandedOpEvents[rowKey]);
+                const buttonId = `${opHistoryBaseId}-btn-${idx}`;
+                const panelId = `${opHistoryBaseId}-panel-${idx}`;
                 return (
-                  <div
-                    key={ev.id}
-                    className="px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                        <OperationalBrandLabel
-                          label={engineMeta.shortLabel}
-                          brand={engineMeta.brand}
-                          version={engineMeta.version}
-                          align="left"
-                        />
-                      </span>
-                      <span className="text-[#D6D3D1] dark:text-[#374151]">·</span>
-                      <span className="text-[#1D4ED8] dark:text-[#60A5FA]">{ev.op}</span>
-                      <span className="text-[#57534E] dark:text-[#9CA3AF] truncate max-w-[260px]">
-                        {ev.target}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 text-[#57534E] dark:text-[#9CA3AF]">
-                      <span
-                        className={
-                          ev.status === 'ok'
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-red-700 dark:text-red-400'
-                        }
-                      >
-                        {ev.status}
-                      </span>
-                      <span>{ev.durationMs}ms</span>
-                      <span>{formatClock(ev.ts)}</span>
+                  <div key={rowKey} className="font-mono text-[11px] tabular-nums">
+                    <button
+                      id={buttonId}
+                      type="button"
+                      aria-expanded={isExpanded}
+                      aria-controls={panelId}
+                      onClick={() =>
+                        setExpandedOpEvents((prev) => ({
+                          ...prev,
+                          [rowKey]: !prev[rowKey],
+                        }))
+                      }
+                      className="w-full px-3.5 py-2 flex items-start justify-between gap-3 text-left hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-start gap-2 flex-1 min-w-0">
+                        <span aria-hidden="true" className="mt-0.5 text-[#57534E] dark:text-[#9CA3AF] shrink-0">
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                        </span>
+                        <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0">
+                          <OperationalBrandLabel
+                            label={engineMeta.shortLabel}
+                            brand={engineMeta.brand}
+                            version={engineMeta.version}
+                            align="left"
+                          />
+                        </span>
+                        <span className="text-[#D6D3D1] dark:text-[#374151] shrink-0">·</span>
+                        <span className="text-[#1D4ED8] dark:text-[#60A5FA] shrink-0">{ev.op}</span>
+                        <span className="text-[#57534E] dark:text-[#9CA3AF] flex-1 min-w-0 break-words whitespace-pre-wrap">
+                          {ev.target}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
+                        <span
+                          className={
+                            ev.status === 'ok'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }
+                        >
+                          {ev.status}
+                        </span>
+                        <span>{ev.durationMs}ms</span>
+                        <span>{formatClock(ev.ts)}</span>
+                      </div>
+                    </button>
+
+                    <div
+                      id={panelId}
+                      role="region"
+                      aria-labelledby={buttonId}
+                      hidden={!isExpanded}
+                      className="px-4 py-3 bg-[#FAF8F4]/85 dark:bg-[#111317]/75 border-t border-[#E5E0D5]/70 dark:border-[#262B36]/70 space-y-2.5 font-sans text-[11px]"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                        <div>
+                          <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                            Engine:{' '}
+                          </span>
+                          {engineMeta.operationalLabel} ({engineMeta.brand}
+                          {engineMeta.version ? ` ${engineMeta.version}` : ''})
+                        </div>
+                        <div>
+                          <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                            Operation:{' '}
+                          </span>
+                          <span className="text-[#1D4ED8] dark:text-[#60A5FA]">{ev.op}</span>
+                        </div>
+                        <div>
+                          <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                            Outcome:{' '}
+                          </span>
+                          <span
+                            className={
+                              ev.status === 'ok'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-red-700 dark:text-red-400'
+                            }
+                          >
+                            {ev.status}
+                          </span>{' '}
+                          ({ev.durationMs}ms)
+                        </div>
+                        <div>
+                          <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                            Recorded:{' '}
+                          </span>
+                          {ev.ts}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] mb-1">
+                          Full Target / Prompt
+                        </div>
+                        <pre className="p-2.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] font-mono text-[11px] text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
+                          {ev.target || '—'}
+                        </pre>
+                      </div>
+
+                      {ev.detail && (
+                        <div>
+                          <div className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] mb-1">
+                            Detail / Output
+                          </div>
+                          <pre className="p-2.5 rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] font-mono text-[11px] text-[#1C1917] dark:text-[#ECEEF2] whitespace-pre-wrap break-words max-h-80 overflow-y-auto">
+                            {ev.detail}
+                          </pre>
+                        </div>
+                      )}
+
+                      <div className="font-mono text-[10px] text-[#57534E] dark:text-[#9CA3AF] break-all">
+                        Event ID: {ev.id}
+                      </div>
                     </div>
                   </div>
                 );
@@ -4180,7 +4276,7 @@ export function MemoryToolingPanel({
                         </div>
                       </div>
                       {tool.releaseNews && (
-                        <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed line-clamp-2">
+                        <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed whitespace-pre-wrap break-words">
                           {tool.releaseNews}
                         </p>
                       )}
@@ -5677,8 +5773,7 @@ export function MemoryToolingPanel({
                                 return (
                                   <td
                                     key={col}
-                                    className="px-2.5 py-1.5 text-[#57534E] dark:text-[#9CA3AF] max-w-[260px] truncate"
-                                    title={display}
+                                    className="px-2.5 py-1.5 text-[#57534E] dark:text-[#9CA3AF] max-w-[480px] whitespace-pre-wrap break-words align-top"
                                   >
                                     {display}
                                   </td>

@@ -2546,7 +2546,8 @@ pub struct VisibilityWaitFuture {
 impl Future for VisibilityWaitFuture {
     type Output = bool;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    #[cfg_attr(not(all(target_arch = "wasm32", not(feature = "ssr"))), allow(unused_mut))]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let alive = scope_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

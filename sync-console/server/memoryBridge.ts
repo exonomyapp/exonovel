@@ -403,7 +403,7 @@ export async function addOrUpdateMemoryLesson(input: {
     .replace(/^-+|-+$/g, '')
     .slice(0, 80);
   const cleanCategory = input.category.trim().toLowerCase().slice(0, 40) || 'general';
-  const cleanSummary = input.summary.trim().slice(0, 1000);
+  const cleanSummary = input.summary.trim();
   const cleanStatus = (input.status || 'verified').trim().toLowerCase().slice(0, 32) || 'verified';
 
   if (!cleanId) {
@@ -976,12 +976,12 @@ try:
     con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=1.0)
     if since_iso:
         rows = con.execute(
-            "SELECT id, ts, source, message, project FROM daemon_logs WHERE ts >= ? ORDER BY id DESC LIMIT 400",
+            "SELECT id, ts, source, message, project FROM daemon_logs WHERE ts >= ? ORDER BY id DESC LIMIT 2000",
             (since_iso,),
         ).fetchall()
     else:
         rows = con.execute(
-            "SELECT id, ts, source, message, project FROM daemon_logs ORDER BY id DESC LIMIT 400"
+            "SELECT id, ts, source, message, project FROM daemon_logs ORDER BY id DESC LIMIT 2000"
         ).fetchall()
     out = []
     for row_id, ts, source, msg, proj in rows:
@@ -1004,10 +1004,8 @@ try:
             "target": target,
             "status": status,
             "durationMs": dur,
-            "detail": source,
+            "detail": f"{source}: {msg}" if msg else source,
         })
-        if len(out) >= 120:
-            break
     print(json.dumps(out))
 except Exception:
     print("[]")
@@ -1329,7 +1327,7 @@ export async function getMemoryActivityPayload(
   if (rawLiveEvents.length > 0) {
     await upsertMemoryOpEventsInDb(rawLiveEvents).catch(() => 0);
   }
-  const dbEvents = await listMemoryOpEventsFromDb(sinceIso, 250).catch(
+  const dbEvents = await listMemoryOpEventsFromDb(sinceIso, 2000).catch(
     () => [] as McpActivityEvent[]
   );
 
@@ -1341,14 +1339,17 @@ export async function getMemoryActivityPayload(
       op: ev.op,
       target: ev.target,
     });
-    if (!dedupedByKey.has(key)) {
+    const existing = dedupedByKey.get(key);
+    if (!existing) {
       dedupedByKey.set(key, { ...ev, id: ev.id || key });
+    } else if ((!existing.detail && ev.detail) || ((ev.detail?.length || 0) > (existing.detail?.length || 0))) {
+      dedupedByKey.set(key, { ...existing, detail: ev.detail });
     }
   }
 
-  const mergedEvents = Array.from(dedupedByKey.values())
-    .sort((a, b) => (b.ts || '').localeCompare(a.ts || ''))
-    .slice(0, 250);
+  const mergedEvents = Array.from(dedupedByKey.values()).sort((a, b) =>
+    (b.ts || '').localeCompare(a.ts || '')
+  );
 
   const lbWindowEvents = mergedEvents.filter((e) => e.server === 'ladybug-memory');
   const cbmWindowEvents = mergedEvents.filter((e) => e.server === 'codebase-memory');
@@ -1383,7 +1384,7 @@ export async function getMemoryActivityPayload(
       scopeValue: `${graphPayload.crates.length} modules · ${graphPayload.docs.length} docs · ${graphPayload.lessons.length} cross-account lessons`,
       activeOp: lbAct.activeOp,
       lastEvent: lbWindowEvents[0] ?? (normalizedWindow === 'all' ? lbAct.events[0] ?? null : null),
-      recentEvents: lbWindowEvents.slice(0, normalizedWindow === 'all' ? 60 : 20),
+      recentEvents: lbWindowEvents,
     },
     {
       name: 'codebase-memory',
@@ -1405,7 +1406,7 @@ export async function getMemoryActivityPayload(
       activeOp: null,
       lastEvent: cbmWindowEvents[0] ?? (normalizedWindow === 'all' ? cbmEvents[0] ?? null : null),
       indexedRepos: astStats.repos.map((r) => r.name),
-      recentEvents: cbmWindowEvents.slice(0, normalizedWindow === 'all' ? 60 : 20),
+      recentEvents: cbmWindowEvents,
     },
     {
       name: 'decision-model',
@@ -1428,7 +1429,7 @@ export async function getMemoryActivityPayload(
       scopeValue: `${decisionState?.params || '144.3M'} local classifier · CPU inference${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
       activeOp: decAct.activeOp,
       lastEvent: decWindowEvents[0] ?? (normalizedWindow === 'all' ? decAct.events[0] ?? null : null),
-      recentEvents: decWindowEvents.slice(0, normalizedWindow === 'all' ? 60 : 20),
+      recentEvents: decWindowEvents,
     },
   ];
 
@@ -1590,7 +1591,7 @@ export function readIndexedDocContent(relPathRaw: string): {
   const raw = fs.readFileSync(resolvedTarget, 'utf8');
   return {
     path: clean,
-    content: raw.slice(0, 120_000),
+    content: raw,
     sizeBytes: Buffer.byteLength(raw, 'utf8'),
   };
 }

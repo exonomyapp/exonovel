@@ -165,10 +165,10 @@ def _record_op_event(
         payload = {
             "server": server,
             "op": op,
-            "target": (target or "workspace")[:240],
+            "target": str(target or "workspace"),
             "status": status,
             "durationMs": max(0, int(duration_ms)),
-            "detail": (detail or "")[:400],
+            "detail": str(detail or ""),
         }
         req = urllib.request.Request(
             f"{base_url}/internal/mem-dbos/op-event",
@@ -755,8 +755,9 @@ def main() -> int:
                 "`codebase-memory` (`search_graph`, `trace_call_path`, `query_graph`), "
                 "and `decision-model` (`decide`).\n"
                 "2. Never run `rustc` or `cargo` locally inside `/app/applet`.\n"
-                f"3. {write_clause}\n"
-                "4. Cite exact file paths, symbol names, line numbers, and evidence-only facts (no speculative words).\n\n"
+                "3. " + write_clause + "\n"
+                "4. Cite exact file paths, symbol names, line numbers, and evidence-only facts (no speculative words).\n"
+                "5. Never invoke `mem.py session-record`, `mem.py lease-claim`, or `mem.py lease-release`; the parent session manages DBOS attribution and file leases.\n\n"
                 f"[Task]\n{args.prompt}"
             )
 
@@ -809,7 +810,8 @@ def main() -> int:
             stderr_text = proc.stderr or ""
             if rc != 0:
                 status_label = "error"
-                detail_msg = f"{chosen} [{category}] (rc={rc}): {stderr_text.strip()[:220]}"
+                err_note = stderr_text.strip() or stdout_text.strip()
+                detail_msg = f"{chosen} [{category}] (rc={rc})" + (f": {err_note}" if err_note else "")
         except subprocess.TimeoutExpired as exc:
             rc = 124
             status_label = "timeout"
@@ -822,6 +824,11 @@ def main() -> int:
             print(stdout_text, end="" if stdout_text.endswith("\n") else "\n")
         if stderr_text:
             print(stderr_text, file=sys.stderr, end="" if stderr_text.endswith("\n") else "\n")
+
+        if rc == 0:
+            full_output = stdout_text.strip()
+            if full_output:
+                detail_msg = f"{chosen} [{category}]\n\n{full_output}"
 
         _record_op_event(
             "opencode",
@@ -837,19 +844,19 @@ def main() -> int:
             or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
         )
         if resolved_author:
-            excerpt = (stdout_text.strip() or stderr_text.strip() or f"status={status_label}")[-600:]
+            full_summary_output = stdout_text.strip() or stderr_text.strip() or f"status={status_label}"
             _bridge_request(
                 "POST",
                 "/internal/mem-dbos/session-events",
                 {
-                    "title": f"OpenCode {tier_key} delegation: {args.prompt[:64]}",
+                    "title": f"OpenCode {tier_key} delegation: {args.prompt}",
                     "summary": f"Delegated to {chosen} ({duration_ms}ms, status={status_label}).",
                     "actionType": "work" if rc == 0 else "failed-attempt",
                     "status": "completed" if rc == 0 else "failed",
                     "filesChanged": [fp for fp in args.file if fp.strip()],
                     "authorEmail": resolved_author,
                     "metadata": {
-                        "assistantSummary": excerpt,
+                        "assistantSummary": full_summary_output,
                         "verificationTarget": chosen,
                     },
                 },

@@ -359,7 +359,7 @@ async def _handle_list_tools() -> list[types.Tool]:
 
 
 async def _handle_call_tool(name: str, arguments: dict) -> dict | list:
-    target = str(arguments.get("question") or f"{len(arguments.get('items', []))} items")[:48]
+    target = str(arguments.get("question") or f"{len(arguments.get('items', []))} items")
     seq, t0 = _begin_op(f"tool:{name}", target)
     try:
         if name == "decide":
@@ -476,7 +476,7 @@ def build_starlette_app() -> Starlette:
         body = await request.json()
         rows = body.get("items") if isinstance(body, dict) and isinstance(body.get("items"), list) else [body]
         strict = bool(body.get("strict", False)) if isinstance(body, dict) else False
-        seq, t0 = _begin_op("http:/decide", str(rows[0].get("question", "decision"))[:48] if rows else "empty")
+        seq, t0 = _begin_op("http:/decide", str(rows[0].get("question", "decision")) if rows else "empty")
         try:
             res = run_decisions(rows, strict=strict)
             _end_op(seq, "http:/decide", f"{len(res)} result(s)", t0, "ok", MODEL_ID)

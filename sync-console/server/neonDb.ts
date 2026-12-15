@@ -585,7 +585,7 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
     out.indexedDocPath = sanitizeIndexedDocPath(input.indexedDocPath);
   }
   if (typeof input.indexedDocSearch === 'string') {
-    out.indexedDocSearch = input.indexedDocSearch.slice(0, 256);
+    out.indexedDocSearch = input.indexedDocSearch;
   }
   if (typeof input.indexedDocKind === 'string') {
     const cleanKind = input.indexedDocKind.trim().slice(0, 64);
@@ -624,13 +624,13 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
     out.memQueryEngine = input.memQueryEngine;
   }
   if (typeof input.memQueryInput === 'string') {
-    out.memQueryInput = input.memQueryInput.slice(0, 512);
+    out.memQueryInput = input.memQueryInput;
   }
   if ('memQueryResultText' in input) {
     if (input.memQueryResultText === null) {
       out.memQueryResultText = null;
     } else if (typeof input.memQueryResultText === 'string') {
-      out.memQueryResultText = input.memQueryResultText.slice(0, 12_000);
+      out.memQueryResultText = input.memQueryResultText;
     }
   }
   if (
@@ -677,7 +677,7 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
     const sj = row.settings_json || {};
     const rawTab = sj.activeTab;
     const rawDocPath = sanitizeIndexedDocPath(sj.indexedDocPath);
-    const rawDocSearch = typeof sj.indexedDocSearch === 'string' ? sj.indexedDocSearch.slice(0, 256) : '';
+    const rawDocSearch = typeof sj.indexedDocSearch === 'string' ? sj.indexedDocSearch : '';
     const rawDocKind =
       typeof sj.indexedDocKind === 'string' && sj.indexedDocKind.trim()
         ? sj.indexedDocKind.trim().slice(0, 64)
@@ -689,11 +689,9 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
     const rawMemQueryOpen = typeof sj.memQueryOpen === 'boolean' ? sj.memQueryOpen : false;
     const rawMemQueryEngine = sj.memQueryEngine === 'docs' ? 'docs' : 'code';
     const rawMemQueryInput =
-      typeof sj.memQueryInput === 'string' ? sj.memQueryInput.slice(0, 512) : '.*Sync.*';
+      typeof sj.memQueryInput === 'string' ? sj.memQueryInput : '.*Sync.*';
     const rawMemQueryResultText =
-      typeof sj.memQueryResultText === 'string'
-        ? sj.memQueryResultText.slice(0, 12_000)
-        : null;
+      typeof sj.memQueryResultText === 'string' ? sj.memQueryResultText : null;
     const rawSelectedCrate =
       typeof sj.memSelectedCrate === 'string' ? sj.memSelectedCrate.trim().slice(0, 128) : '';
     const hasGhExpandedCheckId = 'ghExpandedCheckId' in sj;
@@ -1650,7 +1648,9 @@ export function buildMemoryOpEventKey(ev: {
   op: string;
   target: string;
 }): string {
-  const raw = `${ev.server.trim()}|${ev.ts.trim()}|${ev.op.trim()}|${ev.target.trim().slice(0, 180)}`;
+  const tsParsed = Date.parse(ev.ts || '');
+  const normTs = Number.isNaN(tsParsed) ? ev.ts.trim() : new Date(tsParsed).toISOString();
+  const raw = `${ev.server.trim()}|${normTs}|${ev.op.trim()}|${String(ev.target || '').trim()}`;
   return `op_${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 24)}`;
 }
 
@@ -1685,57 +1685,72 @@ export async function upsertMemoryOpEventsInDb(events: MemoryOpEventRecord[]): P
     .map((ev) => {
       const tsParsed = Date.parse(ev.ts || '');
       const isoTs = Number.isNaN(tsParsed) ? new Date().toISOString() : new Date(tsParsed).toISOString();
-      const server = ev.server.trim().slice(0, 64) || 'unknown';
-      const op = ev.op.trim().slice(0, 128) || 'op';
-      const target = String(ev.target || '').trim().slice(0, 400);
-      const status = String(ev.status || 'ok').trim().slice(0, 32) || 'ok';
+      const server = ev.server.trim() || 'unknown';
+      const op = ev.op.trim() || 'op';
+      const target = String(ev.target || '').trim();
+      const status = String(ev.status || 'ok').trim() || 'ok';
       const durationMs = Math.max(0, Math.round(Number(ev.durationMs) || 0));
-      const detail = typeof ev.detail === 'string' && ev.detail.trim() ? ev.detail.trim().slice(0, 300) : null;
+      const detail = typeof ev.detail === 'string' && ev.detail.trim() ? ev.detail.trim() : null;
       const eventKey = buildMemoryOpEventKey({ server, ts: isoTs, op, target });
       return { eventKey, server, isoTs, op, target, status, durationMs, detail };
-    })
-    .slice(0, 250);
+    });
 
   if (normalized.length === 0) return 0;
 
-  const keys = normalized.map((n) => n.eventKey);
-  const servers = normalized.map((n) => n.server);
-  const timestamps = normalized.map((n) => n.isoTs);
-  const ops = normalized.map((n) => n.op);
-  const targets = normalized.map((n) => n.target);
-  const statuses = normalized.map((n) => n.status);
-  const durations = normalized.map((n) => n.durationMs);
-  const details = normalized.map((n) => n.detail);
+  let totalInserted = 0;
+  const batchSize = 250;
+  for (let i = 0; i < normalized.length; i += batchSize) {
+    const batch = normalized.slice(i, i + batchSize);
+    const keys = batch.map((n) => n.eventKey);
+    const servers = batch.map((n) => n.server);
+    const timestamps = batch.map((n) => n.isoTs);
+    const ops = batch.map((n) => n.op);
+    const targets = batch.map((n) => n.target);
+    const statuses = batch.map((n) => n.status);
+    const durations = batch.map((n) => n.durationMs);
+    const details = batch.map((n) => n.detail);
 
-  const res = await pool.query(
-    `INSERT INTO sync_console.memory_op_events (
-       event_key, server, ts, op, target, status, duration_ms, detail
-     )
-     SELECT * FROM UNNEST(
-       $1::text[],
-       $2::text[],
-       $3::timestamptz[],
-       $4::text[],
-       $5::text[],
-       $6::text[],
-       $7::integer[],
-       $8::text[]
-     )
-     ON CONFLICT (event_key) DO NOTHING`,
-    [keys, servers, timestamps, ops, targets, statuses, durations, details]
-  );
-  return res.rowCount ?? 0;
+    const res = await pool.query(
+      `INSERT INTO sync_console.memory_op_events (
+         event_key, server, ts, op, target, status, duration_ms, detail
+       )
+       SELECT * FROM UNNEST(
+         $1::text[],
+         $2::text[],
+         $3::timestamptz[],
+         $4::text[],
+         $5::text[],
+         $6::text[],
+         $7::integer[],
+         $8::text[]
+       )
+       ON CONFLICT (event_key) DO UPDATE SET
+         target = CASE
+           WHEN LENGTH(EXCLUDED.target) > LENGTH(sync_console.memory_op_events.target)
+             THEN EXCLUDED.target
+           ELSE sync_console.memory_op_events.target
+         END,
+         detail = CASE
+           WHEN EXCLUDED.detail IS NOT NULL AND LENGTH(EXCLUDED.detail) > COALESCE(LENGTH(sync_console.memory_op_events.detail), 0)
+             THEN EXCLUDED.detail
+           ELSE sync_console.memory_op_events.detail
+         END`,
+      [keys, servers, timestamps, ops, targets, statuses, durations, details]
+    );
+    totalInserted += res.rowCount ?? 0;
+  }
+  return totalInserted;
 }
 
 export async function listMemoryOpEventsFromDb(
   sinceIso?: string | null,
-  limit = 250
+  limit = 2000
 ): Promise<MemoryOpEventRecord[]> {
   const pool = await getSyncNeonPool();
   if (!pool) return [];
   await ensureMemoryOpEventsSchema(pool);
 
-  const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 250)));
+  const safeLimit = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 2000)));
   const validSince =
     typeof sinceIso === 'string' && sinceIso.trim() && !Number.isNaN(Date.parse(sinceIso))
       ? new Date(Date.parse(sinceIso)).toISOString()

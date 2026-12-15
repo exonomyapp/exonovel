@@ -239,7 +239,7 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
         if rel in seen:
             continue
         seen.add(rel)
-        text = path.read_text(encoding="utf-8", errors="replace")[:32000]
+        text = path.read_text(encoding="utf-8", errors="replace")
         title = path.name
         for line in text.splitlines():
             stripped = line.strip()
@@ -320,7 +320,7 @@ def extract_doc_status_and_date(
 ) -> tuple[str, str]:
     if text is None:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")[:8000]
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
     fm = _parse_frontmatter(text)

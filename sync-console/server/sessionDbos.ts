@@ -1482,7 +1482,7 @@ export async function acquireFileLease(input: AcquireFileLeaseInput): Promise<{
       ? input.sessionId.trim()
       : process.env.HOSTNAME || 'sync-console'
   ).slice(0, 128);
-  const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 400) : '';
+  const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
   const ttlMinutes = clampLeaseTtlMinutes(input.ttlMinutes);
   const expiresAtIso = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
   const force = Boolean(input.force);

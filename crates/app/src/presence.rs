@@ -23,7 +23,7 @@ use crate::{
     },
 };
 #[cfg(not(feature = "ssr"))]
-use crate::models::{encode_loro_cursor_b64, resolve_fresh_jwt, utf16_to_char_offset};
+use crate::models::{DebounceTimer, encode_loro_cursor_b64, resolve_fresh_jwt, utf16_to_char_offset};
 
 const CURSOR_TTL_MS: i64 = 35_000;
 const CURSOR_TYPING_TTL_MS: i64 = 2_400;

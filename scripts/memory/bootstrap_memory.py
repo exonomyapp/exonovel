@@ -147,6 +147,8 @@ def _local_tooling_digest() -> str:
         APPLET_ROOT / "scripts" / "memory" / "run_decision_server.py",
         APPLET_ROOT / "scripts" / "memory" / "sync_ladybug_memory.py",
         APPLET_ROOT / "scripts" / "memory" / "mem.py",
+        VENDORED_DIR / "ladybug_memory_mcp.py",
+        VENDORED_DIR / "decision_mcp.py",
         APPLET_ROOT / "docs" / "memory-upstream.json",
         APPLET_ROOT / "docs" / "memory-lessons.json",
     ]
@@ -745,7 +747,7 @@ def _sync_opencode_config(
         "   - `codebase-memory` (`search_graph`, `trace_call_path`, `query_graph`)\n"
         "   - `decision-model` (`decide`) for fast binary, choice, or rubric triage.\n"
         "2. **Rust Verification Boundary**: Never execute `rustc` or `cargo` commands locally inside `/app/applet`.\n"
-        "3. **Read-Only Default & Evidence Standard**: Stay read-only unless the task explicitly scopes file modifications. Cite verified file paths, line numbers, symbols, and ADRs with zero speculative claims (`likely`, `probably`, `maybe`).\n"
+        "3. **Read-Only Default & Parent-Only DBOS Telemetry**: Stay read-only unless the task explicitly scopes file modifications. Never run `mem.py session-record`, `mem.py lease-claim`, or `mem.py lease-release` inside delegated OpenCode runs; the parent session records DBOS events and file leases under its own `--author`. Cite verified file paths, line numbers, symbols, and ADRs with zero speculative claims (`likely`, `probably`, `maybe`).\n"
         "4. **Prose Discipline**: Keep any `docs/`, ADR, and internal-tool text strictly impersonal, factual technical English (`lang=\"en\"`).\n"
     )
     agents_file = OPENCODE_CFG_DIR / "AGENTS.md"
@@ -957,10 +959,10 @@ def _fetch_or_fallback(
             ("scripts/factory/archon-config.yaml", "archon-config.yaml"),
         ):
             cached = RUNTIME_DIR / vend_name
-            if not commit_differs and cached.is_file() and not force:
-                files[rel] = cached.read_bytes()
-            elif rel in vendored_files:
+            if rel in vendored_files:
                 files[rel] = vendored_files[rel]
+            elif not commit_differs and cached.is_file() and not force:
+                files[rel] = cached.read_bytes()
             elif not offline and target_ref:
                 try:
                     files[rel] = up.fetch_upstream_raw(rel, timeout=10.0, ref=target_ref)
