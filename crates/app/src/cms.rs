@@ -2176,7 +2176,6 @@ pub fn DocsCmsView(
                                                                         let notes_href = t.release_notes_url.clone();
                                                                         let tk_confirm = StoredValue::new(t.tool_key.clone());
                                                                         let ver_confirm = StoredValue::new(t.latest_version.clone());
-                                                                        let tk_check = t.tool_key.clone();
 
                                                                         view! {
                                                                             <tr>
@@ -2204,9 +2203,11 @@ pub fn DocsCmsView(
                                                                                 <Show when=is_admin>
                                                                                     <td>
                                                                                         {if has_drift {
-                                                                                            let tk_cmp_btn = tk_check.clone();
                                                                                             view! {
-                                                                                                {move || if confirm_upgrade_tool.get().as_deref() == Some(tk_cmp_btn.as_str()) {
+                                                                                                {move || if matches!(
+                                                                                                    (confirm_upgrade_tool.get(), tk_confirm.try_get_value()),
+                                                                                                    (Some(sel), Some(cur)) if sel == cur
+                                                                                                ) {
                                                                                                     view! {
                                                                                                         <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                                                                                                             <button
@@ -2495,7 +2496,6 @@ pub fn DocsCmsView(
                                                                         key=|b| format!("{}-{}", b.branch, b.sha)
                                                                         children=move |b| {
                                                                             let br_sv = StoredValue::new(b.branch.clone());
-                                                                            let br_cmp = b.branch.clone();
                                                                             let is_open_pr = b.has_open_pr;
                                                                             view! {
                                                                                 <div class="exo-dep-card" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 0;">
@@ -2507,8 +2507,10 @@ pub fn DocsCmsView(
                                                                                     </div>
                                                                                     <Show when=is_admin>
                                                                                         {move || {
-                                                                                            let br_cmp_in = br_cmp.clone();
-                                                                                            if confirm_del_branch.get().as_deref() == Some(br_cmp_in.as_str()) {
+                                                                                            if matches!(
+                                                                                                (confirm_del_branch.get(), br_sv.try_get_value()),
+                                                                                                (Some(sel), Some(cur)) if sel == cur
+                                                                                            ) {
                                                                                                 view! {
                                                                                                     <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                                                                                                         <button
@@ -2717,12 +2719,14 @@ pub fn DocsCmsView(
                                                                 key=|n| format!("{}-{}", n.id, n.status)
                                                                 children=move |n| {
                                                                     let n_id = n.id;
-                                                                    let cur_status = n.status.clone();
-                                                                    let cur_status_lbl = match cur_status.as_str() {
+                                                                    let cur_status_lbl = match n.status.as_str() {
                                                                         "accepted" => "Accepted",
                                                                         "dismissed" => "Dismissed",
                                                                         _ => "Open",
                                                                     };
+                                                                    let can_accept = n.status != "accepted";
+                                                                    let can_dismiss = n.status != "dismissed";
+                                                                    let can_reopen = n.status != "open";
                                                                     let has_rationale = !n.rationale.trim().is_empty();
                                                                     let rationale_text = n.rationale.clone();
                                                                     let note_sv = StoredValue::new(n.clone());
@@ -2758,7 +2762,7 @@ pub fn DocsCmsView(
                                                                                     >
                                                                                         "Draft ADR from Proposal"
                                                                                     </button>
-                                                                                    {(cur_status != "accepted").then(|| view! {
+                                                                                    {can_accept.then(|| view! {
                                                                                         <button
                                                                                             type="button"
                                                                                             class="exo-btn"
@@ -2768,7 +2772,7 @@ pub fn DocsCmsView(
                                                                                             "Accept Proposal"
                                                                                         </button>
                                                                                     })}
-                                                                                    {(cur_status != "dismissed").then(|| view! {
+                                                                                    {can_dismiss.then(|| view! {
                                                                                         <button
                                                                                             type="button"
                                                                                             class="exo-btn"
@@ -2778,7 +2782,7 @@ pub fn DocsCmsView(
                                                                                             "Dismiss"
                                                                                         </button>
                                                                                     })}
-                                                                                    {(cur_status != "open").then(|| view! {
+                                                                                    {can_reopen.then(|| view! {
                                                                                         <button
                                                                                             type="button"
                                                                                             class="exo-btn"

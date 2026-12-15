@@ -18,7 +18,7 @@ use crate::{
     i18n::use_i18n,
     models::{
         char_to_utf16_offset, collaborator_color_for_did, decode_loro_cursor_char_pos,
-        is_safe_avatar_url, use_alive_guard, AliveGuard, AuthConfigResponse, DebounceTimer,
+        is_safe_avatar_url, use_alive_guard, AliveGuard, AuthConfigResponse,
         OwnerScope, ScratchpadCursorPayload,
     },
 };

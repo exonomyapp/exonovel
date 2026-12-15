@@ -712,14 +712,14 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]">
       <header className="sticky top-0 z-30 h-14 px-3 sm:px-6 border-b border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/95 dark:bg-[#111317]/95 backdrop-blur-sm flex items-center justify-between gap-4 sm:gap-8">
-        <span className="font-display text-base sm:text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap truncate">
+        <h1 className="font-display text-base sm:text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2] whitespace-nowrap truncate">
           Sync Console
           {authStatus?.repo && (
             <span className="ml-2 font-mono text-xs sm:text-sm font-medium text-[#57534E] dark:text-[#9CA3AF]">
               {authStatus.repo}
             </span>
           )}
-        </span>
+        </h1>
 
         <div className="flex items-center gap-2 shrink-0">
           {authStatus?.unlocked && (
@@ -827,13 +827,9 @@ export default function App() {
           </div>
         ) : authStatus.unlocked ? (
           <div>
-            <h1 className="font-display text-2xl font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
-              Sync Console
-            </h1>
-
             <nav
               aria-label="Sync Console views"
-              className="mt-2.5 mb-4 border-b border-[#E5E0D5] dark:border-[#262B36]"
+              className="mb-4 border-b border-[#E5E0D5] dark:border-[#262B36]"
             >
               <div
                 role="tablist"

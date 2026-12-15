@@ -413,7 +413,7 @@ def check_no_reactive_alloc_in_effect(path: str, masked: str) -> list[str]:
 
 
 def check_show_move_capture(path: str, masked: str) -> list[str]:
-    """Flag `<Show when=move || !?ident...>` when `ident` is a local non-signal binding reused afterward in the same view."""
+    """Flag `<Show when=move || !?ident...>` when `ident` is a local non-signal binding reused afterward, and outer locals moved into inner `move` closures inside `<Show>`."""
     if not path.startswith("crates/app/"):
         return []
     errors: list[str] = []
@@ -426,6 +426,23 @@ def check_show_move_capture(path: str, masked: str) -> list[str]:
                 ln = masked[: m.start()].count("\n") + 1
                 errors.append(
                     f"{path}:{ln}: local `{ident}` moved into `<Show when=move || ...>` and reused afterward; extract a Copy bool or use `.then(...)`"
+                )
+    for m in re.finditer(r"<Show\b[^>]*>(.*?)</Show>", masked, flags=re.S):
+        body = m.group(1)
+        if "<Show" in body or not re.search(r"\{\s*move\s*\|\|", body):
+            continue
+        before_lines = "\n".join(masked[: m.start()].splitlines()[-25:])
+        for lm in re.finditer(r"\blet\s+([a-z_][a-zA-Z0-9_]*)\s*=\s*([^;]+);", before_lines):
+            ident = lm.group(1)
+            rhs = lm.group(2)
+            if "StoredValue::new" in rhs or "signal(" in rhs or "RwSignal::new" in rhs or "Memo::new" in rhs:
+                continue
+            if re.search(rf"\blet\s+{re.escape(ident)}\b", body):
+                continue
+            if re.search(rf"\{{\s*move\s*\|\|[^{{}}]*\b{re.escape(ident)}\.clone\(\)", body, flags=re.S):
+                ln = masked[: m.start()].count("\n") + 1
+                errors.append(
+                    f"{path}:{ln}: outer non-Copy local `{ident}` cloned inside inner `move ||` within `<Show>` causes E0525 FnOnce; wrap in `StoredValue::new(...)`"
                 )
     return errors
 
