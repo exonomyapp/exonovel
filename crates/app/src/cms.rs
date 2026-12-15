@@ -2144,12 +2144,12 @@ pub fn DocsCmsView(
                                                                     key=|t| format!("{}-{}-{}-{}", t.tool_key, t.installed_version, t.latest_version, t.last_checked_at)
                                                                     children=move |t| {
                                                                         let eco_label = match t.ecosystem.as_str() {
-                                                                            "crates.io" => "crates.io",
-                                                                            "pypi" => "PyPI",
-                                                                            "github" => "GitHub CLI",
-                                                                            "npm" => "npm",
-                                                                            "github-actions" => "GH Actions",
-                                                                            other => other,
+                                                                            "crates.io" => "crates.io".to_string(),
+                                                                            "pypi" => "PyPI".to_string(),
+                                                                            "github" => "GitHub CLI".to_string(),
+                                                                            "npm" => "npm".to_string(),
+                                                                            "github-actions" => "GH Actions".to_string(),
+                                                                            other => other.to_string(),
                                                                         };
                                                                         let is_on_hold = t.installed_version.contains("on-hold");
                                                                         let has_latest = !t.latest_version.trim().is_empty();

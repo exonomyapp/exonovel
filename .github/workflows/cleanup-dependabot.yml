@@ -1,8 +1,8 @@
 name: Remove Orphaned Dependabot Branches
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [ main ]
   schedule:
     - cron: '15 3 * * 1'
   workflow_dispatch:
@@ -14,9 +14,6 @@ permissions:
 jobs:
   cleanup-dependabot-branches:
     name: Delete orphaned Dependabot branches
-    if: >-
-      github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     steps:
       - name: Delete Dependabot branches with zero open PRs

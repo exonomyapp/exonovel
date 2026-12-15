@@ -444,6 +444,13 @@ def check_show_move_capture(path: str, masked: str) -> list[str]:
                 errors.append(
                     f"{path}:{ln}: outer non-Copy local `{ident}` cloned inside inner `move ||` within `<Show>` causes E0525 FnOnce; wrap in `StoredValue::new(...)`"
                 )
+    for m in re.finditer(r"\blet\s+([a-z_][a-zA-Z0-9_]*)\s*=\s*match\s+[a-z_][a-zA-Z0-9_.]*\.as_str\(\)\s*\{([^}]+)\}", masked, flags=re.S):
+        body = m.group(2)
+        if re.search(r"=>\s*[a-z_][a-zA-Z0-9_]*\s*,", body) and ".to_string()" not in body:
+            ln = masked[: m.start()].count("\n") + 1
+            errors.append(
+                f"{path}:{ln}: `match ...as_str()` returns a borrowed fallback `&str` bound to local `{m.group(1)}`; return `.to_string()` across all arms to avoid E0515 in `view!`"
+            )
     return errors
 
 
