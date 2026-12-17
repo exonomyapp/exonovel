@@ -98,6 +98,23 @@ impl HealthDbCache {
         Self::default()
     }
 
+    /// Returns database readiness without issuing any SQL query so routine `/api/health`
+    /// probes never keep Neon computes awake across the 5-minute scale-to-zero window.
+    pub fn passive_ok(&self, pool_opt: Option<&PgPool>) -> bool {
+        let Some(pool) = pool_opt else {
+            return false;
+        };
+        if pool.is_closed() {
+            return false;
+        }
+        if let Ok(guard) = self.inner.try_read() {
+            if let Some((_, ok)) = *guard {
+                return ok;
+            }
+        }
+        true
+    }
+
     pub async fn check(&self, pool_opt: Option<&PgPool>) -> bool {
         let Some(pool) = pool_opt else {
             return false;
@@ -424,9 +441,26 @@ fn db_unavailable() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct HealthQuery {
+    #[serde(default)]
+    db: Option<String>,
+}
+
+async fn api_health(
+    State(state): State<AppState>,
+    Query(query): Query<HealthQuery>,
+) -> impl IntoResponse {
+    let deep_db = matches!(
+        query.db.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
     let writer_pool = state.writer_db().await;
-    let db_ok = state.health_db_cache.check(writer_pool.as_ref()).await;
+    let db_ok = if deep_db {
+        state.health_db_cache.check(writer_pool.as_ref()).await
+    } else {
+        state.health_db_cache.passive_ok(writer_pool.as_ref())
+    };
     let dual_neon = match &state.db_router {
         Some(router) => Some(router.snapshot().await),
         None => None,
@@ -1832,5 +1866,14 @@ mod tests {
         assert_eq!(parsed["runtime"].as_str(), Some("rust-leptos"));
         assert!(parsed.get("gitSha").is_some());
         assert!(parsed.get("buildTime").is_some());
+
+        let app_deep = build_api_test_router(test_state());
+        let deep_req = axum::extract::Request::builder()
+            .method("GET")
+            .uri("/api/health?db=1")
+            .body(Body::empty())
+            .unwrap();
+        let deep_resp = app_deep.oneshot(deep_req).await.expect("deep health oneshot");
+        assert_eq!(deep_resp.status(), StatusCode::OK);
     }
 }

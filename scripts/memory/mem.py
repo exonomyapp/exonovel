@@ -492,6 +492,11 @@ def main() -> int:
     p_tu = sub.add_parser("tool-upgrades", help="Show tracked memory/runtime tool versions & upgrade proposals")
     p_tu.add_argument("--scan", action="store_true", help="Trigger an upstream npm/PyPI/GitHub release & news scan")
 
+    p_osync = sub.add_parser("opencode-sync", help="Install SQLite outbox triggers & flush OpenCode v2 transcripts append-only to Neon")
+    p_osync.add_argument("--author", default="", help="Active author account email")
+    p_osync.add_argument("--install-triggers", action="store_true", help="Install SQLite triggers without flushing to Neon")
+    p_osync.add_argument("--quiet", action="store_true", help="Suppress JSON output")
+
     args = parser.parse_args()
 
     if args.cmd == "session-log":
@@ -631,6 +636,16 @@ def main() -> int:
             res = _bridge_request("GET", "/internal/mem-dbos/tool-upgrades")
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    elif args.cmd == "opencode-sync":
+        sys.path.insert(0, str(APPLET_ROOT / "scripts" / "memory"))
+        import opencode_sqlite_sync  # noqa: E402
+        res = opencode_sqlite_sync.ensure_and_flush(
+            author_email=args.author,
+            flush_rows=not args.install_triggers,
+        )
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "ensure":
         _ensure(offline=args.offline, force=args.force)
@@ -763,7 +778,6 @@ def main() -> int:
             "run",
             "--standalone",
             "--auto",
-            "--archived",
             "--model",
             chosen,
         ]
@@ -776,10 +790,16 @@ def main() -> int:
                 cmd.extend(["--file", fp.strip()])
         cmd.append(effective_prompt)
 
+        resolved_author = (
+            args.author.strip()
+            or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
+        )
         child_env = dict(os.environ)
         child_env["OPENCODE_CONFIG_DIR"] = str(OPENCODE_CFG_DIR)
         child_env["OPENCODE_CONFIG"] = str(OPENCODE_CFG_FILE)
         child_env.setdefault("XDG_CONFIG_HOME", "/root/.config")
+        if resolved_author:
+            child_env["EXONOVEL_SESSION_AUTHOR"] = resolved_author
 
         timeout_sec = int(args.timeout or 0)
         run_timeout = max(15, timeout_sec) if timeout_sec > 0 else None
@@ -836,10 +856,6 @@ def main() -> int:
             detail=detail_msg,
         )
 
-        resolved_author = (
-            args.author.strip()
-            or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
-        )
         if resolved_author:
             full_summary_output = stdout_text.strip() or stderr_text.strip() or f"status={status_label}"
             _bridge_request(
@@ -858,6 +874,12 @@ def main() -> int:
                     },
                 },
             )
+        try:
+            sys.path.insert(0, str(APPLET_ROOT / "scripts" / "memory"))
+            import opencode_sqlite_sync  # noqa: E402
+            opencode_sqlite_sync.ensure_and_flush(author_email=resolved_author, flush_rows=True)
+        except Exception:
+            pass
         return rc
 
     return 0

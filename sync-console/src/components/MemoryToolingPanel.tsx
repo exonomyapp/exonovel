@@ -44,6 +44,10 @@ import {
 } from 'lucide-react';
 import { MarkdownViewer } from './MarkdownViewer';
 import { readJsonSafe, tryReadJsonSafe } from '../lib/safeJson';
+import {
+  computeFilteredDocKindStats,
+  filterDocsBySearch,
+} from '../lib/docKindStats';
 
 export interface MemoryProgressPayload {
   active: boolean;
@@ -117,6 +121,7 @@ export interface ToolUpgradeProposalRecord {
   title: string;
   summary: string;
   releaseUrl: string | null;
+  adrPath?: string | null;
   status: 'open' | 'accepted' | 'dismissed';
   createdAt: string;
   updatedAt: string;
@@ -2339,27 +2344,24 @@ export function MemoryToolingPanel({
   }, [activity?.codebaseStats]);
 
   const docKindStats = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const d of graph?.docs || []) {
-      counts.set(d.kind, (counts.get(d.kind) || 0) + 1);
-    }
-    return Array.from(counts.entries())
-      .map(([kind, count]) => ({ kind, count }))
-      .sort((a, b) => b.count - a.count);
+    const allDocs = graph?.docs || [];
+    return computeFilteredDocKindStats(allDocs, allDocs);
   }, [graph?.docs]);
 
+  const searchMatchedDocs = useMemo(
+    () => filterDocsBySearch(graph?.docs || [], docSearch),
+    [graph?.docs, docSearch]
+  );
+
+  const filteredDocKindStats = useMemo(
+    () => computeFilteredDocKindStats(graph?.docs || [], searchMatchedDocs),
+    [graph?.docs, searchMatchedDocs]
+  );
+
   const filteredDocs = useMemo(() => {
-    const q = docSearch.trim().toLowerCase();
-    return (graph?.docs || []).filter((doc) => {
-      if (docKindFilter !== 'all' && doc.kind !== docKindFilter) return false;
-      if (!q) return true;
-      return (
-        doc.path.toLowerCase().includes(q) ||
-        doc.title.toLowerCase().includes(q) ||
-        doc.excerpt.toLowerCase().includes(q)
-      );
-    });
-  }, [graph?.docs, docKindFilter, docSearch]);
+    if (docKindFilter === 'all') return searchMatchedDocs;
+    return searchMatchedDocs.filter((doc) => doc.kind === docKindFilter);
+  }, [searchMatchedDocs, docKindFilter]);
 
   // Always maintain a valid selected document (even when the right viewer/editor pane is collapsed)
   // and keep openDoc + docDraft hydrated for the active selection.
@@ -4385,85 +4387,127 @@ export function MemoryToolingPanel({
                   ) : (
                     <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36] border border-[#E5E0D5] dark:border-[#262B36] rounded">
                       {visibleProposals.map((prop) => {
-                    const isOpen = prop.status === 'open';
-                    const isActing = actingProposalId === prop.proposalId;
-                    const createdLabel = prop.createdAt
-                      ? `${prop.createdAt.replace('T', ' ').slice(0, 16)} UTC`
-                      : '—';
-                    return (
-                      <div
-                        key={prop.proposalId}
-                        className="p-3 flex flex-col sm:flex-row sm:items-stretch justify-between gap-3 bg-[#FFFFFF] dark:bg-[#171A21]"
-                      >
-                        <div className="space-y-1 flex-1 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                              {prop.title}
-                            </span>
-                            <span
-                              className={`font-mono text-[11px] ${
-                                prop.status === 'accepted'
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : prop.status === 'dismissed'
-                                    ? 'text-[#57534E] dark:text-[#9CA3AF]'
-                                    : 'text-amber-700 dark:text-amber-400 font-medium'
-                              }`}
-                            >
-                              [{prop.status}]
-                            </span>
-                            {prop.releaseUrl && (
-                              <a
-                                href={prop.releaseUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-[11px] text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
-                              >
-                                <span>Release</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed">
-                            {prop.summary}
-                          </p>
-                          <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
-                            {prop.toolKey} · {prop.fromVersion || 'untracked'} -&gt; {prop.toVersion}{' '}
-                            · trigger: {prop.triggerKind}
-                          </div>
-                        </div>
-
-                        <div className="flex sm:flex-col items-end justify-between gap-2 shrink-0">
-                          <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
-                            {createdLabel}
-                          </div>
-
-                          {isOpen && (
-                            <div className="flex flex-col gap-1.5 w-24 shrink-0">
-                              <button
-                                type="button"
-                                disabled={isActing}
-                                onClick={() => void handleProposalAction(prop.proposalId, 'accepted')}
-                                className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap disabled:opacity-50"
-                              >
-                                <Check className="w-3 h-3" />
-                                <span>Accept</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isActing}
-                                onClick={() => void handleProposalAction(prop.proposalId, 'dismissed')}
-                                className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap disabled:opacity-50"
-                              >
-                                <X className="w-3 h-3" />
-                                <span>Dismiss</span>
-                              </button>
+                        const isOpen = prop.status === 'open';
+                        const isActing = actingProposalId === prop.proposalId;
+                        const proposalAdrPath = prop.adrPath || null;
+                        const createdLabel = prop.createdAt
+                          ? `${prop.createdAt.replace('T', ' ').slice(0, 16)} UTC`
+                          : '—';
+                        return (
+                          <div
+                            key={prop.proposalId}
+                            role={proposalAdrPath ? 'button' : undefined}
+                            tabIndex={proposalAdrPath ? 0 : undefined}
+                            title={
+                              proposalAdrPath
+                                ? `Open governing ADR (${proposalAdrPath})`
+                                : undefined
+                            }
+                            onClick={
+                              proposalAdrPath
+                                ? () => void handleOpenDoc(proposalAdrPath, { fromArchMap: true })
+                                : undefined
+                            }
+                            onKeyDown={
+                              proposalAdrPath
+                                ? (e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      void handleOpenDoc(proposalAdrPath, { fromArchMap: true });
+                                    }
+                                  }
+                                : undefined
+                            }
+                            className={`p-3 flex flex-col sm:flex-row sm:items-stretch justify-between gap-3 bg-[#FFFFFF] dark:bg-[#171A21] ${
+                              proposalAdrPath
+                                ? 'cursor-pointer hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] transition-colors focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]'
+                                : ''
+                            }`}
+                          >
+                            <div className="space-y-1 flex-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                                  {prop.title}
+                                </span>
+                                <span
+                                  className={`font-mono text-[11px] ${
+                                    prop.status === 'accepted'
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : prop.status === 'dismissed'
+                                        ? 'text-[#57534E] dark:text-[#9CA3AF]'
+                                        : 'text-amber-700 dark:text-amber-400 font-medium'
+                                  }`}
+                                >
+                                  [{prop.status}]
+                                </span>
+                                {prop.releaseUrl && (
+                                  <a
+                                    href={prop.releaseUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="inline-flex items-center gap-1 text-[11px] text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
+                                  >
+                                    <span>Release</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#57534E] dark:text-[#9CA3AF] leading-relaxed">
+                                {prop.summary}
+                              </p>
+                              <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span>
+                                  {prop.toolKey} · {prop.fromVersion || 'untracked'} -&gt;{' '}
+                                  {prop.toVersion} · trigger: {prop.triggerKind}
+                                </span>
+                                {proposalAdrPath && (
+                                  <span className="inline-flex items-center gap-1 text-[#1D4ED8] dark:text-[#60A5FA]">
+                                    <FileText className="w-3 h-3 shrink-0" />
+                                    <span>{proposalAdrPath}</span>
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          )}
-                        </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+
+                            <div className="flex sm:flex-col items-end justify-between gap-2 shrink-0">
+                              <div className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap">
+                                {createdLabel}
+                              </div>
+
+                              {isOpen && (
+                                <div className="flex flex-col gap-1.5 w-24 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isActing}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleProposalAction(prop.proposalId, 'accepted');
+                                    }}
+                                    className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>Accept</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isActing}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleProposalAction(prop.proposalId, 'dismissed');
+                                    }}
+                                    className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    <X className="w-3 h-3" />
+                                    <span>Dismiss</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                 )}
               </div>
               );
@@ -5019,9 +5063,9 @@ export function MemoryToolingPanel({
                                 : 'bg-[#FAF8F4] dark:bg-[#111317] text-[#57534E] dark:text-[#9CA3AF] border border-[#E5E0D5] dark:border-[#262B36]'
                             }`}
                           >
-                            All ({graph?.docs.length ?? 0})
+                            All ({searchMatchedDocs.length})
                           </button>
-                          {docKindStats.map((k) => (
+                          {filteredDocKindStats.map((k) => (
                             <button
                               key={k.kind}
                               type="button"

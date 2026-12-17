@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import {
   listToolUpgradeProposalsFromDb,
   listToolUpgradesFromDb,
+  updateToolUpgradeProposalAdrPathInDb,
   updateToolUpgradeProposalStatusInDb,
   type ToolUpgradeProposalRecord,
   type ToolUpgradeRecord,
@@ -940,6 +941,143 @@ export async function scanToolUpgradesIfStale(
   };
 }
 
+function nextAgentMemoryAdrRelPath(toolKey: string, toVersion: string, rootDir = ROOT_DIR): string {
+  const dir = path.join(rootDir, 'docs', 'adr', '014-agent-memory');
+  let maxNum = 1;
+  try {
+    if (fs.existsSync(dir)) {
+      for (const name of fs.readdirSync(dir)) {
+        const m = name.match(/^(\d{3})-/);
+        if (m) {
+          const n = Number.parseInt(m[1], 10);
+          if (Number.isFinite(n) && n > maxNum) maxNum = n;
+        }
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  const nextNum = String(maxNum + 1).padStart(3, '0');
+  const toolSlug = toolKey.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 14) || 'tool';
+  const verSlug = toVersion.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 12) || 'next';
+  return `docs/adr/014-agent-memory/${nextNum}-${toolSlug}-${verSlug}.md`;
+}
+
+export function resolveProposalAdrPath(
+  input: {
+    proposalId?: string | null;
+    toolKey: string;
+    toVersion: string;
+    adrPath?: string | null;
+  },
+  rootDir = ROOT_DIR
+): string {
+  if (input.adrPath) {
+    const abs = path.join(rootDir, input.adrPath);
+    if (fs.existsSync(abs)) return input.adrPath;
+  }
+
+  const adrSubDir = path.join(rootDir, 'docs', 'adr', '014-agent-memory');
+  const cleanTool = input.toolKey.trim().toLowerCase();
+  const cleanVer = input.toVersion.trim().toLowerCase();
+  const verDash = cleanVer.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+  if (cleanTool === 'dbos' && cleanVer.startsWith('5.8')) {
+    const candidate = 'docs/adr/014-agent-memory/002-dbos-5-8.md';
+    if (fs.existsSync(path.join(rootDir, candidate))) return candidate;
+  }
+  if (cleanTool === 'excalidraw-rs') {
+    const candidate = 'docs/adr/014-agent-memory/003-excalidraw-sync.md';
+    if (fs.existsSync(path.join(rootDir, candidate))) return candidate;
+  }
+
+  try {
+    if (fs.existsSync(adrSubDir)) {
+      const files = fs.readdirSync(adrSubDir).filter((f) => f.endsWith('.md')).sort();
+      for (const file of files) {
+        const lower = file.toLowerCase();
+        if (lower.includes(cleanTool) && (lower.includes(cleanVer) || (verDash && lower.includes(verDash)))) {
+          return `docs/adr/014-agent-memory/${file}`;
+        }
+      }
+      for (const file of files) {
+        const content = fs.readFileSync(path.join(adrSubDir, file), 'utf8');
+        if (
+          (input.proposalId && content.includes(input.proposalId)) ||
+          (content.toLowerCase().includes(cleanTool) && content.toLowerCase().includes(cleanVer))
+        ) {
+          return `docs/adr/014-agent-memory/${file}`;
+        }
+      }
+    }
+  } catch {
+    // Fallback to parent ADRs below
+  }
+
+  if (cleanTool === 'pg') {
+    const rel = 'docs/adr/006-stack/001-releases.md';
+    if (fs.existsSync(path.join(rootDir, rel))) return rel;
+  }
+  const agentMem = 'docs/adr/014-agent-memory.md';
+  if (fs.existsSync(path.join(rootDir, agentMem))) return agentMem;
+  return 'docs/adr/006-stack/001-releases.md';
+}
+
+export function ensureProposalAdrDraft(
+  proposal: {
+    proposalId: string;
+    toolKey: string;
+    displayName: string;
+    fromVersion: string | null;
+    toVersion: string;
+    title: string;
+    summary: string;
+    releaseUrl: string | null;
+  },
+  rootDir = ROOT_DIR
+): string {
+  const existing = resolveProposalAdrPath(proposal, rootDir);
+  const isSpecificSubAdr = existing.startsWith('docs/adr/014-agent-memory/') && existing !== 'docs/adr/014-agent-memory.md';
+  if (isSpecificSubAdr) return existing;
+
+  const relPath = nextAgentMemoryAdrRelPath(proposal.toolKey, proposal.toVersion, rootDir);
+  const absPath = path.join(rootDir, relPath);
+  const numMatch = path.basename(relPath).match(/^(\d{3})-/);
+  const subNum = numMatch ? numMatch[1] : '004';
+  const today = new Date().toISOString().slice(0, 10);
+  const fromLabel = proposal.fromVersion || 'untracked';
+  const releaseLine = proposal.releaseUrl ? `- Upstream release reference: ${proposal.releaseUrl}\n` : '';
+  const body = `# 014-${subNum}. ${proposal.title}
+
+Date: ${today}
+Status: Proposed (auto-generated from ${proposal.proposalId}; pending architectural verification)
+Parent: [014-agent-memory](../014-agent-memory.md)
+Related: [005-005](../005-docs-ui/005-admin-services.md), [006-001](../006-stack/001-releases.md), [006-002](../006-stack/002-sync-workflows.md)
+
+## Context
+
+Automated upstream release monitoring detected a newer upstream target for **${proposal.displayName}** (\`${proposal.toolKey}\`):
+
+- Installed baseline: \`${fromLabel}\`
+- Candidate target: \`${proposal.toVersion}\`
+- Proposal identifier: \`${proposal.proposalId}\`
+${releaseLine}
+Summary from upstream release channel:
+
+> ${proposal.summary}
+
+## Evaluation Scope & ExoNovel Context
+
+- **4 GB Container Budget**: Verify memory footprint and startup cache behavior against the workspace container ceiling.
+- **Neon PostgreSQL & Scale-to-Zero**: Confirm no background polling loops or unpooled idle locks block Neon compute suspension.
+- **Runtime Boundary**: Verify changes remain isolated to workspace tooling (\`sync-console/\`, \`scripts/memory/\`) without altering the Rust/Leptos production server unless explicitly scoped.
+- **Rollback Plan**: Revert pinned manifest/package version and restart Sync Console or re-run \`scripts/memory/bootstrap_memory.py\`.
+`;
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, body, 'utf8');
+  return relPath;
+}
+
 export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]): Array<{
   proposalId: string;
   toolKey: string;
@@ -950,6 +1088,7 @@ export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]):
   title: string;
   summary: string;
   releaseUrl: string | null;
+  adrPath: string | null;
 }> {
   const out: Array<{
     proposalId: string;
@@ -961,6 +1100,7 @@ export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]):
     title: string;
     summary: string;
     releaseUrl: string | null;
+    adrPath: string | null;
   }> = [];
 
   for (const snap of snapshots) {
@@ -969,16 +1109,30 @@ export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]):
     if (!verSlug) continue;
     const fromLabel = snap.installedVersion || 'untracked';
     const newsSuffix = snap.releaseNews ? ` Release summary: ${snap.releaseNews}` : '';
+    const proposalId = `prop-${snap.toolKey}-${verSlug}`;
+    const title = `Upgrade ${snap.displayName} from ${fromLabel} to ${snap.latestVersion}`;
+    const summary = `Upstream ${snap.ecosystem} release ${snap.latestVersion} is newer than installed ${fromLabel}. Review compatibility before upgrading (auto-upgrade disabled).${newsSuffix}`;
+    const adrPath = ensureProposalAdrDraft({
+      proposalId,
+      toolKey: snap.toolKey,
+      displayName: snap.displayName,
+      fromVersion: snap.installedVersion,
+      toVersion: snap.latestVersion,
+      title,
+      summary,
+      releaseUrl: snap.releaseUrl,
+    });
     out.push({
-      proposalId: `prop-${snap.toolKey}-${verSlug}`,
+      proposalId,
       toolKey: snap.toolKey,
       displayName: snap.displayName,
       fromVersion: snap.installedVersion,
       toVersion: snap.latestVersion,
       triggerKind: snap.releaseNews ? 'release+news' : 'release',
-      title: `Upgrade ${snap.displayName} from ${fromLabel} to ${snap.latestVersion}`,
-      summary: `Upstream ${snap.ecosystem} release ${snap.latestVersion} is newer than installed ${fromLabel}. Review compatibility before upgrading (auto-upgrade disabled).${newsSuffix}`,
+      title,
+      summary,
       releaseUrl: snap.releaseUrl,
+      adrPath,
     });
   }
 
@@ -986,10 +1140,20 @@ export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]):
 }
 
 export async function getToolUpgradeMonitorStatus(): Promise<ToolMonitorStatusPayload> {
-  const [tools, proposals] = await Promise.all([
+  const [tools, rawProposals] = await Promise.all([
     listToolUpgradesFromDb(),
     listToolUpgradeProposalsFromDb(),
   ]);
+  const proposals = rawProposals.map((p) => {
+    const resolvedAdr = resolveProposalAdrPath(p);
+    if (resolvedAdr && p.adrPath !== resolvedAdr) {
+      void updateToolUpgradeProposalAdrPathInDb(p.proposalId, resolvedAdr).catch(() => {});
+    }
+    return {
+      ...p,
+      adrPath: resolvedAdr,
+    };
+  });
   const lastScanAt = tools.reduce<string | null>((latest, item) => {
     if (!item.checkedAt) return latest;
     if (!latest || item.checkedAt > latest) return item.checkedAt;
@@ -1012,16 +1176,25 @@ export async function updateToolUpgradeProposalAction(
 ): Promise<ToolUpgradeProposalRecord | null> {
   const updated = await updateToolUpgradeProposalStatusInDb(proposalId, status);
   if (!updated) return null;
+  const resolvedAdr = resolveProposalAdrPath(updated);
+  if (resolvedAdr && updated.adrPath !== resolvedAdr) {
+    await updateToolUpgradeProposalAdrPathInDb(updated.proposalId, resolvedAdr).catch(() => {});
+  }
   await recordSessionEvent({
     actionType: 'tool-upgrade',
     title: `Tool upgrade proposal ${status}: ${updated.displayName} ${updated.toVersion}`,
     summary: `Owner marked upgrade proposal "${updated.title}" as "${status}".`,
+    filesChanged: resolvedAdr ? [resolvedAdr] : [],
     metadata: {
       proposalId: updated.proposalId,
       toolKey: updated.toolKey,
       toVersion: updated.toVersion,
+      adrPath: resolvedAdr,
       status,
     },
   }).catch(() => {});
-  return updated;
+  return {
+    ...updated,
+    adrPath: resolvedAdr,
+  };
 }

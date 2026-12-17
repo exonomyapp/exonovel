@@ -1102,6 +1102,7 @@ export interface ToolUpgradeWatchInput {
     title: string;
     summary: string;
     releaseUrl: string | null;
+    adrPath?: string | null;
   }>;
 }
 

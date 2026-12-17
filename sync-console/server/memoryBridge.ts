@@ -631,6 +631,21 @@ function startLocalFsWatchers(): void {
   }
 }
 
+const OPENCODE_SYNC_SCRIPT = path.join(ROOT_DIR, 'scripts', 'memory', 'opencode_sqlite_sync.py');
+
+export function ensureAndFlushOpencodeSync(): void {
+  if (!fs.existsSync(OPENCODE_SYNC_SCRIPT)) return;
+  const child = spawn('python3', [OPENCODE_SYNC_SCRIPT, 'ensure-and-flush', '--quiet'], {
+    cwd: ROOT_DIR,
+    env: { ...process.env },
+    stdio: 'ignore',
+    detached: false,
+  });
+  child.on('error', () => {
+    // Non-fatal startup sync failure
+  });
+}
+
 export function checkMemoryIfChanged(reason = 'event'): Promise<void> {
   return runBootstrap(['--if-changed', '--no-block-errors'], reason);
 }
@@ -638,6 +653,7 @@ export function checkMemoryIfChanged(reason = 'event'): Promise<void> {
 export function startMemoryBridge(): Promise<void> {
   startLocalFsWatchers();
   void reconcileMemoryLessons(false).catch(() => {});
+  ensureAndFlushOpencodeSync();
   return checkMemoryIfChanged('startup');
 }
 

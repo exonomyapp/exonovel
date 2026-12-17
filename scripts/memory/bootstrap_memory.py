@@ -146,6 +146,9 @@ def _local_tooling_digest() -> str:
         APPLET_ROOT / "scripts" / "memory" / "run_ladybug_server.py",
         APPLET_ROOT / "scripts" / "memory" / "run_decision_server.py",
         APPLET_ROOT / "scripts" / "memory" / "sync_ladybug_memory.py",
+        APPLET_ROOT / "scripts" / "memory" / "opencode_sqlite_sync.py",
+        APPLET_ROOT / "scripts" / "memory" / "opencode_plugin" / "package.json",
+        APPLET_ROOT / "scripts" / "memory" / "opencode_plugin" / "index.mjs",
         APPLET_ROOT / "scripts" / "memory" / "mem.py",
         VENDORED_DIR / "ladybug_memory_mcp.py",
         VENDORED_DIR / "decision_mcp.py",
@@ -755,7 +758,21 @@ def _sync_opencode_config(
     if agents_changed:
         agents_file.write_text(opencode_agents_md, encoding="utf-8")
 
-    cfg = {
+    plugin_src_dir = APPLET_ROOT / "scripts" / "memory" / "opencode_plugin"
+    plugin_dest_dir = OPENCODE_CFG_DIR / "plugins" / "exonovel-opencode-sync"
+    plugin_changed = False
+    plugins_list: list[str] = []
+    if (plugin_src_dir / "index.mjs").is_file() and (plugin_src_dir / "package.json").is_file():
+        plugin_dest_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("package.json", "index.mjs"):
+            src_bytes = (plugin_src_dir / fname).read_bytes()
+            dest_file = plugin_dest_dir / fname
+            if not dest_file.is_file() or dest_file.read_bytes() != src_bytes:
+                dest_file.write_bytes(src_bytes)
+                plugin_changed = True
+        plugins_list.append(f"file://{plugin_dest_dir}")
+
+    cfg: dict = {
         "$schema": "https://opencode.ai/config.json",
         "model": resolved_tiers.get("L") or free_models_prefixed[0],
         "small_model": resolved_tiers.get("S") or free_models_prefixed[0],
@@ -789,11 +806,13 @@ def _sync_opencode_config(
             }
         },
     }
+    if plugins_list:
+        cfg["plugins"] = plugins_list
     serialized = json.dumps(cfg, indent=2) + "\n"
     cfg_changed = not OPENCODE_CFG_FILE.is_file() or OPENCODE_CFG_FILE.read_text(encoding="utf-8") != serialized
     if cfg_changed:
         OPENCODE_CFG_FILE.write_text(serialized, encoding="utf-8")
-    return (cfg_changed or agents_changed), free_models_prefixed, resolved_tiers, repaired_tiers
+    return (cfg_changed or agents_changed or plugin_changed), free_models_prefixed, resolved_tiers, repaired_tiers
 
 
 def _ensure_ladybug_venv(
@@ -1729,6 +1748,7 @@ def _everything_installed_and_healthy() -> bool:
         and (DECISION_MODEL_DIR / "model.onnx.data").is_file()
         and _has_indexed_codebase_db()
         and OPENCODE_CFG_FILE.is_file()
+        and (OPENCODE_CFG_DIR / "plugins" / "exonovel-opencode-sync" / "index.mjs").is_file()
         and _http_ok(f"http://{LADYBUG_HOST}:{LADYBUG_PORT}/health", timeout=1.0)
         and _http_ok(f"http://{LADYBUG_HOST}:{DECISION_PORT}/health", timeout=1.0)
     )
@@ -1945,6 +1965,12 @@ def main() -> int:
                 args.reason,
             )
             oc_cfg_changed, free_models, resolved_tiers, repaired_tiers = _sync_opencode_config(bundle)
+
+            try:
+                import opencode_sqlite_sync  # noqa: E402
+                opencode_sqlite_sync.ensure_and_flush(flush_rows=True)
+            except Exception as sync_exc:
+                _log(f"OpenCode SQLite outbox sync warning: {sync_exc}")
 
             _write_progress(
                 True,

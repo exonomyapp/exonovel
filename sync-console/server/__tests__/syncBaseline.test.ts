@@ -2109,6 +2109,516 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
 
     neonDb.__resetSyncBaselineTestState();
   });
+
+  it('recomputes Indexed Docs category counts dynamically on filter (showing 0 for empty categories) and resolves/persists proposal ADR links', async () => {
+    const docStats = await import('../../src/lib/docKindStats.ts');
+    const toolMonitor = await import('../toolMonitor.ts');
+    const neonDb = await import('../neonDb.ts');
+
+    const docs = [
+      { path: 'docs/adr/014-agent-memory.md', kind: 'adr', title: 'Agent Memory', excerpt: 'Dual index and DBOS' },
+      { path: 'docs/adr/002-data/001-neon.md', kind: 'adr', title: 'Neon Postgres', excerpt: 'Scale to zero idle timeout' },
+      { path: 'docs/guides/start.md', kind: 'guide', title: 'Getting Started', excerpt: 'Passkey onboarding' },
+      { path: '.agents/skills/rust-audit/SKILL.md', kind: 'skill', title: 'Rust Audit', excerpt: 'Static safety check' },
+    ];
+
+    const unfilteredStats = docStats.computeFilteredDocKindStats(docs, docs);
+    assert.deepEqual(unfilteredStats, [
+      { kind: 'adr', count: 2 },
+      { kind: 'guide', count: 1 },
+      { kind: 'skill', count: 1 },
+    ]);
+
+    const neonFiltered = docStats.filterDocsBySearch(docs, 'neon');
+    assert.equal(neonFiltered.length, 1);
+    const filteredStats = docStats.computeFilteredDocKindStats(docs, neonFiltered);
+    assert.deepEqual(filteredStats, [
+      { kind: 'adr', count: 1 },
+      { kind: 'guide', count: 0 },
+      { kind: 'skill', count: 0 },
+    ]);
+
+    const cleared = docStats.filterDocsBySearch(docs, '');
+    assert.deepEqual(docStats.computeFilteredDocKindStats(docs, cleared), unfilteredStats);
+
+    writeWorkspaceFile('docs/adr/014-agent-memory/002-dbos-5-8.md', '# 014-002. DBOS 5.8.0\n');
+    writeWorkspaceFile('docs/adr/014-agent-memory/003-excalidraw-sync.md', '# 014-003. Excalidraw Sync\n');
+
+    assert.equal(
+      toolMonitor.resolveProposalAdrPath(
+        { proposalId: 'prop-dbos-5.8.0', toolKey: 'dbos', toVersion: '5.8.0' },
+        TEMP_ROOT
+      ),
+      'docs/adr/014-agent-memory/002-dbos-5-8.md'
+    );
+    assert.equal(
+      toolMonitor.resolveProposalAdrPath(
+        { proposalId: 'prop-excalidraw-rs-ccd5f51a', toolKey: 'excalidraw-rs', toVersion: 'ccd5f51a' },
+        TEMP_ROOT
+      ),
+      'docs/adr/014-agent-memory/003-excalidraw-sync.md'
+    );
+
+    const draftedAdr = toolMonitor.ensureProposalAdrDraft(
+      {
+        proposalId: 'prop-ladybugdb-0.16.0',
+        toolKey: 'ladybugdb',
+        displayName: 'LadybugDB',
+        fromVersion: '0.15.2',
+        toVersion: '0.16.0',
+        title: 'Upgrade LadybugDB to 0.16.0',
+        summary: 'PyPI release 0.16.0 published.',
+        releaseUrl: 'https://pypi.org/project/ladybug/',
+      },
+      TEMP_ROOT
+    );
+    assert.equal(draftedAdr, 'docs/adr/014-agent-memory/004-ladybugdb-0-16-0.md');
+    assert.equal(fs.existsSync(path.join(TEMP_ROOT, draftedAdr)), true);
+
+    const dbProposals = new Map<string, Record<string, unknown>>();
+    neonDb.__resetSyncBaselineTestState();
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('INSERT INTO sync_console.tool_upgrade_proposals')) {
+          const [proposalId, toolKey, displayName, fromVersion, toVersion, triggerKind, title, summary, releaseUrl, adrPath] = params as string[];
+          const now = new Date().toISOString();
+          if (!dbProposals.has(proposalId)) {
+            dbProposals.set(proposalId, {
+              proposal_id: proposalId,
+              tool_key: toolKey,
+              display_name: displayName,
+              from_version: fromVersion,
+              to_version: toVersion,
+              trigger_kind: triggerKind,
+              title,
+              summary,
+              release_url: releaseUrl,
+              adr_path: adrPath,
+              status: 'open',
+              created_at: now,
+              updated_at: now,
+            });
+          }
+          return { rows: [dbProposals.get(proposalId)] };
+        }
+        if (sql.includes('FROM sync_console.tool_upgrade_proposals')) {
+          return { rows: Array.from(dbProposals.values()) };
+        }
+        return { rows: [] };
+      },
+    } as never);
+
+    await neonDb.createToolUpgradeProposalInDb({
+      proposalId: 'prop-dbos-5.8.0',
+      toolKey: 'dbos',
+      displayName: 'DBOS SDK',
+      fromVersion: '5.7.0',
+      toVersion: '5.8.0',
+      triggerKind: 'release+news',
+      title: 'Upgrade DBOS SDK',
+      summary: 'New release 5.8.0 available.',
+      releaseUrl: 'https://github.com/dbos-inc/dbos-transact-ts/releases/tag/v5.8',
+      adrPath: 'docs/adr/014-agent-memory/002-dbos-5-8.md',
+    });
+
+    const listed = await neonDb.listToolUpgradeProposalsFromDb();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.adrPath, 'docs/adr/014-agent-memory/002-dbos-5-8.md');
+
+    neonDb.__resetSyncBaselineTestState();
+  });
+
+  it('captures OpenCode transcripts append-only per author_email and flushes SQLite outbox deterministically', async () => {
+    const http = await import('node:http');
+    const { execFileSync, execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+    const neonDb = await import('../neonDb.js');
+
+    const storedSessions = new Map<string, Record<string, unknown>>();
+    const storedMessages = new Map<string, Record<string, unknown>>();
+    const storedParts = new Map<string, Record<string, unknown>>();
+
+    neonDb.__resetSyncBaselineTestState();
+    neonDb.__setSyncNeonPoolForTests({
+      async query(sql: string, params: unknown[] = []) {
+        if (sql.includes('INSERT INTO sync_console.opencode_sessions')) {
+          const [authors, sessionIds, , , , , , , titles, , , , , , , , , , , , , agents, models, , createdMs, updatedMs] =
+            params as [
+              string[],
+              string[],
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              Array<string | null>,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              unknown,
+              Array<string | null>,
+              Array<string | null>,
+              unknown,
+              number[],
+              number[],
+            ];
+          let count = 0;
+          for (let i = 0; i < sessionIds.length; i++) {
+            const key = `${authors[i]}:${sessionIds[i]}`;
+            const prev = storedSessions.get(key);
+            if (!prev || Number(updatedMs[i]) >= Number(prev.time_updated_ms)) {
+              storedSessions.set(key, {
+                author_email: authors[i],
+                session_id: sessionIds[i],
+                parent_id: null,
+                directory: '/app/applet',
+                title: titles[i],
+                version: '2.5.1',
+                agent: agents[i],
+                model: models[i],
+                cost: 0,
+                tokens_input: 10,
+                tokens_output: 5,
+                tokens_reasoning: 0,
+                idle_outcome: 'idle',
+                time_created_ms: createdMs[i],
+                time_updated_ms: updatedMs[i],
+                time_archived_ms: null,
+                captured_at: new Date().toISOString(),
+              });
+              count += 1;
+            }
+          }
+          return { rowCount: count, rows: [] };
+        }
+        if (sql.includes('INSERT INTO sync_console.opencode_messages')) {
+          const [authors, sessionIds, messageIds, msgTypes, seqs, createdMs, updatedMs, datas] =
+            params as [string[], string[], string[], string[], number[], number[], number[], string[]];
+          let count = 0;
+          for (let i = 0; i < messageIds.length; i++) {
+            const key = `${authors[i]}:${sessionIds[i]}:${messageIds[i]}`;
+            const prev = storedMessages.get(key);
+            if (!prev || Number(updatedMs[i]) >= Number(prev.time_updated_ms)) {
+              storedMessages.set(key, {
+                author_email: authors[i],
+                session_id: sessionIds[i],
+                message_id: messageIds[i],
+                msg_type: msgTypes[i],
+                seq: seqs[i],
+                time_created_ms: createdMs[i],
+                time_updated_ms: updatedMs[i],
+                data: datas[i],
+              });
+              count += 1;
+            }
+          }
+          return { rowCount: count, rows: [] };
+        }
+        if (sql.includes('INSERT INTO sync_console.opencode_parts')) {
+          const [authors, sessionIds, messageIds, ordinals, partTypes, , createdMs, updatedMs, datas] =
+            params as [string[], string[], string[], number[], string[], unknown, number[], number[], string[]];
+          let count = 0;
+          for (let i = 0; i < messageIds.length; i++) {
+            const key = `${authors[i]}:${sessionIds[i]}:${messageIds[i]}:${ordinals[i]}`;
+            const prev = storedParts.get(key);
+            if (!prev || Number(updatedMs[i]) >= Number(prev.time_updated_ms)) {
+              storedParts.set(key, {
+                author_email: authors[i],
+                session_id: sessionIds[i],
+                message_id: messageIds[i],
+                ordinal: ordinals[i],
+                part_type: partTypes[i],
+                time_created_ms: createdMs[i],
+                time_updated_ms: updatedMs[i],
+                data: datas[i],
+              });
+              count += 1;
+            }
+          }
+          return { rowCount: count, rows: [] };
+        }
+        if (sql.includes('FROM sync_console.opencode_sessions s')) {
+          return {
+            rows: Array.from(storedSessions.values()).map((s) => ({
+              ...s,
+              message_count: Array.from(storedMessages.values()).filter(
+                (m) => m.author_email === s.author_email && m.session_id === s.session_id
+              ).length,
+              part_count: Array.from(storedParts.values()).filter(
+                (p) => p.author_email === s.author_email && p.session_id === s.session_id
+              ).length,
+            })),
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    } as never);
+
+    // 1. Two collaborator accounts can store the same sessionId without colliding
+    await neonDb.syncOpencodeTranscriptBatchInDb({
+      authorEmail: 'exonomyapp@gmail.com',
+      sessions: [
+        {
+          sessionId: 'ses_shared_01',
+          title: 'Account A newer title',
+          agent: 'explore',
+          model: 'opencode/hy4-flash-free',
+          timeCreatedMs: 1000,
+          timeUpdatedMs: 2000,
+        },
+      ],
+      messages: [
+        {
+          messageId: 'msg_1',
+          sessionId: 'ses_shared_01',
+          msgType: 'assistant',
+          seq: 1,
+          timeCreatedMs: 1000,
+          timeUpdatedMs: 2000,
+          data: '{"text":"hello from A"}',
+        },
+      ],
+      parts: [
+        {
+          messageId: 'msg_1',
+          sessionId: 'ses_shared_01',
+          ordinal: 0,
+          partType: 'text',
+          timeCreatedMs: 1000,
+          timeUpdatedMs: 2000,
+          data: '{"text":"hello from A"}',
+        },
+      ],
+    });
+    // Stale older snapshot MUST NOT overwrite newer timeUpdatedMs
+    const staleRes = await neonDb.syncOpencodeTranscriptBatchInDb({
+      authorEmail: 'exonomyapp@gmail.com',
+      sessions: [
+        {
+          sessionId: 'ses_shared_01',
+          title: 'Account A stale title',
+          timeCreatedMs: 1000,
+          timeUpdatedMs: 1500,
+        },
+      ],
+    });
+    assert.equal(staleRes.sessionsUpserted, 0);
+
+    await neonDb.syncOpencodeTranscriptBatchInDb({
+      authorEmail: 'tamiroslaw@gmail.com',
+      sessions: [
+        {
+          sessionId: 'ses_shared_01',
+          title: 'Account B session',
+          timeCreatedMs: 1100,
+          timeUpdatedMs: 2100,
+        },
+      ],
+    });
+
+    const summaries = await neonDb.listOpencodeSessionsFromDb({ limit: 10 });
+    assert.equal(summaries.length, 2);
+    const rowA = summaries.find((r) => r.authorEmail === 'exonomyapp@gmail.com');
+    const rowB = summaries.find((r) => r.authorEmail === 'tamiroslaw@gmail.com');
+    assert.equal(rowA?.title, 'Account A newer title');
+    assert.equal(rowA?.messageCount, 1);
+    assert.equal(rowA?.partCount, 1);
+    assert.equal(rowB?.title, 'Account B session');
+
+    neonDb.__resetSyncBaselineTestState();
+
+    // 2. End-to-end Python SQLite trigger & outbox flush test against temporary bridge server
+    const receivedBatches: Array<{
+      authorEmail: string;
+      sessions: number;
+      messages: number;
+      parts: number;
+    }> = [];
+    let failBridge = true;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/internal/mem-dbos/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, defaultAuthorEmail: 'exonomyapp@gmail.com' }));
+        return;
+      }
+      if (req.url === '/internal/mem-dbos/opencode-sync' && req.method === 'POST') {
+        let body = '';
+        req.on('data', (c) => {
+          body += String(c);
+        });
+        req.on('end', () => {
+          if (failBridge) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, neonAvailable: false, error: 'simulated outage' }));
+            return;
+          }
+          const parsed = JSON.parse(body || '{}') as {
+            authorEmail: string;
+            sessions?: unknown[];
+            messages?: unknown[];
+            parts?: unknown[];
+          };
+          const sLen = parsed.sessions?.length || 0;
+          const mLen = parsed.messages?.length || 0;
+          const pLen = parsed.parts?.length || 0;
+          receivedBatches.push({
+            authorEmail: parsed.authorEmail,
+            sessions: sLen,
+            messages: mLen,
+            parts: pLen,
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              neonAvailable: true,
+              sessionsUpserted: sLen,
+              messagesUpserted: mLen,
+              partsUpserted: pLen,
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exonovel-oc-sync-test-'));
+    try {
+      const dbPath = path.join(workDir, 'opencode.db');
+      const bridgeFile = path.join(workDir, 'bridge.json');
+      fs.writeFileSync(
+        bridgeFile,
+        JSON.stringify({ url: `http://127.0.0.1:${addr.port}`, token: 'test-token' })
+      );
+
+      // Seed OpenCode v2 SQLite tables matching /root/.local/share/opencode/opencode.db
+      execFileSync('python3', [
+        '-c',
+        `import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.executescript('''
+CREATE TABLE session_v2 (
+  id TEXT PRIMARY KEY, project_id TEXT, workspace_id TEXT, parent_id TEXT, fork_session_id TEXT,
+  fork_boundary TEXT, slug TEXT, directory TEXT, path TEXT, title TEXT, version TEXT, share_url TEXT,
+  summary_additions INT, summary_deletions INT, summary_files INT, summary_diffs TEXT, metadata TEXT,
+  cost REAL, tokens_input INT, tokens_output INT, tokens_reasoning INT, tokens_cache_read INT,
+  tokens_cache_write INT, revert TEXT, permission TEXT, agent TEXT, model TEXT,
+  time_created INT, time_updated INT, time_busy INT, time_idle INT, time_viewed INT,
+  idle_outcome TEXT, time_compacting INT, time_archived INT, time_suspended INT, resume_attempts INT
+);
+CREATE TABLE session_message (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INT NOT NULL,
+  time_created INT NOT NULL, time_updated INT NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE session_part (
+  message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INT NOT NULL, type TEXT NOT NULL,
+  call_id TEXT, time_created INT NOT NULL, time_updated INT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY (message_id, ordinal)
+);
+INSERT INTO session_v2 (id, title, version, agent, model, time_created, time_updated)
+VALUES ('ses_test_1', 'Initial seeded session', '2.5.1', 'explore', 'opencode/hy4-flash-free', 1000, 1000);
+''')
+con.commit()`,
+        dbPath,
+      ]);
+
+      const syncModPath = path.join(ORIGINAL_CWD, 'scripts', 'memory', 'opencode_sqlite_sync.py');
+
+      // Install triggers + confirm historical row enters outbox
+      const initJson = execFileSync(
+        'python3',
+        [syncModPath, 'install-triggers', '--db', dbPath],
+        { encoding: 'utf8' }
+      );
+      const initRes = JSON.parse(initJson) as { tablesReady: boolean; triggersInstalled: number; pending: number };
+      assert.equal(initRes.tablesReady, true);
+      assert.equal(initRes.triggersInstalled, 6);
+      assert.equal(initRes.pending, 1);
+
+      // Simulate runtime INSERT via OpenCode; SQLite trigger must auto-enqueue without polling
+      execFileSync('python3', [
+        '-c',
+        `import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("INSERT INTO session_message VALUES ('msg_t1', 'ses_test_1', 'assistant', 1, 1001, 1001, '{\\\"text\\\":\\\"hi\\\"}')")
+con.execute("INSERT INTO session_part VALUES ('msg_t1', 'ses_test_1', 0, 'text', NULL, 1001, 1001, '{\\\"text\\\":\\\"hi\\\"}')")
+con.commit()`,
+        dbPath,
+      ]);
+
+      // Failed Neon flush MUST preserve all 3 rows in _exonovel_sync_outbox
+      const { stdout: failedOut } = await execFileAsync(
+        'python3',
+        [
+          '-c',
+          `import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("ocsync", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gmail.com", True, pathlib.Path(sys.argv[3]))))`,
+          syncModPath,
+          dbPath,
+          bridgeFile,
+        ],
+        { encoding: 'utf8' }
+      );
+      const failedRes = JSON.parse(failedOut) as { ok: boolean; pending: number; flushed: number };
+      assert.equal(failedRes.ok, false);
+      assert.equal(failedRes.pending, 3);
+      assert.equal(failedRes.flushed, 0);
+
+      // Recovery: Neon returns 200 ok -> outbox drains cleanly to 0
+      failBridge = false;
+      const { stdout: okOut } = await execFileAsync(
+        'python3',
+        [
+          '-c',
+          `import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("ocsync", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gmail.com", True, pathlib.Path(sys.argv[3]))))`,
+          syncModPath,
+          dbPath,
+          bridgeFile,
+        ],
+        { encoding: 'utf8' }
+      );
+      const okRes = JSON.parse(okOut) as {
+        ok: boolean;
+        pending: number;
+        flushed: number;
+        sessionsUpserted: number;
+        messagesUpserted: number;
+        partsUpserted: number;
+      };
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.flushed, 3);
+      assert.equal(okRes.pending, 0);
+      assert.equal(okRes.sessionsUpserted, 1);
+      assert.equal(okRes.messagesUpserted, 1);
+      assert.equal(okRes.partsUpserted, 1);
+      assert.equal(receivedBatches.length, 1);
+      assert.equal(receivedBatches[0]?.authorEmail, 'exonomyapp@gmail.com');
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      server.close();
+    }
+  });
 });
 
 process.on('exit', () => {

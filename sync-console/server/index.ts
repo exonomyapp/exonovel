@@ -34,9 +34,14 @@ import {
   getDualNeonDiagnostics,
   getNeonPostgresVersion,
   hydrateSyncBaselinesFromDb,
+  listOpencodeSessionsFromDb,
   pulseNeonLogicalReplication,
   startNeonPulseScheduler,
   stopNeonPulseScheduler,
+  syncOpencodeTranscriptBatchInDb,
+  type OpencodeMessageSyncRow,
+  type OpencodePartSyncRow,
+  type OpencodeSessionSyncRow,
 } from './neonDb.ts';
 import {
   claimWorkspacePasscode,
@@ -67,6 +72,7 @@ import {
   triggerMemoryRefresh,
   writeIndexedDocContent,
 } from './memoryBridge.ts';
+import { loadSyncBaseIndex } from './syncMerge.ts';
 
 import {
   acquireFileLease,
@@ -144,10 +150,12 @@ function writeLoopbackBridgeConfig(port: number, token: string): void {
 
 async function startServer() {
   const [, , dbosStartup] = await Promise.all([
-    hydrateSyncBaselinesFromDb().catch((err) => {
-      console.warn('Skipped initial Neon baseline hydration:', err);
-      return 0;
-    }),
+    Object.keys(loadSyncBaseIndex()).length === 0
+      ? hydrateSyncBaselinesFromDb().catch((err) => {
+          console.warn('Skipped initial Neon baseline hydration:', err);
+          return 0;
+        })
+      : Promise.resolve(0),
     reconcileMemoryLessons(false).catch((err) => {
       console.warn('Skipped initial Neon lesson sync:', err);
       return null;
@@ -513,6 +521,35 @@ async function startServer() {
     }
   });
 
+  app.post('/internal/mem-dbos/opencode-sync', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const authorEmail =
+      typeof body.authorEmail === 'string' && body.authorEmail.trim()
+        ? body.authorEmail.trim().toLowerCase()
+        : resolveDefaultAuthorEmail();
+    const sessions = Array.isArray(body.sessions) ? (body.sessions as OpencodeSessionSyncRow[]) : [];
+    const messages = Array.isArray(body.messages) ? (body.messages as OpencodeMessageSyncRow[]) : [];
+    const parts = Array.isArray(body.parts) ? (body.parts as OpencodePartSyncRow[]) : [];
+    try {
+      const result = await syncOpencodeTranscriptBatchInDb({
+        authorEmail,
+        sessions,
+        messages,
+        parts,
+      });
+      if (result.sessionsUpserted + result.messagesUpserted + result.partsUpserted > 0) {
+        notifyWorkspaceChange('opencode-sync');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, authorEmail, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to persist OpenCode capture batch.',
+      });
+    }
+  });
+
   app.use(requireAiStudioEnvironment);
 
   app.get('/api/workspace-auth/status', async (req, res) => {
@@ -832,13 +869,49 @@ async function startServer() {
         defaultAuthorEmail: resolveDefaultAuthorEmail(),
         availableAuthors: filterOptions.authors,
         availableActions: filterOptions.actions,
-        presets: SESSION_SQL_PRESETS,
+        presets: [
+          ...SESSION_SQL_PRESETS,
+          {
+            id: 'opencode-transcripts',
+            label: 'OpenCode Transcripts',
+            description:
+              'Append-only OpenCode v2.5.1 transcripts synced across accounts from local SQLite outbox triggers.',
+            sql: `SELECT author_email,
+       session_id,
+       agent,
+       model,
+       title,
+       tokens_input,
+       tokens_output,
+       cost,
+       TO_TIMESTAMP(time_updated_ms / 1000.0) AS updated_at,
+       captured_at
+FROM sync_console.opencode_sessions
+ORDER BY time_updated_ms DESC;`,
+          },
+        ],
         events,
       });
     } catch (err) {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to load shared session events.',
+      });
+    }
+  });
+
+  app.get('/api/admin/memory/opencode-sessions', requireWorkspaceSession, async (req, res) => {
+    const authorEmail =
+      typeof req.query?.authorEmail === 'string' ? req.query.authorEmail : undefined;
+    const limit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
+    try {
+      const sessions = await listOpencodeSessionsFromDb({ authorEmail, limit });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, defaultAuthorEmail: resolveDefaultAuthorEmail(), sessions });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to load OpenCode captured sessions.',
       });
     }
   });

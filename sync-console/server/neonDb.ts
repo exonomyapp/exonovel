@@ -256,6 +256,7 @@ let workspaceHeadsSchemaReady = false;
 let memoryLessonsSchemaReady = false;
 let toolUpgradesSchemaReady = false;
 let memoryOpEventsSchemaReady = false;
+let opencodeCaptureSchemaReady = false;
 
 function invalidateSchemaCachesOnSwitch(): void {
   cachedPool = null;
@@ -271,6 +272,7 @@ function invalidateSchemaCachesOnSwitch(): void {
   memoryLessonsSchemaReady = false;
   toolUpgradesSchemaReady = false;
   memoryOpEventsSchemaReady = false;
+  opencodeCaptureSchemaReady = false;
 }
 
 export function onDualNeonWriterFailover(
@@ -324,6 +326,7 @@ export function __setSyncNeonPoolForTests(pool: Pool | null): void {
   memoryLessonsSchemaReady = false;
   toolUpgradesSchemaReady = false;
   memoryOpEventsSchemaReady = false;
+  opencodeCaptureSchemaReady = false;
 }
 
 export function __setSyncNeonUnpooledPoolForTests(pool: Pool | null): void {
@@ -373,6 +376,7 @@ export function __resetSyncBaselineTestState(): void {
   memoryLessonsSchemaReady = false;
   toolUpgradesSchemaReady = false;
   memoryOpEventsSchemaReady = false;
+  opencodeCaptureSchemaReady = false;
 }
 
 export function parseNeonQuotaAndUsage(
@@ -2416,6 +2420,7 @@ export interface ToolUpgradeProposalRecord {
   title: string;
   summary: string;
   releaseUrl: string | null;
+  adrPath: string | null;
   status: 'open' | 'accepted' | 'dismissed';
   createdAt: string;
   updatedAt: string;
@@ -2457,10 +2462,13 @@ async function ensureToolUpgradesSchema(pool: Pool): Promise<void> {
       title TEXT NOT NULL,
       summary TEXT NOT NULL,
       release_url TEXT,
+      adr_path TEXT,
       status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'accepted', 'dismissed')),
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE sync_console.tool_upgrade_proposals
+      ADD COLUMN IF NOT EXISTS adr_path TEXT;
   `);
   toolUpgradesSchemaReady = true;
 }
@@ -2568,6 +2576,7 @@ export async function createToolUpgradeProposalInDb(input: {
   title: string;
   summary: string;
   releaseUrl: string | null;
+  adrPath?: string | null;
 }): Promise<{ inserted: boolean; proposal: ToolUpgradeProposalRecord | null }> {
   const pool = await getSyncNeonPool();
   if (!pool) return { inserted: false, proposal: null };
@@ -2582,18 +2591,19 @@ export async function createToolUpgradeProposalInDb(input: {
     title: string;
     summary: string;
     release_url: string | null;
+    adr_path: string | null;
     status: string;
     created_at: string | Date;
     updated_at: string | Date;
   }>(
     `INSERT INTO sync_console.tool_upgrade_proposals (
        proposal_id, tool_key, display_name, from_version, to_version,
-       trigger_kind, title, summary, release_url, status
+       trigger_kind, title, summary, release_url, adr_path, status
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open')
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'open')
      ON CONFLICT (proposal_id) DO NOTHING
      RETURNING proposal_id, tool_key, display_name, from_version, to_version,
-               trigger_kind, title, summary, release_url, status, created_at, updated_at`,
+               trigger_kind, title, summary, release_url, adr_path, status, created_at, updated_at`,
     [
       input.proposalId,
       input.toolKey,
@@ -2604,6 +2614,7 @@ export async function createToolUpgradeProposalInDb(input: {
       input.title,
       input.summary,
       input.releaseUrl,
+      input.adrPath ?? null,
     ]
   );
   const row = res.rows[0];
@@ -2620,6 +2631,7 @@ export async function createToolUpgradeProposalInDb(input: {
       title: row.title,
       summary: row.summary,
       releaseUrl: row.release_url,
+      adrPath: row.adr_path ?? null,
       status:
         row.status === 'accepted' || row.status === 'dismissed' ? row.status : 'open',
       createdAt:
@@ -2644,12 +2656,13 @@ export async function listToolUpgradeProposalsFromDb(): Promise<ToolUpgradePropo
     title: string;
     summary: string;
     release_url: string | null;
+    adr_path: string | null;
     status: string;
     created_at: string | Date;
     updated_at: string | Date;
   }>(
     `SELECT proposal_id, tool_key, display_name, from_version, to_version,
-            trigger_kind, title, summary, release_url, status, created_at, updated_at
+            trigger_kind, title, summary, release_url, adr_path, status, created_at, updated_at
      FROM sync_console.tool_upgrade_proposals
      ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END,
               created_at DESC
@@ -2665,12 +2678,28 @@ export async function listToolUpgradeProposalsFromDb(): Promise<ToolUpgradePropo
     title: row.title,
     summary: row.summary,
     releaseUrl: row.release_url,
+    adrPath: row.adr_path ?? null,
     status: row.status === 'accepted' || row.status === 'dismissed' ? row.status : 'open',
     createdAt:
       row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
     updatedAt:
       row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
   }));
+}
+
+export async function updateToolUpgradeProposalAdrPathInDb(
+  proposalId: string,
+  adrPath: string
+): Promise<void> {
+  const pool = await getSyncNeonPool();
+  if (!pool || !proposalId || !adrPath) return;
+  await ensureToolUpgradesSchema(pool);
+  await pool.query(
+    `UPDATE sync_console.tool_upgrade_proposals
+     SET adr_path = $2
+     WHERE proposal_id = $1 AND (adr_path IS NULL OR adr_path <> $2)`,
+    [proposalId, adrPath]
+  );
 }
 
 export async function updateToolUpgradeProposalStatusInDb(
@@ -2690,6 +2719,7 @@ export async function updateToolUpgradeProposalStatusInDb(
     title: string;
     summary: string;
     release_url: string | null;
+    adr_path: string | null;
     status: string;
     created_at: string | Date;
     updated_at: string | Date;
@@ -2698,7 +2728,7 @@ export async function updateToolUpgradeProposalStatusInDb(
      SET status = $2, updated_at = NOW()
      WHERE proposal_id = $1
      RETURNING proposal_id, tool_key, display_name, from_version, to_version,
-               trigger_kind, title, summary, release_url, status, created_at, updated_at`,
+               trigger_kind, title, summary, release_url, adr_path, status, created_at, updated_at`,
     [proposalId, status]
   );
   const row = res.rows[0];
@@ -2713,6 +2743,7 @@ export async function updateToolUpgradeProposalStatusInDb(
     title: row.title,
     summary: row.summary,
     releaseUrl: row.release_url,
+    adrPath: row.adr_path ?? null,
     status: row.status === 'accepted' || row.status === 'dismissed' ? row.status : 'open',
     createdAt:
       row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
@@ -3220,6 +3251,528 @@ export function stopNeonPulseScheduler(): void {
   if (pulseSchedulerTimer) {
     clearInterval(pulseSchedulerTimer);
     pulseSchedulerTimer = null;
+  }
+}
+
+export interface OpencodeSessionSyncRow {
+  sessionId: string;
+  projectId?: string | null;
+  workspaceId?: string | null;
+  parentId?: string | null;
+  forkSessionId?: string | null;
+  slug?: string | null;
+  directory?: string | null;
+  title?: string | null;
+  version?: string | null;
+  shareUrl?: string | null;
+  summaryAdditions?: number | null;
+  summaryDeletions?: number | null;
+  summaryFiles?: number | null;
+  metadata?: string | null;
+  cost?: number | null;
+  tokensInput?: number | null;
+  tokensOutput?: number | null;
+  tokensReasoning?: number | null;
+  tokensCacheRead?: number | null;
+  tokensCacheWrite?: number | null;
+  agent?: string | null;
+  model?: string | null;
+  idleOutcome?: string | null;
+  timeCreatedMs: number;
+  timeUpdatedMs: number;
+  timeBusyMs?: number | null;
+  timeIdleMs?: number | null;
+  timeArchivedMs?: number | null;
+}
+
+export interface OpencodeMessageSyncRow {
+  messageId: string;
+  sessionId: string;
+  msgType: string;
+  seq: number;
+  timeCreatedMs: number;
+  timeUpdatedMs: number;
+  data: string;
+}
+
+export interface OpencodePartSyncRow {
+  messageId: string;
+  sessionId: string;
+  ordinal: number;
+  partType: string;
+  callId?: string | null;
+  timeCreatedMs: number;
+  timeUpdatedMs: number;
+  data: string;
+}
+
+export interface OpencodeSessionSummaryRecord {
+  authorEmail: string;
+  sessionId: string;
+  parentId: string | null;
+  directory: string | null;
+  title: string | null;
+  version: string | null;
+  agent: string | null;
+  model: string | null;
+  cost: number | null;
+  tokensInput: number | null;
+  tokensOutput: number | null;
+  tokensReasoning: number | null;
+  idleOutcome: string | null;
+  timeCreatedMs: number;
+  timeUpdatedMs: number;
+  timeArchivedMs: number | null;
+  capturedAt: string;
+  messageCount: number;
+  partCount: number;
+}
+
+export async function ensureOpencodeCaptureSchema(pool: Pool): Promise<void> {
+  if (opencodeCaptureSchemaReady) return;
+  await pool.query(`
+    CREATE SCHEMA IF NOT EXISTS sync_console;
+    CREATE TABLE IF NOT EXISTS sync_console.opencode_sessions (
+      author_email TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      project_id TEXT,
+      workspace_id TEXT,
+      parent_id TEXT,
+      fork_session_id TEXT,
+      slug TEXT,
+      directory TEXT,
+      title TEXT,
+      version TEXT,
+      share_url TEXT,
+      summary_additions INTEGER,
+      summary_deletions INTEGER,
+      summary_files INTEGER,
+      metadata TEXT,
+      cost DOUBLE PRECISION,
+      tokens_input BIGINT,
+      tokens_output BIGINT,
+      tokens_reasoning BIGINT,
+      tokens_cache_read BIGINT,
+      tokens_cache_write BIGINT,
+      agent TEXT,
+      model TEXT,
+      idle_outcome TEXT,
+      time_created_ms BIGINT NOT NULL,
+      time_updated_ms BIGINT NOT NULL,
+      time_busy_ms BIGINT,
+      time_idle_ms BIGINT,
+      time_archived_ms BIGINT,
+      captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (author_email, session_id)
+    );
+    CREATE INDEX IF NOT EXISTS opencode_sessions_updated_idx
+      ON sync_console.opencode_sessions (time_updated_ms DESC, author_email);
+    CREATE TABLE IF NOT EXISTS sync_console.opencode_messages (
+      author_email TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      msg_type TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      time_created_ms BIGINT NOT NULL,
+      time_updated_ms BIGINT NOT NULL,
+      data TEXT NOT NULL,
+      captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (author_email, session_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS opencode_messages_session_seq_idx
+      ON sync_console.opencode_messages (session_id, seq ASC);
+    CREATE TABLE IF NOT EXISTS sync_console.opencode_parts (
+      author_email TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      part_type TEXT NOT NULL,
+      call_id TEXT,
+      time_created_ms BIGINT NOT NULL,
+      time_updated_ms BIGINT NOT NULL,
+      data TEXT NOT NULL,
+      captured_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (author_email, session_id, message_id, ordinal)
+    );
+    CREATE INDEX IF NOT EXISTS opencode_parts_session_msg_idx
+      ON sync_console.opencode_parts (session_id, message_id, ordinal ASC);
+  `);
+  opencodeCaptureSchemaReady = true;
+}
+
+function clampOptInt(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+function clampOptFloat(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cleanOptStr(raw: unknown, maxLen: number): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\0/g, '').trim();
+  return cleaned ? cleaned.slice(0, maxLen) : null;
+}
+
+export async function syncOpencodeTranscriptBatchInDb(params: {
+  authorEmail: string;
+  sessions?: OpencodeSessionSyncRow[];
+  messages?: OpencodeMessageSyncRow[];
+  parts?: OpencodePartSyncRow[];
+}): Promise<{
+  neonAvailable: boolean;
+  sessionsUpserted: number;
+  messagesUpserted: number;
+  partsUpserted: number;
+}> {
+  const authorEmail =
+    typeof params.authorEmail === 'string'
+      ? params.authorEmail.trim().toLowerCase().slice(0, 200)
+      : '';
+  if (!authorEmail) {
+    throw new Error('authorEmail is required for OpenCode transcript capture.');
+  }
+
+  const sessions = (Array.isArray(params.sessions) ? params.sessions : [])
+    .filter((s) => s && typeof s.sessionId === 'string' && s.sessionId.trim())
+    .slice(0, 100);
+  const messages = (Array.isArray(params.messages) ? params.messages : [])
+    .filter(
+      (m) =>
+        m &&
+        typeof m.sessionId === 'string' &&
+        m.sessionId.trim() &&
+        typeof m.messageId === 'string' &&
+        m.messageId.trim()
+    )
+    .slice(0, 500);
+  const parts = (Array.isArray(params.parts) ? params.parts : [])
+    .filter(
+      (p) =>
+        p &&
+        typeof p.sessionId === 'string' &&
+        p.sessionId.trim() &&
+        typeof p.messageId === 'string' &&
+        p.messageId.trim() &&
+        Number.isFinite(Number(p.ordinal))
+    )
+    .slice(0, 1000);
+
+  if (sessions.length === 0 && messages.length === 0 && parts.length === 0) {
+    return {
+      neonAvailable: true,
+      sessionsUpserted: 0,
+      messagesUpserted: 0,
+      partsUpserted: 0,
+    };
+  }
+
+  const pool = await getSyncNeonPool();
+  if (!pool) {
+    return {
+      neonAvailable: false,
+      sessionsUpserted: 0,
+      messagesUpserted: 0,
+      partsUpserted: 0,
+    };
+  }
+
+  try {
+    await ensureOpencodeCaptureSchema(pool);
+
+    const runUpserts = async (runner: {
+      query: (sql: string, values?: unknown[]) => Promise<{ rowCount?: number | null }>;
+    }): Promise<{ sessionsUpserted: number; messagesUpserted: number; partsUpserted: number }> => {
+      let sessionsUpserted = 0;
+      let messagesUpserted = 0;
+      let partsUpserted = 0;
+
+      if (sessions.length > 0) {
+        const res = await runner.query(
+          `INSERT INTO sync_console.opencode_sessions (
+             author_email, session_id, project_id, workspace_id, parent_id, fork_session_id,
+             slug, directory, title, version, share_url, summary_additions, summary_deletions,
+             summary_files, metadata, cost, tokens_input, tokens_output, tokens_reasoning,
+             tokens_cache_read, tokens_cache_write, agent, model, idle_outcome,
+             time_created_ms, time_updated_ms, time_busy_ms, time_idle_ms, time_archived_ms
+           )
+           SELECT * FROM UNNEST(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+             $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::integer[],
+             $13::integer[], $14::integer[], $15::text[], $16::double precision[],
+             $17::bigint[], $18::bigint[], $19::bigint[], $20::bigint[], $21::bigint[],
+             $22::text[], $23::text[], $24::text[], $25::bigint[], $26::bigint[],
+             $27::bigint[], $28::bigint[], $29::bigint[]
+           )
+           ON CONFLICT (author_email, session_id) DO UPDATE SET
+             project_id = EXCLUDED.project_id,
+             workspace_id = EXCLUDED.workspace_id,
+             parent_id = EXCLUDED.parent_id,
+             fork_session_id = EXCLUDED.fork_session_id,
+             slug = EXCLUDED.slug,
+             directory = EXCLUDED.directory,
+             title = EXCLUDED.title,
+             version = EXCLUDED.version,
+             share_url = EXCLUDED.share_url,
+             summary_additions = EXCLUDED.summary_additions,
+             summary_deletions = EXCLUDED.summary_deletions,
+             summary_files = EXCLUDED.summary_files,
+             metadata = EXCLUDED.metadata,
+             cost = EXCLUDED.cost,
+             tokens_input = EXCLUDED.tokens_input,
+             tokens_output = EXCLUDED.tokens_output,
+             tokens_reasoning = EXCLUDED.tokens_reasoning,
+             tokens_cache_read = EXCLUDED.tokens_cache_read,
+             tokens_cache_write = EXCLUDED.tokens_cache_write,
+             agent = EXCLUDED.agent,
+             model = EXCLUDED.model,
+             idle_outcome = EXCLUDED.idle_outcome,
+             time_updated_ms = EXCLUDED.time_updated_ms,
+             time_busy_ms = EXCLUDED.time_busy_ms,
+             time_idle_ms = EXCLUDED.time_idle_ms,
+             time_archived_ms = EXCLUDED.time_archived_ms,
+             captured_at = NOW()
+           WHERE EXCLUDED.time_updated_ms >= sync_console.opencode_sessions.time_updated_ms`,
+          [
+            sessions.map(() => authorEmail),
+            sessions.map((s) => s.sessionId.trim().slice(0, 128)),
+            sessions.map((s) => cleanOptStr(s.projectId, 128)),
+            sessions.map((s) => cleanOptStr(s.workspaceId, 128)),
+            sessions.map((s) => cleanOptStr(s.parentId, 128)),
+            sessions.map((s) => cleanOptStr(s.forkSessionId, 128)),
+            sessions.map((s) => cleanOptStr(s.slug, 128)),
+            sessions.map((s) => cleanOptStr(s.directory, 512)),
+            sessions.map((s) => cleanOptStr(s.title, 1024)),
+            sessions.map((s) => cleanOptStr(s.version, 64)),
+            sessions.map((s) => cleanOptStr(s.shareUrl, 512)),
+            sessions.map((s) => clampOptInt(s.summaryAdditions)),
+            sessions.map((s) => clampOptInt(s.summaryDeletions)),
+            sessions.map((s) => clampOptInt(s.summaryFiles)),
+            sessions.map((s) => cleanOptStr(s.metadata, 200_000)),
+            sessions.map((s) => clampOptFloat(s.cost)),
+            sessions.map((s) => clampOptInt(s.tokensInput)),
+            sessions.map((s) => clampOptInt(s.tokensOutput)),
+            sessions.map((s) => clampOptInt(s.tokensReasoning)),
+            sessions.map((s) => clampOptInt(s.tokensCacheRead)),
+            sessions.map((s) => clampOptInt(s.tokensCacheWrite)),
+            sessions.map((s) => cleanOptStr(s.agent, 128)),
+            sessions.map((s) => cleanOptStr(s.model, 200)),
+            sessions.map((s) => cleanOptStr(s.idleOutcome, 128)),
+            sessions.map((s) => clampOptInt(s.timeCreatedMs) ?? Date.now()),
+            sessions.map((s) => clampOptInt(s.timeUpdatedMs) ?? Date.now()),
+            sessions.map((s) => clampOptInt(s.timeBusyMs)),
+            sessions.map((s) => clampOptInt(s.timeIdleMs)),
+            sessions.map((s) => clampOptInt(s.timeArchivedMs)),
+          ]
+        );
+        sessionsUpserted = res.rowCount ?? sessions.length;
+      }
+
+      if (messages.length > 0) {
+        const res = await runner.query(
+          `INSERT INTO sync_console.opencode_messages (
+             author_email, session_id, message_id, msg_type, seq, time_created_ms, time_updated_ms, data
+           )
+           SELECT * FROM UNNEST(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::integer[], $6::bigint[], $7::bigint[], $8::text[]
+           )
+           ON CONFLICT (author_email, session_id, message_id) DO UPDATE SET
+             msg_type = EXCLUDED.msg_type,
+             seq = EXCLUDED.seq,
+             time_updated_ms = EXCLUDED.time_updated_ms,
+             data = EXCLUDED.data,
+             captured_at = NOW()
+           WHERE EXCLUDED.time_updated_ms >= sync_console.opencode_messages.time_updated_ms`,
+          [
+            messages.map(() => authorEmail),
+            messages.map((m) => m.sessionId.trim().slice(0, 128)),
+            messages.map((m) => m.messageId.trim().slice(0, 128)),
+            messages.map((m) => cleanOptStr(m.msgType, 64) || 'unknown'),
+            messages.map((m) => clampOptInt(m.seq) ?? 0),
+            messages.map((m) => clampOptInt(m.timeCreatedMs) ?? Date.now()),
+            messages.map((m) => clampOptInt(m.timeUpdatedMs) ?? Date.now()),
+            messages.map((m) =>
+              typeof m.data === 'string' ? m.data.replace(/\0/g, '').slice(0, 500_000) : '{}'
+            ),
+          ]
+        );
+        messagesUpserted = res.rowCount ?? messages.length;
+      }
+
+      if (parts.length > 0) {
+        const res = await runner.query(
+          `INSERT INTO sync_console.opencode_parts (
+             author_email, session_id, message_id, ordinal, part_type, call_id, time_created_ms, time_updated_ms, data
+           )
+           SELECT * FROM UNNEST(
+             $1::text[], $2::text[], $3::text[], $4::integer[], $5::text[], $6::text[], $7::bigint[], $8::bigint[], $9::text[]
+           )
+           ON CONFLICT (author_email, session_id, message_id, ordinal) DO UPDATE SET
+             part_type = EXCLUDED.part_type,
+             call_id = EXCLUDED.call_id,
+             time_updated_ms = EXCLUDED.time_updated_ms,
+             data = EXCLUDED.data,
+             captured_at = NOW()
+           WHERE EXCLUDED.time_updated_ms >= sync_console.opencode_parts.time_updated_ms`,
+          [
+            parts.map(() => authorEmail),
+            parts.map((p) => p.sessionId.trim().slice(0, 128)),
+            parts.map((p) => p.messageId.trim().slice(0, 128)),
+            parts.map((p) => clampOptInt(p.ordinal) ?? 0),
+            parts.map((p) => cleanOptStr(p.partType, 64) || 'unknown'),
+            parts.map((p) => cleanOptStr(p.callId, 128)),
+            parts.map((p) => clampOptInt(p.timeCreatedMs) ?? Date.now()),
+            parts.map((p) => clampOptInt(p.timeUpdatedMs) ?? Date.now()),
+            parts.map((p) =>
+              typeof p.data === 'string' ? p.data.replace(/\0/g, '').slice(0, 500_000) : '{}'
+            ),
+          ]
+        );
+        partsUpserted = res.rowCount ?? parts.length;
+      }
+
+      return { sessionsUpserted, messagesUpserted, partsUpserted };
+    };
+
+    const poolAny = pool as unknown as {
+      connect?: () => Promise<{ query: (s: string, v?: unknown[]) => Promise<{ rowCount?: number | null }>; release: () => void }>;
+      query: (s: string, v?: unknown[]) => Promise<{ rowCount?: number | null }>;
+    };
+    if (typeof poolAny.connect === 'function') {
+      const client = await poolAny.connect();
+      try {
+        await client.query('BEGIN');
+        const counts = await runUpserts(client);
+        await client.query('COMMIT');
+        return { neonAvailable: true, ...counts };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    const counts = await runUpserts(poolAny);
+    return { neonAvailable: true, ...counts };
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
+  }
+}
+
+export async function listOpencodeSessionsFromDb(options?: {
+  authorEmail?: string;
+  limit?: number;
+}): Promise<OpencodeSessionSummaryRecord[]> {
+  const pool = await getSyncNeonReadPool();
+  if (!pool) return [];
+  try {
+    await ensureOpencodeCaptureSchema(pool);
+    const cleanAuthor =
+      typeof options?.authorEmail === 'string' && options.authorEmail.trim()
+        ? options.authorEmail.trim().toLowerCase()
+        : null;
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(options?.limit ?? 50))));
+
+    const params: unknown[] = [];
+    let whereSql = '';
+    if (cleanAuthor) {
+      params.push(cleanAuthor);
+      whereSql = `WHERE LOWER(s.author_email) = $1`;
+    }
+    params.push(safeLimit);
+    const limitParam = `$${params.length}`;
+
+    const res = await pool.query<{
+      author_email: string;
+      session_id: string;
+      parent_id: string | null;
+      directory: string | null;
+      title: string | null;
+      version: string | null;
+      agent: string | null;
+      model: string | null;
+      cost: number | null;
+      tokens_input: string | number | null;
+      tokens_output: string | number | null;
+      tokens_reasoning: string | number | null;
+      idle_outcome: string | null;
+      time_created_ms: string | number;
+      time_updated_ms: string | number;
+      time_archived_ms: string | number | null;
+      captured_at: string | Date;
+      message_count: number;
+      part_count: number;
+    }>(
+      `WITH msg_counts AS (
+         SELECT author_email, session_id, COUNT(*)::int AS cnt
+         FROM sync_console.opencode_messages
+         GROUP BY author_email, session_id
+       ),
+       part_counts AS (
+         SELECT author_email, session_id, COUNT(*)::int AS cnt
+         FROM sync_console.opencode_parts
+         GROUP BY author_email, session_id
+       )
+       SELECT s.author_email,
+              s.session_id,
+              s.parent_id,
+              s.directory,
+              s.title,
+              s.version,
+              s.agent,
+              s.model,
+              s.cost,
+              s.tokens_input,
+              s.tokens_output,
+              s.tokens_reasoning,
+              s.idle_outcome,
+              s.time_created_ms,
+              s.time_updated_ms,
+              s.time_archived_ms,
+              s.captured_at,
+              COALESCE(m.cnt, 0)::int AS message_count,
+              COALESCE(p.cnt, 0)::int AS part_count
+       FROM sync_console.opencode_sessions s
+       LEFT JOIN msg_counts m
+         ON m.author_email = s.author_email AND m.session_id = s.session_id
+       LEFT JOIN part_counts p
+         ON p.author_email = s.author_email AND p.session_id = s.session_id
+       ${whereSql}
+       ORDER BY s.time_updated_ms DESC
+       LIMIT ${limitParam}`,
+      params
+    );
+
+    return (res.rows || []).map((row) => ({
+      authorEmail: row.author_email,
+      sessionId: row.session_id,
+      parentId: row.parent_id ?? null,
+      directory: row.directory ?? null,
+      title: row.title ?? null,
+      version: row.version ?? null,
+      agent: row.agent ?? null,
+      model: row.model ?? null,
+      cost: row.cost === null || row.cost === undefined ? null : Number(row.cost),
+      tokensInput: row.tokens_input === null || row.tokens_input === undefined ? null : Number(row.tokens_input),
+      tokensOutput: row.tokens_output === null || row.tokens_output === undefined ? null : Number(row.tokens_output),
+      tokensReasoning: row.tokens_reasoning === null || row.tokens_reasoning === undefined ? null : Number(row.tokens_reasoning),
+      idleOutcome: row.idle_outcome ?? null,
+      timeCreatedMs: Number(row.time_created_ms || 0),
+      timeUpdatedMs: Number(row.time_updated_ms || 0),
+      timeArchivedMs: row.time_archived_ms === null || row.time_archived_ms === undefined ? null : Number(row.time_archived_ms),
+      capturedAt: row.captured_at instanceof Date ? row.captured_at.toISOString() : String(row.captured_at),
+      messageCount: Number(row.message_count || 0),
+      partCount: Number(row.part_count || 0),
+    }));
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
   }
 }
 
