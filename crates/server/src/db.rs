@@ -607,6 +607,37 @@ pub fn is_neon_failover_error_msg(msg: &str) -> bool {
         || lower.contains("connection closed")
 }
 
+fn is_api_quota_or_suspension_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("423")
+        || lower.contains("locked")
+        || lower.contains("quota")
+        || lower.contains("suspended")
+        || lower.contains("disabled")
+}
+
+fn select_boot_base_writer(
+    has_initialized: bool,
+    current_writer: NeonNodeRole,
+    primary: &NeonNodeTelemetry,
+    primary_api_configured: bool,
+    primary_metadata_verified: bool,
+    backup: &NeonNodeTelemetry,
+    backup_metadata_verified: bool,
+) -> NeonNodeRole {
+    if has_initialized {
+        return current_writer;
+    }
+    let prefer_backup_on_boot = backup.is_eligible()
+        && backup_metadata_verified
+        && (!primary.is_eligible() || (primary_api_configured && !primary_metadata_verified));
+    if prefer_backup_on_boot {
+        NeonNodeRole::Backup
+    } else {
+        NeonNodeRole::Primary
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DualNeonNodeConfig {
     role: NeonNodeRole,
@@ -1059,7 +1090,7 @@ impl DualNeonRouter {
         );
 
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1120,14 +1151,13 @@ impl DualNeonRouter {
         }
     }
 
-    async fn evaluate_node(
+    async fn evaluate_node_metadata(
         &self,
         role: NeonNodeRole,
-        current_writer: NeonNodeRole,
         existing_pooled_url: Option<String>,
         existing_unpooled_url: Option<String>,
         existing_pool: Option<PgPool>,
-    ) -> DualNeonNodeRuntime {
+    ) -> (DualNeonNodeRuntime, bool, bool, bool) {
         let cfg = load_node_config(role);
         let cu_cap = configured_cu_cap_hours();
         let transfer_cap = configured_transfer_cap_gb();
@@ -1137,16 +1167,19 @@ impl DualNeonRouter {
         rt.unpooled_url = existing_unpooled_url.or_else(|| cfg.explicit_unpooled_url.clone());
         rt.pooled_pool = existing_pool;
 
+        let api_configured = cfg.api_key.is_some();
         if !cfg.configured {
-            return rt;
+            return (rt, false, true, false);
         }
 
         let mut project_id = cfg.explicit_project_id.clone();
         let mut endpoint_state: Option<String> = None;
+        let mut metadata_verified = !api_configured;
 
         if let Some(api_key) = cfg.api_key.as_deref() {
             match resolve_neon_project_json(&self.inner.http, &cfg, api_key).await {
                 Ok(proj) => {
+                    metadata_verified = true;
                     if let Some(id) = proj.get("id").and_then(|v| v.as_str()) {
                         project_id = Some(id.to_string());
                     }
@@ -1163,25 +1196,32 @@ impl DualNeonRouter {
                 }
             }
 
-            if let Some(pid) = project_id.as_deref() {
-                let need_pooled = rt.pooled_url.is_none();
-                let need_unpooled = rt.unpooled_url.is_none();
-                let (api_pooled, api_unpooled, api_state) = resolve_neon_branch_uris(
-                    &self.inner.http,
-                    &cfg,
-                    api_key,
-                    pid,
-                    need_pooled,
-                    need_unpooled,
-                )
-                .await;
-                if rt.pooled_url.is_none() {
-                    rt.pooled_url = api_pooled;
+            let quota_or_lock_err = rt
+                .status
+                .last_error
+                .as_deref()
+                .is_some_and(is_api_quota_or_suspension_msg);
+            if !quota_or_lock_err {
+                if let Some(pid) = project_id.as_deref() {
+                    let need_pooled = rt.pooled_url.is_none();
+                    let need_unpooled = rt.unpooled_url.is_none();
+                    let (api_pooled, api_unpooled, api_state) = resolve_neon_branch_uris(
+                        &self.inner.http,
+                        &cfg,
+                        api_key,
+                        pid,
+                        need_pooled,
+                        need_unpooled,
+                    )
+                    .await;
+                    if rt.pooled_url.is_none() {
+                        rt.pooled_url = api_pooled;
+                    }
+                    if rt.unpooled_url.is_none() {
+                        rt.unpooled_url = api_unpooled;
+                    }
+                    endpoint_state = api_state;
                 }
-                if rt.unpooled_url.is_none() {
-                    rt.unpooled_url = api_unpooled;
-                }
-                endpoint_state = api_state;
             }
         }
 
@@ -1200,48 +1240,73 @@ impl DualNeonRouter {
             .or(rt.pooled_url.as_deref())
             .and_then(extract_host);
         rt.status.endpoint_state = endpoint_state.clone();
-        rt.status.within_budget = rt.status.compute_usage_ratio < watermark
+
+        let quota_or_lock_err = api_configured
+            && rt
+                .status
+                .last_error
+                .as_deref()
+                .is_some_and(is_api_quota_or_suspension_msg);
+
+        rt.status.within_budget = !quota_or_lock_err
+            && rt.status.compute_usage_ratio < watermark
             && rt.status.data_transfer_usage_ratio < watermark;
 
-        let suspended_by_api = matches!(
-            endpoint_state.as_deref(),
-            Some("disabled" | "broken" | "suspended")
-        );
-        let mut reachable = (rt.pooled_url.is_some() || rt.unpooled_url.is_some()) && !suspended_by_api;
+        let suspended_by_api = quota_or_lock_err
+            || matches!(
+                endpoint_state.as_deref(),
+                Some("disabled" | "broken" | "suspended")
+            );
+        rt.status.reachable =
+            (rt.pooled_url.is_some() || rt.unpooled_url.is_some()) && !suspended_by_api;
 
-        // Avoid waking standby nodes unnecessarily when Neon API metadata is active; probe active writer or env-only configs.
-        if reachable && (cfg.api_key.is_none() || role == current_writer) {
-            if let Some(probe_url) = rt.pooled_url.as_deref().or(rt.unpooled_url.as_deref()) {
-                let pool_opt = if let Some(p) = rt.pooled_pool.clone() {
-                    Some(p)
-                } else {
-                    PgPoolOptions::new()
-                        .max_connections(10)
-                        .min_connections(0)
-                        .idle_timeout(Some(Duration::from_secs(30)))
-                        .acquire_timeout(Duration::from_secs(8))
-                        .connect_lazy(probe_url)
-                        .ok()
-                };
-                if let Some(pool) = pool_opt {
-                    match sqlx::query("SELECT 1").execute(&pool).await {
-                        Ok(_) => {
-                            reachable = true;
-                            rt.pooled_pool = Some(pool);
-                        }
-                        Err(err) => {
-                            reachable = false;
-                            rt.status.last_error = Some(err.to_string());
-                        }
-                    }
-                } else {
-                    reachable = false;
+        (rt, api_configured, metadata_verified, suspended_by_api)
+    }
+
+    async fn probe_node_sql(rt: &mut DualNeonNodeRuntime, suspended_by_api: bool) -> bool {
+        if !rt.status.configured || suspended_by_api {
+            rt.status.reachable = false;
+            return false;
+        }
+        let Some(probe_url) = rt
+            .pooled_url
+            .as_deref()
+            .or(rt.unpooled_url.as_deref())
+            .map(str::to_string)
+        else {
+            rt.status.reachable = false;
+            return false;
+        };
+
+        let pool_opt = if let Some(p) = rt.pooled_pool.clone() {
+            Some(p)
+        } else {
+            PgPoolOptions::new()
+                .max_connections(10)
+                .min_connections(0)
+                .idle_timeout(Some(Duration::from_secs(30)))
+                .acquire_timeout(Duration::from_secs(5))
+                .connect_lazy(&probe_url)
+                .ok()
+        };
+
+        if let Some(pool) = pool_opt {
+            match sqlx::query("SELECT 1").execute(&pool).await {
+                Ok(_) => {
+                    rt.status.reachable = true;
+                    rt.pooled_pool = Some(pool);
+                    true
+                }
+                Err(err) => {
+                    rt.status.reachable = false;
+                    rt.status.last_error = Some(err.to_string());
+                    false
                 }
             }
+        } else {
+            rt.status.reachable = false;
+            false
         }
-
-        rt.status.reachable = reachable;
-        rt
     }
 
     pub async fn refresh(&self, force: bool) {
@@ -1268,9 +1333,10 @@ impl DualNeonRouter {
             self.inner.invalidated.store(false, Ordering::Release);
         }
 
-        let (prev_writer, p_pooled, p_unpooled, p_pool, b_pooled, b_unpooled, b_pool) = {
+        let (has_initialized, prev_writer, p_pooled, p_unpooled, p_pool, b_pooled, b_unpooled, b_pool) = {
             let guard = self.inner.state.read().await;
             (
+                guard.last_checked.is_some(),
                 guard.decision.active_writer,
                 guard.primary.pooled_url.clone(),
                 guard.primary.unpooled_url.clone(),
@@ -1281,30 +1347,70 @@ impl DualNeonRouter {
             )
         };
 
-        let (next_primary, next_backup) = tokio::join!(
-            self.evaluate_node(
-                NeonNodeRole::Primary,
-                prev_writer,
-                p_pooled,
-                p_unpooled,
-                p_pool
-            ),
-            self.evaluate_node(
-                NeonNodeRole::Backup,
-                prev_writer,
-                b_pooled,
-                b_unpooled,
-                b_pool
-            ),
+        // Phase 1: Evaluate Neon API quota & endpoint state across Backup and Primary first (zero SQL probes)
+        let (
+            (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
+            (mut next_backup, b_api_cfg, b_meta_ok, b_suspended),
+        ) = tokio::join!(
+            self.evaluate_node_metadata(NeonNodeRole::Primary, p_pooled, p_unpooled, p_pool),
+            self.evaluate_node_metadata(NeonNodeRole::Backup, b_pooled, b_unpooled, b_pool),
         );
+
+        let watermark = configured_watermark_ratio();
+        let read_strategy = configured_read_strategy();
+        let pin_override = configured_pin_override();
+
+        let routing_base_writer = select_boot_base_writer(
+            has_initialized,
+            prev_writer,
+            &next_primary.status,
+            p_api_cfg,
+            p_meta_ok,
+            &next_backup.status,
+            b_meta_ok,
+        );
+
+        let tentative = select_dual_neon_routing(
+            &next_primary.status,
+            &next_backup.status,
+            routing_base_writer,
+            watermark,
+            read_strategy,
+            pin_override,
+        );
+
+        // Phase 2: Probe only the tentatively elected writer via SQL first;
+        // never SQL-probe Primary on boot or refresh when Backup is chosen.
+        let active_probe_ok = match tentative.active_writer {
+            NeonNodeRole::Primary => Self::probe_node_sql(&mut next_primary, p_suspended).await,
+            NeonNodeRole::Backup => Self::probe_node_sql(&mut next_backup, b_suspended).await,
+        };
+
+        if !active_probe_ok {
+            match tentative.active_writer {
+                NeonNodeRole::Primary if next_backup.status.configured && !b_suspended => {
+                    Self::probe_node_sql(&mut next_backup, b_suspended).await;
+                }
+                NeonNodeRole::Backup if next_primary.status.configured && !p_suspended => {
+                    Self::probe_node_sql(&mut next_primary, p_suspended).await;
+                }
+                _ => {}
+            }
+        } else if matches!(read_strategy, NeonReadStrategy::Balanced)
+            && tentative.active_writer == NeonNodeRole::Primary
+            && next_backup.status.configured
+            && !b_api_cfg
+        {
+            Self::probe_node_sql(&mut next_backup, b_suspended).await;
+        }
 
         let decision = select_dual_neon_routing(
             &next_primary.status,
             &next_backup.status,
-            prev_writer,
-            configured_watermark_ratio(),
-            configured_read_strategy(),
-            configured_pin_override(),
+            routing_base_writer,
+            watermark,
+            read_strategy,
+            pin_override,
         );
 
         let writer_switched = prev_writer != decision.active_writer;
@@ -1320,14 +1426,23 @@ impl DualNeonRouter {
             guard.last_checked = Some(Instant::now());
         }
 
-        if writer_switched {
+        if writer_switched || (!has_initialized && next_writer == NeonNodeRole::Backup) {
             eprintln!(
-                "[DualNeon] Switching active database writer {} -> {}: {}",
-                prev_writer.as_str(),
+                "[DualNeon] {} {}: {}",
+                if writer_switched {
+                    format!(
+                        "Switching active database writer {} ->",
+                        prev_writer.as_str()
+                    )
+                } else {
+                    "Initialized active database writer".to_string()
+                },
                 next_writer.as_str(),
                 reason_copy
             );
-            self.inner.writer_switch_notify.notify_waiters();
+            if writer_switched {
+                self.inner.writer_switch_notify.notify_waiters();
+            }
             if next_writer == NeonNodeRole::Backup {
                 if let Some(unpooled) = backup_unpooled_for_guard {
                     tokio::spawn(async move {
@@ -5675,5 +5790,63 @@ mod tests {
         assert!((usage.compute_hours_used - 98.588).abs() < 0.01);
         assert!((usage.compute_usage_ratio - 0.98588).abs() < 0.001);
         assert!(usage.data_transfer_gb_used > 2.4 && usage.data_transfer_gb_used < 2.5);
+    }
+
+    #[test]
+    fn dual_neon_boot_coordinator_honors_backup_before_probing_exhausted_or_unverified_primary() {
+        let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
+        let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
+
+        backup.compute_hours_used = 0.48;
+        backup.compute_usage_ratio = 0.0048;
+        backup.within_budget = true;
+
+        // 1. Primary over watermark -> boot selects Backup before any SQL probe
+        primary.compute_hours_used = 99.13;
+        primary.compute_usage_ratio = 0.9913;
+        primary.within_budget = false;
+        assert_eq!(
+            super::select_boot_base_writer(
+                false,
+                NeonNodeRole::Primary,
+                &primary,
+                true,
+                true,
+                &backup,
+                true,
+            ),
+            NeonNodeRole::Backup
+        );
+
+        // 2. Primary Neon API failed while Backup API verified healthy -> boot honors Backup
+        primary.compute_hours_used = 0.0;
+        primary.compute_usage_ratio = 0.0;
+        primary.within_budget = true;
+        assert_eq!(
+            super::select_boot_base_writer(
+                false,
+                NeonNodeRole::Primary,
+                &primary,
+                true,
+                false,
+                &backup,
+                true,
+            ),
+            NeonNodeRole::Backup
+        );
+
+        // 3. Both verified healthy on boot -> boot selects Primary
+        assert_eq!(
+            super::select_boot_base_writer(
+                false,
+                NeonNodeRole::Primary,
+                &primary,
+                true,
+                true,
+                &backup,
+                true,
+            ),
+            NeonNodeRole::Primary
+        );
     }
 }

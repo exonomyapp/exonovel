@@ -2013,6 +2013,100 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       failBackupSqlLog[failBackupSqlLog.length - 1]?.includes('ALTER SUBSCRIPTION "sub_exofactory" DISABLE')
     );
 
+    // Boot coordinator honors Backup quota BEFORE SQL-probing Primary when Primary is >= watermark or 423-locked
+    const savedEnv = {
+      NEON_API_KEY: process.env.NEON_API_KEY,
+      NEON_API_KEY_BACKUP: process.env.NEON_API_KEY_BACKUP,
+      DATABASE_URL: process.env.DATABASE_URL,
+      DATABASE_URL_UNPOOLED: process.env.DATABASE_URL_UNPOOLED,
+      DATABASE_URL_BACKUP: process.env.DATABASE_URL_BACKUP,
+      DATABASE_URL_BACKUP_UNPOOLED: process.env.DATABASE_URL_BACKUP_UNPOOLED,
+    };
+    const origFetch = globalThis.fetch;
+    try {
+      neonDb.__resetSyncBaselineTestState();
+      process.env.NEON_API_KEY = 'primary-test-key';
+      process.env.NEON_API_KEY_BACKUP = 'backup-test-key';
+      process.env.DATABASE_URL = 'postgresql://u:p@ep-primary-pooler.neon.tech/exonovel';
+      process.env.DATABASE_URL_BACKUP = 'postgresql://u:p@ep-backup-pooler.neon.tech/exonovel';
+      delete process.env.DATABASE_URL_UNPOOLED;
+      delete process.env.DATABASE_URL_BACKUP_UNPOOLED;
+
+      const sqlProbes: Array<'primary' | 'backup'> = [];
+      neonDb.__setDualNeonNodeSqlProbeForTests(async (role) => {
+        sqlProbes.push(role);
+      });
+
+      let primaryApiLocked = false;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers || {});
+        const auth = headers.get('Authorization') || '';
+        const isBackup = auth.includes('backup-test-key');
+
+        if (!isBackup && primaryApiLocked) {
+          return new Response(JSON.stringify({ message: 'Project compute time quota exceeded' }), {
+            status: 423,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/projects')) {
+          return new Response(
+            JSON.stringify({
+              projects: [
+                {
+                  id: isBackup ? 'backup-proj' : 'primary-proj',
+                  name: 'ExoNovel',
+                  compute_time_seconds: isBackup ? 1727 : 356_882,
+                  active_time_seconds: isBackup ? 6880 : 1_354_706,
+                  data_transfer_bytes: 0,
+                  consumption_period_start: '2026-12-01T00:00:00Z',
+                  consumption_period_end: '2027-01-01T00:00:00Z',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/endpoints')) {
+          return new Response(
+            JSON.stringify({
+              endpoints: [{ type: 'read_write', current_state: isBackup ? 'active' : 'suspended' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ project: { id: 'primary-proj', compute_time_seconds: 356_882 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const bootDiag = await neonDb.refreshDualNeonCoordinator(true);
+      assert.equal(bootDiag.activeWriter, 'backup');
+      assert.equal(bootDiag.failedOver, true);
+      assert.deepEqual(bootDiag.readNodes, ['backup']);
+      assert.deepEqual(sqlProbes, ['backup'], 'Primary must NOT be SQL-probed on boot when Backup is healthy and Primary is over quota');
+
+      // Also verify when Neon Primary API returns HTTP 423 Locked on cold boot
+      neonDb.__resetSyncBaselineTestState();
+      sqlProbes.length = 0;
+      neonDb.__setDualNeonNodeSqlProbeForTests(async (role) => {
+        sqlProbes.push(role);
+      });
+      primaryApiLocked = true;
+      const lockedDiag = await neonDb.refreshDualNeonCoordinator(true);
+      assert.equal(lockedDiag.activeWriter, 'backup');
+      assert.deepEqual(sqlProbes, ['backup'], 'Primary must NOT be SQL-probed on boot when Neon API returns 423 Locked');
+    } finally {
+      globalThis.fetch = origFetch;
+      neonDb.__resetSyncBaselineTestState();
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
     neonDb.__resetSyncBaselineTestState();
   });
 });

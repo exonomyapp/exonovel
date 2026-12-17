@@ -231,6 +231,7 @@ let currentActiveWriter: NeonNodeRole = 'primary';
 let currentReadStrategy: NeonReadStrategy = 'balanced';
 let currentReadNodes: NeonNodeRole[] = ['primary'];
 let readRobinCounter = 0;
+let coordinatorHasInitialized = false;
 let coordinatorRefreshPromise: Promise<DualNeonDiagnostics> | null = null;
 let coordinatorCachedDiagnostics: DualNeonDiagnostics | null = null;
 let coordinatorCacheExpiresAtMs = 0;
@@ -243,6 +244,7 @@ const failoverListeners = new Set<(nextRole: NeonNodeRole, prevRole: NeonNodeRol
 let resolvedPoolPromise: Promise<Pool | null> | null = null;
 let cachedPool: Pool | null = null;
 let testPoolOverride: Pool | null = null;
+let testNodeSqlProbeOverride: ((role: NeonNodeRole) => Promise<void>) | null = null;
 let resolvedUnpooledUrlPromise: Promise<string | null> | null = null;
 let cachedUnpooledUrl: string | null = null;
 let resolvedUnpooledPoolPromise: Promise<Pool | null> | null = null;
@@ -328,9 +330,16 @@ export function __setSyncNeonUnpooledPoolForTests(pool: Pool | null): void {
   testUnpooledPoolOverride = pool;
 }
 
+export function __setDualNeonNodeSqlProbeForTests(
+  probeFn: ((role: NeonNodeRole) => Promise<void>) | null
+): void {
+  testNodeSqlProbeOverride = probeFn;
+}
+
 export function __resetSyncBaselineTestState(): void {
   testPoolOverride = null;
   testUnpooledPoolOverride = null;
+  testNodeSqlProbeOverride = null;
   cachedPool = null;
   resolvedPoolPromise = null;
   cachedUnpooledPool = null;
@@ -342,6 +351,7 @@ export function __resetSyncBaselineTestState(): void {
   currentReadStrategy = 'balanced';
   currentReadNodes = ['primary'];
   readRobinCounter = 0;
+  coordinatorHasInitialized = false;
   coordinatorRefreshPromise = null;
   coordinatorCachedDiagnostics = null;
   coordinatorCacheExpiresAtMs = 0;
@@ -626,11 +636,16 @@ async function neonApiGetJson(
   url: string,
   apiKey: string
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(5000)
+      : undefined;
   const res = await fetch(url, {
     headers: {
       Authorization: `Bearer ${apiKey}`,
       Accept: 'application/json',
     },
+    ...(signal ? { signal } : {}),
   });
   let data: Record<string, unknown> | null = null;
   try {
@@ -864,11 +879,30 @@ export function reportNeonQueryError(err: unknown): void {
   }
 }
 
-async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
+interface EvaluatedNodeMeta {
+  status: NeonNodeStatus;
+  cfg: NeonNodeConfig;
+  metadataVerified: boolean;
+  suspendedByApi: boolean;
+}
+
+function isApiQuotaOrSuspensionMessage(msg: string | null | undefined): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('423') ||
+    lower.includes('locked') ||
+    lower.includes('quota') ||
+    lower.includes('suspended') ||
+    lower.includes('disabled')
+  );
+}
+
+async function evaluateNodeMetadata(role: NeonNodeRole): Promise<EvaluatedNodeMeta> {
   const cfg = getNodeConfig(role);
   const status = makeEmptyNodeStatus(role, cfg.configured);
   if (!cfg.configured) {
-    return status;
+    return { status, cfg, metadataVerified: true, suspendedByApi: false };
   }
 
   const bundle = nodeBundles[role];
@@ -878,11 +912,13 @@ async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
 
   let projectId: string | null = cfg.explicitProjectId;
   let endpointState: string | null = null;
+  let metadataVerified = !cfg.apiKey;
 
   if (cfg.apiKey) {
     try {
       const { project, orgId, error } = await resolveProjectFromNeonApi(cfg);
       if (project) {
+        metadataVerified = true;
         projectId = typeof project.id === 'string' ? project.id : projectId;
         status.projectId = projectId;
         status.projectName = typeof project.name === 'string' ? project.name : null;
@@ -907,12 +943,14 @@ async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
     }
   }
 
-  // Ensure connection URLs for this node are populated without triggering unnecessary SQL wakeups
+  const quotaOrLockError = cfg.apiKey !== null && isApiQuotaOrSuspensionMessage(status.lastError);
+
+  // Ensure connection URLs for this node are populated without triggering any SQL wakeups
   if (!bundle.pooledUrl) {
     if (cfg.explicitPooledUrl) {
       bundle.pooledUrl = cfg.explicitPooledUrl;
       bundle.source = 'dbos_env';
-    } else if (cfg.apiKey && projectId) {
+    } else if (cfg.apiKey && projectId && !quotaOrLockError) {
       const resolved = await resolveConnectionUriForProject(cfg, projectId, true).catch(() => null);
       if (resolved?.uri) {
         bundle.pooledUrl = resolved.uri;
@@ -936,7 +974,7 @@ async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
             ? 'dbos_env'
             : 'unpooled_env';
       }
-    } else if (cfg.apiKey && projectId) {
+    } else if (cfg.apiKey && projectId && !quotaOrLockError) {
       const resolved = await resolveConnectionUriForProject(cfg, projectId, false).catch(() => null);
       if (resolved?.uri) {
         bundle.unpooledUrl = resolved.uri;
@@ -947,6 +985,20 @@ async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
     if (!bundle.unpooledUrl && bundle.pooledUrl) {
       bundle.unpooledUrl = deriveUnpooledConnectionString(bundle.pooledUrl);
       if (bundle.source === 'none') bundle.source = 'derived_from_database_url';
+    }
+  }
+
+  if (cfg.apiKey && projectId && endpointState === null && !quotaOrLockError) {
+    const epsRes = await neonApiGetJson(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/endpoints`,
+      cfg.apiKey
+    ).catch(() => null);
+    const eps = Array.isArray(epsRes?.data?.endpoints)
+      ? (epsRes.data.endpoints as Array<Record<string, unknown>>)
+      : [];
+    const primaryEp = eps.find((e) => e.type === 'read_write') || eps[0];
+    if (typeof primaryEp?.current_state === 'string') {
+      endpointState = primaryEp.current_state;
     }
   }
 
@@ -964,39 +1016,69 @@ async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
   status.source = bundle.source;
   status.endpointState = endpointState;
   status.withinBudget =
-    status.computeUsageRatio < watermark && status.dataTransferUsageRatio < watermark;
+    !quotaOrLockError &&
+    status.computeUsageRatio < watermark &&
+    status.dataTransferUsageRatio < watermark;
 
   const suspendedByApi =
-    endpointState !== null &&
-    (endpointState === 'disabled' || endpointState === 'broken' || endpointState === 'suspended');
+    quotaOrLockError ||
+    (endpointState !== null &&
+      (endpointState === 'disabled' || endpointState === 'broken' || endpointState === 'suspended'));
 
-  let reachable = Boolean(bundle.pooledUrl || bundle.unpooledUrl) && !suspendedByApi;
-
-  // Probe via SELECT 1 when API metadata isn't present or when this node is active writer
-  if (reachable && (!cfg.apiKey || role === currentActiveWriter)) {
-    const probeUrl = bundle.pooledUrl || bundle.unpooledUrl;
-    if (probeUrl) {
-      try {
-        const probePool =
-          bundle.pooledPool ||
-          new Pool({ connectionString: probeUrl, max: 2, idleTimeoutMillis: 15_000, connectionTimeoutMillis: 6000 });
-        if (!bundle.pooledPool) {
-          bundle.pooledPool = probePool;
-        }
-        await probePool.query('SELECT 1');
-        reachable = true;
-      } catch (err) {
-        reachable = false;
-        status.lastError = err instanceof Error ? err.message : String(err);
-      }
-    }
-  }
-
-  status.reachable = reachable;
+  status.reachable = Boolean(bundle.pooledUrl || bundle.unpooledUrl) && !suspendedByApi;
   status.eligible = status.configured && status.reachable && status.withinBudget;
   status.lastCheckedAt = new Date().toISOString();
   bundle.lastStatus = status;
-  return status;
+  return { status, cfg, metadataVerified, suspendedByApi };
+}
+
+async function probeNodeSql(meta: EvaluatedNodeMeta): Promise<boolean> {
+  const { status } = meta;
+  const bundle = nodeBundles[status.role];
+  if (!status.configured || meta.suspendedByApi) {
+    status.reachable = false;
+    status.eligible = false;
+    return false;
+  }
+
+  if (testNodeSqlProbeOverride) {
+    try {
+      await testNodeSqlProbeOverride(status.role);
+      status.reachable = true;
+      status.eligible = status.configured && status.withinBudget;
+      return true;
+    } catch (err) {
+      status.reachable = false;
+      status.eligible = false;
+      status.lastError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+
+  const probeUrl = bundle.pooledUrl || bundle.unpooledUrl;
+  if (!probeUrl) {
+    status.reachable = false;
+    status.eligible = false;
+    return false;
+  }
+
+  try {
+    const probePool =
+      bundle.pooledPool ||
+      new Pool({ connectionString: probeUrl, max: 2, idleTimeoutMillis: 15_000, connectionTimeoutMillis: 6000 });
+    if (!bundle.pooledPool) {
+      bundle.pooledPool = probePool;
+    }
+    await probePool.query('SELECT 1');
+    status.reachable = true;
+    status.eligible = status.configured && status.withinBudget;
+    return true;
+  } catch (err) {
+    status.reachable = false;
+    status.eligible = false;
+    status.lastError = err instanceof Error ? err.message : String(err);
+    return false;
+  }
 }
 
 export async function refreshDualNeonCoordinator(force = false): Promise<DualNeonDiagnostics> {
@@ -1008,39 +1090,97 @@ export async function refreshDualNeonCoordinator(force = false): Promise<DualNeo
   }
 
   coordinatorRefreshPromise = (async () => {
-    const [primary, backup] = await Promise.all([
-      evaluateNodeStatus('primary'),
-      evaluateNodeStatus('backup'),
+    // Phase 1: Evaluate Neon API quota & endpoint state across Backup and Primary first (zero SQL probes)
+    const [primaryMeta, backupMeta] = await Promise.all([
+      evaluateNodeMetadata('primary'),
+      evaluateNodeMetadata('backup'),
     ]);
+
+    const primary = primaryMeta.status;
+    const backup = backupMeta.status;
+    const metaByRole: Record<NeonNodeRole, EvaluatedNodeMeta> = {
+      primary: primaryMeta,
+      backup: backupMeta,
+    };
 
     const pinRaw = process.env.EXONOVEL_ACTIVE_DB_NODE?.trim().toLowerCase();
     const pinOverride: NeonNodeRole | null =
       pinRaw === 'primary' || pinRaw === 'backup' ? pinRaw : null;
+    const watermarkRatio = getConfiguredFailoverWatermark();
+    const readStrategy = getConfiguredReadStrategy();
+
+    // Honor verified healthy Backup quota state before probing Primary on boot
+    // when Primary is over quota, suspended, or failed its Neon API check.
+    const preferBackupOnBoot =
+      !coordinatorHasInitialized &&
+      backup.eligible &&
+      backupMeta.metadataVerified &&
+      (!primary.eligible || (primaryMeta.cfg.apiKey !== null && !primaryMeta.metadataVerified));
+
+    const routingBaseWriter: NeonNodeRole = coordinatorHasInitialized
+      ? currentActiveWriter
+      : preferBackupOnBoot
+        ? 'backup'
+        : 'primary';
+
+    const tentativeDecision = selectDualNeonRouting({
+      primary,
+      backup,
+      currentWriter: routingBaseWriter,
+      watermarkRatio,
+      readStrategy,
+      pinOverride,
+    });
+
+    // Phase 2: Probe only the tentatively selected active writer first;
+    // never SQL-probe Primary on boot or refresh when Backup is chosen.
+    const primaryCandidateRole = tentativeDecision.activeWriter;
+    const secondaryCandidateRole: NeonNodeRole =
+      primaryCandidateRole === 'primary' ? 'backup' : 'primary';
+
+    const activeProbeOk = await probeNodeSql(metaByRole[primaryCandidateRole]);
+    if (!activeProbeOk) {
+      const secondaryMeta = metaByRole[secondaryCandidateRole];
+      if (secondaryMeta.status.configured && !secondaryMeta.suspendedByApi) {
+        await probeNodeSql(secondaryMeta);
+      }
+    } else if (
+      readStrategy === 'balanced' &&
+      primaryCandidateRole === 'primary' &&
+      metaByRole.backup.status.configured &&
+      !metaByRole.backup.cfg.apiKey
+    ) {
+      await probeNodeSql(metaByRole.backup);
+    }
 
     const decision = selectDualNeonRouting({
       primary,
       backup,
-      currentWriter: currentActiveWriter,
-      watermarkRatio: getConfiguredFailoverWatermark(),
-      readStrategy: getConfiguredReadStrategy(),
+      currentWriter: routingBaseWriter,
+      watermarkRatio,
+      readStrategy,
       pinOverride,
     });
 
     const prevWriter = currentActiveWriter;
+    const firstBootSwitch = !coordinatorHasInitialized;
+    coordinatorHasInitialized = true;
     currentActiveWriter = decision.activeWriter;
     currentReadStrategy = decision.readStrategy;
     currentReadNodes = decision.readNodes;
 
-    if (prevWriter !== decision.activeWriter) {
+    if (prevWriter !== decision.activeWriter || (firstBootSwitch && decision.activeWriter === 'backup')) {
       console.warn(
-        `[DualNeon] Switching active database writer ${prevWriter} -> ${decision.activeWriter}: ${decision.reason}`
+        `[DualNeon] ${firstBootSwitch && prevWriter === decision.activeWriter ? 'Initialized' : `Switching active database writer ${prevWriter} ->`} ${decision.activeWriter}: ${decision.reason}`
       );
       invalidateSchemaCachesOnSwitch();
-      for (const listener of failoverListeners) {
-        try {
-          listener(decision.activeWriter, prevWriter, decision.reason);
-        } catch {
-          // Listener errors are non-fatal
+      if (prevWriter !== decision.activeWriter) {
+        for (const listener of failoverListeners) {
+          try {
+            listener(decision.activeWriter, prevWriter, decision.reason);
+          } catch {
+            // Listener errors are non-fatal
+          }
         }
       }
       if (decision.activeWriter === 'backup') {
