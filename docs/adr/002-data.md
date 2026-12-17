@@ -36,3 +36,4 @@ ExoNovel spans a web application and native installations across **Linux, macOS,
 - [005-loro](002-data/005-loro.md) — Loro CRDT Real-Time Co-Editing, Movable Trees & History Architecture
 - [006-rls-tenancy](002-data/006-rls-tenancy.md) — PostgreSQL Row-Level Security, PgBouncer transaction context & shared-content authorization
 - [007-neon-failover](002-data/007-neon-failover.md) — Dual-Neon compute budget balancing, pulsed replication & automated failover
+- [008-key-pool](002-data/008-key-pool.md) — Multi-account encrypted credential pool, metadata co-retrieval & load-balanced rotation (Neon, OpenCode, NVIDIA NIM, OpenRouter)
