@@ -222,8 +222,15 @@ pub async fn emit_live_patch(
     }
 }
 
-pub fn spawn_pg_listener(bus: LiveBus) {
-    let listen_url = std::env::var("DATABASE_URL_UNPOOLED")
+async fn resolve_listener_url(db_router: Option<&crate::db::DualNeonRouter>) -> Option<String> {
+    if let Some(router) = db_router {
+        if let Some(url) = router.active_unpooled_url().await {
+            if !url.trim().is_empty() {
+                return Some(url);
+            }
+        }
+    }
+    std::env::var("DATABASE_URL_UNPOOLED")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -232,11 +239,11 @@ pub fn spawn_pg_listener(bus: LiveBus) {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        });
+        })
+}
 
-    let Some(url) = listen_url else {
-        return;
-    };
+pub fn spawn_pg_listener(bus: LiveBus, db_router: Option<crate::db::DualNeonRouter>) {
+    let switch_notify = db_router.as_ref().map(|r| r.writer_switch_notify());
 
     tokio::spawn(async move {
         let mut backoff_secs = 2_u64;
@@ -245,6 +252,14 @@ pub fn spawn_pg_listener(bus: LiveBus) {
                 backoff_secs = 2;
                 bus.wait_listener_wake().await;
             }
+
+            let Some(url) = resolve_listener_url(db_router.as_ref()).await else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = bus.wait_listener_wake() => {}
+                }
+                continue;
+            };
 
             let mut idle_disconnected = false;
             match PgListener::connect(&url).await {
@@ -257,8 +272,19 @@ pub fn spawn_pg_listener(bus: LiveBus) {
                             if !bus.has_active_sse_clients() {
                                 break;
                             }
+                            let switch_fut = async {
+                                if let Some(n) = &switch_notify {
+                                    n.notified().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            };
                             tokio::select! {
                                 _ = bus.wait_listener_wake(), if !bus.has_active_sse_clients() => {
+                                    break;
+                                }
+                                _ = switch_fut => {
+                                    backoff_secs = 2;
                                     break;
                                 }
                                 recv_res = listener.recv() => match recv_res {

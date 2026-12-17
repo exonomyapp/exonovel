@@ -207,6 +207,8 @@ export interface McpActivityEvent {
   status: string;
   durationMs: number;
   detail?: string;
+  toolBrand?: string | null;
+  toolVersion?: string | null;
 }
 
 export interface McpServerActivity {
@@ -622,8 +624,8 @@ function resolveEngineDisplay(
     const brand = toolVersions?.codingCli.brand || 'OpenCode';
     const version = toolVersions?.codingCli.version ?? null;
     return {
-      operationalLabel: 'OpenCode Subagent CLI',
-      shortLabel: 'opencode',
+      operationalLabel: 'Coding Subagent CLI',
+      shortLabel: 'coding-cli',
       brand,
       version,
       tooltip: `${brand}${version ? ` ${version}` : ''}`,
@@ -2441,8 +2443,8 @@ export function MemoryToolingPanel({
     );
     const successfulCalls = memoryCalls.filter((e) => !isFailedOpStatus(e.status)).length;
     const failedCalls = memoryCalls.length - successfulCalls;
-    const decisionCallsList = events.filter(
-      (e) => e.server === 'decision-model' || (e.op || '').toLowerCase().includes('decide')
+    const decisionCallsList = events.filter((e) =>
+      (e.op || '').toLowerCase().includes('decide')
     );
     return {
       totalMemoryCalls: memoryCalls.length,
@@ -2479,11 +2481,21 @@ export function MemoryToolingPanel({
     let discovery = 0;
     for (const ev of latencyWindowEvents) {
       const op = ev.op.toLowerCase();
-      if (ev.server === 'decision-model' || op.includes('decide')) {
+      if (op.includes('decide')) {
         decisions += 1;
       } else if (op.includes('record') || op.includes('index') || op.includes('sync')) {
         writes += 1;
-      } else if (op.includes('search') || op.includes('get_') || op.includes('query')) {
+      } else if (op === 'tools/list' || op === 'prompts/list' || op === 'initialize') {
+        discovery += 1;
+      } else if (
+        op.includes('search') ||
+        op.includes('get_') ||
+        op.includes('query') ||
+        op.includes('trace') ||
+        op.includes('impact') ||
+        op.includes('list') ||
+        op.includes('read')
+      ) {
         reads += 1;
       } else {
         discovery += 1;
@@ -3587,7 +3599,7 @@ export function MemoryToolingPanel({
                             aria-hidden="true"
                           />
                           <OperationalBrandLabel
-                            label="opencode"
+                            label="coding-cli"
                             brand={
                               (status?.toolVersions || activity?.toolVersions)?.codingCli.brand ||
                               'OpenCode'
@@ -4104,8 +4116,8 @@ export function MemoryToolingPanel({
                         <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0 whitespace-nowrap">
                           <OperationalBrandLabel
                             label={engineMeta.shortLabel}
-                            brand={engineMeta.brand}
-                            version={engineMeta.version}
+                            brand={ev.toolBrand || engineMeta.brand}
+                            version={ev.toolVersion ?? engineMeta.version}
                             align="left"
                           />
                         </span>
@@ -4139,8 +4151,12 @@ export function MemoryToolingPanel({
                           <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                             Engine:{' '}
                           </span>
-                          {engineMeta.operationalLabel} ({engineMeta.brand}
-                          {engineMeta.version ? ` ${engineMeta.version}` : ''})
+                          <OperationalBrandLabel
+                            label={engineMeta.operationalLabel}
+                            brand={ev.toolBrand || engineMeta.brand}
+                            version={ev.toolVersion ?? engineMeta.version}
+                            align="left"
+                          />
                         </div>
                         <div>
                           <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">

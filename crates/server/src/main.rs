@@ -63,7 +63,7 @@ use crate::{
         load_media_variant, preview_invite, remember_device_session, save_avatar_asset,
         set_group_member_role, touch_device_slot, update_identity_account_role, update_persona,
         update_user_email, update_user_profile, upsert_allowlist_entry, verify_device_slot,
-        EmailUpdateError, PersonaUpdateInput, ProfileUpdateInput,
+        DualNeonRouter, EmailUpdateError, PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
@@ -121,6 +121,7 @@ impl HealthDbCache {
 pub struct AppState {
     pub leptos_options: LeptosOptions,
     pub db: Option<PgPool>,
+    pub db_router: Option<DualNeonRouter>,
     pub neon_auth_base_url: Option<String>,
     pub neon_auth_jwks_url: Option<String>,
     pub jwks_cache: JwksCache,
@@ -129,6 +130,26 @@ pub struct AppState {
     pub live_bus: LiveBus,
     pub scratchpad_presence: ScratchpadPresenceHub,
     pub root_dir: PathBuf,
+}
+
+impl AppState {
+    pub async fn writer_db(&self) -> Option<PgPool> {
+        if let Some(router) = &self.db_router {
+            if let Some(pool) = router.writer_pool().await {
+                return Some(pool);
+            }
+        }
+        self.db.clone()
+    }
+
+    pub async fn reader_db(&self) -> Option<PgPool> {
+        if let Some(router) = &self.db_router {
+            if let Some(pool) = router.reader_pool().await {
+                return Some(pool);
+            }
+        }
+        self.db.clone()
+    }
 }
 
 impl FromRef<AppState> for LeptosOptions {
@@ -153,8 +174,17 @@ async fn main() {
     let addr = leptos_options.site_addr;
 
     let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let db = connect_pool().await;
-    let mig_pool_owned = connect_migration_pool().await;
+    let db_router = DualNeonRouter::connect_and_start().await;
+    let db = if let Some(router) = &db_router {
+        router.writer_pool().await
+    } else {
+        connect_pool().await
+    };
+    let mig_pool_owned = if let Some(router) = &db_router {
+        router.active_migration_pool().await
+    } else {
+        connect_migration_pool().await
+    };
     if let Some(pool) = mig_pool_owned.as_ref().or(db.as_ref()) {
         if let Err(err) = ensure_schema(pool).await {
             eprintln!("Database schema initialization warning: {err}");
@@ -185,7 +215,7 @@ async fn main() {
     }
 
     let live_bus = LiveBus::new();
-    spawn_pg_listener(live_bus.clone());
+    spawn_pg_listener(live_bus.clone(), db_router.clone());
     let scratchpad_presence = ScratchpadPresenceHub::new();
 
     let neon_auth_base_url = std::env::var("NEON_AUTH_BASE_URL")
@@ -200,6 +230,7 @@ async fn main() {
     let state = AppState {
         leptos_options: leptos_options.clone(),
         db,
+        db_router,
         neon_auth_base_url,
         neon_auth_jwks_url,
         jwks_cache: JwksCache::new(),
@@ -394,7 +425,12 @@ fn db_unavailable() -> (StatusCode, Json<serde_json::Value>) {
 }
 
 async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
-    let db_ok = state.health_db_cache.check(state.db.as_ref()).await;
+    let writer_pool = state.writer_db().await;
+    let db_ok = state.health_db_cache.check(writer_pool.as_ref()).await;
+    let dual_neon = match &state.db_router {
+        Some(router) => Some(router.snapshot().await),
+        None => None,
+    };
     let auth_ok = state.neon_auth_base_url.is_some() && state.neon_auth_jwks_url.is_some();
     let git_sha = std::env::var("EXONOVEL_GIT_SHA")
         .ok()
@@ -415,7 +451,8 @@ async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
         "services": {
             "postgres": db_ok,
             "auth": auth_ok,
-        }
+        },
+        "dualNeon": dual_neon,
     }))
 }
 
@@ -441,7 +478,8 @@ async fn api_update_profile(
     AuthUser(user): AuthUser,
     Json(body): Json<ProfileUpdateInput>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -508,7 +546,8 @@ async fn api_update_account_email(
     AuthUser(user): AuthUser,
     Json(body): Json<UpdateEmailBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -555,7 +594,8 @@ async fn api_list_device_accounts(
     AuthUser(user): AuthUser,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let slots = parse_device_slots(&headers);
     let accounts = list_device_sessions_for_slots(pool, &slots, user.did_peer.as_deref())
         .await
@@ -593,7 +633,8 @@ async fn api_remember_device(
             Json(serde_json::json!({ "error": "Authentication required." })),
         ));
     };
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -687,7 +728,8 @@ async fn api_switch_account(
             Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let https = is_https_request(&headers);
     let mut resp_headers = axum::http::HeaderMap::new();
     let slots = parse_device_slots(&headers);
@@ -828,7 +870,8 @@ async fn api_forget_device_account(
             Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     if primary_opt.is_none() && verify_any_device_slot(pool, &headers).await.is_none() {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -888,7 +931,8 @@ async fn api_upload_avatar(
     AuthUser(user): AuthUser,
     Json(body): Json<UploadAvatarBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -920,9 +964,10 @@ async fn api_serve_media(
     State(state): State<AppState>,
     Path((asset_id, variant)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let pool = &pool_handle;
     let Some((mime, digest, bytes)) = load_media_variant(pool, &asset_id, &variant).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -950,7 +995,8 @@ async fn api_list_personas(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -976,7 +1022,8 @@ async fn api_create_persona(
     AuthUser(user): AuthUser,
     Json(body): Json<CreatePersonaBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1013,7 +1060,8 @@ async fn api_update_persona(
     AuthUser(user): AuthUser,
     Json(body): Json<PersonaUpdateInput>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1043,7 +1091,8 @@ async fn api_list_groups(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1069,7 +1118,8 @@ async fn api_create_group(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateGroupBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1119,7 +1169,8 @@ async fn api_set_group_member_role(
     AuthUser(user): AuthUser,
     Json(body): Json<SetGroupRoleBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1153,7 +1204,8 @@ async fn api_list_invites(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1190,7 +1242,8 @@ async fn api_create_invite(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateInviteBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1238,7 +1291,8 @@ async fn api_preview_invite(
     State(state): State<AppState>,
     Query(query): Query<InvitePreviewQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let preview = preview_invite(pool, &query.code)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))))?;
@@ -1256,7 +1310,8 @@ async fn api_claim_invite(
     AuthUser(user): AuthUser,
     Json(body): Json<ClaimInviteBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1377,7 +1432,8 @@ async fn api_admin_list(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let entries = list_allowlist(pool).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1397,7 +1453,8 @@ async fn api_admin_identities(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let identities = list_identities(pool).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1432,7 +1489,8 @@ async fn api_admin_update_identity_profile(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let did = body.did_peer.trim();
 
     if body.account_role.is_some() || body.account_status.is_some() {
@@ -1518,7 +1576,8 @@ async fn api_admin_upsert(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let added_by = user.email.unwrap_or_else(get_admin_email);
     let status = body.status.as_deref().unwrap_or("reader");
     let entry = upsert_allowlist_entry(
@@ -1571,7 +1630,8 @@ async fn api_admin_delete(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let removed =
         delete_allowlist_entry(pool, query.did_peer.as_deref(), query.email.as_deref())
             .await
@@ -1606,6 +1666,7 @@ mod tests {
         AppState {
             leptos_options: LeptosOptions::builder().output_name("exonovel").build(),
             db: None,
+            db_router: None,
             neon_auth_base_url: None,
             neon_auth_jwks_url: None,
             jwks_cache: JwksCache::new(),

@@ -403,6 +403,10 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_API_KEY_BACKUP: ${{ secrets.NEON_API_KEY_BACKUP }}
+          DATABASE_URL_BACKUP: ${{ secrets.DATABASE_URL_BACKUP }}
+          DATABASE_URL_BACKUP_UNPOOLED: ${{ secrets.DATABASE_URL_BACKUP_UNPOOLED }}
           EXONOVEL_GIT_SHA: ${{ github.sha }}
           UPGRADE_ECOSYSTEM: ${{ github.event.inputs.upgrade_ecosystem || 'standard' }}
           UPGRADE_TOOL_KEY: ${{ github.event.inputs.upgrade_tool_key || '' }}
@@ -412,7 +416,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -451,9 +455,16 @@ jobs:
             }
             upsert_env_value "DATABASE_URL" "${DATABASE_URL:-}"
             upsert_env_value "DATABASE_URL_UNPOOLED" "${DATABASE_URL_UNPOOLED:-}"
+            upsert_env_value "NEON_API_KEY" "${NEON_API_KEY:-}"
+            upsert_env_value "NEON_API_KEY_BACKUP" "${NEON_API_KEY_BACKUP:-}"
+            upsert_env_value "DATABASE_URL_BACKUP" "${DATABASE_URL_BACKUP:-}"
+            upsert_env_value "DATABASE_URL_BACKUP_UNPOOLED" "${DATABASE_URL_BACKUP_UNPOOLED:-}"
             upsert_env_value "DATABASE_RUNTIME_ROLE" "exonovel_app"
             upsert_env_value "EXONOVEL_GIT_SHA" "${EXONOVEL_GIT_SHA:-}"
             upsert_env_value "EXONOVEL_BUILD_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            ensure_env_default "NEON_FAILOVER_WATERMARK" "0.95"
+            ensure_env_default "EXONOVEL_DB_READ_STRATEGY" "balanced"
+            ensure_env_default "NEON_SYNC_PULSE_HOURS" "6"
             ensure_env_default "BREVO_SENDER_NOTES_EMAIL" "notes@exosystems.net"
             ensure_env_default "BREVO_SENDER_NOTES_NAME" "Notes from ExoNovel"
             ensure_env_default "BREVO_SENDER_NOREPLY_EMAIL" "noreply@exosystems.net"

@@ -677,10 +677,14 @@ pub async fn verify_neon_auth_token(
         raw_claims: serde_json::Value::Object(raw_claims),
     };
 
-    let sync_out = if let Some(pool) = &state.db {
+    let writer_pool_handle = state.writer_db().await;
+    let sync_out = if let Some(pool) = writer_pool_handle.as_ref() {
         match resolve_and_sync_identity(pool, &capture).await {
             Ok(out) => Some(out),
             Err(err) => {
+                if let Some(router) = &state.db_router {
+                    router.report_db_error(&err);
+                }
                 eprintln!("resolve_and_sync_identity warning: {err}");
                 None
             }
@@ -720,8 +724,12 @@ pub async fn verify_neon_auth_token(
             ),
         };
 
-    let (authorized, is_admin) =
-        is_authorized_for_docs(state.db.as_ref(), did_peer.as_deref(), email.as_deref()).await;
+    let (authorized, is_admin) = is_authorized_for_docs(
+        writer_pool_handle.as_ref(),
+        did_peer.as_deref(),
+        email.as_deref(),
+    )
+    .await;
 
     let verified_user = VerifiedSessionUser {
         auth_user_id: claims.sub,
@@ -941,8 +949,14 @@ impl FromRequestParts<AppState> for AuthUser {
         );
         let bearer_attempt = try_bearer_primary_user(parts, state).await;
 
+        let auth_pool_handle = if is_mutation {
+            state.writer_db().await
+        } else {
+            state.reader_db().await
+        };
+
         if let Some(Ok(mut primary_user)) = bearer_attempt {
-            if let Some(pool) = &state.db {
+            if let Some(pool) = auth_pool_handle.as_ref() {
                 if let Some((_, mut switched_user)) =
                     resolve_active_device_user(state, pool, &parts.headers, is_mutation).await?
                 {
@@ -958,7 +972,7 @@ impl FromRequestParts<AppState> for AuthUser {
             return Ok(AuthUser(primary_user));
         }
 
-        if let Some(pool) = &state.db {
+        if let Some(pool) = auth_pool_handle.as_ref() {
             if let Some((_, cookie_user)) =
                 resolve_active_device_user(state, pool, &parts.headers, is_mutation).await?
             {
@@ -1003,6 +1017,7 @@ mod tests {
         AppState {
             leptos_options: LeptosOptions::builder().output_name("exonovel").build(),
             db: None,
+            db_router: None,
             neon_auth_base_url: None,
             neon_auth_jwks_url: None,
             jwks_cache: JwksCache::new(),

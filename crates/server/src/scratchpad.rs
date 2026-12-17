@@ -817,12 +817,13 @@ pub async fn api_get_scratchpad(
     AuthUser(user): AuthUser,
     Query(query): Query<ScratchpadQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -866,12 +867,13 @@ pub async fn api_loro_sync_scratchpad(
     AuthUser(user): AuthUser,
     Json(body): Json<LoroSyncBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1096,12 +1098,13 @@ pub async fn api_post_scratchpad_presence(
     AuthUser(user): AuthUser,
     Json(body): Json<ScratchpadPresenceBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1189,12 +1192,13 @@ pub async fn api_invite_scratchpad_collaborator(
     AuthUser(user): AuthUser,
     Json(body): Json<ScratchpadInviteBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1559,12 +1563,13 @@ pub async fn api_accept_scratchpad_invite(
     AuthUser(user): AuthUser,
     Json(body): Json<ScratchpadAcceptBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1750,12 +1755,13 @@ pub async fn api_create_work_from_scratchpad(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateWorkFromScratchpadBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2025,12 +2031,13 @@ pub async fn api_list_works(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(caller_did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2143,9 +2150,10 @@ pub async fn api_scratchpad_presence_ws(
     if !verify_same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let pool = &pool_handle;
     let Some(principal) = state.live_bus.consume_ticket(query.ticket.trim()).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };

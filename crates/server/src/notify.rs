@@ -718,12 +718,13 @@ pub async fn api_list_notifications(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -797,12 +798,13 @@ pub async fn api_mark_notification_read(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -847,12 +849,13 @@ pub async fn api_get_notification_prefs(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -937,12 +940,13 @@ pub async fn api_update_notification_prefs(
     AuthUser(user): AuthUser,
     Json(body): Json<UpdateNotificationPrefsBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1051,12 +1055,13 @@ pub async fn api_register_notification_device(
     AuthUser(user): AuthUser,
     Json(body): Json<RegisterDeviceBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1140,12 +1145,13 @@ pub async fn api_test_notification(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1182,12 +1188,13 @@ pub async fn api_list_billing(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1262,12 +1269,13 @@ pub async fn api_activate_sync_plan(
     AuthUser(user): AuthUser,
     Json(body): Json<ActivateSyncPlanBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(did) = user.did_peer.as_deref() else {
         return Err((
             StatusCode::BAD_REQUEST,

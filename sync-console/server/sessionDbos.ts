@@ -7,8 +7,12 @@ import type { Pool, PoolClient, QueryResult } from 'pg';
 import {
   getNeonConnectionDiagnostics,
   getSyncNeonPool,
+  getSyncNeonReadPool,
   getSyncNeonUnpooledConnectionString,
   getSyncNeonUnpooledPool,
+  hasSyncTestPoolOverrides,
+  onDualNeonWriterFailover,
+  reportNeonQueryError,
   upsertToolUpgradeSnapshotInDb,
   upsertWorkspaceHeadInDb,
   createToolUpgradeProposalInDb,
@@ -280,6 +284,37 @@ let sessionSchemaReady = false;
 let sessionViewJoinedDbos = false;
 let dbosInitPromise: Promise<SessionEventsRuntimeStatus> | null = null;
 let lastDbosInitError: string | null = null;
+let dbosRuntimeStarted = false;
+let dbosFailoverInFlight: Promise<void> | null = null;
+
+function resetSessionRuntimeCachesForFailover(): void {
+  sessionSchemaReady = false;
+  sessionViewJoinedDbos = false;
+  dbosInitPromise = null;
+}
+
+onDualNeonWriterFailover((nextRole, prevRole, reason) => {
+  console.warn(
+    `[DBOS] Writer switched ${prevRole} -> ${nextRole} (${reason}); resetting session DBOS caches.`
+  );
+  resetSessionRuntimeCachesForFailover();
+  if (!dbosRuntimeStarted || dbosFailoverInFlight) {
+    return;
+  }
+  dbosFailoverInFlight = (async () => {
+    try {
+      if (DBOS.isInitialized()) {
+        await DBOS.shutdown({ workflowCompletionTimeoutMS: 2000 }).catch(() => {});
+      }
+      await initDbosSessionRuntime();
+    } catch (err) {
+      lastDbosInitError = err instanceof Error ? err.message : String(err);
+      console.warn('DBOS failover relaunch warning:', lastDbosInitError);
+    } finally {
+      dbosFailoverInFlight = null;
+    }
+  })();
+});
 
 export function getDbosSdkVersion(): string {
   if (cachedDbosSdkVersion) return cachedDbosSdkVersion;
@@ -439,6 +474,13 @@ async function getSessionSchemaPool(): Promise<Pool | null> {
   return getSyncNeonPool();
 }
 
+async function getSessionReadPool(): Promise<Pool | null> {
+  if (hasSyncTestPoolOverrides()) {
+    return getSessionSchemaPool();
+  }
+  return getSyncNeonReadPool();
+}
+
 export async function ensureSessionEventsSchema(poolArg?: Pool | null): Promise<{
   schemaReady: boolean;
   dbosWorkflowTableReady: boolean;
@@ -595,64 +637,69 @@ async function persistSessionEventStep(
   }
   await ensureSessionEventsSchema(pool);
   const metadataJson = JSON.stringify(normalized.metadata || {});
-  const res = await pool.query<SessionEventDbRow>(
-    `INSERT INTO sync_console.session_events (
-       event_id,
-       workflow_id,
-       author_email,
-       session_id,
-       action_type,
-       title,
-       summary,
-       files_changed,
-       files_text,
-       status,
-       metadata
-     )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9, $10, $11::jsonb)
-     ON CONFLICT (event_id) DO UPDATE
-     SET workflow_id = COALESCE(EXCLUDED.workflow_id, sync_console.session_events.workflow_id),
-         author_email = EXCLUDED.author_email,
-         session_id = EXCLUDED.session_id,
-         action_type = EXCLUDED.action_type,
-         title = EXCLUDED.title,
-         summary = EXCLUDED.summary,
-         files_changed = EXCLUDED.files_changed,
-         files_text = EXCLUDED.files_text,
-         status = EXCLUDED.status,
-         metadata = COALESCE(sync_console.session_events.metadata, '{}'::jsonb) || EXCLUDED.metadata
-     RETURNING id,
-               event_id,
-               workflow_id,
-               author_email,
-               session_id,
-               action_type,
-               title,
-               summary,
-               files_changed,
-               status,
-               metadata,
-               created_at`,
-    [
-      normalized.eventId,
-      workflowId,
-      normalized.authorEmail,
-      normalized.sessionId,
-      normalized.actionType,
-      normalized.title,
-      normalized.summary,
-      normalized.filesChanged,
-      normalized.filesText,
-      normalized.status,
-      metadataJson,
-    ]
-  );
+  try {
+    const res = await pool.query<SessionEventDbRow>(
+      `INSERT INTO sync_console.session_events (
+         event_id,
+         workflow_id,
+         author_email,
+         session_id,
+         action_type,
+         title,
+         summary,
+         files_changed,
+         files_text,
+         status,
+         metadata
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text[], $9, $10, $11::jsonb)
+       ON CONFLICT (event_id) DO UPDATE
+       SET workflow_id = COALESCE(EXCLUDED.workflow_id, sync_console.session_events.workflow_id),
+           author_email = EXCLUDED.author_email,
+           session_id = EXCLUDED.session_id,
+           action_type = EXCLUDED.action_type,
+           title = EXCLUDED.title,
+           summary = EXCLUDED.summary,
+           files_changed = EXCLUDED.files_changed,
+           files_text = EXCLUDED.files_text,
+           status = EXCLUDED.status,
+           metadata = COALESCE(sync_console.session_events.metadata, '{}'::jsonb) || EXCLUDED.metadata
+       RETURNING id,
+                 event_id,
+                 workflow_id,
+                 author_email,
+                 session_id,
+                 action_type,
+                 title,
+                 summary,
+                 files_changed,
+                 status,
+                 metadata,
+                 created_at`,
+      [
+        normalized.eventId,
+        workflowId,
+        normalized.authorEmail,
+        normalized.sessionId,
+        normalized.actionType,
+        normalized.title,
+        normalized.summary,
+        normalized.filesChanged,
+        normalized.filesText,
+        normalized.status,
+        metadataJson,
+      ]
+    );
 
-  const row = res.rows[0];
-  if (!row) {
-    throw new Error('Failed to persist session event row.');
+    const row = res.rows[0];
+    if (!row) {
+      throw new Error('Failed to persist session event row.');
+    }
+    return mapSessionEventRow(row);
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
   }
-  return mapSessionEventRow(row);
 }
 
 const recordSessionEventWorkflow = DBOS.registerWorkflow(
@@ -713,6 +760,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
         await DBOS.launch();
       }
       if (DBOS.isInitialized()) {
+        dbosRuntimeStarted = true;
         await DBOS.deactivateEventReceivers().catch(() => {});
         await DBOSExecutor.globalInstance?.stopBackgroundJobs().catch(() => {});
       }
@@ -721,6 +769,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
       dbosWorkflowTableReady = schemaState.dbosWorkflowTableReady;
       lastDbosInitError = null;
     } catch (err) {
+      reportNeonQueryError(err);
       lastDbosInitError = err instanceof Error ? err.message : String(err);
       console.warn('DBOS session runtime initialization warning:', lastDbosInitError);
       try {
@@ -753,6 +802,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
 }
 
 export async function shutdownDbosSessionRuntime(): Promise<void> {
+  dbosRuntimeStarted = false;
   dbosInitPromise = null;
   if (DBOS.isInitialized()) {
     try {
@@ -1435,32 +1485,37 @@ export async function listActiveFileLeases(
   filters?: { ownerEmail?: string; filePath?: string },
   poolArg?: Pool | null
 ): Promise<FileLeaseRecord[]> {
-  const pool = poolArg || (await getSessionSchemaPool());
+  const pool = poolArg || (await getSessionReadPool());
   if (!pool) return [];
-  await ensureSessionEventsSchema(pool);
-  await pool.query(`DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()`);
+  try {
+    await ensureSessionEventsSchema(pool);
+    await pool.query(`DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()`);
 
-  const whereClauses = ['expires_at > NOW()'];
-  const params: unknown[] = [];
+    const whereClauses = ['expires_at > NOW()'];
+    const params: unknown[] = [];
 
-  if (typeof filters?.ownerEmail === 'string' && filters.ownerEmail.trim()) {
-    params.push(filters.ownerEmail.trim().toLowerCase());
-    whereClauses.push(`LOWER(owner_email) = $${params.length}`);
+    if (typeof filters?.ownerEmail === 'string' && filters.ownerEmail.trim()) {
+      params.push(filters.ownerEmail.trim().toLowerCase());
+      whereClauses.push(`LOWER(owner_email) = $${params.length}`);
+    }
+    if (typeof filters?.filePath === 'string' && filters.filePath.trim()) {
+      params.push(filters.filePath.trim().replace(/\\/g, '/').replace(/^\/+/, ''));
+      whereClauses.push(`file_path = $${params.length}`);
+    }
+
+    const res = await pool.query<FileLeaseDbRow>(
+      `SELECT file_path, owner_email, session_id, reason, workflow_id, acquired_at, expires_at
+       FROM sync_console.file_leases
+       WHERE ${whereClauses.join(' AND ')}
+       ORDER BY acquired_at DESC, file_path ASC`,
+      params
+    );
+
+    return (res.rows || []).map(mapFileLeaseRow);
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
   }
-  if (typeof filters?.filePath === 'string' && filters.filePath.trim()) {
-    params.push(filters.filePath.trim().replace(/\\/g, '/').replace(/^\/+/, ''));
-    whereClauses.push(`file_path = $${params.length}`);
-  }
-
-  const res = await pool.query<FileLeaseDbRow>(
-    `SELECT file_path, owner_email, session_id, reason, workflow_id, acquired_at, expires_at
-     FROM sync_console.file_leases
-     WHERE ${whereClauses.join(' AND ')}
-     ORDER BY acquired_at DESC, file_path ASC`,
-    params
-  );
-
-  return (res.rows || []).map(mapFileLeaseRow);
 }
 
 export async function acquireFileLease(input: AcquireFileLeaseInput): Promise<{
@@ -1625,123 +1680,133 @@ export async function listSessionEvents(filters?: {
   sort?: SessionEventSort | string;
   limit?: number;
 }): Promise<SessionEventRecord[]> {
-  const pool = await getSessionSchemaPool();
+  const pool = await getSessionReadPool();
   if (!pool) return [];
-  const { dbosWorkflowTableReady } = await ensureSessionEventsSchema(pool);
+  try {
+    const { dbosWorkflowTableReady } = await ensureSessionEventsSchema(pool);
 
-  const clauses: string[] = [];
-  const params: unknown[] = [];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
 
-  const author = typeof filters?.authorEmail === 'string' ? filters.authorEmail.trim().toLowerCase() : '';
-  if (author) {
-    params.push(author);
-    clauses.push(`LOWER(e.author_email) = $${params.length}`);
-  }
-
-  const actionRaw = typeof filters?.actionType === 'string' ? filters.actionType.trim().toLowerCase() : '';
-  if (actionRaw && actionRaw !== 'all') {
-    const actionList = actionRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (actionList.length === 1) {
-      params.push(actionList[0]);
-      clauses.push(`LOWER(e.action_type) = $${params.length}`);
-    } else if (actionList.length > 1) {
-      params.push(actionList);
-      clauses.push(`LOWER(e.action_type) = ANY($${params.length}::text[])`);
+    const author = typeof filters?.authorEmail === 'string' ? filters.authorEmail.trim().toLowerCase() : '';
+    if (author) {
+      params.push(author);
+      clauses.push(`LOWER(e.author_email) = $${params.length}`);
     }
-  }
 
-  const q = typeof filters?.q === 'string' ? filters.q.trim() : '';
-  if (q) {
-    params.push(q);
-    const idx = params.length;
-    clauses.push(
-      `(e.search_tsv @@ websearch_to_tsquery('english', $${idx}) OR e.title ILIKE '%' || $${idx} || '%' OR e.summary ILIKE '%' || $${idx} || '%' OR e.files_text ILIKE '%' || $${idx} || '%' OR e.metadata::text ILIKE '%' || $${idx} || '%')`
+    const actionRaw = typeof filters?.actionType === 'string' ? filters.actionType.trim().toLowerCase() : '';
+    if (actionRaw && actionRaw !== 'all') {
+      const actionList = actionRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (actionList.length === 1) {
+        params.push(actionList[0]);
+        clauses.push(`LOWER(e.action_type) = $${params.length}`);
+      } else if (actionList.length > 1) {
+        params.push(actionList);
+        clauses.push(`LOWER(e.action_type) = ANY($${params.length}::text[])`);
+      }
+    }
+
+    const q = typeof filters?.q === 'string' ? filters.q.trim() : '';
+    if (q) {
+      params.push(q);
+      const idx = params.length;
+      clauses.push(
+        `(e.search_tsv @@ websearch_to_tsquery('english', $${idx}) OR e.title ILIKE '%' || $${idx} || '%' OR e.summary ILIKE '%' || $${idx} || '%' OR e.files_text ILIKE '%' || $${idx} || '%' OR e.metadata::text ILIKE '%' || $${idx} || '%')`
+      );
+    }
+
+    const rawSince = typeof filters?.since === 'string' ? filters.since.trim() : '';
+    if (rawSince) {
+      const parsedMs = Date.parse(rawSince);
+      if (!Number.isNaN(parsedMs)) {
+        params.push(new Date(parsedMs).toISOString());
+        clauses.push(`e.created_at >= $${params.length}::timestamptz`);
+      }
+    }
+
+    const rawLimit = Number(filters?.limit ?? 50);
+    const safeLimit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+      : 50;
+    params.push(safeLimit);
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const orderBySql = resolveSessionEventOrderBy(filters?.sort);
+    const dbosJoin = dbosWorkflowTableReady
+      ? `LEFT JOIN dbos.workflow_status w ON w.workflow_uuid = e.workflow_id`
+      : '';
+    const dbosCols = dbosWorkflowTableReady
+      ? `w.status AS dbos_workflow_status, w.executor_id AS dbos_executor_id`
+      : `NULL::text AS dbos_workflow_status, NULL::text AS dbos_executor_id`;
+
+    const res = await pool.query<SessionEventDbRow>(
+      `SELECT e.id,
+              e.event_id,
+              e.workflow_id,
+              e.author_email,
+              e.session_id,
+              e.action_type,
+              e.title,
+              e.summary,
+              e.files_changed,
+              e.status,
+              e.metadata,
+              e.created_at,
+              ${dbosCols}
+       FROM sync_console.session_events e
+       ${dbosJoin}
+       ${whereSql}
+       ${orderBySql}
+       LIMIT $${params.length}`,
+      params
     );
+
+    return res.rows.map(mapSessionEventRow);
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
   }
-
-  const rawSince = typeof filters?.since === 'string' ? filters.since.trim() : '';
-  if (rawSince) {
-    const parsedMs = Date.parse(rawSince);
-    if (!Number.isNaN(parsedMs)) {
-      params.push(new Date(parsedMs).toISOString());
-      clauses.push(`e.created_at >= $${params.length}::timestamptz`);
-    }
-  }
-
-  const rawLimit = Number(filters?.limit ?? 50);
-  const safeLimit = Number.isFinite(rawLimit)
-    ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
-    : 50;
-  params.push(safeLimit);
-
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const orderBySql = resolveSessionEventOrderBy(filters?.sort);
-  const dbosJoin = dbosWorkflowTableReady
-    ? `LEFT JOIN dbos.workflow_status w ON w.workflow_uuid = e.workflow_id`
-    : '';
-  const dbosCols = dbosWorkflowTableReady
-    ? `w.status AS dbos_workflow_status, w.executor_id AS dbos_executor_id`
-    : `NULL::text AS dbos_workflow_status, NULL::text AS dbos_executor_id`;
-
-  const res = await pool.query<SessionEventDbRow>(
-    `SELECT e.id,
-            e.event_id,
-            e.workflow_id,
-            e.author_email,
-            e.session_id,
-            e.action_type,
-            e.title,
-            e.summary,
-            e.files_changed,
-            e.status,
-            e.metadata,
-            e.created_at,
-            ${dbosCols}
-     FROM sync_console.session_events e
-     ${dbosJoin}
-     ${whereSql}
-     ${orderBySql}
-     LIMIT $${params.length}`,
-    params
-  );
-
-  return res.rows.map(mapSessionEventRow);
 }
 
 export async function listAvailableSessionFilterOptions(poolArg?: Pool | null): Promise<{
   authors: string[];
   actions: string[];
 }> {
-  const pool = poolArg || (await getSessionSchemaPool());
+  const pool = poolArg || (await getSessionReadPool());
   if (!pool) return { authors: [], actions: [] };
-  await ensureSessionEventsSchema(pool);
+  try {
+    await ensureSessionEventsSchema(pool);
 
-  const [authorRes, actionRes] = await Promise.all([
-    pool.query<{ author_email: string }>(
-      `SELECT DISTINCT LOWER(author_email) AS author_email
-       FROM sync_console.session_events
-       WHERE COALESCE(TRIM(author_email), '') <> ''
-       ORDER BY LOWER(author_email) ASC`
-    ),
-    pool.query<{ action_type: string }>(
-      `SELECT DISTINCT LOWER(action_type) AS action_type
-       FROM sync_console.session_events
-       WHERE COALESCE(TRIM(action_type), '') <> ''
-       ORDER BY LOWER(action_type) ASC`
-    ),
-  ]);
+    const [authorRes, actionRes] = await Promise.all([
+      pool.query<{ author_email: string }>(
+        `SELECT DISTINCT LOWER(author_email) AS author_email
+         FROM sync_console.session_events
+         WHERE COALESCE(TRIM(author_email), '') <> ''
+         ORDER BY LOWER(author_email) ASC`
+      ),
+      pool.query<{ action_type: string }>(
+        `SELECT DISTINCT LOWER(action_type) AS action_type
+         FROM sync_console.session_events
+         WHERE COALESCE(TRIM(action_type), '') <> ''
+         ORDER BY LOWER(action_type) ASC`
+      ),
+    ]);
 
-  return {
-    authors: authorRes.rows
-      .map((r) => (typeof r.author_email === 'string' ? r.author_email.trim().toLowerCase() : ''))
-      .filter(Boolean),
-    actions: actionRes.rows
-      .map((r) => (typeof r.action_type === 'string' ? r.action_type.trim().toLowerCase() : ''))
-      .filter(Boolean),
-  };
+    return {
+      authors: authorRes.rows
+        .map((r) => (typeof r.author_email === 'string' ? r.author_email.trim().toLowerCase() : ''))
+        .filter(Boolean),
+      actions: actionRes.rows
+        .map((r) => (typeof r.action_type === 'string' ? r.action_type.trim().toLowerCase() : ''))
+        .filter(Boolean),
+    };
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
+  }
 }
 
 export async function getSessionContextSnapshot(filters?: {
@@ -1765,7 +1830,7 @@ export async function getSessionContextSnapshot(filters?: {
       ? filters.authorEmail.trim().toLowerCase()
       : undefined;
 
-  const [chatAndDecisions, recentActivity, runtimeInfo] = await Promise.all([
+  const [chatAndDecisions, recentActivity] = await Promise.all([
     listSessionEvents({
       authorEmail: cleanAuthor,
       actionType: 'chat-turn,decision,discussion',
@@ -1775,10 +1840,9 @@ export async function getSessionContextSnapshot(filters?: {
       authorEmail: cleanAuthor,
       limit: safeLimit,
     }),
-    getSessionEventsRuntimeStatus().catch(() => null),
   ]);
 
-  const pool = runtimeInfo?.schemaReady ? await getSessionSchemaPool() : await getSessionSchemaPool();
+  const pool = await getSessionReadPool();
   const byAuthor: Array<{
     authorEmail: string;
     totalEvents: number;
@@ -2060,11 +2124,16 @@ export async function executeReadOnlySessionSql(
     ? Math.max(1, Math.min(200, Math.floor(rawPageSize)))
     : 200;
 
-  const pool = await getSessionSchemaPool();
+  const pool = await getSessionReadPool();
   if (!pool) {
     throw new Error('PostgreSQL connection is unavailable.');
   }
-  await ensureSessionEventsSchema(pool);
+  try {
+    await ensureSessionEventsSchema(pool);
+  } catch (err) {
+    reportNeonQueryError(err);
+    throw err;
+  }
 
   const countSql = `SELECT COUNT(*)::int AS total_rows FROM (${cleanSql}) AS _session_query_count`;
   const wrappedSql = `SELECT * FROM (${cleanSql}) AS _session_query_view LIMIT $1 OFFSET $2`;

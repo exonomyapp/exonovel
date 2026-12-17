@@ -30,7 +30,14 @@ import {
   unignoreFileInGitignore,
   updateSyncConsoleUiPrefs,
 } from './githubSync.ts';
-import { getNeonPostgresVersion, hydrateSyncBaselinesFromDb } from './neonDb.ts';
+import {
+  getDualNeonDiagnostics,
+  getNeonPostgresVersion,
+  hydrateSyncBaselinesFromDb,
+  pulseNeonLogicalReplication,
+  startNeonPulseScheduler,
+  stopNeonPulseScheduler,
+} from './neonDb.ts';
 import {
   claimWorkspacePasscode,
   clearWorkspaceSessionCookie,
@@ -155,9 +162,10 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', async (_req, res) => {
-    const [pgInfo, dbosRuntime] = await Promise.all([
+    const [pgInfo, dbosRuntime, dualNeon] = await Promise.all([
       getNeonPostgresVersion().catch(() => null),
       getSessionEventsRuntimeStatus().catch(() => dbosStartup),
+      getDualNeonDiagnostics(false).catch(() => null),
     ]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -169,6 +177,38 @@ async function startServer() {
       pgMajorVersion: pgInfo?.majorVersion || null,
       dbosInitialized: Boolean(dbosRuntime?.dbosInitialized),
       dbosSdkVersion: dbosRuntime?.dbosSdkVersion || null,
+      dualNeon: dualNeon
+        ? {
+            activeWriter: dualNeon.activeWriter,
+            readStrategy: dualNeon.readStrategy,
+            readNodes: dualNeon.readNodes,
+            failedOver: dualNeon.failedOver,
+            watermarkRatio: dualNeon.watermarkRatio,
+            reason: dualNeon.reason,
+            lastPulseAt: dualNeon.lastPulseAt,
+            lastPulseStatus: dualNeon.lastPulseStatus,
+            primary: {
+              configured: dualNeon.primary.configured,
+              reachable: dualNeon.primary.reachable,
+              withinBudget: dualNeon.primary.withinBudget,
+              computeHoursUsed: Number(dualNeon.primary.computeHoursUsed.toFixed(2)),
+              computeHoursCap: dualNeon.primary.computeHoursCap,
+              computeUsageRatio: Number(dualNeon.primary.computeUsageRatio.toFixed(4)),
+              endpointState: dualNeon.primary.endpointState,
+              host: dualNeon.primary.host,
+            },
+            backup: {
+              configured: dualNeon.backup.configured,
+              reachable: dualNeon.backup.reachable,
+              withinBudget: dualNeon.backup.withinBudget,
+              computeHoursUsed: Number(dualNeon.backup.computeHoursUsed.toFixed(2)),
+              computeHoursCap: dualNeon.backup.computeHoursCap,
+              computeUsageRatio: Number(dualNeon.backup.computeUsageRatio.toFixed(4)),
+              endpointState: dualNeon.backup.endpointState,
+              host: dualNeon.backup.host,
+            },
+          }
+        : null,
     });
   });
 
@@ -202,6 +242,34 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to read DBOS status.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/neon-status', requireLoopbackBridge, async (req, res) => {
+    try {
+      const force = req.query?.force === '1' || req.query?.force === 'true';
+      const status = await getDualNeonDiagnostics(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to read Dual-Neon diagnostics.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/neon-pulse', requireLoopbackBridge, async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const report = await pulseNeonLogicalReplication({ force });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(report.ok ? 200 : 502).json(report);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to execute pulsed Neon replication.',
       });
     }
   });
@@ -360,6 +428,8 @@ async function startServer() {
         durationMs: typeof body.durationMs === 'number' ? body.durationMs : 0,
         detail: typeof body.detail === 'string' ? body.detail : '',
         ts: typeof body.ts === 'string' ? body.ts : undefined,
+        toolBrand: typeof body.toolBrand === 'string' ? body.toolBrand : undefined,
+        toolVersion: typeof body.toolVersion === 'string' ? body.toolVersion : undefined,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true });
@@ -604,6 +674,34 @@ async function startServer() {
       }
     }
   );
+
+  app.get('/api/admin/neon/status', requireWorkspaceSession, async (req, res) => {
+    try {
+      const force = req.query?.force === '1' || req.query?.force === 'true';
+      const status = await getDualNeonDiagnostics(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to read Dual-Neon status.',
+      });
+    }
+  });
+
+  app.post('/api/admin/neon/pulse-sync', requireWorkspaceSession, async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const report = await pulseNeonLogicalReplication({ force });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(report.ok ? 200 : 502).json(report);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to run pulsed Neon sync.',
+      });
+    }
+  });
 
   app.get('/api/admin/memory/status', requireWorkspaceSession, async (_req, res) => {
     try {
@@ -1333,12 +1431,14 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sync Console listening on http://0.0.0.0:${PORT}`);
+    startNeonPulseScheduler();
     void startMemoryBridge();
     void getGitHubSyncStatus().catch(() => {});
     void scanToolUpgradesIfStale(6 * 60 * 60 * 1000, 'startup').catch(() => {});
   });
 
   const handleShutdown = () => {
+    stopNeonPulseScheduler();
     try {
       if (fs.existsSync(DBOS_BRIDGE_FILE)) {
         fs.rmSync(DBOS_BRIDGE_FILE, { force: true });

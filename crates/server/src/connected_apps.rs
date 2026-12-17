@@ -330,7 +330,8 @@ pub async fn api_list_connected_apps(
     AuthUser(user): AuthUser,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -610,7 +611,7 @@ pub async fn api_google_oauth_callback(
         return Redirect::to(&target).into_response();
     };
 
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         let target = callback_redirect_url(
             &state_payload.return_tab,
             &state_payload.return_doc_path,
@@ -619,6 +620,7 @@ pub async fn api_google_oauth_callback(
         );
         return Redirect::to(&target).into_response();
     };
+    let pool = &pool_handle;
 
     let http = reqwest::Client::new();
     let token_res = http
@@ -805,7 +807,8 @@ pub async fn api_google_oauth_revoke(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -1138,7 +1141,8 @@ pub async fn api_drive_list_files(
     AuthUser(user): AuthUser,
     Query(query): Query<DriveListQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -1305,7 +1309,8 @@ pub async fn api_drive_create_folder(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateDriveFolderBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -1341,7 +1346,8 @@ pub async fn api_drive_read_content(
     Path(file_id): Path<String>,
     Query(query): Query<DriveContentQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -1441,7 +1447,8 @@ pub async fn api_drive_file_action(
     Path(file_id): Path<String>,
     Json(body): Json<DriveFileActionBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -1620,7 +1627,8 @@ pub async fn api_drive_save_doc(
     AuthUser(user): AuthUser,
     Json(body): Json<SaveDriveDocBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -1788,7 +1796,8 @@ pub async fn api_drive_backup_archive(
             "Docs access authorization is required to back up ExoNovel Docs.",
         ));
     }
-    let pool = state.db.as_ref().ok_or_else(db_unavailable)?;
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,

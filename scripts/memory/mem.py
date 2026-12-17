@@ -88,7 +88,6 @@ def _call_ladybug_tool(name: str, arguments: dict) -> None:
         _record_op_event("ladybug-memory", name, target, "error", duration_ms, json.dumps(res["error"]))
         print(json.dumps(res["error"], indent=2), file=sys.stderr)
         raise SystemExit(1)
-    _record_op_event("ladybug-memory", name, target, "ok", duration_ms)
     content = res.get("result", {}).get("content", [])
     printed = False
     for item in content:
@@ -707,8 +706,6 @@ def main() -> int:
         try:
             with urllib.request.urlopen(req, timeout=15.0) as r:
                 body = r.read().decode("utf-8")
-            duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
-            _record_op_event("decision-model", "decide", args.question, "ok", duration_ms)
             print(body)
         except Exception as exc:
             duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))

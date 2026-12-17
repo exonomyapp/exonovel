@@ -157,6 +157,8 @@ export interface McpActivityEvent {
   status: string;
   durationMs: number;
   detail?: string;
+  toolBrand?: string | null;
+  toolVersion?: string | null;
 }
 
 export interface McpServerActivity {
@@ -1115,6 +1117,110 @@ function normalizeActivityEvent(ev: McpActivityEvent): McpActivityEvent {
     : ev;
 }
 
+export function resolveToolProvenanceForServer(
+  server: string,
+  tv?: MemoryToolVersions | null
+): { toolBrand: string | null; toolVersion: string | null } {
+  if (!tv) return { toolBrand: null, toolVersion: null };
+  if (server === 'ladybug-memory') {
+    return { toolBrand: tv.docsGraph.brand || null, toolVersion: tv.docsGraph.version || null };
+  }
+  if (server === 'codebase-memory') {
+    return { toolBrand: tv.symbolGraph.brand || null, toolVersion: tv.symbolGraph.version || null };
+  }
+  if (server === 'decision-model') {
+    return {
+      toolBrand: tv.decisionClassifier.brand || null,
+      toolVersion: tv.decisionClassifier.version
+        ? `ONNX Runtime ${tv.decisionClassifier.version}`
+        : null,
+    };
+  }
+  if (server === 'opencode') {
+    return { toolBrand: tv.codingCli.brand || null, toolVersion: tv.codingCli.version || null };
+  }
+  return { toolBrand: null, toolVersion: null };
+}
+
+function attachToolProvenance(ev: McpActivityEvent, tv?: MemoryToolVersions | null): McpActivityEvent {
+  if (ev.toolBrand && ev.toolVersion) return ev;
+  const fallback = resolveToolProvenanceForServer(ev.server, tv);
+  return {
+    ...ev,
+    toolBrand: ev.toolBrand ?? fallback.toolBrand,
+    toolVersion: ev.toolVersion ?? fallback.toolVersion,
+  };
+}
+
+export function collapseLegacyMirrorPairs(events: McpActivityEvent[]): McpActivityEvent[] {
+  const dropIndices = new Set<number>();
+  for (let i = 0; i < events.length; i++) {
+    if (dropIndices.has(i)) continue;
+    const a = events[i];
+    const tsA = Date.parse(a.ts || '');
+    if (Number.isNaN(tsA)) continue;
+
+    for (let j = i + 1; j < events.length; j++) {
+      if (dropIndices.has(j)) continue;
+      const b = events[j];
+      const tsB = Date.parse(b.ts || '');
+      if (Number.isNaN(tsB) || Math.abs(tsA - tsB) > 250) {
+        if (!Number.isNaN(tsB) && tsA - tsB > 250) break;
+        continue;
+      }
+      if (a.server !== b.server) continue;
+
+      // Pair 1: legacy decision-model client "decide" + server "http:/decide" ("1 result(s)")
+      if (a.server === 'decision-model') {
+        const isClientA = a.op === 'decide' && a.target !== '1 result(s)' && !/^\d+\s+result\(s\)$/i.test(a.target);
+        const isServerB = b.op === 'http:/decide' && /^\d+\s+result\(s\)$/i.test((b.target || '').trim());
+        const isClientB = b.op === 'decide' && b.target !== '1 result(s)' && !/^\d+\s+result\(s\)$/i.test(b.target);
+        const isServerA = a.op === 'http:/decide' && /^\d+\s+result\(s\)$/i.test((a.target || '').trim());
+        if ((isClientA && isServerB) || (isClientB && isServerA)) {
+          const client = isClientA ? a : b;
+          const server = isClientA ? b : a;
+          const dropIdx = isClientA ? j : i;
+          const keepIdx = isClientA ? i : j;
+          const serverDetail =
+            server.detail && server.detail !== 'local/julia-1-onnx' ? server.detail : undefined;
+          events[keepIdx] = {
+            ...client,
+            detail: client.detail || serverDetail,
+            toolBrand: client.toolBrand ?? server.toolBrand ?? 'SupersonicLabs/Julia-1-ONNX',
+            toolVersion: client.toolVersion ?? server.toolVersion ?? null,
+          };
+          dropIndices.add(dropIdx);
+          if (dropIdx === i) break;
+          continue;
+        }
+      }
+
+      // Pair 2: identical server + op + target client/server pair within 250ms where one lacks detail
+      if (a.op === b.op && a.target === b.target && a.status === b.status) {
+        const detailA = (a.detail || '').trim();
+        const detailB = (b.detail || '').trim();
+        if (detailA && !detailB) {
+          events[i] = {
+            ...a,
+            toolBrand: a.toolBrand ?? b.toolBrand,
+            toolVersion: a.toolVersion ?? b.toolVersion,
+          };
+          dropIndices.add(j);
+        } else if (detailB && !detailA) {
+          events[j] = {
+            ...b,
+            toolBrand: b.toolBrand ?? a.toolBrand,
+            toolVersion: b.toolVersion ?? a.toolVersion,
+          };
+          dropIndices.add(i);
+          break;
+        }
+      }
+    }
+  }
+  return events.filter((_, idx) => !dropIndices.has(idx));
+}
+
 async function readCodebaseMemoryActivity(sinceIso?: string | null): Promise<McpActivityEvent[]> {
   if (!fs.existsSync(CBM_ACTIVITY_DB)) return [];
   const pyScript = `
@@ -1136,9 +1242,11 @@ try:
         if source not in ("mcp.request", "daemon.start", "watcher.start", "index.repo", "cli.command", "daemon.index.result"):
             continue
         method_m = re.search(r"method=([^\\s]+)", msg or "")
+        tool_m = re.search(r"tool=([^\\s]+)", msg or "")
         status_m = re.search(r"status=([^\\s]+)", msg or "")
         dur_m = re.search(r"duration_ms=([0-9]+)", msg or "")
-        op = method_m.group(1) if method_m else ("index_repository" if source == "daemon.index.result" else source)
+        raw_method = method_m.group(1) if method_m else ("index_repository" if source == "daemon.index.result" else source)
+        op = tool_m.group(1) if (raw_method == "tools/call" and tool_m) else raw_method
         if op == "server/discover":
             continue
         status = status_m.group(1) if status_m else "ok"
@@ -1423,6 +1531,66 @@ export async function getMemoryGraphPayload(mainCiGreen?: boolean): Promise<Memo
   }
 }
 
+export type OpIntentBucket = 'reads' | 'writes' | 'decisions' | 'discovery';
+
+export function classifyOpIntent(ev: Pick<McpActivityEvent, 'server' | 'op'>): OpIntentBucket {
+  const op = (ev.op || '').toLowerCase();
+  if (op.includes('decide')) {
+    return 'decisions';
+  }
+  if (op.includes('record') || op.includes('index') || op.includes('sync')) {
+    return 'writes';
+  }
+  if (op === 'tools/list' || op === 'prompts/list' || op === 'initialize') {
+    return 'discovery';
+  }
+  if (
+    op.includes('search') ||
+    op.includes('get_') ||
+    op.includes('query') ||
+    op.includes('trace') ||
+    op.includes('impact') ||
+    op.includes('list') ||
+    op.includes('read')
+  ) {
+    return 'reads';
+  }
+  return 'discovery';
+}
+
+export function computeRetrievalMetrics(events: McpActivityEvent[]): RetrievalMetrics {
+  const memoryCalls = events.filter(
+    (e) => e.server === 'ladybug-memory' || e.server === 'codebase-memory'
+  );
+  const successfulCalls = memoryCalls.filter((e) => !isFailedOpStatus(e.status)).length;
+  const failedCalls = memoryCalls.length - successfulCalls;
+  const decisionCallsList = events.filter((e) =>
+    (e.op || '').toLowerCase().includes('decide')
+  );
+
+  return {
+    totalMemoryCalls: memoryCalls.length,
+    successfulCalls,
+    failedCalls,
+    hitRatePct:
+      memoryCalls.length > 0 ? Math.round((successfulCalls / memoryCalls.length) * 100) : null,
+    decisionCalls: decisionCallsList.length,
+    decisionAvgMs:
+      decisionCallsList.length > 0
+        ? Math.round(
+            decisionCallsList.reduce((s, e) => s + (e.durationMs || 0), 0) /
+              decisionCallsList.length
+          )
+        : null,
+    avgLookupMs:
+      memoryCalls.length > 0
+        ? Math.round(
+            memoryCalls.reduce((s, e) => s + (e.durationMs || 0), 0) / memoryCalls.length
+          )
+        : null,
+  };
+}
+
 export async function getMemoryActivityPayload(
   mainCiGreen?: boolean,
   timeWindow: string = 'all'
@@ -1468,11 +1636,12 @@ export async function getMemoryActivityPayload(
       getMemoryBridgeStatus(),
     ]);
 
+  const tv = bridgeStatus.toolVersions;
   const rawLiveEvents: McpActivityEvent[] = [
     ...(lbAct.events || []),
     ...(cbmEvents || []),
     ...(decAct.events || []),
-  ];
+  ].map((ev) => attachToolProvenance(ev, tv));
   if (rawLiveEvents.length > 0) {
     await upsertMemoryOpEventsInDb(rawLiveEvents).catch(() => 0);
   }
@@ -1492,13 +1661,24 @@ export async function getMemoryActivityPayload(
     const existing = dedupedByKey.get(key);
     if (!existing) {
       dedupedByKey.set(key, { ...ev, id: ev.id || key });
-    } else if ((!existing.detail && ev.detail) || ((ev.detail?.length || 0) > (existing.detail?.length || 0))) {
-      dedupedByKey.set(key, { ...existing, detail: ev.detail });
+    } else {
+      const nextDetail =
+        (!existing.detail && ev.detail) || ((ev.detail?.length || 0) > (existing.detail?.length || 0))
+          ? ev.detail
+          : existing.detail;
+      dedupedByKey.set(key, {
+        ...existing,
+        detail: nextDetail,
+        toolBrand: existing.toolBrand ?? ev.toolBrand,
+        toolVersion: existing.toolVersion ?? ev.toolVersion,
+      });
     }
   }
 
-  const mergedEvents = Array.from(dedupedByKey.values()).sort((a, b) =>
-    (b.ts || '').localeCompare(a.ts || '')
+  const mergedEvents = collapseLegacyMirrorPairs(
+    Array.from(dedupedByKey.values()).sort((a, b) =>
+      (b.ts || '').localeCompare(a.ts || '')
+    )
   );
 
   const lbWindowEvents = mergedEvents.filter((e) => e.server === 'ladybug-memory');
@@ -1508,7 +1688,6 @@ export async function getMemoryActivityPayload(
   const lbHealthy = Boolean(bridgeStatus.ladybugHealthy);
   const cbmReady = bridgeStatus.codebaseMemoryInstalled && astStats.repos.length > 0;
   const decReady = Boolean(decisionState?.ready);
-  const tv = bridgeStatus.toolVersions;
 
   const docsGraphTooltip = `${tv.docsGraph.brand}${tv.docsGraph.version ? ` ${tv.docsGraph.version}` : ''}`;
   const symbolGraphTooltip = `${tv.symbolGraph.brand}${tv.symbolGraph.version ? ` ${tv.symbolGraph.version}` : ''}`;
@@ -1609,36 +1788,7 @@ export async function getMemoryActivityPayload(
     };
   });
 
-  const memoryCalls = mergedEvents.filter(
-    (e) => e.server === 'ladybug-memory' || e.server === 'codebase-memory'
-  );
-  const successfulCalls = memoryCalls.filter((e) => !isFailedOpStatus(e.status)).length;
-  const failedCalls = memoryCalls.length - successfulCalls;
-  const decisionCallsList = mergedEvents.filter(
-    (e) => e.server === 'decision-model' || (e.op || '').toLowerCase().includes('decide')
-  );
-
-  const retrievalMetrics: RetrievalMetrics = {
-    totalMemoryCalls: memoryCalls.length,
-    successfulCalls,
-    failedCalls,
-    hitRatePct:
-      memoryCalls.length > 0 ? Math.round((successfulCalls / memoryCalls.length) * 100) : null,
-    decisionCalls: decisionCallsList.length,
-    decisionAvgMs:
-      decisionCallsList.length > 0
-        ? Math.round(
-            decisionCallsList.reduce((s, e) => s + (e.durationMs || 0), 0) /
-              decisionCallsList.length
-          )
-        : null,
-    avgLookupMs:
-      memoryCalls.length > 0
-        ? Math.round(
-            memoryCalls.reduce((s, e) => s + (e.durationMs || 0), 0) / memoryCalls.length
-          )
-        : null,
-  };
+  const retrievalMetrics: RetrievalMetrics = computeRetrievalMetrics(mergedEvents);
 
   return {
     ok: true,
@@ -1876,8 +2026,22 @@ export async function recordDirectMemoryOpEvent(input: {
   durationMs?: number;
   detail?: string;
   ts?: string;
+  toolBrand?: string | null;
+  toolVersion?: string | null;
 }): Promise<void> {
   const ts = input.ts || new Date().toISOString();
+  let toolBrand = input.toolBrand ?? null;
+  let toolVersion = input.toolVersion ?? null;
+  if (!toolBrand || !toolVersion) {
+    try {
+      const bridgeStatus = await getMemoryBridgeStatus();
+      const resolved = resolveToolProvenanceForServer(input.server, bridgeStatus.toolVersions);
+      toolBrand = toolBrand ?? resolved.toolBrand;
+      toolVersion = toolVersion ?? resolved.toolVersion;
+    } catch {
+      // keep provided provenance if status check is unavailable
+    }
+  }
   const ev: McpActivityEvent = {
     id: buildMemoryOpEventKey({
       server: input.server,
@@ -1892,6 +2056,8 @@ export async function recordDirectMemoryOpEvent(input: {
     status: input.status || 'ok',
     durationMs: Math.max(0, Math.round(Number(input.durationMs) || 0)),
     ...(input.detail ? { detail: input.detail } : {}),
+    ...(toolBrand ? { toolBrand } : {}),
+    ...(toolVersion ? { toolVersion } : {}),
   };
   await upsertMemoryOpEventsInDb([ev]).catch(() => 0);
 }

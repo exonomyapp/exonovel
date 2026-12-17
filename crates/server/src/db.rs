@@ -1,4 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use aes_gcm::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
@@ -13,6 +19,7 @@ use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::media::ImageDerivative;
 
@@ -261,6 +268,8 @@ pub async fn connect_pool() -> Option<PgPool> {
     }
     PgPoolOptions::new()
         .max_connections(10)
+        .min_connections(0)
+        .idle_timeout(Some(Duration::from_secs(30)))
         .connect(&url)
         .await
         .ok()
@@ -280,6 +289,1173 @@ pub async fn connect_migration_pool() -> Option<PgPool> {
         .connect(&url)
         .await
         .ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NeonNodeRole {
+    Primary,
+    Backup,
+}
+
+impl NeonNodeRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Backup => "backup",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Primary => Self::Backup,
+            Self::Backup => Self::Primary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NeonReadStrategy {
+    Balanced,
+    WriterFirst,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeonNodeTelemetry {
+    pub role: NeonNodeRole,
+    pub configured: bool,
+    pub reachable: bool,
+    pub within_budget: bool,
+    pub compute_hours_used: f64,
+    pub compute_hours_cap: f64,
+    pub compute_usage_ratio: f64,
+    pub data_transfer_gb_used: f64,
+    pub data_transfer_gb_cap: f64,
+    pub data_transfer_usage_ratio: f64,
+    pub endpoint_state: Option<String>,
+    pub host: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl NeonNodeTelemetry {
+    pub fn empty(role: NeonNodeRole, configured: bool, cu_cap: f64, transfer_cap: f64) -> Self {
+        Self {
+            role,
+            configured,
+            reachable: configured,
+            within_budget: configured,
+            compute_hours_used: 0.0,
+            compute_hours_cap: cu_cap,
+            compute_usage_ratio: 0.0,
+            data_transfer_gb_used: 0.0,
+            data_transfer_gb_cap: transfer_cap,
+            data_transfer_usage_ratio: 0.0,
+            endpoint_state: None,
+            host: None,
+            last_error: None,
+        }
+    }
+
+    pub fn is_eligible(&self) -> bool {
+        self.configured && self.reachable && self.within_budget
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualNeonRoutingDecision {
+    pub active_writer: NeonNodeRole,
+    pub read_nodes: Vec<NeonNodeRole>,
+    pub read_strategy: NeonReadStrategy,
+    pub watermark_ratio: f64,
+    pub failed_over: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualNeonSnapshot {
+    pub active_writer: NeonNodeRole,
+    pub read_strategy: NeonReadStrategy,
+    pub read_nodes: Vec<NeonNodeRole>,
+    pub watermark_ratio: f64,
+    pub failed_over: bool,
+    pub reason: String,
+    pub primary: NeonNodeTelemetry,
+    pub backup: NeonNodeTelemetry,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedNeonUsage {
+    pub compute_hours_used: f64,
+    pub compute_hours_cap: f64,
+    pub compute_usage_ratio: f64,
+    pub data_transfer_gb_used: f64,
+    pub data_transfer_gb_cap: f64,
+    pub data_transfer_usage_ratio: f64,
+}
+
+pub fn parse_neon_usage(
+    project_json: &serde_json::Value,
+    default_cu_cap_hours: f64,
+    default_transfer_cap_gb: f64,
+) -> ParsedNeonUsage {
+    let proj = project_json.get("project").unwrap_or(project_json);
+    let compute_secs = proj
+        .get("compute_time_seconds")
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let transfer_bytes = proj
+        .get("data_transfer_bytes")
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let quota = proj.get("settings").and_then(|s| s.get("quota"));
+    let quota_compute_secs = quota
+        .and_then(|q| q.get("compute_time_seconds"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+        .unwrap_or(0.0);
+    let cu_cap = if quota_compute_secs > 0.0 {
+        default_cu_cap_hours.min(quota_compute_secs / 3600.0)
+    } else {
+        default_cu_cap_hours
+    };
+    let quota_transfer_bytes = quota
+        .and_then(|q| q.get("data_transfer_bytes"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+        .unwrap_or(0.0);
+    let transfer_cap = if quota_transfer_bytes > 0.0 {
+        default_transfer_cap_gb.min(quota_transfer_bytes / 1_073_741_824.0)
+    } else {
+        default_transfer_cap_gb
+    };
+    let cu_used = compute_secs / 3600.0;
+    let transfer_used = transfer_bytes / 1_073_741_824.0;
+    ParsedNeonUsage {
+        compute_hours_used: cu_used,
+        compute_hours_cap: cu_cap,
+        compute_usage_ratio: if cu_cap > 0.0 { cu_used / cu_cap } else { 0.0 },
+        data_transfer_gb_used: transfer_used,
+        data_transfer_gb_cap: transfer_cap,
+        data_transfer_usage_ratio: if transfer_cap > 0.0 {
+            transfer_used / transfer_cap
+        } else {
+            0.0
+        },
+    }
+}
+
+pub fn select_dual_neon_routing(
+    primary: &NeonNodeTelemetry,
+    backup: &NeonNodeTelemetry,
+    current_writer: NeonNodeRole,
+    watermark_ratio: f64,
+    read_strategy: NeonReadStrategy,
+    pin_override: Option<NeonNodeRole>,
+) -> DualNeonRoutingDecision {
+    let wm = if watermark_ratio > 0.0 && watermark_ratio <= 1.0 {
+        watermark_ratio
+    } else {
+        0.95
+    };
+    let status_for = |r: NeonNodeRole| match r {
+        NeonNodeRole::Primary => primary,
+        NeonNodeRole::Backup => backup,
+    };
+
+    let (active_writer, reason) = if let Some(pin) = pin_override {
+        let s = status_for(pin);
+        if s.configured && s.reachable {
+            (
+                pin,
+                format!("Pinned writer override selected ({})", pin.as_str()),
+            )
+        } else if primary.is_eligible() {
+            (
+                NeonNodeRole::Primary,
+                "Pinned override unavailable; using primary".to_string(),
+            )
+        } else if backup.is_eligible() {
+            (
+                NeonNodeRole::Backup,
+                "Pinned override unavailable; using backup".to_string(),
+            )
+        } else {
+            (
+                NeonNodeRole::Primary,
+                "Fallback to primary node".to_string(),
+            )
+        }
+    } else {
+        let cur = status_for(current_writer);
+        let other_role = current_writer.other();
+        let other = status_for(other_role);
+
+        if cur.is_eligible() {
+            (
+                current_writer,
+                format!(
+                    "Active writer {} healthy ({:.1}% compute used)",
+                    current_writer.as_str(),
+                    cur.compute_usage_ratio * 100.0
+                ),
+            )
+        } else if other.is_eligible() {
+            let cause = if !cur.reachable {
+                "unreachable".to_string()
+            } else if !cur.within_budget {
+                format!(
+                    "usage {:.1}% >= {:.0}% watermark",
+                    cur.compute_usage_ratio * 100.0,
+                    wm * 100.0
+                )
+            } else {
+                "unconfigured".to_string()
+            };
+            (
+                other_role,
+                format!(
+                    "Promoted {} ({:.1}% used) because {} is {}",
+                    other_role.as_str(),
+                    other.compute_usage_ratio * 100.0,
+                    current_writer.as_str(),
+                    cause
+                ),
+            )
+        } else if cur.configured && cur.reachable {
+            (
+                current_writer,
+                format!(
+                    "Staying on reachable {} (standby unavailable or over watermark)",
+                    current_writer.as_str()
+                ),
+            )
+        } else if other.configured && other.reachable {
+            (
+                other_role,
+                format!(
+                    "Failover to reachable {} ({} unreachable)",
+                    other_role.as_str(),
+                    current_writer.as_str()
+                ),
+            )
+        } else {
+            let fallback = if primary.configured {
+                NeonNodeRole::Primary
+            } else if backup.configured {
+                NeonNodeRole::Backup
+            } else {
+                NeonNodeRole::Primary
+            };
+            (
+                fallback,
+                format!("Fallback to configured node {}", fallback.as_str()),
+            )
+        }
+    };
+
+    let read_nodes = match read_strategy {
+        NeonReadStrategy::WriterFirst => vec![active_writer],
+        NeonReadStrategy::Balanced => {
+            let eligible: Vec<NeonNodeRole> = [NeonNodeRole::Primary, NeonNodeRole::Backup]
+                .into_iter()
+                .filter(|r| status_for(*r).is_eligible())
+                .collect();
+            if !eligible.is_empty() {
+                eligible
+            } else {
+                let reachable: Vec<NeonNodeRole> = [NeonNodeRole::Primary, NeonNodeRole::Backup]
+                    .into_iter()
+                    .filter(|r| {
+                        let s = status_for(*r);
+                        s.configured && s.reachable
+                    })
+                    .collect();
+                if !reachable.is_empty() {
+                    reachable
+                } else {
+                    vec![active_writer]
+                }
+            }
+        }
+    };
+
+    DualNeonRoutingDecision {
+        active_writer,
+        read_nodes,
+        read_strategy,
+        watermark_ratio: wm,
+        failed_over: active_writer != NeonNodeRole::Primary,
+        reason,
+    }
+}
+
+pub fn is_neon_failover_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("compute time quota")
+        || lower.contains("quota")
+        || lower.contains("endpoint is disabled")
+        || lower.contains("endpoint is suspended")
+        || lower.contains("57p01")
+        || lower.contains("53300")
+        || lower.contains("08006")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("connection closed")
+}
+
+#[derive(Clone, Debug)]
+struct DualNeonNodeConfig {
+    role: NeonNodeRole,
+    configured: bool,
+    api_key: Option<String>,
+    explicit_project_id: Option<String>,
+    branch_name: String,
+    database_name: String,
+    role_name_override: Option<String>,
+    explicit_pooled_url: Option<String>,
+    explicit_unpooled_url: Option<String>,
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn configured_cu_cap_hours() -> f64 {
+    non_empty_env("NEON_MONTHLY_CU_CAP")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(100.0)
+}
+
+fn configured_transfer_cap_gb() -> f64 {
+    non_empty_env("NEON_TRANSFER_GB_CAP")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(5.0)
+}
+
+fn configured_watermark_ratio() -> f64 {
+    non_empty_env("NEON_FAILOVER_WATERMARK")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .unwrap_or(0.95)
+}
+
+fn configured_read_strategy() -> NeonReadStrategy {
+    match non_empty_env("EXONOVEL_DB_READ_STRATEGY")
+        .unwrap_or_else(|| "balanced".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "writer-first" => NeonReadStrategy::WriterFirst,
+        _ => NeonReadStrategy::Balanced,
+    }
+}
+
+fn configured_pin_override() -> Option<NeonNodeRole> {
+    match non_empty_env("EXONOVEL_ACTIVE_DB_NODE")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "primary" => Some(NeonNodeRole::Primary),
+        "backup" => Some(NeonNodeRole::Backup),
+        _ => None,
+    }
+}
+
+fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
+    match role {
+        NeonNodeRole::Primary => {
+            let api_key = non_empty_env("NEON_API_KEY");
+            let explicit_project_id = non_empty_env("NEON_PROJECT_ID");
+            let branch_name =
+                non_empty_env("NEON_BRANCH_NAME").unwrap_or_else(|| "production".to_string());
+            let database_name =
+                non_empty_env("NEON_DATABASE_NAME").unwrap_or_else(|| "exonovel".to_string());
+            let role_name_override = non_empty_env("NEON_ROLE_NAME");
+            let explicit_pooled_url = non_empty_env("DATABASE_URL");
+            let explicit_unpooled_url = non_empty_env("DATABASE_URL_UNPOOLED");
+            DualNeonNodeConfig {
+                role,
+                configured: api_key.is_some()
+                    || explicit_pooled_url.is_some()
+                    || explicit_unpooled_url.is_some(),
+                api_key,
+                explicit_project_id,
+                branch_name,
+                database_name,
+                role_name_override,
+                explicit_pooled_url,
+                explicit_unpooled_url,
+            }
+        }
+        NeonNodeRole::Backup => {
+            let api_key = non_empty_env("NEON_API_KEY_BACKUP");
+            let explicit_project_id = non_empty_env("NEON_PROJECT_ID_BACKUP");
+            let branch_name =
+                non_empty_env("NEON_BRANCH_NAME_BACKUP").unwrap_or_else(|| "main".to_string());
+            let database_name = non_empty_env("NEON_DATABASE_NAME_BACKUP")
+                .or_else(|| non_empty_env("NEON_DATABASE_NAME"))
+                .unwrap_or_else(|| "exonovel".to_string());
+            let role_name_override = non_empty_env("NEON_ROLE_NAME_BACKUP");
+            let explicit_pooled_url = non_empty_env("DATABASE_URL_BACKUP");
+            let explicit_unpooled_url = non_empty_env("DATABASE_URL_BACKUP_UNPOOLED");
+            DualNeonNodeConfig {
+                role,
+                configured: api_key.is_some()
+                    || explicit_pooled_url.is_some()
+                    || explicit_unpooled_url.is_some(),
+                api_key,
+                explicit_project_id,
+                branch_name,
+                database_name,
+                role_name_override,
+                explicit_pooled_url,
+                explicit_unpooled_url,
+            }
+        }
+    }
+}
+
+fn derive_unpooled_url(pooled_url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(pooled_url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    if host.contains("-pooler.") {
+        let next_host = host.replacen("-pooler.", ".", 1);
+        let _ = parsed.set_host(Some(&next_host));
+    }
+    Some(parsed.to_string())
+}
+
+fn extract_host(url_str: &str) -> Option<String> {
+    url::Url::parse(url_str)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+}
+
+async fn neon_get_json(
+    http: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> Result<(reqwest::StatusCode, serde_json::Value), String> {
+    let resp = http
+        .get(url)
+        .bearer_auth(api_key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Neon API request error: {e}"))?;
+    let status = resp.status();
+    let json = resp
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    Ok((status, json))
+}
+
+async fn resolve_neon_project_json(
+    http: &reqwest::Client,
+    cfg: &DualNeonNodeConfig,
+    api_key: &str,
+) -> Result<serde_json::Value, String> {
+    if let Some(pid) = cfg.explicit_project_id.as_deref() {
+        let url = format!("https://console.neon.tech/api/v2/projects/{pid}");
+        let (st, json) = neon_get_json(http, &url, api_key).await?;
+        if st.is_success() && json.get("project").is_some() {
+            return Ok(json["project"].clone());
+        }
+    }
+
+    let (mut st, mut list_json) =
+        neon_get_json(http, "https://console.neon.tech/api/v2/projects", api_key).await?;
+    if !st.is_success() && st.as_u16() == 400 {
+        let (org_st, org_json) = neon_get_json(
+            http,
+            "https://console.neon.tech/api/v2/users/me/organizations",
+            api_key,
+        )
+        .await?;
+        if org_st.is_success() {
+            if let Some(org_id) = org_json
+                .get("organizations")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|o| o.get("id"))
+                .and_then(|v| v.as_str())
+            {
+                let url = url::Url::parse_with_params(
+                    "https://console.neon.tech/api/v2/projects",
+                    &[("org_id", org_id)],
+                )
+                .map_err(|e| e.to_string())?;
+                let next = neon_get_json(http, url.as_str(), api_key).await?;
+                st = next.0;
+                list_json = next.1;
+            }
+        }
+    }
+
+    if !st.is_success() {
+        if cfg.role == NeonNodeRole::Primary {
+            let url = "https://console.neon.tech/api/v2/projects/curly-pine-66858617";
+            let (dst, djson) = neon_get_json(http, url, api_key).await?;
+            if dst.is_success() && djson.get("project").is_some() {
+                return Ok(djson["project"].clone());
+            }
+        }
+        return Err(format!("Neon projects API HTTP {}", st.as_u16()));
+    }
+
+    let projects = list_json
+        .get("projects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let preferred = non_empty_env("NEON_PROJECT_NAME")
+        .unwrap_or_else(|| "ExoNovel".to_string())
+        .to_ascii_lowercase();
+
+    let picked = (if cfg.role == NeonNodeRole::Primary {
+        projects
+            .iter()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("curly-pine-66858617"))
+    } else {
+        None
+    })
+    .or_else(|| {
+        projects.iter().find(|p| {
+            p.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(&preferred))
+        })
+    })
+    .or_else(|| projects.first())
+    .cloned()
+    .ok_or_else(|| "No Neon projects found for API key".to_string())?;
+
+    if let Some(pid) = picked.get("id").and_then(|v| v.as_str()) {
+        let detail_url = format!("https://console.neon.tech/api/v2/projects/{pid}");
+        if let Ok((dst, djson)) = neon_get_json(http, &detail_url, api_key).await {
+            if dst.is_success() && djson.get("project").is_some() {
+                return Ok(djson["project"].clone());
+            }
+        }
+    }
+    Ok(picked)
+}
+
+async fn resolve_neon_branch_uris(
+    http: &reqwest::Client,
+    cfg: &DualNeonNodeConfig,
+    api_key: &str,
+    project_id: &str,
+    need_pooled: bool,
+    need_unpooled: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let branches_url = format!("https://console.neon.tech/api/v2/projects/{project_id}/branches");
+    let endpoints_url = format!("https://console.neon.tech/api/v2/projects/{project_id}/endpoints");
+    let (branches_res, endpoints_res) = tokio::join!(
+        neon_get_json(http, &branches_url, api_key),
+        neon_get_json(http, &endpoints_url, api_key),
+    );
+
+    let branches = branches_res
+        .ok()
+        .and_then(|(_, j)| j.get("branches").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default();
+    let target_branch = branches
+        .iter()
+        .find(|b| b.get("name").and_then(|v| v.as_str()) == Some(cfg.branch_name.as_str()))
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|b| b.get("primary").and_then(|v| v.as_bool()) == Some(true))
+        })
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|b| b.get("default").and_then(|v| v.as_bool()) == Some(true))
+        })
+        .or_else(|| branches.first())
+        .cloned();
+
+    let Some(branch_id) = target_branch
+        .as_ref()
+        .and_then(|b| b.get("id").and_then(|v| v.as_str()))
+        .map(str::to_string)
+    else {
+        return (None, None, None);
+    };
+
+    let endpoints = endpoints_res
+        .ok()
+        .and_then(|(_, j)| j.get("endpoints").and_then(|v| v.as_array()).cloned())
+        .unwrap_or_default();
+    let endpoint_state = endpoints
+        .iter()
+        .find(|e| e.get("branch_id").and_then(|v| v.as_str()) == Some(branch_id.as_str()))
+        .or_else(|| endpoints.first())
+        .and_then(|e| e.get("current_state").and_then(|v| v.as_str()))
+        .map(str::to_string);
+
+    if !need_pooled && !need_unpooled {
+        return (None, None, endpoint_state);
+    }
+
+    let role_name = if let Some(over) = cfg.role_name_override.as_deref() {
+        over.to_string()
+    } else {
+        let roles_url = format!(
+            "https://console.neon.tech/api/v2/projects/{project_id}/branches/{branch_id}/roles"
+        );
+        let roles = neon_get_json(http, &roles_url, api_key)
+            .await
+            .ok()
+            .and_then(|(_, j)| j.get("roles").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        let names: Vec<(String, bool)> = roles
+            .iter()
+            .filter_map(|r| {
+                let n = r.get("name").and_then(|v| v.as_str())?.trim().to_string();
+                let prot = r.get("protected").and_then(|v| v.as_bool()).unwrap_or(false);
+                (!n.is_empty()).then_some((n, prot))
+            })
+            .collect();
+        names
+            .iter()
+            .find(|(n, _)| n == "exonovel_owner")
+            .or_else(|| names.iter().find(|(n, _)| n == "neondb_owner"))
+            .or_else(|| names.iter().find(|(_, prot)| !*prot))
+            .or_else(|| names.first())
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| "exonovel_owner".to_string())
+    };
+
+    let mut pooled_uri = None;
+    if need_pooled {
+        if let Ok(u) = url::Url::parse_with_params(
+            &format!("https://console.neon.tech/api/v2/projects/{project_id}/connection_uri"),
+            &[
+                ("branch_id", branch_id.as_str()),
+                ("database_name", cfg.database_name.as_str()),
+                ("role_name", role_name.as_str()),
+                ("pooled", "true"),
+            ],
+        ) {
+            if let Ok((st, json)) = neon_get_json(http, u.as_str(), api_key).await {
+                if st.is_success() {
+                    pooled_uri = json
+                        .get("uri")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+        }
+    }
+
+    let mut unpooled_uri = None;
+    if need_unpooled {
+        if let Ok(u) = url::Url::parse_with_params(
+            &format!("https://console.neon.tech/api/v2/projects/{project_id}/connection_uri"),
+            &[
+                ("branch_id", branch_id.as_str()),
+                ("database_name", cfg.database_name.as_str()),
+                ("role_name", role_name.as_str()),
+                ("pooled", "false"),
+            ],
+        ) {
+            if let Ok((st, json)) = neon_get_json(http, u.as_str(), api_key).await {
+                if st.is_success() {
+                    unpooled_uri = json
+                        .get("uri")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+        }
+    }
+
+    (pooled_uri, unpooled_uri, endpoint_state)
+}
+
+struct DualNeonNodeRuntime {
+    pooled_url: Option<String>,
+    unpooled_url: Option<String>,
+    pooled_pool: Option<PgPool>,
+    status: NeonNodeTelemetry,
+}
+
+impl DualNeonNodeRuntime {
+    fn new(role: NeonNodeRole, configured: bool, cu_cap: f64, transfer_cap: f64) -> Self {
+        Self {
+            pooled_url: None,
+            unpooled_url: None,
+            pooled_pool: None,
+            status: NeonNodeTelemetry::empty(role, configured, cu_cap, transfer_cap),
+        }
+    }
+}
+
+struct DualNeonState {
+    primary: DualNeonNodeRuntime,
+    backup: DualNeonNodeRuntime,
+    decision: DualNeonRoutingDecision,
+    last_checked: Option<Instant>,
+}
+
+struct DualNeonRouterInner {
+    http: reqwest::Client,
+    state: RwLock<DualNeonState>,
+    refresh_lock: Mutex<()>,
+    invalidated: AtomicBool,
+    read_rr: AtomicUsize,
+    writer_switch_notify: Arc<Notify>,
+}
+
+#[derive(Clone)]
+pub struct DualNeonRouter {
+    inner: Arc<DualNeonRouterInner>,
+}
+
+impl DualNeonRouter {
+    pub async fn connect_and_start() -> Option<Self> {
+        let primary_cfg = load_node_config(NeonNodeRole::Primary);
+        let backup_cfg = load_node_config(NeonNodeRole::Backup);
+        if !primary_cfg.configured && !backup_cfg.configured {
+            return None;
+        }
+
+        let cu_cap = configured_cu_cap_hours();
+        let transfer_cap = configured_transfer_cap_gb();
+        let initial_primary = NeonNodeTelemetry::empty(
+            NeonNodeRole::Primary,
+            primary_cfg.configured,
+            cu_cap,
+            transfer_cap,
+        );
+        let initial_backup = NeonNodeTelemetry::empty(
+            NeonNodeRole::Backup,
+            backup_cfg.configured,
+            cu_cap,
+            transfer_cap,
+        );
+        let initial_decision = select_dual_neon_routing(
+            &initial_primary,
+            &initial_backup,
+            NeonNodeRole::Primary,
+            configured_watermark_ratio(),
+            configured_read_strategy(),
+            configured_pin_override(),
+        );
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let router = Self {
+            inner: Arc::new(DualNeonRouterInner {
+                http,
+                state: RwLock::new(DualNeonState {
+                    primary: DualNeonNodeRuntime::new(
+                        NeonNodeRole::Primary,
+                        primary_cfg.configured,
+                        cu_cap,
+                        transfer_cap,
+                    ),
+                    backup: DualNeonNodeRuntime::new(
+                        NeonNodeRole::Backup,
+                        backup_cfg.configured,
+                        cu_cap,
+                        transfer_cap,
+                    ),
+                    decision: initial_decision,
+                    last_checked: None,
+                }),
+                refresh_lock: Mutex::new(()),
+                invalidated: AtomicBool::new(false),
+                read_rr: AtomicUsize::new(0),
+                writer_switch_notify: Arc::new(Notify::new()),
+            }),
+        };
+
+        router.refresh(true).await;
+        router.spawn_monitor();
+        Some(router)
+    }
+
+    fn spawn_monitor(&self) {
+        let router = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                router.refresh(true).await;
+            }
+        });
+    }
+
+    pub fn writer_switch_notify(&self) -> Arc<Notify> {
+        self.inner.writer_switch_notify.clone()
+    }
+
+    pub fn report_db_error(&self, err_msg: &str) {
+        if is_neon_failover_error_msg(err_msg) {
+            self.inner.invalidated.store(true, Ordering::Release);
+            let router = self.clone();
+            tokio::spawn(async move {
+                router.refresh(true).await;
+            });
+        }
+    }
+
+    async fn evaluate_node(
+        &self,
+        role: NeonNodeRole,
+        current_writer: NeonNodeRole,
+        existing_pooled_url: Option<String>,
+        existing_unpooled_url: Option<String>,
+        existing_pool: Option<PgPool>,
+    ) -> DualNeonNodeRuntime {
+        let cfg = load_node_config(role);
+        let cu_cap = configured_cu_cap_hours();
+        let transfer_cap = configured_transfer_cap_gb();
+        let watermark = configured_watermark_ratio();
+        let mut rt = DualNeonNodeRuntime::new(role, cfg.configured, cu_cap, transfer_cap);
+        rt.pooled_url = existing_pooled_url.or_else(|| cfg.explicit_pooled_url.clone());
+        rt.unpooled_url = existing_unpooled_url.or_else(|| cfg.explicit_unpooled_url.clone());
+        rt.pooled_pool = existing_pool;
+
+        if !cfg.configured {
+            return rt;
+        }
+
+        let mut project_id = cfg.explicit_project_id.clone();
+        let mut endpoint_state: Option<String> = None;
+
+        if let Some(api_key) = cfg.api_key.as_deref() {
+            match resolve_neon_project_json(&self.inner.http, &cfg, api_key).await {
+                Ok(proj) => {
+                    if let Some(id) = proj.get("id").and_then(|v| v.as_str()) {
+                        project_id = Some(id.to_string());
+                    }
+                    let usage = parse_neon_usage(&proj, cu_cap, transfer_cap);
+                    rt.status.compute_hours_used = usage.compute_hours_used;
+                    rt.status.compute_hours_cap = usage.compute_hours_cap;
+                    rt.status.compute_usage_ratio = usage.compute_usage_ratio;
+                    rt.status.data_transfer_gb_used = usage.data_transfer_gb_used;
+                    rt.status.data_transfer_gb_cap = usage.data_transfer_gb_cap;
+                    rt.status.data_transfer_usage_ratio = usage.data_transfer_usage_ratio;
+                }
+                Err(err) => {
+                    rt.status.last_error = Some(err);
+                }
+            }
+
+            if let Some(pid) = project_id.as_deref() {
+                let need_pooled = rt.pooled_url.is_none();
+                let need_unpooled = rt.unpooled_url.is_none();
+                let (api_pooled, api_unpooled, api_state) = resolve_neon_branch_uris(
+                    &self.inner.http,
+                    &cfg,
+                    api_key,
+                    pid,
+                    need_pooled,
+                    need_unpooled,
+                )
+                .await;
+                if rt.pooled_url.is_none() {
+                    rt.pooled_url = api_pooled;
+                }
+                if rt.unpooled_url.is_none() {
+                    rt.unpooled_url = api_unpooled;
+                }
+                endpoint_state = api_state;
+            }
+        }
+
+        if rt.pooled_url.is_none() {
+            rt.pooled_url = rt.unpooled_url.clone();
+        }
+        if rt.unpooled_url.is_none() {
+            if let Some(p) = rt.pooled_url.as_deref() {
+                rt.unpooled_url = derive_unpooled_url(p);
+            }
+        }
+
+        rt.status.host = rt
+            .unpooled_url
+            .as_deref()
+            .or(rt.pooled_url.as_deref())
+            .and_then(extract_host);
+        rt.status.endpoint_state = endpoint_state.clone();
+        rt.status.within_budget = rt.status.compute_usage_ratio < watermark
+            && rt.status.data_transfer_usage_ratio < watermark;
+
+        let suspended_by_api = matches!(
+            endpoint_state.as_deref(),
+            Some("disabled" | "broken" | "suspended")
+        );
+        let mut reachable = (rt.pooled_url.is_some() || rt.unpooled_url.is_some()) && !suspended_by_api;
+
+        // Avoid waking standby nodes unnecessarily when Neon API metadata is active; probe active writer or env-only configs.
+        if reachable && (cfg.api_key.is_none() || role == current_writer) {
+            if let Some(probe_url) = rt.pooled_url.as_deref().or(rt.unpooled_url.as_deref()) {
+                let pool_opt = if let Some(p) = rt.pooled_pool.clone() {
+                    Some(p)
+                } else {
+                    PgPoolOptions::new()
+                        .max_connections(10)
+                        .min_connections(0)
+                        .idle_timeout(Some(Duration::from_secs(30)))
+                        .acquire_timeout(Duration::from_secs(8))
+                        .connect_lazy(probe_url)
+                        .ok()
+                };
+                if let Some(pool) = pool_opt {
+                    match sqlx::query("SELECT 1").execute(&pool).await {
+                        Ok(_) => {
+                            reachable = true;
+                            rt.pooled_pool = Some(pool);
+                        }
+                        Err(err) => {
+                            reachable = false;
+                            rt.status.last_error = Some(err.to_string());
+                        }
+                    }
+                } else {
+                    reachable = false;
+                }
+            }
+        }
+
+        rt.status.reachable = reachable;
+        rt
+    }
+
+    pub async fn refresh(&self, force: bool) {
+        if !force && !self.inner.invalidated.load(Ordering::Acquire) {
+            let guard = self.inner.state.read().await;
+            if guard
+                .last_checked
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+        }
+
+        let _lock = self.inner.refresh_lock.lock().await;
+        if !force && !self.inner.invalidated.swap(false, Ordering::AcqRel) {
+            let guard = self.inner.state.read().await;
+            if guard
+                .last_checked
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+        } else {
+            self.inner.invalidated.store(false, Ordering::Release);
+        }
+
+        let (prev_writer, p_pooled, p_unpooled, p_pool, b_pooled, b_unpooled, b_pool) = {
+            let guard = self.inner.state.read().await;
+            (
+                guard.decision.active_writer,
+                guard.primary.pooled_url.clone(),
+                guard.primary.unpooled_url.clone(),
+                guard.primary.pooled_pool.clone(),
+                guard.backup.pooled_url.clone(),
+                guard.backup.unpooled_url.clone(),
+                guard.backup.pooled_pool.clone(),
+            )
+        };
+
+        let (next_primary, next_backup) = tokio::join!(
+            self.evaluate_node(
+                NeonNodeRole::Primary,
+                prev_writer,
+                p_pooled,
+                p_unpooled,
+                p_pool
+            ),
+            self.evaluate_node(
+                NeonNodeRole::Backup,
+                prev_writer,
+                b_pooled,
+                b_unpooled,
+                b_pool
+            ),
+        );
+
+        let decision = select_dual_neon_routing(
+            &next_primary.status,
+            &next_backup.status,
+            prev_writer,
+            configured_watermark_ratio(),
+            configured_read_strategy(),
+            configured_pin_override(),
+        );
+
+        let writer_switched = prev_writer != decision.active_writer;
+        let next_writer = decision.active_writer;
+        let reason_copy = decision.reason.clone();
+        let backup_unpooled_for_guard = next_backup.unpooled_url.clone();
+
+        {
+            let mut guard = self.inner.state.write().await;
+            guard.primary = next_primary;
+            guard.backup = next_backup;
+            guard.decision = decision;
+            guard.last_checked = Some(Instant::now());
+        }
+
+        if writer_switched {
+            eprintln!(
+                "[DualNeon] Switching active database writer {} -> {}: {}",
+                prev_writer.as_str(),
+                next_writer.as_str(),
+                reason_copy
+            );
+            self.inner.writer_switch_notify.notify_waiters();
+            if next_writer == NeonNodeRole::Backup {
+                if let Some(unpooled) = backup_unpooled_for_guard {
+                    tokio::spawn(async move {
+                        disable_standby_subscriptions_best_effort(&unpooled).await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn get_or_init_node_pool(&self, role: NeonNodeRole) -> Option<PgPool> {
+        {
+            let guard = self.inner.state.read().await;
+            let node = match role {
+                NeonNodeRole::Primary => &guard.primary,
+                NeonNodeRole::Backup => &guard.backup,
+            };
+            if let Some(pool) = &node.pooled_pool {
+                return Some(pool.clone());
+            }
+        }
+
+        let mut guard = self.inner.state.write().await;
+        let node = match role {
+            NeonNodeRole::Primary => &mut guard.primary,
+            NeonNodeRole::Backup => &mut guard.backup,
+        };
+        if let Some(pool) = &node.pooled_pool {
+            return Some(pool.clone());
+        }
+        let url = node
+            .pooled_url
+            .as_deref()
+            .or(node.unpooled_url.as_deref())?;
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .min_connections(0)
+            .idle_timeout(Some(Duration::from_secs(30)))
+            .acquire_timeout(Duration::from_secs(8))
+            .connect_lazy(url)
+            .ok()?;
+        node.pooled_pool = Some(pool.clone());
+        Some(pool)
+    }
+
+    pub async fn writer_pool(&self) -> Option<PgPool> {
+        self.refresh(false).await;
+        let writer = {
+            let guard = self.inner.state.read().await;
+            guard.decision.active_writer
+        };
+        self.get_or_init_node_pool(writer).await
+    }
+
+    pub async fn reader_pool(&self) -> Option<PgPool> {
+        self.refresh(false).await;
+        let picked = {
+            let guard = self.inner.state.read().await;
+            let nodes = &guard.decision.read_nodes;
+            if nodes.is_empty() {
+                guard.decision.active_writer
+            } else {
+                let idx = self.inner.read_rr.fetch_add(1, Ordering::Relaxed) % nodes.len();
+                nodes[idx]
+            }
+        };
+        match self.get_or_init_node_pool(picked).await {
+            Some(p) => Some(p),
+            None => self.writer_pool().await,
+        }
+    }
+
+    pub async fn active_unpooled_url(&self) -> Option<String> {
+        self.refresh(false).await;
+        let guard = self.inner.state.read().await;
+        let node = match guard.decision.active_writer {
+            NeonNodeRole::Primary => &guard.primary,
+            NeonNodeRole::Backup => &guard.backup,
+        };
+        node.unpooled_url.clone().or_else(|| node.pooled_url.clone())
+    }
+
+    pub async fn active_migration_pool(&self) -> Option<PgPool> {
+        let url = self.active_unpooled_url().await?;
+        PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .ok()
+    }
+
+    pub async fn snapshot(&self) -> DualNeonSnapshot {
+        let guard = self.inner.state.read().await;
+        DualNeonSnapshot {
+            active_writer: guard.decision.active_writer,
+            read_strategy: guard.decision.read_strategy,
+            read_nodes: guard.decision.read_nodes.clone(),
+            watermark_ratio: guard.decision.watermark_ratio,
+            failed_over: guard.decision.failed_over,
+            reason: guard.decision.reason.clone(),
+            primary: guard.primary.status.clone(),
+            backup: guard.backup.status.clone(),
+        }
+    }
+}
+
+async fn disable_standby_subscriptions_best_effort(unpooled_url: &str) {
+    let Ok(pool) = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(6))
+        .connect(unpooled_url)
+        .await
+    else {
+        return;
+    };
+    if let Ok(names) = sqlx::query_scalar::<_, String>(
+        "SELECT subname FROM pg_subscription WHERE subenabled = TRUE",
+    )
+    .fetch_all(&pool)
+    .await
+    {
+        for name in names {
+            let escaped = name.replace('"', "\"\"");
+            let sql = format!("ALTER SUBSCRIPTION \"{escaped}\" DISABLE");
+            let _ = sqlx::query(&sql).execute(&pool).await;
+        }
+    }
+    pool.close().await;
 }
 
 /// Opens a SQLx transaction with transaction-local `app.current_did_peer` and `app.current_persona_did`
@@ -4125,7 +5301,8 @@ pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
 mod tests {
     use super::{
         build_did_peer_4_pair, build_rls_statements, is_credential_only_provider,
-        mint_did_peer_keypair,
+        mint_did_peer_keypair, parse_neon_usage, select_dual_neon_routing, NeonNodeRole,
+        NeonNodeTelemetry, NeonReadStrategy,
     };
 
     #[test]
@@ -4414,5 +5591,89 @@ mod tests {
             .bind(&bob_did)
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn dual_neon_routing_promotes_backup_at_watermark_and_splits_healthy_reads() {
+        let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
+        let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
+
+        primary.compute_hours_used = 40.0;
+        primary.compute_usage_ratio = 0.40;
+        primary.within_budget = true;
+
+        backup.compute_hours_used = 0.14;
+        backup.compute_usage_ratio = 0.0014;
+        backup.within_budget = true;
+
+        let balanced = select_dual_neon_routing(
+            &primary,
+            &backup,
+            NeonNodeRole::Primary,
+            0.95,
+            NeonReadStrategy::Balanced,
+            None,
+        );
+        assert_eq!(balanced.active_writer, NeonNodeRole::Primary);
+        assert!(!balanced.failed_over);
+        assert_eq!(
+            balanced.read_nodes,
+            vec![NeonNodeRole::Primary, NeonNodeRole::Backup]
+        );
+
+        let writer_first = select_dual_neon_routing(
+            &primary,
+            &backup,
+            NeonNodeRole::Primary,
+            0.95,
+            NeonReadStrategy::WriterFirst,
+            None,
+        );
+        assert_eq!(writer_first.read_nodes, vec![NeonNodeRole::Primary]);
+
+        primary.compute_hours_used = 98.59;
+        primary.compute_usage_ratio = 0.9859;
+        primary.within_budget = false;
+
+        let cutover = select_dual_neon_routing(
+            &primary,
+            &backup,
+            NeonNodeRole::Primary,
+            0.95,
+            NeonReadStrategy::Balanced,
+            None,
+        );
+        assert_eq!(cutover.active_writer, NeonNodeRole::Backup);
+        assert!(cutover.failed_over);
+        assert_eq!(cutover.read_nodes, vec![NeonNodeRole::Backup]);
+
+        // Sticky on backup even if primary appears within budget later until failover or restart
+        primary.compute_hours_used = 10.0;
+        primary.compute_usage_ratio = 0.10;
+        primary.within_budget = true;
+        let sticky = select_dual_neon_routing(
+            &primary,
+            &backup,
+            cutover.active_writer,
+            0.95,
+            NeonReadStrategy::Balanced,
+            None,
+        );
+        assert_eq!(sticky.active_writer, NeonNodeRole::Backup);
+    }
+
+    #[test]
+    fn parse_neon_usage_reads_project_seconds_and_defaults_free_tier_cap() {
+        let json = serde_json::json!({
+            "project": {
+                "id": "curly-pine-66858617",
+                "compute_time_seconds": 354920,
+                "data_transfer_bytes": 2584605497_u64
+            }
+        });
+        let usage = parse_neon_usage(&json, 100.0, 5.0);
+        assert!((usage.compute_hours_used - 98.588).abs() < 0.01);
+        assert!((usage.compute_usage_ratio - 0.98588).abs() < 0.001);
+        assert!(usage.data_transfer_gb_used > 2.4 && usage.data_transfer_gb_used < 2.5);
     }
 }

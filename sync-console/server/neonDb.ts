@@ -114,6 +114,132 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   openHelpPanels: {},
 };
 
+export type NeonNodeRole = 'primary' | 'backup';
+export type NeonReadStrategy = 'balanced' | 'writer-first';
+
+export interface NeonNodeConfig {
+  role: NeonNodeRole;
+  configured: boolean;
+  apiKey: string | null;
+  explicitProjectId: string | null;
+  branchName: string;
+  databaseName: string;
+  roleNameOverride: string | null;
+  explicitPooledUrl: string | null;
+  explicitUnpooledUrl: string | null;
+}
+
+export interface NeonNodeStatus {
+  role: NeonNodeRole;
+  configured: boolean;
+  projectId: string | null;
+  projectName: string | null;
+  orgId: string | null;
+  host: string | null;
+  database: string | null;
+  source: string;
+  endpointState: string | null;
+  computeTimeSeconds: number;
+  activeTimeSeconds: number;
+  dataTransferBytes: number;
+  computeHoursUsed: number;
+  computeHoursCap: number;
+  computeUsageRatio: number;
+  dataTransferGbUsed: number;
+  dataTransferGbCap: number;
+  dataTransferUsageRatio: number;
+  withinBudget: boolean;
+  reachable: boolean;
+  eligible: boolean;
+  consumptionPeriodStart: string | null;
+  consumptionPeriodEnd: string | null;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+}
+
+export interface DualNeonRoutingDecision {
+  activeWriter: NeonNodeRole;
+  readNodes: NeonNodeRole[];
+  readStrategy: NeonReadStrategy;
+  watermarkRatio: number;
+  failedOver: boolean;
+  reason: string;
+}
+
+export interface DualNeonDiagnostics {
+  activeWriter: NeonNodeRole;
+  readStrategy: NeonReadStrategy;
+  readNodes: NeonNodeRole[];
+  watermarkRatio: number;
+  failedOver: boolean;
+  reason: string;
+  lastPulseAt: string | null;
+  lastPulseStatus: string | null;
+  primary: NeonNodeStatus;
+  backup: NeonNodeStatus;
+}
+
+export interface NeonPulseDbResult {
+  database: string;
+  subscriptions: string[];
+  lagBytesBefore: number | null;
+  lagBytesAfter: number | null;
+  sequencesSynced: number;
+  skipped: boolean;
+  skipReason?: string;
+  error?: string;
+}
+
+export interface NeonPulseSyncReport {
+  ok: boolean;
+  executedAt: string;
+  activeWriter: NeonNodeRole;
+  skipped: boolean;
+  reason: string;
+  databases: NeonPulseDbResult[];
+}
+
+interface NodePoolBundle {
+  pooledUrl: string | null;
+  unpooledUrl: string | null;
+  source: NeonConnectionDiagnostics['source'];
+  pooledPool: Pool | null;
+  unpooledPool: Pool | null;
+  lastStatus: NeonNodeStatus | null;
+}
+
+const nodeBundles: Record<NeonNodeRole, NodePoolBundle> = {
+  primary: {
+    pooledUrl: null,
+    unpooledUrl: null,
+    source: 'none',
+    pooledPool: null,
+    unpooledPool: null,
+    lastStatus: null,
+  },
+  backup: {
+    pooledUrl: null,
+    unpooledUrl: null,
+    source: 'none',
+    pooledPool: null,
+    unpooledPool: null,
+    lastStatus: null,
+  },
+};
+
+let currentActiveWriter: NeonNodeRole = 'primary';
+let currentReadStrategy: NeonReadStrategy = 'balanced';
+let currentReadNodes: NeonNodeRole[] = ['primary'];
+let readRobinCounter = 0;
+let coordinatorRefreshPromise: Promise<DualNeonDiagnostics> | null = null;
+let coordinatorCachedDiagnostics: DualNeonDiagnostics | null = null;
+let coordinatorCacheExpiresAtMs = 0;
+let lastPulseAtIso: string | null = null;
+let lastPulseStatusMsg: string | null = null;
+let pulseSchedulerTimer: ReturnType<typeof setInterval> | null = null;
+let pulseInFlightPromise: Promise<NeonPulseSyncReport> | null = null;
+const failoverListeners = new Set<(nextRole: NeonNodeRole, prevRole: NeonNodeRole, reason: string) => void>();
+
 let resolvedPoolPromise: Promise<Pool | null> | null = null;
 let cachedPool: Pool | null = null;
 let testPoolOverride: Pool | null = null;
@@ -128,6 +254,31 @@ let workspaceHeadsSchemaReady = false;
 let memoryLessonsSchemaReady = false;
 let toolUpgradesSchemaReady = false;
 let memoryOpEventsSchemaReady = false;
+
+function invalidateSchemaCachesOnSwitch(): void {
+  cachedPool = null;
+  resolvedPoolPromise = null;
+  cachedUnpooledPool = null;
+  resolvedUnpooledPoolPromise = null;
+  cachedUnpooledUrl = null;
+  resolvedUnpooledUrlPromise = null;
+  cachedPgVersion = null;
+  settingsSchemaReady = false;
+  baselinesSchemaReady = false;
+  workspaceHeadsSchemaReady = false;
+  memoryLessonsSchemaReady = false;
+  toolUpgradesSchemaReady = false;
+  memoryOpEventsSchemaReady = false;
+}
+
+export function onDualNeonWriterFailover(
+  listener: (nextRole: NeonNodeRole, prevRole: NeonNodeRole, reason: string) => void
+): () => void {
+  failoverListeners.add(listener);
+  return () => {
+    failoverListeners.delete(listener);
+  };
+}
 
 export function resolveWorkspaceId(rootDir?: string): string {
   const explicit = process.env.SYNC_CONSOLE_WORKSPACE_ID?.trim();
@@ -156,6 +307,10 @@ export function resolveWorkspaceId(rootDir?: string): string {
   return `ws-${crypto.createHash('sha1').update(targetRoot).digest('hex').slice(0, 12)}`;
 }
 
+export function hasSyncTestPoolOverrides(): boolean {
+  return Boolean(testPoolOverride || testUnpooledPoolOverride);
+}
+
 export function __setSyncNeonPoolForTests(pool: Pool | null): void {
   testPoolOverride = pool;
   if (!pool) {
@@ -176,8 +331,32 @@ export function __setSyncNeonUnpooledPoolForTests(pool: Pool | null): void {
 export function __resetSyncBaselineTestState(): void {
   testPoolOverride = null;
   testUnpooledPoolOverride = null;
+  cachedPool = null;
+  resolvedPoolPromise = null;
+  cachedUnpooledPool = null;
+  resolvedUnpooledPoolPromise = null;
   cachedUnpooledUrl = null;
   resolvedUnpooledUrlPromise = null;
+  cachedPgVersion = null;
+  currentActiveWriter = 'primary';
+  currentReadStrategy = 'balanced';
+  currentReadNodes = ['primary'];
+  readRobinCounter = 0;
+  coordinatorRefreshPromise = null;
+  coordinatorCachedDiagnostics = null;
+  coordinatorCacheExpiresAtMs = 0;
+  lastPulseAtIso = null;
+  lastPulseStatusMsg = null;
+  for (const role of ['primary', 'backup'] as const) {
+    nodeBundles[role] = {
+      pooledUrl: null,
+      unpooledUrl: null,
+      source: 'none',
+      pooledPool: null,
+      unpooledPool: null,
+      lastStatus: null,
+    };
+  }
   baselinesSchemaReady = false;
   workspaceHeadsSchemaReady = false;
   settingsSchemaReady = false;
@@ -186,8 +365,720 @@ export function __resetSyncBaselineTestState(): void {
   memoryOpEventsSchemaReady = false;
 }
 
-export function deriveUnpooledConnectionString(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
+export function parseNeonQuotaAndUsage(
+  projectJson: Record<string, unknown> | null | undefined,
+  defaultCuCapHours = 100,
+  defaultTransferCapGb = 5
+): {
+  computeTimeSeconds: number;
+  activeTimeSeconds: number;
+  dataTransferBytes: number;
+  computeHoursUsed: number;
+  computeHoursCap: number;
+  computeUsageRatio: number;
+  dataTransferGbUsed: number;
+  dataTransferGbCap: number;
+  dataTransferUsageRatio: number;
+  consumptionPeriodStart: string | null;
+  consumptionPeriodEnd: string | null;
+} {
+  const proj =
+    projectJson && typeof projectJson.project === 'object' && projectJson.project
+      ? (projectJson.project as Record<string, unknown>)
+      : projectJson || {};
+
+  const computeTimeSeconds = Math.max(0, Number(proj.compute_time_seconds ?? 0) || 0);
+  const activeTimeSeconds = Math.max(0, Number(proj.active_time_seconds ?? 0) || 0);
+  const dataTransferBytes = Math.max(0, Number(proj.data_transfer_bytes ?? 0) || 0);
+
+  const settings =
+    proj.settings && typeof proj.settings === 'object'
+      ? (proj.settings as Record<string, unknown>)
+      : null;
+  const quota =
+    settings?.quota && typeof settings.quota === 'object'
+      ? (settings.quota as Record<string, unknown>)
+      : null;
+
+  const quotaComputeSecs = Number(quota?.compute_time_seconds ?? 0);
+  const computeHoursCap =
+    Number.isFinite(quotaComputeSecs) && quotaComputeSecs > 0
+      ? Math.min(defaultCuCapHours, quotaComputeSecs / 3600)
+      : defaultCuCapHours;
+  const quotaTransferBytes = Number(quota?.data_transfer_bytes ?? 0);
+  const dataTransferGbCap =
+    Number.isFinite(quotaTransferBytes) && quotaTransferBytes > 0
+      ? Math.min(defaultTransferCapGb, quotaTransferBytes / (1024 ** 3))
+      : defaultTransferCapGb;
+
+  const computeHoursUsed = computeTimeSeconds / 3600;
+  const dataTransferGbUsed = dataTransferBytes / (1024 ** 3);
+
+  return {
+    computeTimeSeconds,
+    activeTimeSeconds,
+    dataTransferBytes,
+    computeHoursUsed,
+    computeHoursCap,
+    computeUsageRatio: computeHoursCap > 0 ? computeHoursUsed / computeHoursCap : 0,
+    dataTransferGbUsed,
+    dataTransferGbCap,
+    dataTransferUsageRatio: dataTransferGbCap > 0 ? dataTransferGbUsed / dataTransferGbCap : 0,
+    consumptionPeriodStart:
+      typeof proj.consumption_period_start === 'string' ? proj.consumption_period_start : null,
+    consumptionPeriodEnd:
+      typeof proj.consumption_period_end === 'string' ? proj.consumption_period_end : null,
+  };
+}
+
+export function selectDualNeonRouting(params: {
+  primary: NeonNodeStatus;
+  backup: NeonNodeStatus;
+  currentWriter: NeonNodeRole;
+  watermarkRatio?: number;
+  readStrategy?: NeonReadStrategy;
+  pinOverride?: NeonNodeRole | null;
+}): DualNeonRoutingDecision {
+  const watermarkRatio =
+    typeof params.watermarkRatio === 'number' && params.watermarkRatio > 0 && params.watermarkRatio <= 1
+      ? params.watermarkRatio
+      : 0.95;
+  const readStrategy: NeonReadStrategy =
+    params.readStrategy === 'writer-first' ? 'writer-first' : 'balanced';
+
+  const statusMap: Record<NeonNodeRole, NeonNodeStatus> = {
+    primary: params.primary,
+    backup: params.backup,
+  };
+
+  const isEligible = (s: NeonNodeStatus): boolean => s.configured && s.reachable && s.withinBudget;
+
+  let activeWriter: NeonNodeRole = params.currentWriter;
+  let failedOver = false;
+  let reason = 'Retaining healthy within-budget writer';
+
+  if (params.pinOverride && statusMap[params.pinOverride].configured && statusMap[params.pinOverride].reachable) {
+    activeWriter = params.pinOverride;
+    failedOver = activeWriter !== 'primary';
+    reason = `Pinned writer override selected (${activeWriter})`;
+  } else {
+    const cur = statusMap[params.currentWriter];
+    const otherRole: NeonNodeRole = params.currentWriter === 'primary' ? 'backup' : 'primary';
+    const other = statusMap[otherRole];
+
+    if (isEligible(cur)) {
+      activeWriter = params.currentWriter;
+      failedOver = activeWriter !== 'primary';
+      reason = `Active writer ${activeWriter} healthy (${(cur.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+    } else if (isEligible(other)) {
+      activeWriter = otherRole;
+      failedOver = activeWriter !== 'primary';
+      const triggerCause = !cur.reachable
+        ? 'unreachable'
+        : !cur.withinBudget
+          ? `usage ${(cur.computeUsageRatio * 100).toFixed(1)}% >= ${(watermarkRatio * 100).toFixed(0)}% watermark`
+          : 'unconfigured';
+      reason = `Promoted ${otherRole} (${(other.computeUsageRatio * 100).toFixed(1)}% used) because ${params.currentWriter} is ${triggerCause}`;
+    } else if (cur.configured && cur.reachable) {
+      activeWriter = params.currentWriter;
+      failedOver = activeWriter !== 'primary';
+      reason = `Staying on reachable ${activeWriter} (standby unavailable or over watermark)`;
+    } else if (other.configured && other.reachable) {
+      activeWriter = otherRole;
+      failedOver = activeWriter !== 'primary';
+      reason = `Failover to reachable ${otherRole} (${params.currentWriter} unreachable)`;
+    } else {
+      activeWriter = params.primary.configured ? 'primary' : params.backup.configured ? 'backup' : 'primary';
+      failedOver = activeWriter !== 'primary';
+      reason = `Fallback to configured node ${activeWriter}`;
+    }
+  }
+
+  let readNodes: NeonNodeRole[];
+  if (readStrategy === 'writer-first') {
+    readNodes = [activeWriter];
+  } else {
+    const healthyBudgetNodes = (['primary', 'backup'] as const).filter((r) => isEligible(statusMap[r]));
+    if (healthyBudgetNodes.length > 0) {
+      readNodes = healthyBudgetNodes;
+    } else {
+      const reachableNodes = (['primary', 'backup'] as const).filter(
+        (r) => statusMap[r].configured && statusMap[r].reachable
+      );
+      readNodes = reachableNodes.length > 0 ? reachableNodes : [activeWriter];
+    }
+  }
+
+  return {
+    activeWriter,
+    readNodes,
+    readStrategy,
+    watermarkRatio,
+    failedOver,
+    reason,
+  };
+}
+
+function getConfiguredCuCapHours(): number {
+  const raw = Number(process.env.NEON_MONTHLY_CU_CAP);
+  return Number.isFinite(raw) && raw > 0 ? raw : 100;
+}
+
+function getConfiguredTransferCapGb(): number {
+  const raw = Number(process.env.NEON_TRANSFER_GB_CAP);
+  return Number.isFinite(raw) && raw > 0 ? raw : 5;
+}
+
+function getConfiguredFailoverWatermark(): number {
+  const raw = Number(process.env.NEON_FAILOVER_WATERMARK);
+  return Number.isFinite(raw) && raw > 0 && raw <= 1 ? raw : 0.95;
+}
+
+function getConfiguredReadStrategy(): NeonReadStrategy {
+  const raw = process.env.EXONOVEL_DB_READ_STRATEGY?.trim().toLowerCase();
+  return raw === 'writer-first' ? 'writer-first' : 'balanced';
+}
+
+function getNodeConfig(role: NeonNodeRole): NeonNodeConfig {
+  if (role === 'primary') {
+    const apiKey = process.env.NEON_API_KEY?.trim() || null;
+    const explicitProjectId = process.env.NEON_PROJECT_ID?.trim() || null;
+    const branchName = process.env.NEON_BRANCH_NAME?.trim() || DEFAULT_NEON_BRANCH_NAME;
+    const databaseName = process.env.NEON_DATABASE_NAME?.trim() || DEFAULT_NEON_DATABASE_NAME;
+    const roleNameOverride = process.env.NEON_ROLE_NAME?.trim() || null;
+    const explicitPooledUrl = process.env.DATABASE_URL?.trim() || null;
+    const explicitUnpooledUrl =
+      process.env.DBOS_SYSTEM_DATABASE_URL?.trim() ||
+      process.env.DATABASE_URL_UNPOOLED?.trim() ||
+      null;
+    return {
+      role,
+      configured: Boolean(apiKey || explicitPooledUrl || explicitUnpooledUrl),
+      apiKey,
+      explicitProjectId,
+      branchName,
+      databaseName,
+      roleNameOverride,
+      explicitPooledUrl,
+      explicitUnpooledUrl,
+    };
+  }
+
+  const apiKey = process.env.NEON_API_KEY_BACKUP?.trim() || null;
+  const explicitProjectId = process.env.NEON_PROJECT_ID_BACKUP?.trim() || null;
+  const branchName = process.env.NEON_BRANCH_NAME_BACKUP?.trim() || 'main';
+  const databaseName =
+    process.env.NEON_DATABASE_NAME_BACKUP?.trim() ||
+    process.env.NEON_DATABASE_NAME?.trim() ||
+    DEFAULT_NEON_DATABASE_NAME;
+  const roleNameOverride = process.env.NEON_ROLE_NAME_BACKUP?.trim() || null;
+  const explicitPooledUrl = process.env.DATABASE_URL_BACKUP?.trim() || null;
+  const explicitUnpooledUrl =
+    process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim() ||
+    process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+    null;
+  return {
+    role,
+    configured: Boolean(apiKey || explicitPooledUrl || explicitUnpooledUrl),
+    apiKey,
+    explicitProjectId,
+    branchName,
+    databaseName,
+    roleNameOverride,
+    explicitPooledUrl,
+    explicitUnpooledUrl,
+  };
+}
+
+function makeEmptyNodeStatus(role: NeonNodeRole, configured: boolean): NeonNodeStatus {
+  const cuCap = getConfiguredCuCapHours();
+  const transferCap = getConfiguredTransferCapGb();
+  return {
+    role,
+    configured,
+    projectId: null,
+    projectName: null,
+    orgId: null,
+    host: null,
+    database: null,
+    source: 'none',
+    endpointState: null,
+    computeTimeSeconds: 0,
+    activeTimeSeconds: 0,
+    dataTransferBytes: 0,
+    computeHoursUsed: 0,
+    computeHoursCap: cuCap,
+    computeUsageRatio: 0,
+    dataTransferGbUsed: 0,
+    dataTransferGbCap: transferCap,
+    dataTransferUsageRatio: 0,
+    withinBudget: configured,
+    reachable: configured,
+    eligible: configured,
+    consumptionPeriodStart: null,
+    consumptionPeriodEnd: null,
+    lastCheckedAt: null,
+    lastError: null,
+  };
+}
+
+async function neonApiGetJson(
+  url: string,
+  apiKey: string
+): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+    },
+  });
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = null;
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+async function resolveProjectFromNeonApi(
+  cfg: NeonNodeConfig
+): Promise<{
+  project: Record<string, unknown> | null;
+  orgId: string | null;
+  error?: string;
+}> {
+  if (!cfg.apiKey) return { project: null, orgId: null };
+
+  if (cfg.explicitProjectId) {
+    const detailRes = await neonApiGetJson(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(cfg.explicitProjectId)}`,
+      cfg.apiKey
+    );
+    if (detailRes.ok && detailRes.data?.project && typeof detailRes.data.project === 'object') {
+      const proj = detailRes.data.project as Record<string, unknown>;
+      return {
+        project: proj,
+        orgId: typeof proj.org_id === 'string' ? proj.org_id : null,
+      };
+    }
+  }
+
+  // Try org-key-friendly direct /projects first; fall back to /users/me/organizations + ?org_id=...
+  let projectsRes = await neonApiGetJson('https://console.neon.tech/api/v2/projects', cfg.apiKey);
+  let orgId: string | null = null;
+
+  if (!projectsRes.ok && projectsRes.status === 400) {
+    const orgsRes = await neonApiGetJson(
+      'https://console.neon.tech/api/v2/users/me/organizations',
+      cfg.apiKey
+    );
+    const orgs = Array.isArray(orgsRes.data?.organizations)
+      ? (orgsRes.data.organizations as Array<Record<string, unknown>>)
+      : [];
+    const firstOrgId = typeof orgs[0]?.id === 'string' ? orgs[0].id : null;
+    if (firstOrgId) {
+      orgId = firstOrgId;
+      projectsRes = await neonApiGetJson(
+        `https://console.neon.tech/api/v2/projects?org_id=${encodeURIComponent(firstOrgId)}`,
+        cfg.apiKey
+      );
+    }
+  }
+
+  if (!projectsRes.ok) {
+    const fallbackProjectId = cfg.role === 'primary' ? DEFAULT_NEON_PROJECT_ID : null;
+    if (fallbackProjectId) {
+      const detailRes = await neonApiGetJson(
+        `https://console.neon.tech/api/v2/projects/${encodeURIComponent(fallbackProjectId)}`,
+        cfg.apiKey
+      );
+      if (detailRes.ok && detailRes.data?.project && typeof detailRes.data.project === 'object') {
+        const proj = detailRes.data.project as Record<string, unknown>;
+        return {
+          project: proj,
+          orgId: typeof proj.org_id === 'string' ? proj.org_id : orgId,
+        };
+      }
+    }
+    return {
+      project: null,
+      orgId,
+      error: `Neon projects API HTTP ${projectsRes.status}`,
+    };
+  }
+
+  const list = Array.isArray(projectsRes.data?.projects)
+    ? (projectsRes.data.projects as Array<Record<string, unknown>>)
+    : [];
+  const preferredName = (process.env.NEON_PROJECT_NAME?.trim() || 'ExoNovel').toLowerCase();
+  const picked =
+    (cfg.role === 'primary'
+      ? list.find((p) => p.id === DEFAULT_NEON_PROJECT_ID)
+      : undefined) ||
+    list.find((p) => typeof p.name === 'string' && p.name.trim().toLowerCase() === preferredName) ||
+    list[0] ||
+    null;
+  if (!picked || typeof picked.id !== 'string') {
+    return { project: null, orgId, error: 'No Neon projects found for API key' };
+  }
+
+  const detailRes = await neonApiGetJson(
+    `https://console.neon.tech/api/v2/projects/${encodeURIComponent(picked.id)}`,
+    cfg.apiKey
+  );
+  const fullProj =
+    detailRes.ok && detailRes.data?.project && typeof detailRes.data.project === 'object'
+      ? (detailRes.data.project as Record<string, unknown>)
+      : picked;
+  return {
+    project: fullProj,
+    orgId: typeof fullProj.org_id === 'string' ? fullProj.org_id : orgId,
+  };
+}
+
+async function resolveConnectionUriForProject(
+  cfg: NeonNodeConfig,
+  projectId: string,
+  pooled: boolean
+): Promise<{
+  uri: string | null;
+  branchId: string | null;
+  roleName: string | null;
+  endpointState: string | null;
+}> {
+  if (!cfg.apiKey) {
+    return { uri: null, branchId: null, roleName: null, endpointState: null };
+  }
+
+  const [branchesRes, endpointsRes] = await Promise.all([
+    neonApiGetJson(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/branches`,
+      cfg.apiKey
+    ),
+    neonApiGetJson(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/endpoints`,
+      cfg.apiKey
+    ),
+  ]);
+
+  const branches = Array.isArray(branchesRes.data?.branches)
+    ? (branchesRes.data.branches as Array<{ id: string; name: string; primary?: boolean; default?: boolean }>)
+    : [];
+  const targetBranch =
+    branches.find((b) => b.name === cfg.branchName) ||
+    branches.find((b) => b.primary) ||
+    branches.find((b) => b.default) ||
+    branches[0];
+  if (!targetBranch?.id) {
+    return { uri: null, branchId: null, roleName: null, endpointState: null };
+  }
+
+  const endpoints = Array.isArray(endpointsRes.data?.endpoints)
+    ? (endpointsRes.data.endpoints as Array<Record<string, unknown>>)
+    : [];
+  const matchingEndpoint =
+    endpoints.find((e) => e.branch_id === targetBranch.id) || endpoints[0] || null;
+  const endpointState =
+    typeof matchingEndpoint?.current_state === 'string' ? matchingEndpoint.current_state : null;
+
+  let roleName = cfg.roleNameOverride;
+  if (!roleName) {
+    const rolesRes = await neonApiGetJson(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/branches/${encodeURIComponent(targetBranch.id)}/roles`,
+      cfg.apiKey
+    );
+    const roles = Array.isArray(rolesRes.data?.roles)
+      ? (rolesRes.data.roles as Array<{ name?: string; protected?: boolean }>)
+      : [];
+    const roleNames = roles.map((r) => String(r.name || '')).filter(Boolean);
+    roleName =
+      roleNames.find((n) => n === DEFAULT_NEON_ROLE_NAME) ||
+      roleNames.find((n) => n === 'neondb_owner') ||
+      roles.find((r) => !r.protected && r.name)?.name ||
+      roleNames[0] ||
+      DEFAULT_NEON_ROLE_NAME;
+  }
+
+  const params = new URLSearchParams({
+    branch_id: targetBranch.id,
+    database_name: cfg.databaseName,
+    role_name: roleName,
+    pooled: pooled ? 'true' : 'false',
+  });
+  const uriRes = await neonApiGetJson(
+    `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/connection_uri?${params.toString()}`,
+    cfg.apiKey
+  );
+  const rawUri = typeof uriRes.data?.uri === 'string' ? uriRes.data.uri.trim() : '';
+  return {
+    uri: rawUri || null,
+    branchId: targetBranch.id,
+    roleName,
+    endpointState,
+  };
+}
+
+async function resolveConnectionStringFromNeonApi(
+  pooled = true,
+  role: NeonNodeRole = 'primary'
+): Promise<string | null> {
+  const cfg = getNodeConfig(role);
+  if (!cfg.apiKey) return null;
+  try {
+    const { project } = await resolveProjectFromNeonApi(cfg);
+    const projectId =
+      typeof project?.id === 'string'
+        ? project.id
+        : cfg.explicitProjectId || (role === 'primary' ? DEFAULT_NEON_PROJECT_ID : null);
+    if (!projectId) return null;
+    const resolved = await resolveConnectionUriForProject(cfg, projectId, pooled);
+    return resolved.uri;
+  } catch (err) {
+    console.error(`Failed to resolve Neon ${role} connection URI for Sync Console:`, err);
+    return null;
+  }
+}
+
+export function isNeonFailoverTriggerError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('compute time quota') ||
+    msg.includes('quota') ||
+    msg.includes('endpoint is disabled') ||
+    msg.includes('endpoint is suspended') ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('enotfound') ||
+    msg.includes('connection terminated') ||
+    msg.includes('57p01') ||
+    msg.includes('53300') ||
+    msg.includes('08006')
+  );
+}
+
+export function reportNeonQueryError(err: unknown): void {
+  if (isNeonFailoverTriggerError(err)) {
+    coordinatorCacheExpiresAtMs = 0;
+    coordinatorCachedDiagnostics = null;
+  }
+}
+
+async function evaluateNodeStatus(role: NeonNodeRole): Promise<NeonNodeStatus> {
+  const cfg = getNodeConfig(role);
+  const status = makeEmptyNodeStatus(role, cfg.configured);
+  if (!cfg.configured) {
+    return status;
+  }
+
+  const bundle = nodeBundles[role];
+  const cuCap = getConfiguredCuCapHours();
+  const transferCap = getConfiguredTransferCapGb();
+  const watermark = getConfiguredFailoverWatermark();
+
+  let projectId: string | null = cfg.explicitProjectId;
+  let endpointState: string | null = null;
+
+  if (cfg.apiKey) {
+    try {
+      const { project, orgId, error } = await resolveProjectFromNeonApi(cfg);
+      if (project) {
+        projectId = typeof project.id === 'string' ? project.id : projectId;
+        status.projectId = projectId;
+        status.projectName = typeof project.name === 'string' ? project.name : null;
+        status.orgId = orgId;
+        const usage = parseNeonQuotaAndUsage(project, cuCap, transferCap);
+        status.computeTimeSeconds = usage.computeTimeSeconds;
+        status.activeTimeSeconds = usage.activeTimeSeconds;
+        status.dataTransferBytes = usage.dataTransferBytes;
+        status.computeHoursUsed = usage.computeHoursUsed;
+        status.computeHoursCap = usage.computeHoursCap;
+        status.computeUsageRatio = usage.computeUsageRatio;
+        status.dataTransferGbUsed = usage.dataTransferGbUsed;
+        status.dataTransferGbCap = usage.dataTransferGbCap;
+        status.dataTransferUsageRatio = usage.dataTransferUsageRatio;
+        status.consumptionPeriodStart = usage.consumptionPeriodStart;
+        status.consumptionPeriodEnd = usage.consumptionPeriodEnd;
+      } else if (error) {
+        status.lastError = error;
+      }
+    } catch (err) {
+      status.lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // Ensure connection URLs for this node are populated without triggering unnecessary SQL wakeups
+  if (!bundle.pooledUrl) {
+    if (cfg.explicitPooledUrl) {
+      bundle.pooledUrl = cfg.explicitPooledUrl;
+      bundle.source = 'dbos_env';
+    } else if (cfg.apiKey && projectId) {
+      const resolved = await resolveConnectionUriForProject(cfg, projectId, true).catch(() => null);
+      if (resolved?.uri) {
+        bundle.pooledUrl = resolved.uri;
+        bundle.source = 'neon_api';
+        endpointState = resolved.endpointState;
+      }
+    } else if (cfg.explicitUnpooledUrl) {
+      bundle.pooledUrl = cfg.explicitUnpooledUrl;
+      bundle.source = 'unpooled_env';
+    }
+  }
+
+  if (!bundle.unpooledUrl) {
+    if (cfg.explicitUnpooledUrl) {
+      bundle.unpooledUrl = cfg.explicitUnpooledUrl;
+      if (bundle.source === 'none') {
+        bundle.source =
+          (role === 'primary'
+            ? process.env.DBOS_SYSTEM_DATABASE_URL?.trim()
+            : process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim())
+            ? 'dbos_env'
+            : 'unpooled_env';
+      }
+    } else if (cfg.apiKey && projectId) {
+      const resolved = await resolveConnectionUriForProject(cfg, projectId, false).catch(() => null);
+      if (resolved?.uri) {
+        bundle.unpooledUrl = resolved.uri;
+        bundle.source = 'neon_api';
+        endpointState = endpointState || resolved.endpointState;
+      }
+    }
+    if (!bundle.unpooledUrl && bundle.pooledUrl) {
+      bundle.unpooledUrl = deriveUnpooledConnectionString(bundle.pooledUrl);
+      if (bundle.source === 'none') bundle.source = 'derived_from_database_url';
+    }
+  }
+
+  const uriForHost = bundle.unpooledUrl || bundle.pooledUrl;
+  if (uriForHost) {
+    try {
+      const parsed = new URL(uriForHost);
+      status.host = parsed.hostname || null;
+      status.database = parsed.pathname ? parsed.pathname.replace(/^\/+/, '') || null : null;
+    } catch {
+      // Keep null host/database
+    }
+  }
+
+  status.source = bundle.source;
+  status.endpointState = endpointState;
+  status.withinBudget =
+    status.computeUsageRatio < watermark && status.dataTransferUsageRatio < watermark;
+
+  const suspendedByApi =
+    endpointState !== null &&
+    (endpointState === 'disabled' || endpointState === 'broken' || endpointState === 'suspended');
+
+  let reachable = Boolean(bundle.pooledUrl || bundle.unpooledUrl) && !suspendedByApi;
+
+  // Probe via SELECT 1 when API metadata isn't present or when this node is active writer
+  if (reachable && (!cfg.apiKey || role === currentActiveWriter)) {
+    const probeUrl = bundle.pooledUrl || bundle.unpooledUrl;
+    if (probeUrl) {
+      try {
+        const probePool =
+          bundle.pooledPool ||
+          new Pool({ connectionString: probeUrl, max: 2, idleTimeoutMillis: 15_000, connectionTimeoutMillis: 6000 });
+        if (!bundle.pooledPool) {
+          bundle.pooledPool = probePool;
+        }
+        await probePool.query('SELECT 1');
+        reachable = true;
+      } catch (err) {
+        reachable = false;
+        status.lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  status.reachable = reachable;
+  status.eligible = status.configured && status.reachable && status.withinBudget;
+  status.lastCheckedAt = new Date().toISOString();
+  bundle.lastStatus = status;
+  return status;
+}
+
+export async function refreshDualNeonCoordinator(force = false): Promise<DualNeonDiagnostics> {
+  if (!force && coordinatorCachedDiagnostics && Date.now() < coordinatorCacheExpiresAtMs) {
+    return coordinatorCachedDiagnostics;
+  }
+  if (!force && coordinatorRefreshPromise) {
+    return coordinatorRefreshPromise;
+  }
+
+  coordinatorRefreshPromise = (async () => {
+    const [primary, backup] = await Promise.all([
+      evaluateNodeStatus('primary'),
+      evaluateNodeStatus('backup'),
+    ]);
+
+    const pinRaw = process.env.EXONOVEL_ACTIVE_DB_NODE?.trim().toLowerCase();
+    const pinOverride: NeonNodeRole | null =
+      pinRaw === 'primary' || pinRaw === 'backup' ? pinRaw : null;
+
+    const decision = selectDualNeonRouting({
+      primary,
+      backup,
+      currentWriter: currentActiveWriter,
+      watermarkRatio: getConfiguredFailoverWatermark(),
+      readStrategy: getConfiguredReadStrategy(),
+      pinOverride,
+    });
+
+    const prevWriter = currentActiveWriter;
+    currentActiveWriter = decision.activeWriter;
+    currentReadStrategy = decision.readStrategy;
+    currentReadNodes = decision.readNodes;
+
+    if (prevWriter !== decision.activeWriter) {
+      console.warn(
+        `[DualNeon] Switching active database writer ${prevWriter} -> ${decision.activeWriter}: ${decision.reason}`
+      );
+      invalidateSchemaCachesOnSwitch();
+      for (const listener of failoverListeners) {
+        try {
+          listener(decision.activeWriter, prevWriter, decision.reason);
+        } catch {
+          // Listener errors are non-fatal
+        }
+      }
+      if (decision.activeWriter === 'backup') {
+        void ensureStandbySubscriptionsDisabled().catch(() => {});
+      }
+    }
+
+    const diagnostics: DualNeonDiagnostics = {
+      activeWriter: decision.activeWriter,
+      readStrategy: decision.readStrategy,
+      readNodes: decision.readNodes,
+      watermarkRatio: decision.watermarkRatio,
+      failedOver: decision.failedOver,
+      reason: decision.reason,
+      lastPulseAt: lastPulseAtIso,
+      lastPulseStatus: lastPulseStatusMsg,
+      primary,
+      backup,
+    };
+
+    coordinatorCachedDiagnostics = diagnostics;
+    coordinatorCacheExpiresAtMs = Date.now() + 60_000;
+    return diagnostics;
+  })();
+
+  try {
+    return await coordinatorRefreshPromise;
+  } finally {
+    coordinatorRefreshPromise = null;
+  }
+}
+
+export async function getDualNeonDiagnostics(force = false): Promise<DualNeonDiagnostics> {
+  return refreshDualNeonCoordinator(force);
+}
+
+export function deriveUnpooledConnectionString(pooledUrl: string): string | null {
+  const trimmed = pooledUrl.trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
@@ -197,94 +1088,52 @@ export function deriveUnpooledConnectionString(rawUrl: string): string | null {
     parsed.searchParams.delete('pgbouncer');
     return parsed.toString();
   } catch {
-    return trimmed.includes('-pooler.') ? trimmed.replace('-pooler.', '.') : trimmed;
-  }
-}
-
-async function resolveConnectionStringFromNeonApi(pooled = true): Promise<string | null> {
-  const neonKey = process.env.NEON_API_KEY?.trim();
-  if (!neonKey) return null;
-
-  const projectId = process.env.NEON_PROJECT_ID?.trim() || DEFAULT_NEON_PROJECT_ID;
-  const branchName = process.env.NEON_BRANCH_NAME?.trim() || DEFAULT_NEON_BRANCH_NAME;
-  const dbName = process.env.NEON_DATABASE_NAME?.trim() || DEFAULT_NEON_DATABASE_NAME;
-  const roleName = process.env.NEON_ROLE_NAME?.trim() || DEFAULT_NEON_ROLE_NAME;
-  const headers = {
-    Authorization: `Bearer ${neonKey}`,
-    Accept: 'application/json',
-  };
-
-  try {
-    const branchesRes = await fetch(
-      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/branches`,
-      { headers }
-    );
-    if (!branchesRes.ok) {
-      return null;
-    }
-    const branchesData = (await branchesRes.json()) as {
-      branches?: Array<{ id: string; name: string; primary?: boolean; default?: boolean }>;
-    };
-    const branches = branchesData.branches || [];
-    const targetBranch =
-      branches.find((b) => b.name === branchName) ||
-      branches.find((b) => b.primary) ||
-      branches.find((b) => b.default) ||
-      branches[0];
-    if (!targetBranch?.id) {
-      return null;
-    }
-
-    const params = new URLSearchParams({
-      branch_id: targetBranch.id,
-      database_name: dbName,
-      role_name: roleName,
-      pooled: pooled ? 'true' : 'false',
-    });
-    const uriRes = await fetch(
-      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/connection_uri?${params.toString()}`,
-      { headers }
-    );
-    if (!uriRes.ok) {
-      return null;
-    }
-    const uriData = (await uriRes.json()) as { uri?: string };
-    return typeof uriData.uri === 'string' && uriData.uri.trim() ? uriData.uri.trim() : null;
-  } catch (err) {
-    console.error('Failed to resolve Neon connection URI for Sync Console:', err);
     return null;
   }
 }
 
 export async function getSyncNeonUnpooledConnectionString(): Promise<string | null> {
-  const dbosEnv = process.env.DBOS_SYSTEM_DATABASE_URL?.trim();
-  if (dbosEnv) return dbosEnv;
+  const backupConfigured = Boolean(
+    process.env.NEON_API_KEY_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim()
+  );
 
-  const unpooledEnv = process.env.DATABASE_URL_UNPOOLED?.trim();
-  if (unpooledEnv) return unpooledEnv;
+  // Fast single-instance env precedence when backup is not configured (preserves unit test behavior)
+  if (!backupConfigured) {
+    const dbosEnv = process.env.DBOS_SYSTEM_DATABASE_URL?.trim();
+    if (dbosEnv) return dbosEnv;
 
-  if (cachedUnpooledUrl) return cachedUnpooledUrl;
+    const unpooledEnv = process.env.DATABASE_URL_UNPOOLED?.trim();
+    if (unpooledEnv) return unpooledEnv;
 
-  if (!resolvedUnpooledUrlPromise) {
-    resolvedUnpooledUrlPromise = (async () => {
-      const fromApi = await resolveConnectionStringFromNeonApi(false);
-      if (fromApi) {
-        cachedUnpooledUrl = fromApi;
-        return fromApi;
-      }
-      const pooledEnv = process.env.DATABASE_URL?.trim();
-      if (pooledEnv) {
-        const derived = deriveUnpooledConnectionString(pooledEnv);
-        if (derived) {
-          cachedUnpooledUrl = derived;
-          return derived;
+    if (cachedUnpooledUrl) return cachedUnpooledUrl;
+
+    if (!resolvedUnpooledUrlPromise) {
+      resolvedUnpooledUrlPromise = (async () => {
+        const fromApi = await resolveConnectionStringFromNeonApi(false, 'primary');
+        if (fromApi) {
+          cachedUnpooledUrl = fromApi;
+          return fromApi;
         }
-      }
-      resolvedUnpooledUrlPromise = null;
-      return null;
-    })();
+        const pooledEnv = process.env.DATABASE_URL?.trim();
+        if (pooledEnv) {
+          const derived = deriveUnpooledConnectionString(pooledEnv);
+          if (derived) {
+            cachedUnpooledUrl = derived;
+            return derived;
+          }
+        }
+        resolvedUnpooledUrlPromise = null;
+        return null;
+      })();
+    }
+    return resolvedUnpooledUrlPromise;
   }
-  return resolvedUnpooledUrlPromise;
+
+  await refreshDualNeonCoordinator(false);
+  return nodeBundles[currentActiveWriter].unpooledUrl;
 }
 
 export interface NeonConnectionDiagnostics {
@@ -293,9 +1142,30 @@ export interface NeonConnectionDiagnostics {
   source: 'dbos_env' | 'unpooled_env' | 'neon_api' | 'derived_from_database_url' | 'none';
   host: string | null;
   database: string | null;
+  activeNode?: NeonNodeRole;
 }
 
 export async function getNeonConnectionDiagnostics(): Promise<NeonConnectionDiagnostics> {
+  const backupConfigured = Boolean(
+    process.env.NEON_API_KEY_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim()
+  );
+  if (backupConfigured) {
+    const diag = await refreshDualNeonCoordinator(false);
+    const activeStatus = diag[diag.activeWriter];
+    const activeBundle = nodeBundles[diag.activeWriter];
+    return {
+      pooledConfigured: Boolean(activeBundle.pooledUrl || activeStatus.configured),
+      unpooledConfigured: Boolean(activeBundle.unpooledUrl),
+      source: activeBundle.source,
+      host: activeStatus.host,
+      database: activeStatus.database,
+      activeNode: diag.activeWriter,
+    };
+  }
+
   const dbosEnv = process.env.DBOS_SYSTEM_DATABASE_URL?.trim();
   const unpooledEnv = process.env.DATABASE_URL_UNPOOLED?.trim();
   const neonKey = process.env.NEON_API_KEY?.trim();
@@ -327,20 +1197,58 @@ export async function getNeonConnectionDiagnostics(): Promise<NeonConnectionDiag
     source,
     host,
     database,
+    activeNode: 'primary',
   };
+}
+
+function getOrCreateNodePool(role: NeonNodeRole, pooled: boolean): Pool | null {
+  const bundle = nodeBundles[role];
+  const existing = pooled ? bundle.pooledPool : bundle.unpooledPool;
+  if (existing) return existing;
+  const connStr = pooled ? bundle.pooledUrl : bundle.unpooledUrl;
+  if (!connStr) return null;
+  const pool = new Pool({
+    connectionString: connStr,
+    max: 5,
+    idleTimeoutMillis: 30_000,
+  });
+  pool.on('error', (err) => {
+    reportNeonQueryError(err);
+    console.warn(`Neon ${role} ${pooled ? 'pooled' : 'unpooled'} warning:`, err instanceof Error ? err.message : err);
+  });
+  if (pooled) bundle.pooledPool = pool;
+  else bundle.unpooledPool = pool;
+  return pool;
 }
 
 export async function getSyncNeonPool(): Promise<Pool | null> {
   if (testPoolOverride) {
     return testPoolOverride;
   }
+
+  const backupConfigured = Boolean(
+    process.env.NEON_API_KEY_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim()
+  );
+
+  if (backupConfigured) {
+    await refreshDualNeonCoordinator(false);
+    const pool = getOrCreateNodePool(currentActiveWriter, true);
+    if (pool) {
+      cachedPool = pool;
+      return pool;
+    }
+  }
+
   if (cachedPool) {
     return cachedPool;
   }
   if (!resolvedPoolPromise) {
     resolvedPoolPromise = (async () => {
       const directUrl = process.env.DATABASE_URL?.trim();
-      const connectionString = directUrl || (await resolveConnectionStringFromNeonApi(true));
+      const connectionString = directUrl || (await resolveConnectionStringFromNeonApi(true, 'primary'));
       if (!connectionString) {
         resolvedPoolPromise = null;
         return null;
@@ -351,6 +1259,7 @@ export async function getSyncNeonPool(): Promise<Pool | null> {
         idleTimeoutMillis: 30_000,
       });
       pool.on('error', (err) => {
+        reportNeonQueryError(err);
         console.warn('Neon pooled connection warning:', err instanceof Error ? err.message : err);
       });
       cachedPool = pool;
@@ -360,6 +1269,29 @@ export async function getSyncNeonPool(): Promise<Pool | null> {
   return resolvedPoolPromise;
 }
 
+export async function getSyncNeonReadPool(): Promise<Pool | null> {
+  if (testPoolOverride) {
+    return testPoolOverride;
+  }
+
+  const backupConfigured = Boolean(
+    process.env.NEON_API_KEY_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim()
+  );
+  if (!backupConfigured) {
+    return getSyncNeonPool();
+  }
+
+  const diag = await refreshDualNeonCoordinator(false);
+  const candidates = diag.readNodes.length > 0 ? diag.readNodes : [diag.activeWriter];
+  const idx = readRobinCounter % candidates.length;
+  readRobinCounter = (readRobinCounter + 1) % 1_000_000;
+  const pickedRole = candidates[idx] || diag.activeWriter;
+  return getOrCreateNodePool(pickedRole, true) || getSyncNeonPool();
+}
+
 export async function getSyncNeonUnpooledPool(): Promise<Pool | null> {
   if (testUnpooledPoolOverride) {
     return testUnpooledPoolOverride;
@@ -367,6 +1299,22 @@ export async function getSyncNeonUnpooledPool(): Promise<Pool | null> {
   if (testPoolOverride) {
     return testPoolOverride;
   }
+
+  const backupConfigured = Boolean(
+    process.env.NEON_API_KEY_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim()
+  );
+  if (backupConfigured) {
+    await refreshDualNeonCoordinator(false);
+    const pool = getOrCreateNodePool(currentActiveWriter, false);
+    if (pool) {
+      cachedUnpooledPool = pool;
+      return pool;
+    }
+  }
+
   if (cachedUnpooledPool) {
     return cachedUnpooledPool;
   }
@@ -383,6 +1331,7 @@ export async function getSyncNeonUnpooledPool(): Promise<Pool | null> {
         idleTimeoutMillis: 30_000,
       });
       pool.on('error', (err) => {
+        reportNeonQueryError(err);
         console.warn('Neon unpooled connection warning:', err instanceof Error ? err.message : err);
       });
       cachedUnpooledPool = pool;
@@ -402,7 +1351,7 @@ let cachedPgVersion: NeonPostgresVersionInfo | null = null;
 
 export async function getNeonPostgresVersion(): Promise<NeonPostgresVersionInfo | null> {
   if (cachedPgVersion) return cachedPgVersion;
-  const pool = await getSyncNeonPool();
+  const pool = await getSyncNeonReadPool();
   if (!pool) return null;
   try {
     const res = await pool.query<{
@@ -425,6 +1374,7 @@ export async function getNeonPostgresVersion(): Promise<NeonPostgresVersionInfo 
     };
     return cachedPgVersion;
   } catch (err) {
+    reportNeonQueryError(err);
     console.warn('Failed to query Neon PostgreSQL version:', err);
     return null;
   }
@@ -654,7 +1604,7 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
 
 export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs> {
   try {
-    const pool = await getSyncNeonPool();
+    const pool = await getSyncNeonReadPool();
     if (!pool) {
       return { ...DEFAULT_UI_PREFS };
     }
@@ -1012,7 +1962,7 @@ export async function getWorkspaceHeadFromDb(
   workspaceIdArg?: string,
   rootDir?: string
 ): Promise<{ headSha: string; treeCount: number; updatedAt: string } | null> {
-  const pool = await getSyncNeonPool();
+  const pool = await getSyncNeonReadPool();
   if (!pool) return null;
   await ensureWorkspaceHeadsTable(pool);
   const workspaceId = (workspaceIdArg || resolveWorkspaceId(rootDir)).trim() || 'default';
@@ -1139,7 +2089,7 @@ async function ensureMemoryLessonsTable(pool: Pool): Promise<void> {
 }
 
 export async function getMemoryLessonsFromDb(): Promise<MemoryLessonRecord[]> {
-  const pool = await getSyncNeonPool();
+  const pool = await getSyncNeonReadPool();
   if (!pool) return [];
   await ensureMemoryLessonsTable(pool);
   const res = await pool.query<{
@@ -1422,7 +2372,7 @@ export async function upsertToolUpgradeSnapshotInDb(record: ToolUpgradeRecord): 
 }
 
 export async function listToolUpgradesFromDb(): Promise<ToolUpgradeRecord[]> {
-  const pool = await getSyncNeonPool();
+  const pool = await getSyncNeonReadPool();
   if (!pool) return [];
   await ensureToolUpgradesSchema(pool);
   const res = await pool.query<{
@@ -1541,7 +2491,7 @@ export async function createToolUpgradeProposalInDb(input: {
 }
 
 export async function listToolUpgradeProposalsFromDb(): Promise<ToolUpgradeProposalRecord[]> {
-  const pool = await getSyncNeonPool();
+  const pool = await getSyncNeonReadPool();
   if (!pool) return [];
   await ensureToolUpgradesSchema(pool);
   const res = await pool.query<{
@@ -1640,6 +2590,8 @@ export interface MemoryOpEventRecord {
   status: string;
   durationMs: number;
   detail?: string;
+  toolBrand?: string | null;
+  toolVersion?: string | null;
 }
 
 export function buildMemoryOpEventKey(ev: {
@@ -1666,8 +2618,12 @@ async function ensureMemoryOpEventsSchema(pool: Pool): Promise<void> {
       target TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'ok',
       duration_ms INTEGER NOT NULL DEFAULT 0,
-      detail TEXT
+      detail TEXT,
+      tool_brand TEXT,
+      tool_version TEXT
     );
+    ALTER TABLE sync_console.memory_op_events ADD COLUMN IF NOT EXISTS tool_brand TEXT;
+    ALTER TABLE sync_console.memory_op_events ADD COLUMN IF NOT EXISTS tool_version TEXT;
     CREATE INDEX IF NOT EXISTS memory_op_events_ts_idx
       ON sync_console.memory_op_events (ts DESC);
   `);
@@ -1691,8 +2647,12 @@ export async function upsertMemoryOpEventsInDb(events: MemoryOpEventRecord[]): P
       const status = String(ev.status || 'ok').trim() || 'ok';
       const durationMs = Math.max(0, Math.round(Number(ev.durationMs) || 0));
       const detail = typeof ev.detail === 'string' && ev.detail.trim() ? ev.detail.trim() : null;
+      const toolBrand =
+        typeof ev.toolBrand === 'string' && ev.toolBrand.trim() ? ev.toolBrand.trim() : null;
+      const toolVersion =
+        typeof ev.toolVersion === 'string' && ev.toolVersion.trim() ? ev.toolVersion.trim() : null;
       const eventKey = buildMemoryOpEventKey({ server, ts: isoTs, op, target });
-      return { eventKey, server, isoTs, op, target, status, durationMs, detail };
+      return { eventKey, server, isoTs, op, target, status, durationMs, detail, toolBrand, toolVersion };
     });
 
   if (normalized.length === 0) return 0;
@@ -1709,10 +2669,12 @@ export async function upsertMemoryOpEventsInDb(events: MemoryOpEventRecord[]): P
     const statuses = batch.map((n) => n.status);
     const durations = batch.map((n) => n.durationMs);
     const details = batch.map((n) => n.detail);
+    const toolBrands = batch.map((n) => n.toolBrand);
+    const toolVersions = batch.map((n) => n.toolVersion);
 
     const res = await pool.query(
       `INSERT INTO sync_console.memory_op_events (
-         event_key, server, ts, op, target, status, duration_ms, detail
+         event_key, server, ts, op, target, status, duration_ms, detail, tool_brand, tool_version
        )
        SELECT * FROM UNNEST(
          $1::text[],
@@ -1722,7 +2684,9 @@ export async function upsertMemoryOpEventsInDb(events: MemoryOpEventRecord[]): P
          $5::text[],
          $6::text[],
          $7::integer[],
-         $8::text[]
+         $8::text[],
+         $9::text[],
+         $10::text[]
        )
        ON CONFLICT (event_key) DO UPDATE SET
          target = CASE
@@ -1734,8 +2698,10 @@ export async function upsertMemoryOpEventsInDb(events: MemoryOpEventRecord[]): P
            WHEN EXCLUDED.detail IS NOT NULL AND LENGTH(EXCLUDED.detail) > COALESCE(LENGTH(sync_console.memory_op_events.detail), 0)
              THEN EXCLUDED.detail
            ELSE sync_console.memory_op_events.detail
-         END`,
-      [keys, servers, timestamps, ops, targets, statuses, durations, details]
+         END,
+         tool_brand = COALESCE(sync_console.memory_op_events.tool_brand, EXCLUDED.tool_brand),
+         tool_version = COALESCE(sync_console.memory_op_events.tool_version, EXCLUDED.tool_version)`,
+      [keys, servers, timestamps, ops, targets, statuses, durations, details, toolBrands, toolVersions]
     );
     totalInserted += res.rowCount ?? 0;
   }
@@ -1746,7 +2712,7 @@ export async function listMemoryOpEventsFromDb(
   sinceIso?: string | null,
   limit = 2000
 ): Promise<MemoryOpEventRecord[]> {
-  const pool = await getSyncNeonPool();
+  const pool = await getSyncNeonReadPool();
   if (!pool) return [];
   await ensureMemoryOpEventsSchema(pool);
 
@@ -1766,8 +2732,10 @@ export async function listMemoryOpEventsFromDb(
         status: string;
         duration_ms: number;
         detail: string | null;
+        tool_brand: string | null;
+        tool_version: string | null;
       }>(
-        `SELECT event_key, server, ts, op, target, status, duration_ms, detail
+        `SELECT event_key, server, ts, op, target, status, duration_ms, detail, tool_brand, tool_version
          FROM sync_console.memory_op_events
          WHERE ts >= $1::timestamptz
          ORDER BY ts DESC
@@ -1783,8 +2751,10 @@ export async function listMemoryOpEventsFromDb(
         status: string;
         duration_ms: number;
         detail: string | null;
+        tool_brand: string | null;
+        tool_version: string | null;
       }>(
-        `SELECT event_key, server, ts, op, target, status, duration_ms, detail
+        `SELECT event_key, server, ts, op, target, status, duration_ms, detail, tool_brand, tool_version
          FROM sync_console.memory_op_events
          ORDER BY ts DESC
          LIMIT $1`,
@@ -1800,6 +2770,317 @@ export async function listMemoryOpEventsFromDb(
     status: row.status || 'ok',
     durationMs: Number(row.duration_ms) || 0,
     ...(row.detail ? { detail: row.detail } : {}),
+    ...(row.tool_brand ? { toolBrand: row.tool_brand } : {}),
+    ...(row.tool_version ? { toolVersion: row.tool_version } : {}),
   }));
 }
+
+function replaceUriDatabase(baseUrl: string, databaseName: string): string {
+  const parsed = new URL(baseUrl);
+  parsed.pathname = `/${databaseName}`;
+  return parsed.toString();
+}
+
+function quotePgIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+export interface PulsedDbClients {
+  query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
+  close?: () => Promise<void>;
+}
+
+export async function runPulsedSyncForDatabase(params: {
+  database: string;
+  primaryClient: PulsedDbClients;
+  backupClient: PulsedDbClients;
+  maxWaitMs?: number;
+  pollIntervalMs?: number;
+}): Promise<NeonPulseDbResult> {
+  const { database, primaryClient, backupClient } = params;
+  const maxWaitMs = Math.max(1000, params.maxWaitMs ?? 25_000);
+  const pollIntervalMs = Math.max(50, params.pollIntervalMs ?? 500);
+
+  const subRes = await backupClient.query(
+    `SELECT subname, subenabled, subslotname
+     FROM pg_subscription
+     ORDER BY subname ASC`
+  );
+  const subscriptions = (subRes.rows || [])
+    .map((r) => String(r.subname || '').trim())
+    .filter(Boolean);
+
+  if (subscriptions.length === 0) {
+    return {
+      database,
+      subscriptions: [],
+      lagBytesBefore: null,
+      lagBytesAfter: null,
+      sequencesSynced: 0,
+      skipped: true,
+      skipReason: 'No pg_subscription configured on backup database',
+    };
+  }
+
+  let lagBytesBefore: number | null = null;
+  let lagBytesAfter: number | null = null;
+  let sequencesSynced = 0;
+
+  try {
+    const slotBeforeRes = await primaryClient.query(
+      `SELECT COALESCE(MAX(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 0)::bigint AS lag_bytes
+       FROM pg_replication_slots`
+    );
+    lagBytesBefore = Number(slotBeforeRes.rows[0]?.lag_bytes ?? 0);
+
+    for (const sub of subscriptions) {
+      await backupClient.query(`ALTER SUBSCRIPTION ${quotePgIdent(sub)} ENABLE`);
+    }
+
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      const [slotRes, relRes] = await Promise.all([
+        primaryClient.query(
+          `SELECT COALESCE(MAX(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 0)::bigint AS lag_bytes
+           FROM pg_replication_slots`
+        ),
+        backupClient.query(
+          `SELECT COUNT(*)::int AS unready_count
+           FROM pg_subscription_rel
+           WHERE srsubstate <> 'r'`
+        ),
+      ]);
+      lagBytesAfter = Number(slotRes.rows[0]?.lag_bytes ?? 0);
+      const unready = Number(relRes.rows[0]?.unready_count ?? 0);
+      if (lagBytesAfter === 0 && unready === 0) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+
+    // PostgreSQL 18 logical replication excludes sequences; synchronize all sequence values cleanly
+    const seqMetaRes = await primaryClient.query(
+      `SELECT n.nspname AS schema_name,
+              c.relname AS seq_name,
+              t.relname AS table_name,
+              a.attname AS column_name
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_depend d ON d.objid = c.oid AND d.deptype IN ('a', 'i')
+       LEFT JOIN pg_class t ON t.oid = d.refobjid
+       LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+       WHERE c.relkind = 'S'
+         AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+       ORDER BY n.nspname ASC, c.relname ASC`
+    );
+
+    for (const row of seqMetaRes.rows || []) {
+      const schemaName = String(row.schema_name || '').trim();
+      const seqName = String(row.seq_name || '').trim();
+      if (!schemaName || !seqName) continue;
+      const qualSeq = `${quotePgIdent(schemaName)}.${quotePgIdent(seqName)}`;
+      let targetVal = 0;
+      const tableName = row.table_name ? String(row.table_name).trim() : '';
+      const colName = row.column_name ? String(row.column_name).trim() : '';
+
+      if (tableName && colName) {
+        const maxRes = await backupClient.query(
+          `SELECT COALESCE(MAX(${quotePgIdent(colName)}), 0)::bigint AS max_val
+           FROM ${quotePgIdent(schemaName)}.${quotePgIdent(tableName)}`
+        );
+        targetVal = Number(maxRes.rows[0]?.max_val ?? 0);
+      } else {
+        const srcSeqRes = await primaryClient.query(
+          `SELECT last_value::bigint AS last_value, is_called FROM ${qualSeq}`
+        );
+        targetVal = Number(srcSeqRes.rows[0]?.last_value ?? 0);
+      }
+
+      if (targetVal > 0) {
+        await backupClient.query(`SELECT setval($1::regclass, $2::bigint, true)`, [
+          `${schemaName}.${seqName}`,
+          targetVal,
+        ]);
+        sequencesSynced += 1;
+      }
+    }
+
+    return {
+      database,
+      subscriptions,
+      lagBytesBefore,
+      lagBytesAfter,
+      sequencesSynced,
+      skipped: false,
+    };
+  } finally {
+    for (const sub of subscriptions) {
+      await backupClient.query(`ALTER SUBSCRIPTION ${quotePgIdent(sub)} DISABLE`).catch(() => {});
+    }
+  }
+}
+
+export async function ensureStandbySubscriptionsDisabled(
+  databases: string[] = ['exofactory', 'exoflow', 'exonovel']
+): Promise<void> {
+  const backupBase = nodeBundles.backup.unpooledUrl;
+  if (!backupBase) return;
+  for (const dbName of databases) {
+    const pool = new Pool({
+      connectionString: replaceUriDatabase(backupBase, dbName),
+      max: 1,
+      idleTimeoutMillis: 5000,
+    });
+    try {
+      const subs = await pool.query<{ subname: string; subenabled: boolean }>(
+        `SELECT subname, subenabled FROM pg_subscription WHERE subenabled = TRUE`
+      );
+      for (const row of subs.rows || []) {
+        if (row.subname) {
+          await pool.query(`ALTER SUBSCRIPTION ${quotePgIdent(row.subname)} DISABLE`);
+        }
+      }
+    } catch {
+      // Non-fatal if database does not exist or unreachable
+    } finally {
+      await pool.end().catch(() => {});
+    }
+  }
+}
+
+export async function pulseNeonLogicalReplication(options?: {
+  databases?: string[];
+  force?: boolean;
+  maxWaitMs?: number;
+}): Promise<NeonPulseSyncReport> {
+  if (pulseInFlightPromise) {
+    return pulseInFlightPromise;
+  }
+
+  pulseInFlightPromise = (async () => {
+    const executedAt = new Date().toISOString();
+    const diag = await refreshDualNeonCoordinator(true);
+    const databases = options?.databases || ['exofactory', 'exoflow', 'exonovel'];
+
+    if (!diag.primary.configured || !diag.backup.configured) {
+      lastPulseAtIso = executedAt;
+      lastPulseStatusMsg = 'skipped: dual Neon not configured';
+      return {
+        ok: true,
+        executedAt,
+        activeWriter: diag.activeWriter,
+        skipped: true,
+        reason: 'Dual Neon configuration incomplete',
+        databases: [],
+      };
+    }
+
+    if (diag.activeWriter !== 'primary' && !options?.force) {
+      await ensureStandbySubscriptionsDisabled(databases);
+      lastPulseAtIso = executedAt;
+      lastPulseStatusMsg = 'skipped: backup is active writer (subscriptions paused)';
+      return {
+        ok: true,
+        executedAt,
+        activeWriter: diag.activeWriter,
+        skipped: true,
+        reason: 'Active writer is on backup; forward primary->backup replication paused to protect backup writes and spare primary compute budget',
+        databases: [],
+      };
+    }
+
+    const primaryUnpooled = nodeBundles.primary.unpooledUrl;
+    const backupUnpooled = nodeBundles.backup.unpooledUrl;
+    if (!primaryUnpooled || !backupUnpooled) {
+      return {
+        ok: false,
+        executedAt,
+        activeWriter: diag.activeWriter,
+        skipped: true,
+        reason: 'Unpooled connection URIs unavailable for pulsed replication',
+        databases: [],
+      };
+    }
+
+    const results: NeonPulseDbResult[] = [];
+    let allOk = true;
+
+    for (const dbName of databases) {
+      const pPool = new Pool({ connectionString: replaceUriDatabase(primaryUnpooled, dbName), max: 2, idleTimeoutMillis: 10_000 });
+      const bPool = new Pool({ connectionString: replaceUriDatabase(backupUnpooled, dbName), max: 2, idleTimeoutMillis: 10_000 });
+      try {
+        const res = await runPulsedSyncForDatabase({
+          database: dbName,
+          primaryClient: pPool,
+          backupClient: bPool,
+          maxWaitMs: options?.maxWaitMs,
+        });
+        results.push(res);
+      } catch (err) {
+        allOk = false;
+        results.push({
+          database: dbName,
+          subscriptions: [],
+          lagBytesBefore: null,
+          lagBytesAfter: null,
+          sequencesSynced: 0,
+          skipped: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        await Promise.all([pPool.end().catch(() => {}), bPool.end().catch(() => {})]);
+      }
+    }
+
+    lastPulseAtIso = executedAt;
+    lastPulseStatusMsg = allOk ? 'completed cleanly' : 'completed with errors';
+    return {
+      ok: allOk,
+      executedAt,
+      activeWriter: diag.activeWriter,
+      skipped: false,
+      reason: allOk ? 'Pulsed logical replication and sequence sync completed' : 'One or more databases reported pulse errors',
+      databases: results,
+    };
+  })();
+
+  try {
+    return await pulseInFlightPromise;
+  } finally {
+    pulseInFlightPromise = null;
+  }
+}
+
+export function startNeonPulseScheduler(): void {
+  if (pulseSchedulerTimer) return;
+  const rawHours = Number(process.env.NEON_SYNC_PULSE_HOURS);
+  const pulseHours = Number.isFinite(rawHours) && rawHours > 0 ? Math.min(36, Math.max(1, rawHours)) : 6;
+  const pulseIntervalMs = pulseHours * 60 * 60 * 1000;
+
+  pulseSchedulerTimer = setInterval(() => {
+    void (async () => {
+      try {
+        const diag = await refreshDualNeonCoordinator(true);
+        if (diag.activeWriter !== 'primary' || !diag.backup.configured) {
+          return;
+        }
+        const lastMs = lastPulseAtIso ? Date.parse(lastPulseAtIso) : 0;
+        if (!lastMs || Date.now() - lastMs >= pulseIntervalMs) {
+          await pulseNeonLogicalReplication();
+        }
+      } catch {
+        // Scheduler errors are logged inside individual operations
+      }
+    })();
+  }, 15 * 60 * 1000);
+  pulseSchedulerTimer.unref?.();
+}
+
+export function stopNeonPulseScheduler(): void {
+  if (pulseSchedulerTimer) {
+    clearInterval(pulseSchedulerTimer);
+    pulseSchedulerTimer = null;
+  }
+}
+
 

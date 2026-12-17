@@ -45,7 +45,7 @@ logger = logging.getLogger("decision_mcp")
 
 _engine_lock = threading.Lock()
 _session: ort.InferenceSession | None = None
-_tokenizer: Tokenizer | None = None
+_tokenizer: Any | None = None
 _cls_id = 2
 _sep_id = 1
 _mask_id = 4
@@ -84,11 +84,40 @@ def _end_op(seq: int, op: str, target: str, t0: float, status: str = "ok", detai
         "status": status,
         "durationMs": dur_ms,
         "detail": detail,
+        "toolBrand": UPSTREAM_REPO,
+        "toolVersion": f"ONNX Runtime {ort.__version__}",
     }
     with _activity_lock:
         if _active_op and _active_op.get("id") == seq:
             _active_op = None
         _activity_log.appendleft(entry)
+
+
+def _format_decision_summary(results: list[dict[str, Any]]) -> str:
+    if not results:
+        return "No decision results"
+    if len(results) == 1:
+        r = results[0]
+        probs = r.get("probabilities") or []
+        opts = r.get("options") or []
+        idx = int(r.get("index", 0) or 0)
+        best_prob = float(probs[idx]) if 0 <= idx < len(probs) else 0.0
+        pct = round(best_prob * 100.0, 1)
+        opt_parts = [
+            f"{opt} ({round(float(p) * 100.0, 1)}%)"
+            for opt, p in zip(opts, probs)
+        ]
+        summary = f"Result: {r.get('answer', '')} ({pct}% confidence)"
+        if opt_parts:
+            summary += f" · Options: {', '.join(opt_parts)}"
+        return summary
+    parts = []
+    for i, r in enumerate(results, start=1):
+        probs = r.get("probabilities") or []
+        idx = int(r.get("index", 0) or 0)
+        best_prob = float(probs[idx]) if 0 <= idx < len(probs) else 0.0
+        parts.append(f"#{i}: {r.get('answer', '')} ({round(best_prob * 100.0, 1)}%)")
+    return " | ".join(parts)
 
 
 class _NoopResponse(Response):
@@ -104,7 +133,7 @@ def _model_files_ready() -> bool:
     )
 
 
-def _get_engine() -> tuple[ort.InferenceSession, Tokenizer]:
+def _get_engine() -> tuple[ort.InferenceSession, Any]:
     global _session, _tokenizer, _cls_id, _sep_id, _mask_id, _mask_token, _last_error, _warm_ms
     with _engine_lock:
         if _session is not None and _tokenizer is not None:
@@ -113,7 +142,8 @@ def _get_engine() -> tuple[ort.InferenceSession, Tokenizer]:
             raise RuntimeError(f"Decision model weights pending in {MODEL_DIR}")
         t0 = time.monotonic()
         try:
-            tok = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+            raw_tok = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+            tok = raw_tok.compile() if hasattr(raw_tok, "compile") and not hasattr(raw_tok, "encode") else raw_tok
             cfg_path = MODEL_DIR / "tokenizer_config.json"
             if cfg_path.is_file():
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -147,11 +177,11 @@ def _get_engine() -> tuple[ort.InferenceSession, Tokenizer]:
             raise
 
 
-def _encode_text(tok: Tokenizer, text: str) -> list[int]:
+def _encode_text(tok: Any, text: str) -> list[int]:
     return list(tok.encode(text, add_special_tokens=False).ids)
 
 
-def _serialize_row(tok: Tokenizer, row: dict[str, Any], strict: bool = False) -> dict[str, Any]:
+def _serialize_row(tok: Any, row: dict[str, Any], strict: bool = False) -> dict[str, Any]:
     kind = str(row.get("type") or "choice").strip().lower()
     if kind not in TYPES:
         raise ValueError(f"Unsupported decision type '{kind}' (expected choice, score, or noul)")
@@ -391,7 +421,8 @@ async def _handle_call_tool(name: str, arguments: dict) -> dict | list:
         else:
             raise ValueError(f"Unknown tool: {name}")
 
-        _end_op(seq, f"tool:{name}", target, t0, "ok", MODEL_ID)
+        summary_rows = [out] if isinstance(out, dict) and "answer" in out else list(out.get("results", [])) if isinstance(out, dict) else []
+        _end_op(seq, f"tool:{name}", target, t0, "ok", _format_decision_summary(summary_rows) or MODEL_ID)
         return out
     except Exception as exc:
         _end_op(seq, f"tool:{name}", target, t0, "error", str(exc))
@@ -476,15 +507,17 @@ def build_starlette_app() -> Starlette:
         body = await request.json()
         rows = body.get("items") if isinstance(body, dict) and isinstance(body.get("items"), list) else [body]
         strict = bool(body.get("strict", False)) if isinstance(body, dict) else False
-        seq, t0 = _begin_op("http:/decide", str(rows[0].get("question", "decision")) if rows else "empty")
+        first_question = str(rows[0].get("question", "decision")).strip() if rows else "empty"
+        target_label = first_question if len(rows) <= 1 else f"{len(rows)} items: {first_question}"
+        seq, t0 = _begin_op("decide", target_label)
         try:
             res = run_decisions(rows, strict=strict)
-            _end_op(seq, "http:/decide", f"{len(res)} result(s)", t0, "ok", MODEL_ID)
+            _end_op(seq, "decide", target_label, t0, "ok", _format_decision_summary(res))
             if isinstance(body, dict) and "items" in body:
                 return JSONResponse({"ok": True, "results": res})
             return JSONResponse({"ok": True, **res[0]})
         except Exception as exc:
-            _end_op(seq, "http:/decide", "error", t0, "error", str(exc))
+            _end_op(seq, "decide", target_label, t0, "error", str(exc))
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     starlette_app = Starlette(

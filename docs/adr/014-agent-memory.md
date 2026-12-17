@@ -114,4 +114,5 @@ Fixed daily scheduled workflows and idle polling timers are both eliminated. Ins
 ## Sub-ADRs
 
 - [001-opencode-verifier](014-agent-memory/001-opencode-verifier.md) *(Proposed)* — Dedicated OpenCode independent-verifier isolated checkout, read-only dual-memory audit gates, and structured failure escalation workflow.
+- [004-telemetry-provenance](014-agent-memory/004-telemetry-provenance.md) *(Accepted)* — Separation of persisted historical tool-brand/version provenance (`tool_brand`, `tool_version`) from uniform operational UI labels with hover tooltips, single-event decision result surfacing, and semantic operation counts.
 

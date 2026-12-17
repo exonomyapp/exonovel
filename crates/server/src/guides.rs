@@ -297,7 +297,8 @@ pub async fn api_list_guides(
 ) -> impl IntoResponse {
     let req_locale = normalize_doc_locale(query.locale.as_deref().unwrap_or("en"));
 
-    if let Some(pool) = state.db.as_ref() {
+    if let Some(pool_handle) = state.reader_db().await {
+        let pool = &pool_handle;
         if let Ok(rows) = sqlx::query(
             r#"
             SELECT g.slug,
@@ -418,7 +419,8 @@ pub async fn api_get_guide(
 
     let req_locale = normalize_doc_locale(query.locale.as_deref().unwrap_or("en"));
 
-    if let Some(pool) = state.db.as_ref() {
+    if let Some(pool_handle) = state.reader_db().await {
+        let pool = &pool_handle;
         if let Ok(Some(r)) = sqlx::query(
             r#"
             SELECT g.slug,

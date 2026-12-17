@@ -1356,12 +1356,13 @@ pub async fn api_cms_list_adrs(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let _ = &query.locale;
     let req_locale = "en";
@@ -1514,12 +1515,13 @@ pub async fn api_cms_upsert_adr(
             Json(serde_json::json!({ "error": "Admin privileges required to modify ADR records." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let valid_status = [
         "proposed",
@@ -1732,12 +1734,13 @@ pub async fn api_cms_export_adr(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let row = sqlx::query(
         r#"
@@ -2103,12 +2106,13 @@ pub async fn api_cms_link_dependency(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     sqlx::query(
         r#"
@@ -2162,12 +2166,13 @@ pub async fn api_cms_tooling_and_notes(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let t_rows = sqlx::query(
         r#"
@@ -2480,12 +2485,13 @@ pub async fn api_cms_upsert_tool(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let clean_key = body.tool_key.trim().to_lowercase();
     if clean_key.is_empty() || body.package_name.trim().is_empty() {
@@ -2699,12 +2705,13 @@ pub async fn api_cms_run_deterministic_scan(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let gh_token = github_api_token();
     let client = reqwest::Client::builder()
@@ -2975,12 +2982,13 @@ pub async fn api_cms_refresh_models(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let _ = sqlx::query(
         "DELETE FROM provider_models WHERE model_id LIKE 'gemini-2.5%' OR model_id LIKE '%qwen2.5%' OR model_id LIKE '%distill-qwen-32b%'",
@@ -3178,12 +3186,13 @@ pub async fn api_cms_generate_proposal(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let tool_row = sqlx::query(
         "SELECT name, installed_version, latest_version, purpose FROM tooling_catalog WHERE tool_key = $1 LIMIT 1",
@@ -3530,12 +3539,13 @@ pub async fn api_cms_update_note_status(
             Json(serde_json::json!({ "error": "Status must be open, accepted, or dismissed." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let _ = sqlx::query("UPDATE maturity_proposal_notes SET status = $2 WHERE id = $1")
         .bind(id)
@@ -3568,12 +3578,13 @@ pub async fn api_cms_list_tasks(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.reader_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let rows = sqlx::query(
         r#"
@@ -3631,12 +3642,13 @@ pub async fn api_cms_toggle_task(
             Json(serde_json::json!({ "error": "Admin access required to update tasks." })),
         ));
     }
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
 
     let who = user
         .email
@@ -3734,12 +3746,13 @@ pub async fn api_cms_approve_upgrade(
             Json(serde_json::json!({ "error": "Active did:peer session required." })),
         ));
     };
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(gh_token) = github_api_token() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3967,12 +3980,13 @@ pub async fn api_cms_dependabot_action(
             Json(serde_json::json!({ "error": "Active did:peer session required." })),
         ));
     };
-    let Some(pool) = state.db.as_ref() else {
+    let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
         ));
     };
+    let pool = &pool_handle;
     let Some(gh_token) = github_api_token() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,

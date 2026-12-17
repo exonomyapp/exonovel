@@ -1724,6 +1724,296 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       ),
       'Started symbol graph daemon (v0.13.0, PID 2637, 585 MB budget)'
     );
+
+    const collapsed = memoryBridge.collapseLegacyMirrorPairs([
+      {
+        id: 'op_client',
+        server: 'decision-model',
+        ts: '2026-12-15T16:34:38.444Z',
+        op: 'decide',
+        target: 'Does changing scripts/memory/ only require a Rust WASM build?',
+        status: 'ok',
+        durationMs: 77,
+      },
+      {
+        id: 'op_server',
+        server: 'decision-model',
+        ts: '2026-12-15T16:34:38.442Z',
+        op: 'http:/decide',
+        target: '1 result(s)',
+        status: 'ok',
+        durationMs: 71,
+        detail: 'local/julia-1-onnx',
+        toolBrand: 'SupersonicLabs/Julia-1-ONNX',
+        toolVersion: 'ONNX Runtime 1.32.0',
+      },
+      {
+        id: 'op_lb_server',
+        server: 'ladybug-memory',
+        ts: '2026-12-15T16:35:00.100Z',
+        op: 'search_docs',
+        target: 'tenancy',
+        status: 'ok',
+        durationMs: 12,
+        detail: '4 hits',
+      },
+      {
+        id: 'op_lb_client',
+        server: 'ladybug-memory',
+        ts: '2026-12-15T16:35:00.115Z',
+        op: 'search_docs',
+        target: 'tenancy',
+        status: 'ok',
+        durationMs: 16,
+      },
+    ]);
+    assert.equal(collapsed.length, 2);
+    assert.equal(collapsed[0].op, 'decide');
+    assert.equal(
+      collapsed[0].target,
+      'Does changing scripts/memory/ only require a Rust WASM build?'
+    );
+    assert.equal(collapsed[0].toolBrand, 'SupersonicLabs/Julia-1-ONNX');
+    assert.equal(collapsed[0].toolVersion, 'ONNX Runtime 1.32.0');
+    assert.equal(collapsed[1].detail, '4 hits');
+
+    const metricsSample = [
+      { id: '1', server: 'decision-model', ts: '2026-12-16T00:00:00Z', op: 'tools/list', target: '4 decision tools', status: 'ok', durationMs: 1 },
+      { id: '2', server: 'decision-model', ts: '2026-12-16T00:00:01Z', op: 'decide', target: 'Ship now?', status: 'ok', durationMs: 42 },
+      { id: '3', server: 'codebase-memory', ts: '2026-12-16T00:00:02Z', op: 'index_repository', target: 'app-applet', status: 'indexed', durationMs: 10 },
+      { id: '4', server: 'codebase-memory', ts: '2026-12-16T00:00:03Z', op: 'tools/list', target: 'app-applet', status: 'ok', durationMs: 2 },
+      { id: '5', server: 'ladybug-memory', ts: '2026-12-16T00:00:04Z', op: 'list_lessons', target: 'all', status: 'ok', durationMs: 5 },
+    ];
+    const metrics = memoryBridge.computeRetrievalMetrics(metricsSample);
+    assert.equal(metrics.totalMemoryCalls, 3);
+    assert.equal(metrics.successfulCalls, 3);
+    assert.equal(metrics.failedCalls, 0);
+    assert.equal(metrics.hitRatePct, 100);
+    assert.equal(metrics.decisionCalls, 1);
+    assert.equal(metrics.decisionAvgMs, 42);
+
+    assert.equal(memoryBridge.classifyOpIntent(metricsSample[0]), 'discovery');
+    assert.equal(memoryBridge.classifyOpIntent(metricsSample[1]), 'decisions');
+    assert.equal(memoryBridge.classifyOpIntent(metricsSample[2]), 'writes');
+    assert.equal(memoryBridge.classifyOpIntent(metricsSample[3]), 'discovery');
+    assert.equal(memoryBridge.classifyOpIntent(metricsSample[4]), 'reads');
+  });
+
+  it('evaluates Dual-Neon quotas, performs sticky failover at watermark, balances reads, and executes pulsed replication safely', async () => {
+    const neonDb = await import('../neonDb.ts');
+    neonDb.__resetSyncBaselineTestState();
+
+    const usage = neonDb.parseNeonQuotaAndUsage({
+      project: {
+        compute_time_seconds: 354_920,
+        active_time_seconds: 350_000,
+        data_transfer_bytes: 536_870_912,
+        consumption_period_start: '2026-12-01T00:00:00Z',
+        consumption_period_end: '2027-01-01T00:00:00Z',
+      },
+    });
+    assert.equal(usage.computeTimeSeconds, 354_920);
+    assert.ok(usage.computeHoursUsed > 98.5 && usage.computeHoursUsed < 98.7);
+    assert.equal(usage.computeHoursCap, 100);
+    assert.ok(usage.computeUsageRatio >= 0.985);
+    assert.equal(usage.consumptionPeriodEnd, '2027-01-01T00:00:00Z');
+
+    const makeNode = (
+      role: 'primary' | 'backup',
+      ratio: number,
+      opts?: { reachable?: boolean; configured?: boolean }
+    ) => ({
+      role,
+      configured: opts?.configured ?? true,
+      projectId: `${role}-id`,
+      projectName: role,
+      orgId: 'org-1',
+      host: `${role}.neon.tech`,
+      database: 'exonovel',
+      source: 'neon_api',
+      endpointState: 'idle',
+      computeTimeSeconds: Math.round(ratio * 360_000),
+      activeTimeSeconds: Math.round(ratio * 360_000),
+      dataTransferBytes: 0,
+      computeHoursUsed: ratio * 100,
+      computeHoursCap: 100,
+      computeUsageRatio: ratio,
+      dataTransferGbUsed: 0,
+      dataTransferGbCap: 5,
+      dataTransferUsageRatio: 0,
+      withinBudget: ratio < 0.95,
+      reachable: opts?.reachable ?? true,
+      eligible: (opts?.configured ?? true) && (opts?.reachable ?? true) && ratio < 0.95,
+      consumptionPeriodStart: null,
+      consumptionPeriodEnd: null,
+      lastCheckedAt: null,
+      lastError: null,
+    });
+
+    // Healthy primary + backup -> write on primary, balanced reads on both
+    const balancedDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.4),
+      backup: makeNode('backup', 0.05),
+      currentWriter: 'primary',
+      readStrategy: 'balanced',
+    });
+    assert.equal(balancedDecision.activeWriter, 'primary');
+    assert.equal(balancedDecision.failedOver, false);
+    assert.deepEqual(balancedDecision.readNodes, ['primary', 'backup']);
+
+    // Primary crosses 95% watermark -> promote backup & route balanced reads to backup only
+    const failoverDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.9859),
+      backup: makeNode('backup', 0.0014),
+      currentWriter: 'primary',
+      readStrategy: 'balanced',
+    });
+    assert.equal(failoverDecision.activeWriter, 'backup');
+    assert.equal(failoverDecision.failedOver, true);
+    assert.deepEqual(failoverDecision.readNodes, ['backup']);
+
+    // Writer-first read strategy pins reads exclusively to active writer
+    const writerFirstDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.2),
+      backup: makeNode('backup', 0.01),
+      currentWriter: 'primary',
+      readStrategy: 'writer-first',
+    });
+    assert.deepEqual(writerFirstDecision.readNodes, ['primary']);
+
+    // Sticky writer: stays on backup if backup is healthy even if primary later drops below threshold
+    const stickyBackupDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.1),
+      backup: makeNode('backup', 0.3),
+      currentWriter: 'backup',
+      readStrategy: 'balanced',
+    });
+    assert.equal(stickyBackupDecision.activeWriter, 'backup');
+    assert.equal(stickyBackupDecision.failedOver, true);
+    assert.deepEqual(stickyBackupDecision.readNodes, ['primary', 'backup']);
+
+    // Unreachable primary also fails over to backup
+    const unreachableDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.2, { reachable: false }),
+      backup: makeNode('backup', 0.2),
+      currentWriter: 'primary',
+    });
+    assert.equal(unreachableDecision.activeWriter, 'backup');
+    assert.equal(unreachableDecision.failedOver, true);
+
+    // Trigger error classifier & listener unsubscribe
+    assert.equal(neonDb.isNeonFailoverTriggerError(new Error('Your project has exceeded the compute time quota')), true);
+    assert.equal(neonDb.isNeonFailoverTriggerError(new Error('connect ECONNREFUSED 127.0.0.1:5432')), true);
+    assert.equal(neonDb.isNeonFailoverTriggerError(new Error('syntax error at or near SELECT')), false);
+
+    let fired = 0;
+    const unsub = neonDb.onDualNeonWriterFailover(() => {
+      fired += 1;
+    });
+    unsub();
+    assert.equal(fired, 0);
+
+    // Pulsed sync lifecycle: ENABLE -> drain -> sequence setval -> DISABLE
+    const primarySqlLog: string[] = [];
+    const backupSqlLog: string[] = [];
+    let pollStep = 0;
+    const pulseResult = await neonDb.runPulsedSyncForDatabase({
+      database: 'exonovel',
+      pollIntervalMs: 50,
+      maxWaitMs: 2000,
+      primaryClient: {
+        async query(sql: string) {
+          primarySqlLog.push(sql);
+          if (sql.includes('FROM pg_replication_slots')) {
+            pollStep += 1;
+            return { rows: [{ lag_bytes: pollStep <= 1 ? 1024 : 0 }] };
+          }
+          if (sql.includes('FROM pg_class c')) {
+            return {
+              rows: [
+                {
+                  schema_name: 'public',
+                  seq_name: 'adr_records_id_seq',
+                  table_name: 'adr_records',
+                  column_name: 'id',
+                },
+                {
+                  schema_name: 'public',
+                  seq_name: 'standalone_seq',
+                  table_name: null,
+                  column_name: null,
+                },
+              ],
+            };
+          }
+          if (sql.includes('standalone_seq')) {
+            return { rows: [{ last_value: 77 }] };
+          }
+          return { rows: [] };
+        },
+      },
+      backupClient: {
+        async query(sql: string) {
+          backupSqlLog.push(sql);
+          if (sql.includes('FROM pg_subscription_rel')) {
+            return { rows: [{ unready_count: 0 }] };
+          }
+          if (sql.includes('FROM pg_subscription')) {
+            return { rows: [{ subname: 'sub_exonovel', subenabled: false, subslotname: 'sub_exonovel' }] };
+          }
+          if (sql.includes('MAX("id")')) {
+            return { rows: [{ max_val: 42 }] };
+          }
+          return { rows: [] };
+        },
+      },
+    });
+
+    assert.equal(pulseResult.skipped, false);
+    assert.deepEqual(pulseResult.subscriptions, ['sub_exonovel']);
+    assert.equal(pulseResult.lagBytesBefore, 1024);
+    assert.equal(pulseResult.lagBytesAfter, 0);
+    assert.equal(pulseResult.sequencesSynced, 2);
+    assert.ok(backupSqlLog.some((s) => s.includes('ALTER SUBSCRIPTION "sub_exonovel" ENABLE')));
+    assert.ok(backupSqlLog.some((s) => s.includes('setval($1::regclass')));
+    assert.ok(backupSqlLog[backupSqlLog.length - 1]?.includes('ALTER SUBSCRIPTION "sub_exonovel" DISABLE'));
+
+    // Pulsed sync MUST still DISABLE subscription inside finally when polling throws
+    const failBackupSqlLog: string[] = [];
+    let failPollCount = 0;
+    await assert.rejects(() =>
+      neonDb.runPulsedSyncForDatabase({
+        database: 'exofactory',
+        pollIntervalMs: 50,
+        maxWaitMs: 1000,
+        primaryClient: {
+          async query(sql: string) {
+            if (sql.includes('FROM pg_replication_slots')) {
+              failPollCount += 1;
+              if (failPollCount >= 2) {
+                throw new Error('Primary connection lost during poll');
+              }
+            }
+            return { rows: [{ lag_bytes: 512 }] };
+          },
+        },
+        backupClient: {
+          async query(sql: string) {
+            failBackupSqlLog.push(sql);
+            if (sql.includes('FROM pg_subscription')) {
+              return { rows: [{ subname: 'sub_exofactory', subenabled: false, subslotname: 'sub_exofactory' }] };
+            }
+            return { rows: [] };
+          },
+        },
+      })
+    );
+    assert.ok(failBackupSqlLog.some((s) => s.includes('ALTER SUBSCRIPTION "sub_exofactory" ENABLE')));
+    assert.ok(
+      failBackupSqlLog[failBackupSqlLog.length - 1]?.includes('ALTER SUBSCRIPTION "sub_exofactory" DISABLE')
+    );
+
+    neonDb.__resetSyncBaselineTestState();
   });
 });
 
