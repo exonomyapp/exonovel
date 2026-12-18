@@ -35,6 +35,7 @@ Direct Neon API and PostgreSQL inspection on `2026-12-17` identified four operat
   3. Run the deterministic sequence `setval` pass across all user schemas.
   4. Pause subscriptions (`ALTER SUBSCRIPTION ... DISABLE`) so network connections close and Neon's 5-minute Scale-to-Zero idle suspension triggers cleanly on both computes when application traffic is idle.
 - Schedule sync pulses automatically (for example every `6`–`12` hours or after write bursts) strictly inside Neon's `~40`-hour inactive replication slot retention ceiling so replication slots are never purged due to inactivity.
+- **No external-writer push trigger (single-writer freeze while failed over)**: Neon PostgreSQL does not emit cross-cluster webhooks or push notifications to Backup when external processes write to Primary tables. Pulsed synchronization fires strictly on a timed interval **only while Primary is the designated active writer**. While Backup is the active writer, Standby subscriptions remain `DISABLED` and pulses are skipped intentionally to prevent split-brain primary-key collisions and keep an exhausted or suspended Primary asleep (`Scale-to-Zero`).
 
 ### 3. Single-Writer Governance, Read Distribution & Quota-Aware Failover
 
@@ -46,9 +47,21 @@ Direct Neon API and PostgreSQL inspection on `2026-12-17` identified four operat
   - Execute a final pre-cutover catch-up pulse and sequence synchronization (when the outgoing primary remains reachable), atomically switch active pooled and unpooled connection targets (`DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `DBOS_SYSTEM_DATABASE_URL`) to the promoted instance, and cease replication chatter toward the exhausted instance until its billing period resets.
 - **Billing-Cycle Reset & Reverse Re-Synchronization**: Upon monthly quota reset on the previously exhausted project, enable controlled catch-up synchronization from the active writer (promoting `wal_level = logical` if required for reverse logical streaming or executing a snapshot/backfill refresh) before re-entering normal balanced failover readiness.
 
+### 4. Dynamic Dual-Neon Auth Endpoint Resolution & Failover
+
+- **Dynamic Managed Auth Discovery (`crates/server`)**: Rather than pinning `/api/auth-config` and JWT verification to static startup environment variables pointing solely to Primary (`NEON_AUTH_BASE_URL` / `NEON_AUTH_JWKS_URL`), `DualNeonRouter` resolves each instance's Better Auth endpoints (`base_url`, `jwks_url`) directly from Neon REST API v2 (`GET /projects/{project_id}/branches/{branch_id}/auth`), honoring optional explicit per-node overrides (`NEON_AUTH_BASE_URL` + `NEON_AUTH_JWKS_URL` for Primary, `NEON_AUTH_BASE_URL_BACKUP` + `NEON_AUTH_JWKS_URL_BACKUP` for Backup).
+- **Active-Writer Auth Config Routing**: Both `/api/auth-config` (`authConfigured`, `authUrl`) and `/api/health` (`services.auth`) read the currently active writer's resolved Auth endpoints dynamically (falling back to startup environment values only when `DualNeonRouter` has not resolved any active endpoint). Production deployments switch clients cleanly onto the promoted node's Better Auth host without manual environment file edits or process restarts.
+- **URL-Keyed Multi-Issuer JWKS Verification (`auth.rs`)**: `JwksCache` indexes fetched JWK sets by `jwks_url` (`HashMap<String, (Instant, JwkSet)>`). `verify_neon_auth_token` evaluates verification candidates in deterministic priority order:
+  1. The active writer's `(base_url, jwks_url)` (network fetch allowed).
+  2. The standby node's `(base_url, jwks_url)` only if non-duplicate, allowing live JWKS network fetches exclusively when the standby node is reachable and within compute budget (otherwise validating solely against already-cached standby JWKS in memory without waking or probing an exhausted/suspended node).
+  3. Any startup fallback `(neon_auth_base_url, neon_auth_jwks_url)` not already represented.
+- **Non-Owner Runtime Role (`NOBYPASSRLS`) & Backup Auth Parity**:
+  - `ensure_rls_policies` configures the PostgreSQL runtime role via `ALTER ROLE {runtime_role} NOCREATEROLE NOCREATEDB NOBYPASSRLS` rather than `NOSUPERUSER` (which Neon's non-superuser owner role rejects with SQLSTATE `42501`), keeping transaction-level grants reliable across both instances.
+  - Standby Neon Managed Auth provisioning preserves replicated `neon_auth` identities (`user`, `account`, `session`), replicates trusted application origins and `email_and_password` behavior, configures standard OAuth providers (`google`), and requires external registration of Standby's OAuth callback URL (`.../auth/callback/google`) in Google Cloud Console plus optional custom SMTP credentials if replacing Neon's built-in sender.
+
 ## Consequences
 
 - Both Neon instances can scale to zero (`0 CU`) during idle windows instead of draining `~180 CU-hours/month` continuously for keepalive replication traffic, stretching combined Free-tier capacity across the month.
 - Automated cutover avoids December compute-exhaustion outages across both the ExoNovel Rust application (`crates/server`) and Sync Console / DBOS persistence (`sync-console/server`).
-- Backfill parity and automated `setval` synchronization eliminate missing auth/session/workspace history and prevent primary-key sequence collisions when traffic fails over to Backup.
+- Backfill parity, `setval` synchronization, and dynamic Dual-Neon Auth resolution eliminate missing auth/session/workspace history, primary-key sequence collisions, and stale Primary Better Auth redirects when traffic fails over to Backup.
 - Pulsed synchronization introduces a bounded RPO equal to the time since the last sync pulse (while pre-cutover watermark failover triggers a final zero-lag flush whenever the outgoing primary is still online).

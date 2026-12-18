@@ -336,6 +336,7 @@ pub struct NeonNodeTelemetry {
     pub data_transfer_usage_ratio: f64,
     pub endpoint_state: Option<String>,
     pub host: Option<String>,
+    pub auth_url: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -354,6 +355,7 @@ impl NeonNodeTelemetry {
             data_transfer_usage_ratio: 0.0,
             endpoint_state: None,
             host: None,
+            auth_url: None,
             last_error: None,
         }
     }
@@ -649,6 +651,8 @@ struct DualNeonNodeConfig {
     role_name_override: Option<String>,
     explicit_pooled_url: Option<String>,
     explicit_unpooled_url: Option<String>,
+    explicit_auth_base_url: Option<String>,
+    explicit_auth_jwks_url: Option<String>,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -714,6 +718,10 @@ fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
             let role_name_override = non_empty_env("NEON_ROLE_NAME");
             let explicit_pooled_url = non_empty_env("DATABASE_URL");
             let explicit_unpooled_url = non_empty_env("DATABASE_URL_UNPOOLED");
+            let explicit_auth_base_url = non_empty_env("NEON_AUTH_BASE_URL")
+                .map(|s| s.trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            let explicit_auth_jwks_url = non_empty_env("NEON_AUTH_JWKS_URL");
             DualNeonNodeConfig {
                 role,
                 configured: api_key.is_some()
@@ -726,6 +734,8 @@ fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
                 role_name_override,
                 explicit_pooled_url,
                 explicit_unpooled_url,
+                explicit_auth_base_url,
+                explicit_auth_jwks_url,
             }
         }
         NeonNodeRole::Backup => {
@@ -739,6 +749,10 @@ fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
             let role_name_override = non_empty_env("NEON_ROLE_NAME_BACKUP");
             let explicit_pooled_url = non_empty_env("DATABASE_URL_BACKUP");
             let explicit_unpooled_url = non_empty_env("DATABASE_URL_BACKUP_UNPOOLED");
+            let explicit_auth_base_url = non_empty_env("NEON_AUTH_BASE_URL_BACKUP")
+                .map(|s| s.trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            let explicit_auth_jwks_url = non_empty_env("NEON_AUTH_JWKS_URL_BACKUP");
             DualNeonNodeConfig {
                 role,
                 configured: api_key.is_some()
@@ -751,9 +765,18 @@ fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
                 role_name_override,
                 explicit_pooled_url,
                 explicit_unpooled_url,
+                explicit_auth_base_url,
+                explicit_auth_jwks_url,
             }
         }
     }
+}
+
+fn derive_jwks_url_from_base(base_url: &str) -> String {
+    format!(
+        "{}/.well-known/jwks.json",
+        base_url.trim().trim_end_matches('/')
+    )
 }
 
 fn derive_unpooled_url(pooled_url: &str) -> Option<String> {
@@ -883,14 +906,53 @@ async fn resolve_neon_project_json(
     Ok(picked)
 }
 
-async fn resolve_neon_branch_uris(
+#[derive(Default)]
+struct ResolvedNeonBranchInfo {
+    pooled_uri: Option<String>,
+    unpooled_uri: Option<String>,
+    endpoint_state: Option<String>,
+    auth_base_url: Option<String>,
+    auth_jwks_url: Option<String>,
+}
+
+async fn resolve_neon_branch_auth(
+    http: &reqwest::Client,
+    api_key: &str,
+    project_id: &str,
+    branch_id: &str,
+) -> (Option<String>, Option<String>) {
+    let auth_url = format!(
+        "https://console.neon.tech/api/v2/projects/{project_id}/branches/{branch_id}/auth"
+    );
+    let Ok((st, json)) = neon_get_json(http, &auth_url, api_key).await else {
+        return (None, None);
+    };
+    if !st.is_success() {
+        return (None, None);
+    }
+    let base_url = json
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let jwks_url = json
+        .get("jwks_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| base_url.as_deref().map(derive_jwks_url_from_base));
+    (base_url, jwks_url)
+}
+
+async fn resolve_neon_branch_info(
     http: &reqwest::Client,
     cfg: &DualNeonNodeConfig,
     api_key: &str,
     project_id: &str,
     need_pooled: bool,
     need_unpooled: bool,
-) -> (Option<String>, Option<String>, Option<String>) {
+    need_auth: bool,
+) -> ResolvedNeonBranchInfo {
     let branches_url = format!("https://console.neon.tech/api/v2/projects/{project_id}/branches");
     let endpoints_url = format!("https://console.neon.tech/api/v2/projects/{project_id}/endpoints");
     let (branches_res, endpoints_res) = tokio::join!(
@@ -923,7 +985,7 @@ async fn resolve_neon_branch_uris(
         .and_then(|b| b.get("id").and_then(|v| v.as_str()))
         .map(str::to_string)
     else {
-        return (None, None, None);
+        return ResolvedNeonBranchInfo::default();
     };
 
     let endpoints = endpoints_res
@@ -937,8 +999,20 @@ async fn resolve_neon_branch_uris(
         .and_then(|e| e.get("current_state").and_then(|v| v.as_str()))
         .map(str::to_string);
 
+    let (auth_base_url, auth_jwks_url) = if need_auth {
+        resolve_neon_branch_auth(http, api_key, project_id, &branch_id).await
+    } else {
+        (None, None)
+    };
+
     if !need_pooled && !need_unpooled {
-        return (None, None, endpoint_state);
+        return ResolvedNeonBranchInfo {
+            pooled_uri: None,
+            unpooled_uri: None,
+            endpoint_state,
+            auth_base_url,
+            auth_jwks_url,
+        };
     }
 
     let role_name = if let Some(over) = cfg.role_name_override.as_deref() {
@@ -1016,12 +1090,20 @@ async fn resolve_neon_branch_uris(
         }
     }
 
-    (pooled_uri, unpooled_uri, endpoint_state)
+    ResolvedNeonBranchInfo {
+        pooled_uri,
+        unpooled_uri,
+        endpoint_state,
+        auth_base_url,
+        auth_jwks_url,
+    }
 }
 
 struct DualNeonNodeRuntime {
     pooled_url: Option<String>,
     unpooled_url: Option<String>,
+    auth_base_url: Option<String>,
+    auth_jwks_url: Option<String>,
     pooled_pool: Option<PgPool>,
     status: NeonNodeTelemetry,
 }
@@ -1031,6 +1113,8 @@ impl DualNeonNodeRuntime {
         Self {
             pooled_url: None,
             unpooled_url: None,
+            auth_base_url: None,
+            auth_jwks_url: None,
             pooled_pool: None,
             status: NeonNodeTelemetry::empty(role, configured, cu_cap, transfer_cap),
         }
@@ -1156,6 +1240,8 @@ impl DualNeonRouter {
         role: NeonNodeRole,
         existing_pooled_url: Option<String>,
         existing_unpooled_url: Option<String>,
+        existing_auth_base_url: Option<String>,
+        existing_auth_jwks_url: Option<String>,
         existing_pool: Option<PgPool>,
     ) -> (DualNeonNodeRuntime, bool, bool, bool) {
         let cfg = load_node_config(role);
@@ -1165,6 +1251,8 @@ impl DualNeonRouter {
         let mut rt = DualNeonNodeRuntime::new(role, cfg.configured, cu_cap, transfer_cap);
         rt.pooled_url = existing_pooled_url.or_else(|| cfg.explicit_pooled_url.clone());
         rt.unpooled_url = existing_unpooled_url.or_else(|| cfg.explicit_unpooled_url.clone());
+        rt.auth_base_url = existing_auth_base_url.or_else(|| cfg.explicit_auth_base_url.clone());
+        rt.auth_jwks_url = existing_auth_jwks_url.or_else(|| cfg.explicit_auth_jwks_url.clone());
         rt.pooled_pool = existing_pool;
 
         let api_configured = cfg.api_key.is_some();
@@ -1205,23 +1293,37 @@ impl DualNeonRouter {
                 if let Some(pid) = project_id.as_deref() {
                     let need_pooled = rt.pooled_url.is_none();
                     let need_unpooled = rt.unpooled_url.is_none();
-                    let (api_pooled, api_unpooled, api_state) = resolve_neon_branch_uris(
+                    let need_auth = rt.auth_base_url.is_none() || rt.auth_jwks_url.is_none();
+                    let branch_info = resolve_neon_branch_info(
                         &self.inner.http,
                         &cfg,
                         api_key,
                         pid,
                         need_pooled,
                         need_unpooled,
+                        need_auth,
                     )
                     .await;
                     if rt.pooled_url.is_none() {
-                        rt.pooled_url = api_pooled;
+                        rt.pooled_url = branch_info.pooled_uri;
                     }
                     if rt.unpooled_url.is_none() {
-                        rt.unpooled_url = api_unpooled;
+                        rt.unpooled_url = branch_info.unpooled_uri;
                     }
-                    endpoint_state = api_state;
+                    if rt.auth_base_url.is_none() {
+                        rt.auth_base_url = branch_info.auth_base_url;
+                    }
+                    if rt.auth_jwks_url.is_none() {
+                        rt.auth_jwks_url = branch_info.auth_jwks_url;
+                    }
+                    endpoint_state = branch_info.endpoint_state;
                 }
+            }
+        }
+
+        if rt.auth_jwks_url.is_none() {
+            if let Some(base) = rt.auth_base_url.as_deref() {
+                rt.auth_jwks_url = Some(derive_jwks_url_from_base(base));
             }
         }
 
@@ -1239,6 +1341,7 @@ impl DualNeonRouter {
             .as_deref()
             .or(rt.pooled_url.as_deref())
             .and_then(extract_host);
+        rt.status.auth_url = rt.auth_base_url.clone();
         rt.status.endpoint_state = endpoint_state.clone();
 
         let quota_or_lock_err = api_configured
@@ -1333,16 +1436,33 @@ impl DualNeonRouter {
             self.inner.invalidated.store(false, Ordering::Release);
         }
 
-        let (has_initialized, prev_writer, p_pooled, p_unpooled, p_pool, b_pooled, b_unpooled, b_pool) = {
+        let (
+            has_initialized,
+            prev_writer,
+            p_pooled,
+            p_unpooled,
+            p_auth_base,
+            p_auth_jwks,
+            p_pool,
+            b_pooled,
+            b_unpooled,
+            b_auth_base,
+            b_auth_jwks,
+            b_pool,
+        ) = {
             let guard = self.inner.state.read().await;
             (
                 guard.last_checked.is_some(),
                 guard.decision.active_writer,
                 guard.primary.pooled_url.clone(),
                 guard.primary.unpooled_url.clone(),
+                guard.primary.auth_base_url.clone(),
+                guard.primary.auth_jwks_url.clone(),
                 guard.primary.pooled_pool.clone(),
                 guard.backup.pooled_url.clone(),
                 guard.backup.unpooled_url.clone(),
+                guard.backup.auth_base_url.clone(),
+                guard.backup.auth_jwks_url.clone(),
                 guard.backup.pooled_pool.clone(),
             )
         };
@@ -1352,8 +1472,22 @@ impl DualNeonRouter {
             (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
             (mut next_backup, b_api_cfg, b_meta_ok, b_suspended),
         ) = tokio::join!(
-            self.evaluate_node_metadata(NeonNodeRole::Primary, p_pooled, p_unpooled, p_pool),
-            self.evaluate_node_metadata(NeonNodeRole::Backup, b_pooled, b_unpooled, b_pool),
+            self.evaluate_node_metadata(
+                NeonNodeRole::Primary,
+                p_pooled,
+                p_unpooled,
+                p_auth_base,
+                p_auth_jwks,
+                p_pool,
+            ),
+            self.evaluate_node_metadata(
+                NeonNodeRole::Backup,
+                b_pooled,
+                b_unpooled,
+                b_auth_base,
+                b_auth_jwks,
+                b_pool,
+            ),
         );
 
         let watermark = configured_watermark_ratio();
@@ -1534,6 +1668,49 @@ impl DualNeonRouter {
             .ok()
     }
 
+    fn node_auth_pair(node: &DualNeonNodeRuntime) -> Option<(String, String)> {
+        let base = node.auth_base_url.as_deref()?.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let jwks = node
+            .auth_jwks_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| derive_jwks_url_from_base(base));
+        Some((base.to_string(), jwks))
+    }
+
+    pub async fn active_auth_endpoints(&self) -> Option<(String, String)> {
+        self.refresh(false).await;
+        let guard = self.inner.state.read().await;
+        let active = match guard.decision.active_writer {
+            NeonNodeRole::Primary => &guard.primary,
+            NeonNodeRole::Backup => &guard.backup,
+        };
+        Self::node_auth_pair(active).or_else(|| {
+            let fallback = match guard.decision.active_writer {
+                NeonNodeRole::Primary => &guard.backup,
+                NeonNodeRole::Backup => &guard.primary,
+            };
+            Self::node_auth_pair(fallback)
+        })
+    }
+
+    pub async fn auth_verification_candidates(&self) -> Vec<(String, String, bool)> {
+        self.refresh(false).await;
+        let guard = self.inner.state.read().await;
+        build_auth_verification_candidates(
+            guard.decision.active_writer,
+            Self::node_auth_pair(&guard.primary),
+            &guard.primary.status,
+            Self::node_auth_pair(&guard.backup),
+            &guard.backup.status,
+        )
+    }
+
     pub async fn snapshot(&self) -> DualNeonSnapshot {
         let guard = self.inner.state.read().await;
         DualNeonSnapshot {
@@ -1547,6 +1724,43 @@ impl DualNeonRouter {
             backup: guard.backup.status.clone(),
         }
     }
+}
+
+fn build_auth_verification_candidates(
+    active_writer: NeonNodeRole,
+    primary_pair: Option<(String, String)>,
+    primary_status: &NeonNodeTelemetry,
+    backup_pair: Option<(String, String)>,
+    backup_status: &NeonNodeTelemetry,
+) -> Vec<(String, String, bool)> {
+    let mut out: Vec<(String, String, bool)> = Vec::new();
+    let push_unique = |list: &mut Vec<(String, String, bool)>,
+                       pair: Option<(String, String)>,
+                       allow_fetch: bool| {
+        let Some((base, jwks)) = pair else {
+            return;
+        };
+        if !list.iter().any(|(b, j, _)| b == &base && j == &jwks) {
+            list.push((base, jwks, allow_fetch));
+        }
+    };
+
+    match active_writer {
+        NeonNodeRole::Primary => {
+            push_unique(&mut out, primary_pair, true);
+            let standby_fetch =
+                backup_status.configured && backup_status.reachable && backup_status.within_budget;
+            push_unique(&mut out, backup_pair, standby_fetch);
+        }
+        NeonNodeRole::Backup => {
+            push_unique(&mut out, backup_pair, true);
+            let standby_fetch = primary_status.configured
+                && primary_status.reachable
+                && primary_status.within_budget;
+            push_unique(&mut out, primary_pair, standby_fetch);
+        }
+    }
+    out
 }
 
 async fn disable_standby_subscriptions_best_effort(unpooled_url: &str) {
@@ -5397,7 +5611,11 @@ pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
                 DO $$
                 BEGIN
                     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{runtime_role}') THEN
-                        EXECUTE 'ALTER ROLE {runtime_role} NOSUPERUSER NOBYPASSRLS';
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper) THEN
+                            EXECUTE 'ALTER ROLE {runtime_role} NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS';
+                        ELSE
+                            EXECUTE 'ALTER ROLE {runtime_role} NOCREATEROLE NOCREATEDB NOBYPASSRLS';
+                        END IF;
                         EXECUTE 'GRANT USAGE ON SCHEMA public TO {runtime_role}';
                         EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_role}';
                         EXECUTE 'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {runtime_role}';
@@ -5848,5 +6066,54 @@ mod tests {
             ),
             NeonNodeRole::Primary
         );
+    }
+
+    #[test]
+    fn dual_neon_auth_candidates_prioritize_active_writer_and_gate_exhausted_standby_fetches() {
+        let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
+        let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
+        primary.within_budget = false;
+        primary.reachable = false;
+        backup.within_budget = true;
+        backup.reachable = true;
+
+        let p_pair = Some((
+            "https://primary.example/auth".to_string(),
+            "https://primary.example/auth/.well-known/jwks.json".to_string(),
+        ));
+        let b_pair = Some((
+            "https://backup.example/auth".to_string(),
+            "https://backup.example/auth/.well-known/jwks.json".to_string(),
+        ));
+
+        let candidates = super::build_auth_verification_candidates(
+            NeonNodeRole::Backup,
+            p_pair.clone(),
+            &primary,
+            b_pair.clone(),
+            &backup,
+        );
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].0, "https://backup.example/auth");
+        assert!(candidates[0].2, "active writer allows live JWKS fetches");
+        assert_eq!(candidates[1].0, "https://primary.example/auth");
+        assert!(
+            !candidates[1].2,
+            "exhausted/suspended standby must only validate from in-memory cached JWKS"
+        );
+
+        primary.within_budget = true;
+        primary.reachable = true;
+        let primary_active = super::build_auth_verification_candidates(
+            NeonNodeRole::Primary,
+            p_pair,
+            &primary,
+            b_pair,
+            &backup,
+        );
+        assert_eq!(primary_active[0].0, "https://primary.example/auth");
+        assert!(primary_active[0].2);
+        assert_eq!(primary_active[1].0, "https://backup.example/auth");
+        assert!(primary_active[1].2);
     }
 }

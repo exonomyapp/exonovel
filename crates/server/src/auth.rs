@@ -360,30 +360,47 @@ pub struct VerifiedSessionUser {
 #[derive(Clone)]
 pub struct JwksCache {
     http: reqwest::Client,
-    inner: Arc<RwLock<Option<(Instant, JwkSet)>>>,
+    inner: Arc<RwLock<HashMap<String, (Instant, JwkSet)>>>,
 }
 
 impl JwksCache {
     pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
-            inner: Arc::new(RwLock::new(None)),
+            http,
+            inner: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
+    pub async fn get_cached_jwks(&self, url: &str) -> Option<JwkSet> {
+        let key = url.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.inner.read().await;
+        guard
+            .get(key)
+            .filter(|(fetched_at, _)| fetched_at.elapsed() < Duration::from_secs(3600))
+            .map(|(_, set)| set.clone())
+    }
+
     pub async fn get_jwks(&self, url: &str, force_refresh: bool) -> Result<JwkSet, String> {
+        let key = url.trim().to_string();
+        if key.is_empty() {
+            return Err("Empty JWKS URL.".to_string());
+        }
         if !force_refresh {
-            let guard = self.inner.read().await;
-            if let Some((fetched_at, set)) = guard.as_ref() {
-                if fetched_at.elapsed() < Duration::from_secs(3600) {
-                    return Ok(set.clone());
-                }
+            if let Some(cached) = self.get_cached_jwks(&key).await {
+                return Ok(cached);
             }
         }
 
         let jwks = self
             .http
-            .get(url)
+            .get(&key)
             .send()
             .await
             .map_err(|e| format!("Failed to fetch JWKS: {e}"))?
@@ -394,7 +411,7 @@ impl JwksCache {
             .map_err(|e| format!("Invalid JWKS payload: {e}"))?;
 
         let mut guard = self.inner.write().await;
-        *guard = Some((Instant::now(), jwks.clone()));
+        guard.insert(key, (Instant::now(), jwks.clone()));
         Ok(jwks)
     }
 }
@@ -540,13 +557,13 @@ pub async fn verify_neon_auth_token(
     user_agent: String,
     accept_language: Option<String>,
 ) -> Result<VerifiedSessionUser, (StatusCode, Json<serde_json::Value>)> {
-    let (Some(base_url), Some(jwks_url)) = (&state.neon_auth_base_url, &state.neon_auth_jwks_url)
-    else {
+    let candidates = state.auth_verification_candidates().await;
+    if candidates.is_empty() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Authentication service is not configured." })),
         ));
-    };
+    }
 
     let header = decode_header(token).map_err(|_| {
         (
@@ -555,63 +572,100 @@ pub async fn verify_neon_auth_token(
         )
     })?;
 
-    let mut jwks = state
-        .jwks_cache
-        .get_jwks(jwks_url, false)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Unable to load auth keys." })),
-            )
-        })?;
+    let mut decoded_claims: Option<TokenClaims> = None;
+    let mut last_err: Option<(StatusCode, Json<serde_json::Value>)> = None;
 
-    let mut matched = header
-        .kid
-        .as_deref()
-        .and_then(|kid| jwks.find(kid))
-        .or_else(|| jwks.keys.first());
+    for (base_url, jwks_url, allow_fetch) in candidates {
+        let jwks = if allow_fetch {
+            match state.jwks_cache.get_jwks(&jwks_url, false).await {
+                Ok(set) => set,
+                Err(_) => {
+                    last_err.get_or_insert_with(|| {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({ "error": "Unable to load auth keys." })),
+                        )
+                    });
+                    continue;
+                }
+            }
+        } else {
+            match state.jwks_cache.get_cached_jwks(&jwks_url).await {
+                Some(set) => set,
+                None => continue,
+            }
+        };
 
-    if matched.is_none() {
-        if let Ok(fresh) = state.jwks_cache.get_jwks(jwks_url, true).await {
-            jwks = fresh;
-            matched = header
-                .kid
-                .as_deref()
-                .and_then(|kid| jwks.find(kid))
-                .or_else(|| jwks.keys.first());
+        let mut matched = header
+            .kid
+            .as_deref()
+            .and_then(|kid| jwks.find(kid))
+            .or_else(|| jwks.keys.first())
+            .cloned();
+
+        if matched.is_none() && allow_fetch {
+            if let Ok(fresh) = state.jwks_cache.get_jwks(&jwks_url, true).await {
+                matched = header
+                    .kid
+                    .as_deref()
+                    .and_then(|kid| fresh.find(kid))
+                    .or_else(|| fresh.keys.first())
+                    .cloned();
+            }
+        }
+
+        let Some(jwk) = matched else {
+            last_err.get_or_insert_with(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "No matching signing key." })),
+                )
+            });
+            continue;
+        };
+
+        let Ok(decoding_key) = DecodingKey::from_jwk(&jwk) else {
+            last_err.get_or_insert_with(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Invalid JWK key." })),
+                )
+            });
+            continue;
+        };
+
+        let mut validation = Validation::new(header.alg);
+        validation.validate_aud = false;
+        if let Ok(parsed) = reqwest::Url::parse(&base_url) {
+            let origin = parsed.origin().ascii_serialization();
+            validation.set_issuer(&[base_url.as_str(), origin.as_str()]);
+        }
+
+        match decode::<TokenClaims>(token, &decoding_key, &validation) {
+            Ok(data) => {
+                decoded_claims = Some(data.claims);
+                break;
+            }
+            Err(_) => {
+                last_err = Some((
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Invalid or expired session token." })),
+                ));
+            }
         }
     }
 
-    let jwk = matched.ok_or_else(|| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "No matching signing key." })),
-        )
-    })?;
-
-    let decoding_key = DecodingKey::from_jwk(jwk).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Invalid JWK key." })),
-        )
-    })?;
-
-    let mut validation = Validation::new(header.alg);
-    validation.validate_aud = false;
-    if let Ok(parsed) = reqwest::Url::parse(base_url) {
-        let origin = parsed.origin().ascii_serialization();
-        validation.set_issuer(&[base_url.as_str(), origin.as_str()]);
-    }
-
-    let decoded = decode::<TokenClaims>(token, &decoding_key, &validation).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Invalid or expired session token." })),
-        )
-    })?;
-
-    let claims = decoded.claims;
+    let claims = match decoded_claims {
+        Some(c) => c,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Invalid or expired session token." })),
+                )
+            }));
+        }
+    };
     let email = claims
         .email
         .as_deref()
@@ -1259,6 +1313,38 @@ mod tests {
 
         cache.invalidate_did("did:peer:0zWriter").await;
         assert!(cache.get_primary("k1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn jwks_cache_indexes_keysets_independently_by_url() {
+        let cache = JwksCache::new();
+        let set_primary: jsonwebtoken::jwk::JwkSet =
+            serde_json::from_value(serde_json::json!({ "keys": [] })).unwrap();
+        let set_backup: jsonwebtoken::jwk::JwkSet =
+            serde_json::from_value(serde_json::json!({ "keys": [] })).unwrap();
+        {
+            let mut guard = cache.inner.write().await;
+            guard.insert(
+                "https://primary.example/.well-known/jwks.json".to_string(),
+                (std::time::Instant::now(), set_primary),
+            );
+            guard.insert(
+                "https://backup.example/.well-known/jwks.json".to_string(),
+                (std::time::Instant::now(), set_backup),
+            );
+        }
+        assert!(cache
+            .get_cached_jwks("https://primary.example/.well-known/jwks.json")
+            .await
+            .is_some());
+        assert!(cache
+            .get_cached_jwks("https://backup.example/.well-known/jwks.json")
+            .await
+            .is_some());
+        assert!(cache
+            .get_cached_jwks("https://unknown.example/.well-known/jwks.json")
+            .await
+            .is_none());
     }
 }
 

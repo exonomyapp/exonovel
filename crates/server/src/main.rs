@@ -167,6 +167,56 @@ impl AppState {
         }
         self.db.clone()
     }
+
+    pub async fn active_auth_endpoints(&self) -> Option<(String, String)> {
+        if let Some(router) = &self.db_router {
+            if let Some(pair) = router.active_auth_endpoints().await {
+                return Some(pair);
+            }
+        }
+        let base = self
+            .neon_auth_base_url
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let jwks = self
+            .neon_auth_jwks_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{base}/.well-known/jwks.json"));
+        Some((base, jwks))
+    }
+
+    pub async fn auth_verification_candidates(&self) -> Vec<(String, String, bool)> {
+        let mut out = if let Some(router) = &self.db_router {
+            router.auth_verification_candidates().await
+        } else {
+            Vec::new()
+        };
+        if let Some(base) = self.neon_auth_base_url.as_deref() {
+            let base_trimmed = base.trim().trim_end_matches('/').to_string();
+            if !base_trimmed.is_empty() {
+                let jwks = self
+                    .neon_auth_jwks_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{base_trimmed}/.well-known/jwks.json"));
+                if !out
+                    .iter()
+                    .any(|(b, j, _)| b.trim_end_matches('/') == base_trimmed && j == &jwks)
+                {
+                    out.push((base_trimmed, jwks, true));
+                }
+            }
+        }
+        out
+    }
 }
 
 impl FromRef<AppState> for LeptosOptions {
@@ -465,7 +515,7 @@ async fn api_health(
         Some(router) => Some(router.snapshot().await),
         None => None,
     };
-    let auth_ok = state.neon_auth_base_url.is_some() && state.neon_auth_jwks_url.is_some();
+    let auth_ok = state.active_auth_endpoints().await.is_some();
     let git_sha = std::env::var("EXONOVEL_GIT_SHA")
         .ok()
         .map(|s| s.trim().to_string())
@@ -491,11 +541,12 @@ async fn api_health(
 }
 
 async fn api_auth_config(State(state): State<AppState>) -> impl IntoResponse {
-    let auth_configured =
-        state.neon_auth_base_url.is_some() && state.neon_auth_jwks_url.is_some();
+    let active_auth = state.active_auth_endpoints().await;
+    let auth_configured = active_auth.is_some();
+    let auth_url = active_auth.map(|(base, _)| base);
     Json(serde_json::json!({
         "authConfigured": auth_configured,
-        "authUrl": state.neon_auth_base_url,
+        "authUrl": auth_url,
         "adminEmail": get_admin_email(),
     }))
 }
@@ -1875,5 +1926,43 @@ mod tests {
             .unwrap();
         let deep_resp = app_deep.oneshot(deep_req).await.expect("deep health oneshot");
         assert_eq!(deep_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn auth_config_endpoint_resolves_fallback_auth_and_derives_jwks() {
+        let unconfigured_app = build_api_test_router(test_state());
+        let req = axum::extract::Request::builder()
+            .method("GET")
+            .uri("/api/auth-config")
+            .body(Body::empty())
+            .unwrap();
+        let resp = unconfigured_app.oneshot(req).await.expect("auth-config oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["authConfigured"].as_bool(), Some(false));
+        assert!(parsed["authUrl"].is_null());
+
+        let mut configured_state = test_state();
+        configured_state.neon_auth_base_url = Some("https://backup.example/exonovel/auth/".into());
+        let configured_app = build_api_test_router(configured_state);
+        let req2 = axum::extract::Request::builder()
+            .method("GET")
+            .uri("/api/auth-config")
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = configured_app.oneshot(req2).await.expect("auth-config oneshot 2");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let parsed2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(parsed2["authConfigured"].as_bool(), Some(true));
+        assert_eq!(
+            parsed2["authUrl"].as_str(),
+            Some("https://backup.example/exonovel/auth")
+        );
     }
 }
