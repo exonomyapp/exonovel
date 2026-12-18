@@ -2650,3 +2650,130 @@ export async function mergeGitHubPullRequest(params: {
     message: res.data.message || 'Pull request merged.',
   };
 }
+
+export interface RewordHeadCommitParams {
+  commitMessage: string;
+  expectedHeadSha?: string;
+}
+
+export interface RewordHeadCommitResult {
+  previousSha: string;
+  commitSha: string;
+  commitUrl: string;
+  branchName: string;
+  commitMessage: string;
+}
+
+export async function rewordHeadCommitOnGitHub(
+  params: RewordHeadCommitParams
+): Promise<RewordHeadCommitResult> {
+  const token = getGitHubToken();
+  if (!token) {
+    throw new Error('GITHUB_PAT is not configured on the server.');
+  }
+
+  const commitMessage = (params.commitMessage || '').trim().slice(0, 4000);
+  if (!commitMessage) {
+    throw new Error('Replacement commit message is required.');
+  }
+
+  const refRes = await githubRequest<{
+    object?: { sha?: string };
+  }>(`/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/ref/heads/${GITHUB_BASE_BRANCH}`, {
+    token,
+  });
+  const headSha = refRes.data?.object?.sha?.trim() || '';
+  if (!headSha) {
+    throw new Error(`Unable to resolve HEAD SHA for branch ${GITHUB_BASE_BRANCH}.`);
+  }
+
+  if (params.expectedHeadSha && params.expectedHeadSha !== headSha) {
+    throw new GitHubSyncConflictError(
+      `main moved to ${headSha.slice(0, 8)} before commit message replacement.`,
+      { headSha }
+    );
+  }
+
+  const headCommitRes = await githubRequest<{
+    sha: string;
+    tree?: { sha?: string };
+    parents?: Array<{ sha?: string }>;
+    author?: { name?: string; email?: string; date?: string };
+    committer?: { name?: string; email?: string; date?: string };
+  }>(`/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/commits/${headSha}`, {
+    token,
+  });
+
+  const treeSha = headCommitRes.data?.tree?.sha?.trim() || '';
+  if (!treeSha) {
+    throw new Error(`Commit ${headSha} is missing a tree SHA.`);
+  }
+  const parents = (headCommitRes.data?.parents || [])
+    .map((p) => p.sha?.trim() || '')
+    .filter(Boolean);
+
+  const author =
+    headCommitRes.data?.author?.name && headCommitRes.data?.author?.email
+      ? {
+          name: headCommitRes.data.author.name,
+          email: headCommitRes.data.author.email,
+          ...(headCommitRes.data.author.date ? { date: headCommitRes.data.author.date } : {}),
+        }
+      : undefined;
+
+  const committer =
+    headCommitRes.data?.committer?.name && headCommitRes.data?.committer?.email
+      ? {
+          name: headCommitRes.data.committer.name,
+          email: headCommitRes.data.committer.email,
+          ...(headCommitRes.data.committer.date ? { date: headCommitRes.data.committer.date } : {}),
+        }
+      : undefined;
+
+  const newCommitRes = await githubRequest<{ sha: string; html_url?: string }>(
+    `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/commits`,
+    {
+      method: 'POST',
+      token,
+      body: {
+        message: commitMessage,
+        tree: treeSha,
+        parents,
+        ...(author ? { author } : {}),
+        ...(committer ? { committer } : {}),
+      },
+    }
+  );
+
+  const newSha = newCommitRes.data.sha;
+  await githubRequest(
+    `/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/refs/heads/${GITHUB_BASE_BRANCH}`,
+    {
+      method: 'PATCH',
+      token,
+      body: { sha: newSha, force: true },
+    }
+  );
+
+  void syncGitMirrorHeadRef({ branch: GITHUB_BASE_BRANCH, headSha: newSha }).catch(() => {});
+  await recordSyncMutationWorkflowExecution({
+    actionType: 'sync-push',
+    title: commitMessage.split('\n')[0],
+    summary: `Reworded main HEAD ${headSha.slice(0, 8)} -> ${newSha.slice(0, 8)} with clean commit message (tree ${treeSha.slice(0, 8)} unchanged).`,
+    headSha: newSha,
+    commitSha: newSha,
+    branchName: GITHUB_BASE_BRANCH,
+    filesChanged: [],
+  }).catch(() => {});
+
+  return {
+    previousSha: headSha,
+    commitSha: newSha,
+    commitUrl:
+      newCommitRes.data.html_url ||
+      `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/commit/${newSha}`,
+    branchName: GITHUB_BASE_BRANCH,
+    commitMessage,
+  };
+}
+

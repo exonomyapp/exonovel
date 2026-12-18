@@ -26,6 +26,7 @@ import {
   pullFilesFromGitHub,
   removeGitignorePattern,
   resolveWorkspaceMerge,
+  rewordHeadCommitOnGitHub,
   syncWorkspaceToGitHub,
   unignoreFileInGitignore,
   updateSyncConsoleUiPrefs,
@@ -54,11 +55,13 @@ import {
   acquirePoolCredential,
   listProviderPoolEntries,
   listProviderPoolEvents,
+  listRegisteredSiblings,
   probeExpiredPoolRecoveries,
   provisionSelfHostedOrManagedPeer,
   removeProviderPoolEntry,
   reportPoolEntryOutcome,
   upsertProviderPoolEntry,
+  upsertRegisteredSibling,
   type PoolServiceKind,
 } from './providerPool.ts';
 import {
@@ -710,7 +713,7 @@ async function startServer() {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const paths = Array.isArray(body.paths) ? body.paths.map((p: unknown) => String(p)) : [];
     try {
-      const result = await pullFilesFromGitHub(paths);
+      const result = await pullFilesFromGitHub({ paths });
       notifyWorkspaceChange('diff');
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, ...result });
@@ -718,6 +721,138 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to pull files from GitHub.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/github/reword-head', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const commitMessage = typeof body.commitMessage === 'string' ? body.commitMessage : '';
+    const expectedHeadSha =
+      typeof body.expectedHeadSha === 'string' ? body.expectedHeadSha.trim() || undefined : undefined;
+    try {
+      const result = await rewordHeadCommitOnGitHub({ commitMessage, expectedHeadSha });
+      notifyWorkspaceChange('sync');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const status = err instanceof GitHubSyncConflictError ? 409 : 400;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to replace HEAD commit message.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/siblings', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const siblings = await listRegisteredSiblings();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, siblings });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to list registered sibling accounts.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/siblings', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const authorEmail = typeof body.authorEmail === 'string' ? body.authorEmail.trim() : '';
+    if (!authorEmail || !authorEmail.includes('@')) {
+      res.status(400).json({ ok: false, error: 'Valid authorEmail is required.' });
+      return;
+    }
+    try {
+      const sibling = await upsertRegisteredSibling({
+        authorEmail,
+        accountLabel: typeof body.accountLabel === 'string' ? body.accountLabel : undefined,
+        clientHost: typeof body.clientHost === 'string' ? body.clientHost : undefined,
+        metadata:
+          body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: Boolean(sibling), sibling });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to register sibling account.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/neon-auth-status', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const backupKey = (process.env.NEON_API_KEY_BACKUP || '').trim();
+      const backupProj = (process.env.NEON_PROJECT_ID_BACKUP || 'frosty-smoke-40063762').trim();
+      if (!backupKey) {
+        res.status(400).json({ ok: false, error: 'NEON_API_KEY_BACKUP not configured.' });
+        return;
+      }
+      const brRes = await fetch(
+        `https://console.neon.tech/api/v2/projects/${encodeURIComponent(backupProj)}/branches`,
+        { headers: { Authorization: `Bearer ${backupKey}` } }
+      );
+      const brJson = (await brRes.json()) as {
+        branches?: Array<{ id: string; name?: string; primary?: boolean; default?: boolean }>;
+      };
+      const mainBr =
+        brJson.branches?.find((b) => b.primary || b.default) || brJson.branches?.[0];
+      if (!mainBr?.id) {
+        res.status(404).json({ ok: false, error: 'Backup branch not found.' });
+        return;
+      }
+      const [authResp, emailResp, oauthResp] = await Promise.all([
+        fetch(
+          `https://console.neon.tech/api/v2/projects/${encodeURIComponent(backupProj)}/branches/${encodeURIComponent(mainBr.id)}/auth`,
+          { headers: { Authorization: `Bearer ${backupKey}` } }
+        ),
+        fetch(
+          `https://console.neon.tech/api/v2/projects/${encodeURIComponent(backupProj)}/branches/${encodeURIComponent(mainBr.id)}/auth/email_provider`,
+          { headers: { Authorization: `Bearer ${backupKey}` } }
+        ),
+        fetch(
+          `https://console.neon.tech/api/v2/projects/${encodeURIComponent(backupProj)}/branches/${encodeURIComponent(mainBr.id)}/auth/oauth_providers`,
+          { headers: { Authorization: `Bearer ${backupKey}` } }
+        ),
+      ]);
+      const authData = authResp.ok ? ((await authResp.json()) as Record<string, unknown>) : null;
+      const emailRaw = emailResp.ok ? ((await emailResp.json()) as Record<string, unknown>) : null;
+      const oauthRaw = oauthResp.ok ? ((await oauthResp.json()) as Record<string, unknown>) : null;
+      const safeEmail = emailRaw
+        ? {
+            type: emailRaw.type ?? null,
+            host: emailRaw.host ?? null,
+            port: emailRaw.port ?? null,
+            username: emailRaw.username ?? null,
+            sender_email: emailRaw.sender_email ?? null,
+            sender_name: emailRaw.sender_name ?? null,
+          }
+        : null;
+      const providersArr = Array.isArray(oauthRaw?.providers)
+        ? (oauthRaw.providers as Array<Record<string, unknown>>).map((p) => ({
+            id: p.id ?? null,
+            type: p.type ?? null,
+            client_id: p.client_id ?? null,
+          }))
+        : [];
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        projectId: backupProj,
+        branchId: mainBr.id,
+        branchName: mainBr.name || null,
+        authBaseUrl: authData?.base_url ?? null,
+        emailProvider: safeEmail,
+        oauthProviders: providersArr,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to inspect Backup Neon Auth config.',
       });
     }
   });

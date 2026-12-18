@@ -3069,6 +3069,79 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
     assert.equal(res.usageRatio, 1.0);
     assert.ok(res.reason.includes('423'));
   });
+
+  it('rewords GitHub HEAD commit message cleanly while preserving original tree, parents, and author metadata', async () => {
+    const originalHeadSha = '1'.repeat(40);
+    const parentSha = '2'.repeat(40);
+    const treeSha = '3'.repeat(40);
+    const replacementSha = '4'.repeat(40);
+    let postedCommitBody: {
+      tree?: string;
+      parents?: string[];
+      author?: { name?: string; email?: string; date?: string };
+      message?: string;
+    } = {};
+    let patchedRefBody: { sha?: string; force?: boolean } = {};
+
+    process.env.GITHUB_PAT = 'test-github-pat-token';
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.endsWith('/git/ref/heads/main') && method === 'GET') {
+        return new Response(JSON.stringify({ object: { sha: originalHeadSha } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith(`/git/commits/${originalHeadSha}`) && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            sha: originalHeadSha,
+            tree: { sha: treeSha },
+            parents: [{ sha: parentSha }],
+            author: { name: 'Exonomy App', email: 'exonomyapp@gmail.com', date: '2026-12-18T11:20:35Z' },
+            committer: { name: 'Exonomy App', email: 'exonomyapp@gmail.com', date: '2026-12-18T11:20:35Z' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/git/commits') && method === 'POST') {
+        postedCommitBody = JSON.parse(String(init?.body || '{}')) as typeof postedCommitBody;
+        return new Response(
+          JSON.stringify({
+            sha: replacementSha,
+            html_url: `https://github.com/exonomyapp/exonovel/commit/${replacementSha}`,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') {
+        patchedRefBody = JSON.parse(String(init?.body || '{}')) as typeof patchedRefBody;
+        return new Response(JSON.stringify({ object: { sha: replacementSha } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected fetch in reword test: ${method} ${url}`);
+    }) as typeof fetch;
+
+    const result = await githubSync.rewordHeadCommitOnGitHub({
+      expectedHeadSha: originalHeadSha,
+      commitMessage: 'feat(pool): unified provider pool & sibling onboarding',
+    });
+
+    assert.equal(result.previousSha, originalHeadSha);
+    assert.equal(result.commitSha, replacementSha);
+    assert.equal(postedCommitBody.tree, treeSha);
+    assert.deepEqual(postedCommitBody.parents, [parentSha]);
+    assert.deepEqual(postedCommitBody.author, {
+      name: 'Exonomy App',
+      email: 'exonomyapp@gmail.com',
+      date: '2026-12-18T11:20:35Z',
+    });
+    assert.equal(patchedRefBody.sha, replacementSha);
+    assert.equal(patchedRefBody.force, true);
+  });
 });
 
 process.on('exit', () => {
