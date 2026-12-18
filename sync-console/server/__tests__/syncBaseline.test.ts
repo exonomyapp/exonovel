@@ -3142,6 +3142,334 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
     assert.equal(patchedRefBody.sha, replacementSha);
     assert.equal(patchedRefBody.force, true);
   });
+
+  it('enforces passwordless AI Studio host isolation, CSRF guards, and invalid-Bearer rejection in workspaceAuth', async () => {
+    const workspaceAuth = await import('../workspaceAuth.ts');
+    const prevPoolKey = process.env.EXONOVEL_POOL_KEY;
+    const prevAuthor = process.env.EXONOVEL_SESSION_AUTHOR;
+    const prevPat = process.env.GITHUB_PAT;
+    const prevDb = process.env.DATABASE_URL;
+    const prevAppUrl = process.env.APP_URL;
+
+    try {
+      delete process.env.APP_URL;
+      process.env.EXONOVEL_POOL_KEY = 'unit-test-shared-pool-key-32bytes!';
+      process.env.EXONOVEL_SESSION_AUTHOR = 'tamiroslaw@gmail.com';
+      process.env.GITHUB_PAT = 'ghp_test_pat_123456';
+      process.env.DATABASE_URL = 'postgres://user:pass@ep-backup-pooler.neon.tech/exonovel';
+      workspaceAuth.resetWorkspaceAuthCache();
+
+      const status = await workspaceAuth.getWorkspaceAuthStatus();
+      assert.equal(status.unlocked, true);
+      assert.equal(status.source, 'aistudio-workspace');
+      assert.equal(status.needsOnboarding, false);
+      assert.equal(status.authorEmail, 'tamiroslaw@gmail.com');
+
+      const invokeMiddleware = (reqOverrides: Record<string, unknown>) => {
+        let statusCode = 200;
+        let jsonBody: unknown = null;
+        let nextCalled = false;
+        const req = {
+          method: 'GET',
+          path: '/api/admin/github/status',
+          headers: {
+            host: 'ais-dev-testworkspace-123.europe-west2.run.app',
+          },
+          ...reqOverrides,
+        } as never;
+        const res = {
+          status(code: number) {
+            statusCode = code;
+            return res;
+          },
+          json(body: unknown) {
+            jsonBody = body;
+            return res;
+          },
+        } as never;
+        workspaceAuth.requireWorkspaceSession(req, res, () => {
+          nextCalled = true;
+        });
+        return { statusCode, jsonBody, nextCalled };
+      };
+
+      // AI Studio preview host passes passwordlessly on GET
+      const allowedGet = invokeMiddleware({});
+      assert.equal(allowedGet.nextCalled, true);
+      assert.equal(allowedGet.statusCode, 200);
+
+      // External non-AI Studio host is blocked with 403
+      const blockedHost = invokeMiddleware({
+        headers: { host: 'evil.example.com' },
+      });
+      assert.equal(blockedHost.nextCalled, false);
+      assert.equal(blockedHost.statusCode, 403);
+
+      // Mutating POST without X-Requested-With header is rejected with 403
+      const missingCsrf = invokeMiddleware({
+        method: 'POST',
+        headers: {
+          host: 'ais-dev-testworkspace-123.europe-west2.run.app',
+          origin: 'https://ais-dev-testworkspace-123.europe-west2.run.app',
+        },
+      });
+      assert.equal(missingCsrf.nextCalled, false);
+      assert.equal(missingCsrf.statusCode, 403);
+
+      // Valid signed Bearer token + CSRF passes POST
+      const validToken = workspaceAuth.issueWorkspaceSessionToken();
+      const allowedPost = invokeMiddleware({
+        method: 'POST',
+        headers: {
+          host: 'ais-dev-testworkspace-123.europe-west2.run.app',
+          origin: 'https://ais-dev-testworkspace-123.europe-west2.run.app',
+          authorization: `Bearer ${validToken}`,
+          'x-requested-with': 'workspace-sync',
+        },
+      });
+      assert.equal(allowedPost.nextCalled, true);
+
+      // Forged Bearer token is rejected with 401
+      const forgedBearer = invokeMiddleware({
+        method: 'POST',
+        headers: {
+          host: 'ais-dev-testworkspace-123.europe-west2.run.app',
+          origin: 'https://ais-dev-testworkspace-123.europe-west2.run.app',
+          authorization: 'Bearer ws.forged.token',
+          'x-requested-with': 'workspace-sync',
+        },
+      });
+      assert.equal(forgedBearer.nextCalled, false);
+      assert.equal(forgedBearer.statusCode, 401);
+    } finally {
+      workspaceAuth.resetWorkspaceAuthCache();
+      if (prevPoolKey === undefined) delete process.env.EXONOVEL_POOL_KEY;
+      else process.env.EXONOVEL_POOL_KEY = prevPoolKey;
+      if (prevAuthor === undefined) delete process.env.EXONOVEL_SESSION_AUTHOR;
+      else process.env.EXONOVEL_SESSION_AUTHOR = prevAuthor;
+      if (prevPat === undefined) delete process.env.GITHUB_PAT;
+      else process.env.GITHUB_PAT = prevPat;
+      if (prevDb === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDb;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+  });
+
+  it('encrypts secrets with EXONOVEL_POOL_KEY, supports repo/hub kinds, and triggers database recovery rearm callback', async () => {
+    const providerPool = await import('../providerPool.ts');
+    const typedNeonDb = await import('../neonDb.ts');
+    const prevPoolKey = process.env.EXONOVEL_POOL_KEY;
+    const prevDidKey = process.env.DID_KEY_ENCRYPTION_SECRET;
+
+    try {
+      process.env.EXONOVEL_POOL_KEY = 'shared-cluster-pool-key-alpha';
+      delete process.env.DID_KEY_ENCRYPTION_SECRET;
+
+      const wrapped = providerPool.encryptPoolSecret('hub-secret-9999');
+      assert.ok(wrapped.startsWith('enc:v1:'));
+      const unwrapped = providerPool.decryptPoolSecret(wrapped);
+      assert.equal(unwrapped.secret, 'hub-secret-9999');
+      assert.equal(unwrapped.source, 'encrypted');
+
+      const stored = new Map<string, Record<string, unknown>>([
+        [
+          'db:neon:primary',
+          {
+            entry_id: 'db:neon:primary',
+            service_kind: 'database',
+            provider: 'neon',
+            label: 'Primary Neon',
+            role_or_tier: 'primary',
+            priority: 10,
+            enabled: true,
+            status: 'exhausted',
+            secret_ref: providerPool.encryptPoolSecret('napi_primary_key'),
+            secret_preview: '****_key',
+            endpoint_url: 'https://console.neon.tech/api/v2',
+            metadata: { projectId: 'curly-pine-66858617' },
+            usage_ratio: 1,
+            quota_reset_at: '2026-12-01T00:00:00Z',
+            cooldown_until: '2026-12-01T00:00:00Z',
+            next_probe_at: '2026-12-01T00:00:00Z',
+            failure_count: 1,
+            last_error: 'HTTP 423 quota exceeded',
+            last_used_at: null,
+            last_success_at: null,
+            last_checked_at: null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ],
+      ]);
+
+      typedNeonDb.__resetSyncBaselineTestState();
+      providerPool.resetProviderPoolCache();
+      typedNeonDb.__setSyncNeonPoolForTests({
+        async query(sql: string, values: unknown[] = []) {
+          const norm = sql.replace(/\s+/g, ' ').trim();
+          if (norm.startsWith('CREATE ') || norm.startsWith('INSERT INTO sync_console.provider_pool_events')) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (norm.includes('WHERE enabled = TRUE') && norm.includes("status IN ('rate_limited', 'exhausted', 'offline')")) {
+            return { rows: [stored.get('db:neon:primary')], rowCount: 1 };
+          }
+          if (norm.startsWith('SELECT * FROM sync_console.provider_pool WHERE entry_id = $1')) {
+            const row = stored.get(String(values[0]));
+            return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+          }
+          if (norm.startsWith('INSERT INTO sync_console.provider_pool (')) {
+            const entryId = String(values[0]);
+            const row = {
+              entry_id: entryId,
+              service_kind: String(values[1]),
+              provider: String(values[2]),
+              label: String(values[3]),
+              role_or_tier: values[4] ?? null,
+              priority: Number(values[5]),
+              enabled: Boolean(values[6]),
+              status: 'healthy',
+              secret_ref: values[7] ?? null,
+              secret_preview: values[8] ?? null,
+              endpoint_url: values[9] ?? null,
+              metadata: JSON.parse(String(values[10] || '{}')),
+              usage_ratio: null,
+              quota_reset_at: null,
+              cooldown_until: null,
+              next_probe_at: null,
+              failure_count: 0,
+              last_error: null,
+              last_used_at: null,
+              last_success_at: null,
+              last_checked_at: null,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            };
+            stored.set(entryId, row);
+            return { rows: [row], rowCount: 1 };
+          }
+          if (norm.startsWith("UPDATE sync_console.provider_pool SET status = 'healthy'")) {
+            const row = stored.get(String(values[0]));
+            if (row) {
+              row.status = 'healthy';
+              row.failure_count = 0;
+            }
+            return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+          }
+          if (norm.startsWith('SELECT * FROM sync_console.provider_pool WHERE service_kind = $1')) {
+            const kind = String(values[0]);
+            const rows = Array.from(stored.values()).filter((r) => r.service_kind === kind && r.status === 'healthy');
+            return { rows, rowCount: rows.length };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      } as never);
+
+      await providerPool.upsertProviderPoolEntry({
+        entryId: 'repo:github:main',
+        serviceKind: 'repo',
+        provider: 'github',
+        label: 'Primary Repo PAT',
+        priority: 10,
+        secretValue: 'ghp_repo_secret_value_4321',
+      });
+      const acquiredRepo = await providerPool.acquirePoolCredential({
+        serviceKind: 'repo',
+        provider: 'github',
+      });
+      assert.equal(acquiredRepo?.secret, 'ghp_repo_secret_value_4321');
+
+      let rearmedPeers: string[] = [];
+      const recovery = await providerPool.probeExpiredPoolRecoveries({
+        probeNeonProject: async () => ({
+          reachable: true,
+          withinBudget: true,
+          usageRatio: 0.02,
+          quotaResetAt: '2027-02-01T00:00:00Z',
+          reason: 'Quota reset to new cycle',
+        }),
+        onDatabasePeersRecovered: async (ids) => {
+          rearmedPeers = ids;
+        },
+      });
+      assert.deepEqual(recovery.recovered, ['db:neon:primary']);
+      assert.deepEqual(rearmedPeers, ['db:neon:primary']);
+    } finally {
+      typedNeonDb.__resetSyncBaselineTestState();
+      providerPool.resetProviderPoolCache();
+      if (prevPoolKey === undefined) delete process.env.EXONOVEL_POOL_KEY;
+      else process.env.EXONOVEL_POOL_KEY = prevPoolKey;
+      if (prevDidKey === undefined) delete process.env.DID_KEY_ENCRYPTION_SECRET;
+      else process.env.DID_KEY_ENCRYPTION_SECRET = prevDidKey;
+    }
+  });
+
+  it('blocks GitHub push with GitHubSyncConflictError when another sibling holds an active same-file lease', async () => {
+    const typedNeonDb = await import('../neonDb.ts');
+    const prevAuthor = process.env.EXONOVEL_SESSION_AUTHOR;
+    process.env.GITHUB_PAT = 'test-github-pat-token';
+    process.env.EXONOVEL_SESSION_AUTHOR = 'tamiroslaw@gmail.com';
+    writeWorkspaceFile('crates/server/src/cms.rs', '// updated locally\n');
+
+    typedNeonDb.__resetSyncBaselineTestState();
+    typedNeonDb.__setSyncNeonPoolForTests({
+      async query(sql: string) {
+        const norm = sql.replace(/\s+/g, ' ').trim();
+        if (norm.includes('to_regclass')) {
+          return { rows: [{ reg: null }] };
+        }
+        if (
+          norm.startsWith('CREATE ') ||
+          norm.startsWith('ALTER ') ||
+          norm.startsWith('DELETE FROM sync_console.file_leases')
+        ) {
+          return { rows: [] };
+        }
+        if (norm.includes('FROM sync_console.file_leases')) {
+          return {
+            rows: [
+              {
+                file_path: 'crates/server/src/cms.rs',
+                owner_email: 'exonomyapp@gmail.com',
+                session_id: 'sibling-session-1',
+                reason: 'Editing Hub auth routes',
+                workflow_id: 'lease-claim-other',
+                acquired_at: '2026-12-18T12:00:00Z',
+                expires_at: '2099-01-01T00:00:00Z',
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    } as never);
+
+    let remoteCalled = false;
+    globalThis.fetch = (async () => {
+      remoteCalled = true;
+      throw new Error('Should not contact GitHub when another sibling leases the target file');
+    }) as typeof fetch;
+
+    try {
+      await assert.rejects(
+        () =>
+          githubSync.syncWorkspaceToGitHub({
+            mode: 'direct',
+            commitMessage: 'chore(test): verify same-file collision block',
+            paths: ['crates/server/src/cms.rs'],
+          }),
+        (err: unknown) =>
+          err instanceof githubSync.GitHubSyncConflictError &&
+          err.message.includes('exonomyapp@gmail.com') &&
+          err.message.includes('crates/server/src/cms.rs')
+      );
+      assert.equal(remoteCalled, false);
+    } finally {
+      typedNeonDb.__resetSyncBaselineTestState();
+      if (prevAuthor === undefined) delete process.env.EXONOVEL_SESSION_AUTHOR;
+      else process.env.EXONOVEL_SESSION_AUTHOR = prevAuthor;
+    }
+  });
 });
 
 process.on('exit', () => {

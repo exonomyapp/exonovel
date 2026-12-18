@@ -27,6 +27,7 @@ import {
   removeGitignorePattern,
   resolveWorkspaceMerge,
   rewordHeadCommitOnGitHub,
+  setCachedPoolGitHubToken,
   syncWorkspaceToGitHub,
   unignoreFileInGitignore,
   updateSyncConsoleUiPrefs,
@@ -38,9 +39,12 @@ import {
   getSyncNeonUnpooledConnectionString,
   hydrateSyncBaselinesFromDb,
   listOpencodeSessionsFromDb,
+  onPeerWakeNotification,
   probeNeonProjectMetadataOnly,
   pulseNeonLogicalReplication,
+  resetSyncNeonAfterEnvChange,
   runBidirectionalPeerSyncCycle,
+  runRecoveryProbeWithRearm,
   setupClusterTwoWayPulsedSync,
   startNeonPulseScheduler,
   startPeerReplListener,
@@ -56,23 +60,24 @@ import {
   listProviderPoolEntries,
   listProviderPoolEvents,
   listRegisteredSiblings,
-  probeExpiredPoolRecoveries,
   provisionSelfHostedOrManagedPeer,
   removeProviderPoolEntry,
   reportPoolEntryOutcome,
+  resetProviderPoolCache,
   upsertProviderPoolEntry,
   upsertRegisteredSibling,
   type PoolServiceKind,
 } from './providerPool.ts';
 import {
-  claimWorkspacePasscode,
-  clearWorkspaceSessionCookie,
+  getResolvedWorkspaceAuthorEmail,
   getWorkspaceAuthStatus,
+  getWorkspaceHubUrl,
   hasValidCsrfGuard,
+  issueWorkspaceSessionToken,
   requireAiStudioEnvironment,
   requireWorkspaceSession,
+  resetWorkspaceAuthCache,
   setWorkspaceSessionCookie,
-  unlockWithWorkspacePasscode,
 } from './workspaceAuth.ts';
 import {
   addOrUpdateMemoryLesson,
@@ -109,6 +114,7 @@ import {
   releaseFileLease,
   resolveDefaultAuthorEmail,
   SESSION_SQL_PRESETS,
+  setResolvedAuthorEmail,
   shutdownDbosSessionRuntime,
 } from './sessionDbos.ts';
 import {
@@ -123,11 +129,151 @@ const MEM_ROOT = process.env.EXONOVEL_MEMORY_ROOT || '/root/.exonovel-memory';
 const DBOS_BRIDGE_FILE = path.join(MEM_ROOT, 'runtime', 'dbos-bridge.json');
 const envLocalPath = path.join(ROOT_DIR, '.env.local');
 const envPath = path.join(ROOT_DIR, '.env');
-if (fs.existsSync(envLocalPath)) {
-  dotenv.config({ path: envLocalPath });
+
+function reloadWorkspaceEnv(): void {
+  if (fs.existsSync(envLocalPath)) {
+    dotenv.config({ path: envLocalPath, override: true });
+  }
+  if (fs.existsSync(envPath)) {
+    dotenv.config({ path: envPath, override: true });
+  }
 }
-if (fs.existsSync(envPath)) {
-  dotenv.config({ path: envPath });
+
+reloadWorkspaceEnv();
+
+const ALLOWED_BOOTSTRAP_ENV_KEYS = new Set<string>([
+  'EXONOVEL_POOL_KEY',
+  'DID_KEY_ENCRYPTION_SECRET',
+  'GITHUB_PAT',
+  'EXONOVEL_HUB_TOKEN',
+  'EXONOVEL_SESSION_AUTHOR',
+  'PRODUCTION_SITE_URL',
+  'PUBLIC_SITE_URL',
+  'DATABASE_URL',
+  'DATABASE_URL_UNPOOLED',
+  'DBOS_SYSTEM_DATABASE_URL',
+  'NEON_API_KEY',
+  'NEON_PROJECT_ID',
+  'NEON_BRANCH_NAME',
+  'NEON_DATABASE_NAME',
+  'NEON_ROLE_NAME',
+  'DATABASE_URL_BACKUP',
+  'DATABASE_URL_BACKUP_UNPOOLED',
+  'DBOS_SYSTEM_DATABASE_URL_BACKUP',
+  'NEON_API_KEY_BACKUP',
+  'NEON_PROJECT_ID_BACKUP',
+  'NEON_BRANCH_NAME_BACKUP',
+  'NEON_DATABASE_NAME_BACKUP',
+  'NEON_ROLE_NAME_BACKUP',
+  'NEON_COMPUTE_HOURS_CAP',
+  'NEON_QUOTA_WATERMARK',
+  'BREVO_SMTP_KEY',
+  'BREVO_API_KEY',
+  'GEMINI_API_KEY',
+  'OPENROUTER_API_KEY',
+  'NVIDIA_API_KEY',
+  'OPENCODE_API_KEY',
+  'GOOGLE_OAUTH_CLIENT_ID',
+  'GOOGLE_OAUTH_CLIENT_SECRET',
+  'ADMIN_EMAIL',
+]);
+
+function formatDotenvValue(raw: string): string {
+  const clean = raw.replace(/\r?\n/g, ' ').trim();
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(clean)) {
+    return clean;
+  }
+  return `"${clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function writeFilteredEnvLocal(updates: Record<string, string>): string[] {
+  const cleanUpdates: Record<string, string> = {};
+  for (const [key, val] of Object.entries(updates)) {
+    if (!ALLOWED_BOOTSTRAP_ENV_KEYS.has(key)) continue;
+    if (typeof val !== 'string' || !val.trim()) continue;
+    cleanUpdates[key] = val.trim();
+  }
+  const appliedKeys = Object.keys(cleanUpdates);
+  if (appliedKeys.length === 0) return [];
+
+  const existingLines = fs.existsSync(envLocalPath)
+    ? fs.readFileSync(envLocalPath, 'utf8').split(/\r?\n/)
+    : [];
+  const seen = new Set<string>();
+  const outLines: string[] = [];
+  for (const line of existingLines) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+    if (m && m[1] && cleanUpdates[m[1]] !== undefined) {
+      outLines.push(`${m[1]}=${formatDotenvValue(cleanUpdates[m[1]])}`);
+      seen.add(m[1]);
+    } else if (line.trim() !== '' || outLines.length > 0) {
+      outLines.push(line);
+    }
+  }
+  for (const key of appliedKeys) {
+    if (!seen.has(key)) {
+      outLines.push(`${key}=${formatDotenvValue(cleanUpdates[key])}`);
+    }
+  }
+  while (outLines.length > 0 && outLines[outLines.length - 1] === '') {
+    outLines.pop();
+  }
+  fs.writeFileSync(envLocalPath, `${outLines.join('\n')}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  return appliedKeys;
+}
+
+async function applyWorkspaceBootstrapPayload(params: {
+  env: Record<string, unknown>;
+  authorEmail?: string;
+  accountLabel?: string;
+}): Promise<{ appliedKeys: string[]; authorEmail: string }> {
+  const updates: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params.env || {})) {
+    if (ALLOWED_BOOTSTRAP_ENV_KEYS.has(k) && typeof v === 'string' && v.trim()) {
+      updates[k] = v.trim();
+    }
+  }
+  const cleanAuthor = (
+    params.authorEmail?.trim() ||
+    updates.EXONOVEL_SESSION_AUTHOR ||
+    getResolvedWorkspaceAuthorEmail()
+  ).toLowerCase();
+  if (cleanAuthor) {
+    updates.EXONOVEL_SESSION_AUTHOR = cleanAuthor;
+  }
+
+  const appliedKeys = writeFilteredEnvLocal(updates);
+  reloadWorkspaceEnv();
+  resetWorkspaceAuthCache();
+  resetProviderPoolCache();
+  setCachedPoolGitHubToken(process.env.GITHUB_PAT);
+  if (cleanAuthor) {
+    setResolvedAuthorEmail(cleanAuthor);
+  }
+  await resetSyncNeonAfterEnvChange();
+  await hydrateSyncBaselinesFromDb().catch(() => 0);
+  void startPeerReplListener();
+  if (cleanAuthor) {
+    await upsertRegisteredSibling({
+      authorEmail: cleanAuthor,
+      accountLabel: params.accountLabel,
+      clientHost: process.env.APP_URL || undefined,
+    }).catch(() => null);
+    await recordSessionEvent({
+      authorEmail: cleanAuthor,
+      sessionId: 'workspace-onboard',
+      actionType: 'onboard',
+      title: `Onboarded workspace (${cleanAuthor})`,
+      summary: `Workspace credentials applied from ExoNovel Hub (${appliedKeys.length} keys synced).`,
+      filesChanged: ['.env.local'],
+      status: 'completed',
+    }).catch(() => null);
+  }
+  notifyWorkspaceChange('sync');
+  return { appliedKeys, authorEmail: cleanAuthor };
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -201,7 +347,6 @@ async function startServer() {
       ok: true,
       mode: 'sync-console',
       githubConfigured: Boolean(process.env.GITHUB_PAT?.trim()),
-      passcodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
       pgVersion: pgInfo?.serverVersion || null,
       pgMajorVersion: pgInfo?.majorVersion || null,
       dbosInitialized: Boolean(dbosRuntime?.dbosInitialized),
@@ -571,7 +716,14 @@ async function startServer() {
     }
   });
 
-  const VALID_POOL_KINDS = new Set<PoolServiceKind>(['database', 'inference', 'email', 'oauth']);
+  const VALID_POOL_KINDS = new Set<PoolServiceKind>([
+    'database',
+    'inference',
+    'email',
+    'oauth',
+    'repo',
+    'hub',
+  ]);
 
   app.get('/internal/mem-dbos/pool', requireLoopbackBridge, async (req, res) => {
     try {
@@ -666,9 +818,7 @@ async function startServer() {
 
   app.post('/internal/mem-dbos/pool/probe-recovery', requireLoopbackBridge, async (_req, res) => {
     try {
-      const result = await probeExpiredPoolRecoveries({
-        probeNeonProject: probeNeonProjectMetadataOnly,
-      });
+      const result = await runRecoveryProbeWithRearm();
       if (result.recovered.length > 0) {
         notifyWorkspaceChange('pool');
       }
@@ -862,65 +1012,179 @@ async function startServer() {
   app.get('/api/workspace-auth/status', async (req, res) => {
     try {
       const status = await getWorkspaceAuthStatus(req);
+      const token = issueWorkspaceSessionToken();
+      setWorkspaceSessionCookie(req, res, token);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ...status,
+        token,
         repo: `${GITHUB_OWNER}/${GITHUB_REPO}`,
         baseBranch: GITHUB_BASE_BRANCH,
         siteUrl: getProductionSiteUrl(),
       });
     } catch (err) {
       console.error('Failed to read workspace auth status:', err);
-      res.status(500).json({ error: 'Unable to check workspace passcode status.' });
+      res.status(500).json({ error: 'Unable to check workspace status.' });
     }
   });
 
-  app.post('/api/workspace-auth/claim', async (req, res) => {
-    if (!hasValidCsrfGuard(req)) {
-      res.status(403).json({ error: 'Invalid request origin or missing sync header.' });
-      return;
-    }
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  app.post('/api/admin/workspace/device-start', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const authorEmail =
+      typeof body.authorEmail === 'string'
+        ? body.authorEmail.trim().toLowerCase()
+        : getResolvedWorkspaceAuthorEmail();
+    const accountLabel =
+      typeof body.accountLabel === 'string' ? body.accountLabel.trim() : undefined;
     try {
-      const token = await claimWorkspacePasscode(passcode);
-      setWorkspaceSessionCookie(req, res, token);
+      const hubUrl = getWorkspaceHubUrl();
+      const upstream = await fetch(`${hubUrl}/api/cms/device-auth/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          authorEmail,
+          accountLabel,
+          clientHost: process.env.APP_URL || req.headers.host || '',
+        }),
+      });
+      const text = await upstream.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        data = { error: text.slice(0, 240) };
+      }
+      if (!upstream.ok) {
+        res.status(upstream.status).json({
+          ok: false,
+          error:
+            typeof data.error === 'string'
+              ? data.error
+              : `ExoNovel Hub rejected device auth start (${upstream.status}).`,
+        });
+        return;
+      }
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ token });
+      res.json({ ok: true, ...data });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to set workspace passcode.';
-      const status = message.includes('already') ? 409 : 400;
-      res.status(status).json({ error: message });
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach ExoNovel Hub.',
+      });
     }
   });
 
-  app.post('/api/workspace-auth/unlock', async (req, res) => {
-    if (!hasValidCsrfGuard(req)) {
-      res.status(403).json({ error: 'Invalid request origin or missing sync header.' });
+  app.post('/api/admin/workspace/device-poll', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const deviceCode = typeof body.deviceCode === 'string' ? body.deviceCode.trim() : '';
+    const authorEmail =
+      typeof body.authorEmail === 'string'
+        ? body.authorEmail.trim().toLowerCase()
+        : getResolvedWorkspaceAuthorEmail();
+    if (!deviceCode) {
+      res.status(400).json({ ok: false, error: 'deviceCode is required.' });
       return;
     }
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
     try {
-      const token = await unlockWithWorkspacePasscode(passcode, req);
-      setWorkspaceSessionCookie(req, res, token);
+      const hubUrl = getWorkspaceHubUrl();
+      const upstream = await fetch(`${hubUrl}/api/cms/device-auth/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceCode, authorEmail }),
+      });
+      if (upstream.status === 202) {
+        const pendingData = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: false,
+          status: typeof pendingData.status === 'string' ? pendingData.status : 'pending',
+        });
+        return;
+      }
+      const data = (await upstream.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        env?: Record<string, unknown>;
+      };
+      if (!upstream.ok || !data.env) {
+        res.status(upstream.status || 400).json({
+          ok: false,
+          status: upstream.status === 410 ? 'expired' : 'error',
+          error: data.error || `Device authorization exchange returned HTTP ${upstream.status}.`,
+        });
+        return;
+      }
+      const applied = await applyWorkspaceBootstrapPayload({
+        env: data.env,
+        authorEmail,
+      });
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ token });
+      res.json({
+        ok: true,
+        status: 'approved',
+        onboarded: true,
+        ...applied,
+      });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Invalid workspace passcode.';
-      const status = message.includes('Too many') ? 429 : 401;
-      res.status(status).json({ error: message });
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to poll ExoNovel Hub.',
+      });
     }
   });
 
-  app.post('/api/workspace-auth/lock', (req, res) => {
-    if (!hasValidCsrfGuard(req)) {
-      res.status(403).json({ error: 'Invalid request origin or missing sync header.' });
+  app.post('/api/admin/workspace/onboard', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const hubToken =
+      (typeof body.hubToken === 'string' ? body.hubToken.trim() : '') ||
+      (process.env.EXONOVEL_HUB_TOKEN || '').trim();
+    const authorEmail =
+      (typeof body.authorEmail === 'string' ? body.authorEmail.trim().toLowerCase() : '') ||
+      getResolvedWorkspaceAuthorEmail();
+    if (!hubToken) {
+      res.status(400).json({
+        ok: false,
+        error: 'Provide an ExoNovel Hub token or authorize interactively in your browser.',
+      });
       return;
     }
-    clearWorkspaceSessionCookie(req, res);
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ locked: true });
+    try {
+      const hubUrl = getWorkspaceHubUrl();
+      const upstream = await fetch(`${hubUrl}/api/cms/sibling-bootstrap`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Exonovel-Hub-Token': hubToken,
+        },
+        body: JSON.stringify({
+          authorEmail,
+          clientHost: process.env.APP_URL || req.headers.host || '',
+        }),
+      });
+      const data = (await upstream.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        env?: Record<string, unknown>;
+      };
+      if (!upstream.ok || !data.env) {
+        res.status(upstream.status || 502).json({
+          ok: false,
+          error: data.error || `ExoNovel Hub bootstrap rejected (${upstream.status}).`,
+        });
+        return;
+      }
+      const applied = await applyWorkspaceBootstrapPayload({
+        env: data.env,
+        authorEmail,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...applied });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach ExoNovel Hub.',
+      });
+    }
   });
 
   app.get('/api/workspace/ui-prefs', async (_req, res) => {
@@ -1209,9 +1473,7 @@ async function startServer() {
 
   app.post('/api/admin/pool/probe-recovery', requireWorkspaceSession, async (_req, res) => {
     try {
-      const result = await probeExpiredPoolRecoveries({
-        probeNeonProject: probeNeonProjectMetadataOnly,
-      });
+      const result = await runRecoveryProbeWithRearm();
       notifyWorkspaceChange('pool');
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, ...result });
@@ -2002,6 +2264,10 @@ ORDER BY time_updated_ms DESC;`,
     broadcastMemoryEvent({ ...progress });
   });
 
+  const unsubscribePeerWake = onPeerWakeNotification(() => {
+    notifyWorkspaceChange('peer-wake');
+  });
+
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sync Console listening on http://0.0.0.0:${PORT}`);
     startNeonPulseScheduler();
@@ -2012,6 +2278,7 @@ ORDER BY time_updated_ms DESC;`,
   });
 
   const handleShutdown = () => {
+    unsubscribePeerWake();
     stopNeonPulseScheduler();
     stopPeerReplListener();
     try {

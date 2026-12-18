@@ -28,16 +28,16 @@ Continuous logical replication (`wal_level = logical` with perpetually connected
 - Every logical replication subscription across all peers specifies PostgreSQL 18 `origin = 'none'`.
 - Because `origin = 'none'` instructs the publisher to transmit only rows originating locally on that node and drop transactions that arrived from another replication origin, bidirectional and multi-peer topologies operate without echo loops or duplicate mutations.
 
-### 3. Data-Triggered Zero-Stream Wake Notifications (`dblink` + `NOTIFY`)
+### 3. Normalized Symmetric All-Healthy-Peer Wake Mesh (`dblink` + `NOTIFY`)
 - Neon PostgreSQL does not emit outbound webhooks or include `pg_net`/`http` extensions; however, Neon and self-hosted PostgreSQL 18 both include `dblink`.
-- Each synced table on every active peer carries a fail-safe `FOR EACH STATEMENT` trigger (`AFTER INSERT OR UPDATE OR DELETE`, wrapped in `EXCEPTION WHEN OTHERS` so external writes never abort if a target peer is offline) executing `sync_console.exo_emit_repl_wake()`.
-- When an external client writes to a peer, that write has already awakened that node; the statement trigger runs a bounded 2-second `dblink` call against the active writer (`SELECT pg_notify('exo_repl_wake', '<source_peer_id>')`) and disconnects immediately.
-- ExoNovel's active `PgListener` (`crates/server/src/live.rs` and `sync-console/server/neonDb.ts`) receives `'exo_repl_wake'`, debounces bursts (`3–5` seconds), runs one catch-up pulse (`ALTER SUBSCRIPTION ... ENABLE` -> wait `lag_bytes = 0` -> deterministic sequence `setval` -> `ALTER SUBSCRIPTION ... DISABLE`) across healthy online peers, and drops replication connections so serverless computes suspend cleanly.
+- Each synced table on every healthy database peer carries a fail-safe `FOR EACH STATEMENT` trigger (`AFTER INSERT OR UPDATE OR DELETE`, wrapped in `EXCEPTION WHEN OTHERS` so external writes never abort if a peer is offline) executing `sync_console.exo_emit_repl_wake()`.
+- Rather than funneling through one hardcoded primary, whichever healthy database peer receives a mutation triggers selective outbound wake propagation across every other **healthy, enabled** database peer in `sync_console.provider_pool` (leaving `exhausted` and `offline` peers disarmed and untouched at `0 CU`).
+- ExoNovel's active `PgListener` (`crates/server/src/live.rs` and `sync-console/server/neonDb.ts`) receives `'exo_repl_wake'`, broadcasts real-time SSE workspace update events to active contributor UIs so sibling sessions stay synchronized on shared files and edit leases, debounces bursts (`3–5` seconds), runs one bounded catch-up pulse (`ALTER SUBSCRIPTION ... ENABLE` -> wait `lag_bytes = 0` -> deterministic sequence `setval` -> `ALTER SUBSCRIPTION ... DISABLE`) across all healthy online pairs, and drops replication connections immediately so serverless computes suspend cleanly.
 
-### 4. Automatic Quarantine & Self-Healing Recovery
+### 4. Automatic Quarantine, Self-Healing Recovery & Automatic Wake-Target Arming
 - Any peer that exhausts compute/egress quota (`423`/cap watermark) or fails SQL connectivity enters `exhausted` or `offline` status inside `sync_console.provider_pool` with a computed `quota_reset_at` or exponential backoff `next_probe_at`.
-- Sync pulses and read routers skip quarantined peers immediately.
-- Lightweight background checks evaluate expired `quota_reset_at` / `next_probe_at` timers (polling Neon REST API metadata only—without SQL compute wakeups—for Neon nodes, and bounded TCP/SQL probes for self-hosted/managed DSNs). Once healthy again, the coordinator marks the peer `healthy`, catches up buffered changes and sequences, and restores it automatically to active peer duty.
+- Sync pulses, outbound `_repl_peer_targets` wake lists, and read routers exclude quarantined peers immediately.
+- Lightweight background checks evaluate expired `quota_reset_at` / `next_probe_at` timers (polling Neon REST API metadata only—without SQL compute wakeups—for Neon nodes, and bounded TCP/SQL probes for self-hosted/managed DSNs). As soon as a peer transitions back to `healthy`, the coordinator immediately re-arms outbound `_repl_peer_targets` and paused `origin = 'none'` subscriptions symmetrically between the recovered peer and all active healthy peers, catches up buffered changes and sequences, and restores full bidirectional sync automatically without manual intervention.
 
 ## Consequences
 

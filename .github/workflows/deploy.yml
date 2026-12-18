@@ -407,6 +407,11 @@ jobs:
           NEON_API_KEY_BACKUP: ${{ secrets.NEON_API_KEY_BACKUP }}
           DATABASE_URL_BACKUP: ${{ secrets.DATABASE_URL_BACKUP }}
           DATABASE_URL_BACKUP_UNPOOLED: ${{ secrets.DATABASE_URL_BACKUP_UNPOOLED }}
+          EXONOVEL_POOL_KEY: ${{ secrets.EXONOVEL_POOL_KEY }}
+          EXONOVEL_HUB_TOKEN: ${{ secrets.EXONOVEL_HUB_TOKEN }}
+          GITHUB_PAT: ${{ secrets.EXONOVEL_GITHUB_PAT }}
+          BREVO_SMTP_KEY: ${{ secrets.BREVO_SMTP_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           EXONOVEL_GIT_SHA: ${{ github.sha }}
           UPGRADE_ECOSYSTEM: ${{ github.event.inputs.upgrade_ecosystem || 'standard' }}
           UPGRADE_TOOL_KEY: ${{ github.event.inputs.upgrade_tool_key || '' }}
@@ -416,7 +421,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXONOVEL_POOL_KEY,EXONOVEL_HUB_TOKEN,GITHUB_PAT,BREVO_SMTP_KEY,GEMINI_API_KEY,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -433,6 +438,7 @@ jobs:
 
             sudo touch /opt/exonovel/env
             sudo chmod 600 /opt/exonovel/env
+            sudo sed -i '/^ADMIN_PASSCODE=/d' /opt/exonovel/env || true
             sudo sed -i '/^BREVO_SENDER_EMAIL=.*exonovel\.exosystems\.net/d' /opt/exonovel/env || true
             sudo sed -i '/^BREVO_SENDER_EMAIL=.*note@/d' /opt/exonovel/env || true
             ensure_env_default() {
@@ -459,6 +465,11 @@ jobs:
             upsert_env_value "NEON_API_KEY_BACKUP" "${NEON_API_KEY_BACKUP:-}"
             upsert_env_value "DATABASE_URL_BACKUP" "${DATABASE_URL_BACKUP:-}"
             upsert_env_value "DATABASE_URL_BACKUP_UNPOOLED" "${DATABASE_URL_BACKUP_UNPOOLED:-}"
+            upsert_env_value "EXONOVEL_POOL_KEY" "${EXONOVEL_POOL_KEY:-}"
+            upsert_env_value "EXONOVEL_HUB_TOKEN" "${EXONOVEL_HUB_TOKEN:-}"
+            upsert_env_value "GITHUB_PAT" "${GITHUB_PAT:-}"
+            upsert_env_value "BREVO_SMTP_KEY" "${BREVO_SMTP_KEY:-}"
+            upsert_env_value "GEMINI_API_KEY" "${GEMINI_API_KEY:-}"
             upsert_env_value "DATABASE_RUNTIME_ROLE" "exonovel_app"
             upsert_env_value "EXONOVEL_GIT_SHA" "${EXONOVEL_GIT_SHA:-}"
             upsert_env_value "EXONOVEL_BUILD_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

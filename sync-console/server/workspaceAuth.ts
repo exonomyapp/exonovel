@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import { getSyncNeonPool } from './neonDb.ts';
 
 const WORKSPACE_SIGNING_KEY_FILE = path.join(
   process.cwd(),
@@ -13,24 +12,14 @@ const SESSION_COOKIE_NAME = 'ws_sync_session';
 const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const SYNC_REQUESTED_WITH = 'workspace-sync';
 
-const MAX_FAILED_UNLOCKS = 5;
-const UNLOCK_LOCKOUT_MS = 5 * 60 * 1000;
-
 let cachedSigningKey: Buffer | null = null;
-let cachedEnvPasscodeRaw: string | null = null;
-let cachedEnvPasscodeSalt: Buffer | null = null;
-let cachedEnvPasscodeHash: Buffer | null = null;
-let fallbackMemoryPasscodeHash: string | null = null;
-let workspaceTableReady = false;
-
-const unlockAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function getEnvPasscode(): string {
-  return (process.env.ADMIN_PASSCODE || '').trim();
-}
 
 function getGithubPat(): string {
   return (process.env.GITHUB_PAT || '').trim();
+}
+
+export function resetWorkspaceAuthCache(): void {
+  cachedSigningKey = null;
 }
 
 export function isPostgresConfigured(): boolean {
@@ -44,6 +33,30 @@ export function isPostgresConfigured(): boolean {
       process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim() ||
       process.env.NEON_API_KEY_BACKUP?.trim()
   );
+}
+
+export function isWorkspaceOnboardingNeeded(): boolean {
+  const hasDb = isPostgresConfigured();
+  const hasGithub = Boolean(getGithubPat());
+  const hasAuthor = Boolean(process.env.EXONOVEL_SESSION_AUTHOR?.trim());
+  return !hasDb || !hasGithub || !hasAuthor;
+}
+
+export function getResolvedWorkspaceAuthorEmail(): string {
+  return (
+    process.env.EXONOVEL_SESSION_AUTHOR?.trim() ||
+    process.env.GIT_AUTHOR_EMAIL?.trim() ||
+    process.env.ADMIN_EMAIL?.trim() ||
+    ''
+  ).toLowerCase();
+}
+
+export function getWorkspaceHubUrl(): string {
+  return (
+    process.env.PRODUCTION_SITE_URL?.trim() ||
+    process.env.PUBLIC_SITE_URL?.trim() ||
+    'https://exonovel.exosystems.net'
+  ).replace(/\/+$/, '');
 }
 
 function getOrCreateLocalSigningSecret(): string {
@@ -74,21 +87,13 @@ function getSessionSigningKey(): Buffer {
   const explicitSecret =
     process.env.ADMIN_SESSION_SECRET?.trim() ||
     process.env.SESSION_SIGNING_SECRET?.trim() ||
-    process.env.DID_KEY_ENCRYPTION_SECRET?.trim();
+    process.env.EXONOVEL_POOL_KEY?.trim() ||
+    process.env.DID_KEY_ENCRYPTION_SECRET?.trim() ||
+    getGithubPat();
   if (explicitSecret) {
     cachedSigningKey = crypto.scryptSync(
       explicitSecret,
-      'ws-sync-session-explicit-v2',
-      32
-    );
-    return cachedSigningKey;
-  }
-
-  const envPasscode = getEnvPasscode();
-  if (envPasscode) {
-    cachedSigningKey = crypto.scryptSync(
-      `${envPasscode}\0${getGithubPat()}`,
-      'ws-sync-session-v2',
+      'ws-sync-session-explicit-v3',
       32
     );
     return cachedSigningKey;
@@ -97,122 +102,10 @@ function getSessionSigningKey(): Buffer {
   const persistedSecret = getOrCreateLocalSigningSecret();
   cachedSigningKey = crypto.scryptSync(
     persistedSecret,
-    'ws-sync-session-local-v2',
+    'ws-sync-session-local-v3',
     32
   );
   return cachedSigningKey;
-}
-
-async function ensureWorkspacePasscodeTable(): Promise<void> {
-  if (!isPostgresConfigured() || workspaceTableReady) return;
-  const db = await getSyncNeonPool();
-  if (!db) return;
-  await db.query(`
-    CREATE TABLE IF NOT EXISTS workspace_admin_passcode (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      passcode_hash TEXT NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-  workspaceTableReady = true;
-}
-
-function hashPasscodeScrypt(passcode: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(passcode, salt, 64);
-  return `${salt}:${derived.toString('hex')}`;
-}
-
-function verifyPasscodeScrypt(passcode: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
-  const storedBuf = Buffer.from(keyHex, 'hex');
-  if (storedBuf.length === 0) return false;
-  const suppliedBuf = crypto.scryptSync(passcode, salt, storedBuf.length);
-  return (
-    storedBuf.length === suppliedBuf.length &&
-    crypto.timingSafeEqual(storedBuf, suppliedBuf)
-  );
-}
-
-function verifyEnvPasscodeScrypt(supplied: string, expected: string): boolean {
-  if (
-    cachedEnvPasscodeRaw !== expected ||
-    !cachedEnvPasscodeSalt ||
-    !cachedEnvPasscodeHash
-  ) {
-    cachedEnvPasscodeRaw = expected;
-    cachedEnvPasscodeSalt = crypto.randomBytes(16);
-    cachedEnvPasscodeHash = crypto.scryptSync(expected, cachedEnvPasscodeSalt, 32);
-  }
-  const candidate = crypto.scryptSync(supplied, cachedEnvPasscodeSalt, 32);
-  return (
-    candidate.length === cachedEnvPasscodeHash.length &&
-    crypto.timingSafeEqual(candidate, cachedEnvPasscodeHash)
-  );
-}
-
-function getClientAttemptKey(req?: Request): string {
-  if (!req) return 'default';
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip =
-    typeof forwarded === 'string'
-      ? forwarded.split(',')[0].trim()
-      : req.ip || 'local';
-  return ip || 'local';
-}
-
-function assertNotRateLimited(req?: Request): void {
-  const key = getClientAttemptKey(req);
-  const entry = unlockAttempts.get(key);
-  if (!entry) return;
-  if (Date.now() > entry.resetAt) {
-    unlockAttempts.delete(key);
-    return;
-  }
-  if (entry.count >= MAX_FAILED_UNLOCKS) {
-    const secs = Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000));
-    throw new Error(`Too many incorrect passcode attempts. Try again in ${secs}s.`);
-  }
-}
-
-function recordFailedAttempt(req?: Request): void {
-  const key = getClientAttemptKey(req);
-  const now = Date.now();
-  const existing = unlockAttempts.get(key);
-  if (!existing || now > existing.resetAt) {
-    unlockAttempts.set(key, { count: 1, resetAt: now + UNLOCK_LOCKOUT_MS });
-  } else {
-    existing.count += 1;
-  }
-}
-
-function clearFailedAttempts(req?: Request): void {
-  unlockAttempts.delete(getClientAttemptKey(req));
-}
-
-async function getStoredPasscodeHash(): Promise<string | null> {
-  if (isPostgresConfigured()) {
-    try {
-      await ensureWorkspacePasscodeTable();
-      const db = await getSyncNeonPool();
-      if (db) {
-        const res = await db.query<{ passcode_hash: string }>(
-          `SELECT passcode_hash FROM workspace_admin_passcode WHERE id = 1 LIMIT 1`
-        );
-        if (res.rows.length > 0) {
-          return res.rows[0].passcode_hash;
-        }
-        return null;
-      }
-    } catch (err) {
-      console.error('Unable to read workspace passcode table:', err);
-    }
-  }
-  return fallbackMemoryPasscodeHash;
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -435,94 +328,22 @@ export function hasValidCsrfGuard(req: Request): boolean {
   }
 }
 
-export async function getWorkspaceAuthStatus(req?: Request): Promise<{
+export async function getWorkspaceAuthStatus(_req?: Request): Promise<{
   claimed: boolean;
-  source: 'env' | 'claimed' | 'unclaimed';
+  source: 'aistudio-workspace';
   unlocked: boolean;
+  needsOnboarding: boolean;
+  authorEmail: string;
+  hubUrl: string;
 }> {
-  const bearer = req?.headers.authorization?.startsWith('Bearer ')
-    ? req.headers.authorization.slice(7).trim()
-    : '';
-  const cookieToken = req ? extractWorkspaceCookieToken(req) : '';
-  const unlocked = Boolean(
-    (bearer && verifyWorkspaceSessionToken(bearer)) ||
-      (cookieToken && verifyWorkspaceSessionToken(cookieToken))
-  );
-
-  if (getEnvPasscode()) {
-    return { claimed: true, source: 'env', unlocked };
-  }
-  const stored = await getStoredPasscodeHash();
-  if (stored) {
-    return { claimed: true, source: 'claimed', unlocked };
-  }
-  return { claimed: false, source: 'unclaimed', unlocked };
-}
-
-export async function claimWorkspacePasscode(passcode: string): Promise<string> {
-  const cleaned = passcode.trim();
-  if (cleaned.length < 4 || cleaned.length > 128) {
-    throw new Error('Passcode must be between 4 and 128 characters.');
-  }
-  if (getEnvPasscode()) {
-    throw new Error('Passcode is already configured via ADMIN_PASSCODE.');
-  }
-
-  const hashed = hashPasscodeScrypt(cleaned);
-  const db = isPostgresConfigured() ? await getSyncNeonPool() : null;
-  if (db) {
-    await ensureWorkspacePasscodeTable();
-    const inserted = await db.query<{ id: number }>(
-      `INSERT INTO workspace_admin_passcode (id, passcode_hash)
-       VALUES (1, $1)
-       ON CONFLICT (id) DO NOTHING
-       RETURNING id`,
-      [hashed]
-    );
-    if (inserted.rows.length === 0) {
-      throw new Error('Workspace passcode is already set. Use unlock instead.');
-    }
-  } else {
-    if (fallbackMemoryPasscodeHash) {
-      throw new Error('Workspace passcode is already set. Use unlock instead.');
-    }
-    fallbackMemoryPasscodeHash = hashed;
-  }
-
-  return issueWorkspaceSessionToken();
-}
-
-export async function unlockWithWorkspacePasscode(
-  passcode: string,
-  req?: Request
-): Promise<string> {
-  assertNotRateLimited(req);
-  const cleaned = passcode.trim();
-  if (!cleaned) {
-    throw new Error('Passcode is required.');
-  }
-
-  const envPass = getEnvPasscode();
-  if (envPass) {
-    if (!verifyEnvPasscodeScrypt(cleaned, envPass)) {
-      recordFailedAttempt(req);
-      throw new Error('Invalid passcode.');
-    }
-    clearFailedAttempts(req);
-    return issueWorkspaceSessionToken();
-  }
-
-  const stored = await getStoredPasscodeHash();
-  if (!stored) {
-    throw new Error('No passcode has been set yet.');
-  }
-  if (!verifyPasscodeScrypt(cleaned, stored)) {
-    recordFailedAttempt(req);
-    throw new Error('Invalid passcode.');
-  }
-
-  clearFailedAttempts(req);
-  return issueWorkspaceSessionToken();
+  return {
+    claimed: true,
+    source: 'aistudio-workspace',
+    unlocked: true,
+    needsOnboarding: isWorkspaceOnboardingNeeded(),
+    authorEmail: getResolvedWorkspaceAuthorEmail(),
+    hubUrl: getWorkspaceHubUrl(),
+  };
 }
 
 export function requireWorkspaceSession(
@@ -538,24 +359,17 @@ export function requireWorkspaceSession(
     return;
   }
 
-  const method = req.method.toUpperCase();
-  const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
-
   const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const cookieToken = extractWorkspaceCookieToken(req);
-
-  const hasValidToken =
-    (bearerToken && verifyWorkspaceSessionToken(bearerToken)) ||
-    (cookieToken && verifyWorkspaceSessionToken(cookieToken));
-
-  if (!hasValidToken) {
-    res.status(401).json({ error: 'Workspace unlock required.' });
-    return;
+  if (authHeader.startsWith('Bearer ')) {
+    const bearerToken = authHeader.slice(7).trim();
+    if (!bearerToken || !verifyWorkspaceSessionToken(bearerToken)) {
+      res.status(401).json({ error: 'Invalid workspace session token.' });
+      return;
+    }
   }
 
+  const method = req.method.toUpperCase();
+  const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
   if (isMutation && !hasValidCsrfGuard(req)) {
     res.status(403).json({ error: 'Invalid request origin or missing sync header.' });
     return;

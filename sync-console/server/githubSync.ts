@@ -26,9 +26,12 @@ import {
   findDeletedHistoryPathsGit,
   syncGitMirrorHeadRef,
 } from './gitEngine.ts';
+import { acquirePoolCredential } from './providerPool.ts';
 import {
+  listActiveFileLeases,
   recordCiCheckRunsWorkflowExecution,
   recordSyncMutationWorkflowExecution,
+  resolveDefaultAuthorEmail,
   setResolvedAuthorEmail,
 } from './sessionDbos.ts';
 
@@ -569,8 +572,36 @@ export function unignoreFileInGitignore(rawPath: string): {
   return { action: 'added_negation', pattern: negation };
 }
 
+let cachedPoolGitHubToken = '';
+
+export function setCachedPoolGitHubToken(token: string | null | undefined): void {
+  cachedPoolGitHubToken = (token || '').trim();
+}
+
 export function getGitHubToken(): string {
-  return (process.env.GITHUB_PAT || '').trim();
+  return (process.env.GITHUB_PAT || '').trim() || cachedPoolGitHubToken;
+}
+
+export async function resolveGitHubToken(): Promise<string> {
+  const envPat = (process.env.GITHUB_PAT || '').trim();
+  if (envPat) {
+    cachedPoolGitHubToken = envPat;
+    return envPat;
+  }
+  try {
+    const cred = await acquirePoolCredential({
+      serviceKind: 'repo',
+      provider: 'github',
+      allowKeylessFallback: false,
+    });
+    if (cred?.secret) {
+      cachedPoolGitHubToken = cred.secret.trim();
+      return cachedPoolGitHubToken;
+    }
+  } catch {
+    // Non-fatal fallback to cached token
+  }
+  return cachedPoolGitHubToken;
 }
 
 async function githubRequest<T>(
@@ -954,7 +985,7 @@ async function probeRemoteDeletedPaths(
 }
 
 export async function getGitHubSyncStatus(): Promise<GitHubSyncStatus> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   const baseStatus: GitHubSyncStatus = {
     configured: Boolean(token),
     repo: `${GITHUB_OWNER}/${GITHUB_REPO}`,
@@ -1143,7 +1174,7 @@ async function fetchMainTreeSnapshot(token: string): Promise<{
 }
 
 export async function computeWorkspaceDiff(): Promise<WorkspaceDiffResult> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }
@@ -1505,7 +1536,7 @@ function buildUnifiedLineHunks(
 export async function getWorkspaceFileDiff(
   rawPath: string
 ): Promise<WorkspaceFileDiffDetail> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }
@@ -1625,7 +1656,7 @@ export interface PullFilesResult {
 export async function pullFilesFromGitHub(
   params: PullFilesParams
 ): Promise<PullFilesResult> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }
@@ -1906,7 +1937,7 @@ export interface ResolveMergeParams {
 export async function resolveWorkspaceMerge(
   params: ResolveMergeParams
 ): Promise<{ path: string; baseSha: string | null }> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }
@@ -2067,7 +2098,7 @@ export interface SyncWorkspaceResult {
 export async function syncWorkspaceToGitHub(
   params: SyncWorkspaceParams
 ): Promise<SyncWorkspaceResult> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }
@@ -2109,6 +2140,36 @@ export async function syncWorkspaceToGitHub(
       relPath: resolved.relPath,
       content: fs.readFileSync(resolved.absPath),
     });
+  }
+
+  // Real-time same-file lease guard across sibling accounts before mutating GitHub main
+  const candidateTargets = new Set<string>(resolvedFiles.map((f) => f.relPath));
+  for (const rawDel of deleteInputs) {
+    const safeDel = resolveSafeSyncPath(rawDel);
+    if (safeDel) {
+      candidateTargets.add(safeDel.relPath);
+    }
+  }
+  const activeLeases = await listActiveFileLeases().catch(() => []);
+  const currentAuthor = resolveDefaultAuthorEmail().trim().toLowerCase();
+  const blockedLeases = activeLeases.filter(
+    (lease) =>
+      candidateTargets.has(lease.filePath) &&
+      lease.ownerEmail.trim().toLowerCase() !== currentAuthor
+  );
+  if (blockedLeases.length > 0) {
+    const details = blockedLeases
+      .map(
+        (c) =>
+          `${c.filePath} (locked by ${c.ownerEmail} until ${c.expiresAt.replace('T', ' ').slice(0, 19)} UTC${
+            c.reason ? ` — ${c.reason}` : ''
+          })`
+      )
+      .join('; ');
+    throw new GitHubSyncConflictError(
+      `Cannot push files currently leased by another sibling account: ${details}`,
+      { headSha: null }
+    );
   }
 
   const { headSha, baseTreeSha, remoteBlobs } = await fetchMainTreeSnapshot(token);
@@ -2502,7 +2563,7 @@ export async function mergeGitHubPullRequest(params: {
   pullNumber: number;
   mergeMethod?: 'merge';
 }): Promise<{ merged: boolean; sha: string | null; message: string }> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }
@@ -2667,7 +2728,7 @@ export interface RewordHeadCommitResult {
 export async function rewordHeadCommitOnGitHub(
   params: RewordHeadCommitParams
 ): Promise<RewordHeadCommitResult> {
-  const token = getGitHubToken();
+  const token = await resolveGitHubToken();
   if (!token) {
     throw new Error('GITHUB_PAT is not configured on the server.');
   }

@@ -14,6 +14,7 @@ import {
   listProviderPoolEntries,
   probeExpiredPoolRecoveries,
   reportPoolEntryOutcome,
+  resetProviderPoolCache,
 } from './providerPool.ts';
 
 function resolveRepoScopeFromGit(): string {
@@ -280,6 +281,36 @@ function invalidateSchemaCachesOnSwitch(): void {
   toolUpgradesSchemaReady = false;
   memoryOpEventsSchemaReady = false;
   opencodeCaptureSchemaReady = false;
+}
+
+export async function resetSyncNeonAfterEnvChange(): Promise<void> {
+  stopPeerReplListener();
+  const toClose: Array<Promise<unknown>> = [];
+  if (cachedPool) toClose.push(cachedPool.end().catch(() => {}));
+  if (cachedUnpooledPool) toClose.push(cachedUnpooledPool.end().catch(() => {}));
+  for (const role of ['primary', 'backup'] as const) {
+    if (nodeBundles[role].pooledPool) {
+      toClose.push(nodeBundles[role].pooledPool!.end().catch(() => {}));
+    }
+    if (nodeBundles[role].unpooledPool) {
+      toClose.push(nodeBundles[role].unpooledPool!.end().catch(() => {}));
+    }
+    nodeBundles[role] = {
+      pooledUrl: null,
+      unpooledUrl: null,
+      source: 'none',
+      pooledPool: null,
+      unpooledPool: null,
+      lastStatus: null,
+    };
+  }
+  await Promise.all(toClose);
+  invalidateSchemaCachesOnSwitch();
+  coordinatorHasInitialized = false;
+  coordinatorRefreshPromise = null;
+  coordinatorCachedDiagnostics = null;
+  coordinatorCacheExpiresAtMs = 0;
+  resetProviderPoolCache();
 }
 
 export function onDualNeonWriterFailover(
@@ -3363,58 +3394,140 @@ export function getPeerReplRuntimeStatus(): {
   };
 }
 
+const peerWakeListeners = new Set<(sourcePeer: string) => void>();
+
+export function onPeerWakeNotification(listener: (sourcePeer: string) => void): () => void {
+  peerWakeListeners.add(listener);
+  return () => {
+    peerWakeListeners.delete(listener);
+  };
+}
+
+function slugifyPeerId(entryId: string): string {
+  return (
+    entryId
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 32) || 'peer'
+  );
+}
+
 async function resolvePeerUnpooledBaseUrl(entryId: string): Promise<{
   unpooledUrl: string | null;
   projectId: string | null;
   quotaResetAt: string | null;
   exhaustedReason: string | null;
+  usageRatio: number | null;
 }> {
-  if (entryId === 'db:neon:backup') {
-    await refreshDualNeonCoordinator(false);
+  const pool = await getSyncNeonPool();
+  if (!pool) {
     return {
-      unpooledUrl: nodeBundles.backup.unpooledUrl,
-      projectId: nodeBundles.backup.lastStatus?.projectId || null,
-      quotaResetAt: nodeBundles.backup.lastStatus?.consumptionPeriodEnd || null,
-      exhaustedReason: null,
+      unpooledUrl: null,
+      projectId: null,
+      quotaResetAt: null,
+      exhaustedReason: 'Active writer unavailable',
+      usageRatio: null,
     };
   }
-  const pool = await getSyncNeonPool();
-  if (!pool) return { unpooledUrl: null, projectId: null, quotaResetAt: null, exhaustedReason: 'Active writer unavailable' };
-  const res = await pool.query<{ secret_ref: string | null; metadata: Record<string, unknown> | null }>(
-    `SELECT secret_ref, metadata FROM sync_console.provider_pool WHERE entry_id = $1`,
+  const res = await pool.query<{
+    provider: string;
+    secret_ref: string | null;
+    metadata: Record<string, unknown> | null;
+  }>(
+    `SELECT provider, secret_ref, metadata FROM sync_console.provider_pool WHERE entry_id = $1`,
     [entryId]
   );
   const row = res.rows[0];
-  if (!row) return { unpooledUrl: null, projectId: null, quotaResetAt: null, exhaustedReason: 'Peer entry not found' };
-  const dec = decryptPoolSecret(row.secret_ref);
-  if (!dec.secret) return { unpooledUrl: null, projectId: null, quotaResetAt: null, exhaustedReason: 'Peer credential missing' };
-  if (dec.secret.startsWith('postgres://') || dec.secret.startsWith('postgresql://')) {
+  if (!row) {
     return {
-      unpooledUrl: dec.secret,
-      projectId: typeof row.metadata?.projectId === 'string' ? row.metadata.projectId : null,
+      unpooledUrl: null,
+      projectId: null,
       quotaResetAt: null,
-      exhaustedReason: null,
+      exhaustedReason: 'Peer entry not found',
+      usageRatio: null,
+    };
+  }
+  const dec = decryptPoolSecret(row.secret_ref);
+  const fallbackSecret =
+    entryId === 'db:neon:backup'
+      ? (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() || process.env.DATABASE_URL_BACKUP?.trim() || null)
+      : entryId === 'db:neon:primary'
+        ? (process.env.NEON_API_KEY?.trim() || process.env.DATABASE_URL_UNPOOLED?.trim() || process.env.DATABASE_URL?.trim() || null)
+        : null;
+  const effectiveSecret = dec.secret || fallbackSecret;
+  if (!effectiveSecret) {
+    return {
+      unpooledUrl: null,
+      projectId: null,
+      quotaResetAt: null,
+      exhaustedReason: 'Peer credential missing',
+      usageRatio: null,
     };
   }
 
-  // Neon API key -> check metadata FIRST without waking compute
-  const metaProjectId = typeof row.metadata?.projectId === 'string' ? row.metadata.projectId : null;
-  const meta = await probeNeonProjectMetadataOnly(dec.secret, metaProjectId);
+  if (effectiveSecret.startsWith('postgres://') || effectiveSecret.startsWith('postgresql://')) {
+    const testPool = new Pool({
+      connectionString: effectiveSecret,
+      max: 1,
+      connectionTimeoutMillis: 4000,
+      ssl: effectiveSecret.includes('sslmode=disable') ? false : { rejectUnauthorized: true },
+    });
+    testPool.on('error', () => {});
+    try {
+      await testPool.query('SELECT 1');
+      return {
+        unpooledUrl: effectiveSecret,
+        projectId: typeof row.metadata?.projectId === 'string' ? row.metadata.projectId : null,
+        quotaResetAt: null,
+        exhaustedReason: null,
+        usageRatio: null,
+      };
+    } catch (err) {
+      return {
+        unpooledUrl: null,
+        projectId: typeof row.metadata?.projectId === 'string' ? row.metadata.projectId : null,
+        quotaResetAt: null,
+        exhaustedReason: err instanceof Error ? err.message : String(err),
+        usageRatio: null,
+      };
+    } finally {
+      await testPool.end().catch(() => {});
+    }
+  }
+
+  // Neon API key -> inspect quota metadata FIRST without waking serverless compute
+  const metaProjectId =
+    (typeof row.metadata?.projectId === 'string' && row.metadata.projectId.trim()) ||
+    (entryId === 'db:neon:backup'
+      ? process.env.NEON_PROJECT_ID_BACKUP?.trim() || null
+      : entryId === 'db:neon:primary'
+        ? process.env.NEON_PROJECT_ID?.trim() || null
+        : null);
+  const meta = await probeNeonProjectMetadataOnly(effectiveSecret, metaProjectId);
   if (!meta.reachable || !meta.withinBudget) {
     return {
       unpooledUrl: null,
       projectId: metaProjectId,
       quotaResetAt: meta.quotaResetAt,
       exhaustedReason: meta.reason,
+      usageRatio: meta.usageRatio,
     };
   }
+  const roleHint: NeonNodeRole = entryId === 'db:neon:primary' ? 'primary' : 'backup';
+  const branchHint =
+    typeof row.metadata?.branchId === 'string' && row.metadata.branchId.trim()
+      ? row.metadata.branchId.trim()
+      : roleHint === 'primary'
+        ? process.env.NEON_BRANCH_NAME?.trim() || 'production'
+        : process.env.NEON_BRANCH_NAME_BACKUP?.trim() || 'main';
   const resolved = await resolveConnectionUriForProject(
     {
-      role: entryId === 'db:neon:primary' ? 'primary' : 'backup',
+      role: roleHint,
       configured: true,
-      apiKey: dec.secret,
+      apiKey: effectiveSecret,
       explicitProjectId: metaProjectId,
-      branchName: typeof row.metadata?.branchId === 'string' ? row.metadata.branchId : 'production',
+      branchName: branchHint,
       databaseName: 'exonovel',
       roleNameOverride: null,
       explicitPooledUrl: null,
@@ -3428,6 +3541,7 @@ async function resolvePeerUnpooledBaseUrl(entryId: string): Promise<{
     projectId: metaProjectId,
     quotaResetAt: meta.quotaResetAt,
     exhaustedReason: resolved.uri ? null : 'Unable to resolve Neon unpooled URI',
+    usageRatio: meta.usageRatio,
   };
 }
 
@@ -3460,29 +3574,33 @@ export async function runBidirectionalPeerSyncCycle(sourcePeer = 'manual'): Prom
   peerReplRunning = true;
   try {
     await refreshDualNeonCoordinator(false);
-    const activeWriterUrl = nodeBundles[currentActiveWriter].unpooledUrl;
-    if (!activeWriterUrl) {
-      return { ok: false, sourcePeer, executedAt, peersSynced };
-    }
-
-    const activeEntryId = currentActiveWriter === 'backup' ? 'db:neon:backup' : 'db:neon:primary';
     const entries = await listProviderPoolEntries({ serviceKind: 'database' });
     const databases = ['exofactory', 'exoflow', 'exonovel'];
 
+    const healthyResolved: Array<{
+      entryId: string;
+      label: string;
+      priority: number;
+      unpooledUrl: string;
+      quotaResetAt: string | null;
+    }> = [];
+
     for (const peer of entries) {
-      if (!peer.enabled || peer.entryId === activeEntryId || peer.status !== 'healthy') {
+      if (!peer.enabled || peer.status !== 'healthy') {
         continue;
       }
       const resolved = await resolvePeerUnpooledBaseUrl(peer.entryId);
       if (!resolved.unpooledUrl) {
-        const outcome = resolved.exhaustedReason?.toLowerCase().includes('quota') ||
+        const outcome =
+          resolved.exhaustedReason?.toLowerCase().includes('quota') ||
           resolved.exhaustedReason?.toLowerCase().includes('cap') ||
           resolved.exhaustedReason?.includes('423')
-          ? 'exhausted'
-          : 'offline';
+            ? 'exhausted'
+            : 'offline';
         await reportPoolEntryOutcome({
           entryId: peer.entryId,
           outcome,
+          usageRatio: resolved.usageRatio,
           quotaResetAt: resolved.quotaResetAt,
           reason: resolved.exhaustedReason || 'Peer skipped and quarantined',
         });
@@ -3496,85 +3614,86 @@ export async function runBidirectionalPeerSyncCycle(sourcePeer = 'manual'): Prom
         });
         continue;
       }
+      healthyResolved.push({
+        entryId: peer.entryId,
+        label: peer.label,
+        priority: peer.priority,
+        unpooledUrl: resolved.unpooledUrl,
+        quotaResetAt: resolved.quotaResetAt,
+      });
+    }
 
-      let inboundOk = true;
-      let outboundOk = true;
-      const notes: string[] = [];
+    // Symmetrically synchronize every pair of healthy nodes so whichever peer took writes propagates cleanly to all other healthy peers.
+    for (let i = 0; i < healthyResolved.length; i += 1) {
+      for (let j = i + 1; j < healthyResolved.length; j += 1) {
+        const nodeA = healthyResolved[i];
+        const nodeB = healthyResolved[j];
+        let pairOk = true;
+        const notes: string[] = [];
 
-      for (const dbName of databases) {
-        const writerDbPool = new Pool({
-          connectionString: replaceUriDatabase(activeWriterUrl, dbName),
-          max: 2,
-          idleTimeoutMillis: 8_000,
-        });
-        writerDbPool.on('error', () => {});
-        const peerDbPool = new Pool({
-          connectionString: replaceUriDatabase(resolved.unpooledUrl, dbName),
-          max: 2,
-          idleTimeoutMillis: 8_000,
-        });
-        peerDbPool.on('error', () => {});
-        try {
-          // 1. Pull external writes from peer -> activeWriter (using origin = none subscriptions on activeWriter)
-          await runPulsedSyncForDatabase({
-            database: dbName,
-            primaryClient: peerDbPool,
-            backupClient: writerDbPool,
-            maxWaitMs: 12_000,
+        for (const dbName of databases) {
+          const poolA = new Pool({
+            connectionString: replaceUriDatabase(nodeA.unpooledUrl, dbName),
+            max: 2,
+            idleTimeoutMillis: 8_000,
           });
-          // 2. Push activeWriter writes -> peer (using reverse origin = none subscriptions on peer)
-          await runPulsedSyncForDatabase({
-            database: dbName,
-            primaryClient: writerDbPool,
-            backupClient: peerDbPool,
-            maxWaitMs: 12_000,
+          poolA.on('error', () => {});
+          const poolB = new Pool({
+            connectionString: replaceUriDatabase(nodeB.unpooledUrl, dbName),
+            max: 2,
+            idleTimeoutMillis: 8_000,
           });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          inboundOk = false;
-          outboundOk = false;
-          notes.push(`${dbName}: ${msg}`);
-          const lower = msg.toLowerCase();
-          if (lower.includes('quota') || lower.includes('423') || lower.includes('timeout') || lower.includes('econn')) {
-            await reportPoolEntryOutcome({
-              entryId: peer.entryId,
-              outcome: lower.includes('quota') || lower.includes('423') ? 'exhausted' : 'offline',
-              quotaResetAt: resolved.quotaResetAt,
-              reason: msg,
+          poolB.on('error', () => {});
+          try {
+            await runPulsedSyncForDatabase({
+              database: dbName,
+              primaryClient: poolB,
+              backupClient: poolA,
+              maxWaitMs: 12_000,
             });
-            peersSynced.push({
-              entryId: peer.entryId,
-              label: peer.label,
-              inboundOk,
-              outboundOk,
-              quarantined: true,
-              detail: notes.join(' | '),
+            await runPulsedSyncForDatabase({
+              database: dbName,
+              primaryClient: poolA,
+              backupClient: poolB,
+              maxWaitMs: 12_000,
             });
-            break;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            pairOk = false;
+            notes.push(`${dbName}: ${msg}`);
+            const lower = msg.toLowerCase();
+            if (lower.includes('quota') || lower.includes('423') || lower.includes('timeout') || lower.includes('econn')) {
+              await reportPoolEntryOutcome({
+                entryId: nodeB.entryId,
+                outcome: lower.includes('quota') || lower.includes('423') ? 'exhausted' : 'offline',
+                quotaResetAt: nodeB.quotaResetAt,
+                reason: msg,
+              });
+            }
+          } finally {
+            await Promise.all([poolA.end().catch(() => {}), poolB.end().catch(() => {})]);
           }
-        } finally {
-          await Promise.all([writerDbPool.end().catch(() => {}), peerDbPool.end().catch(() => {})]);
         }
-      }
 
-      if (inboundOk && outboundOk) {
-        await reportPoolEntryOutcome({
-          entryId: peer.entryId,
-          outcome: 'ok',
-          reason: `Bidirectional pulse synced (${sourcePeer})`,
-        });
+        if (pairOk) {
+          await reportPoolEntryOutcome({
+            entryId: nodeB.entryId,
+            outcome: 'ok',
+            reason: `Symmetric peer sync with ${nodeA.label} (${sourcePeer})`,
+          });
+        }
         peersSynced.push({
-          entryId: peer.entryId,
-          label: peer.label,
-          inboundOk: true,
-          outboundOk: true,
-          detail: `Synced cleanly (${sourcePeer})`,
+          entryId: `${nodeA.entryId}<->${nodeB.entryId}`,
+          label: `${nodeA.label} <-> ${nodeB.label}`,
+          inboundOk: pairOk,
+          outboundOk: pairOk,
+          detail: pairOk ? `Synced cleanly (${sourcePeer})` : notes.join(' | '),
         });
       }
     }
 
     lastPulseAtIso = executedAt;
-    lastPulseStatusMsg = `bidirectional (${sourcePeer}): ${peersSynced.length} peer(s) processed`;
+    lastPulseStatusMsg = `bidirectional (${sourcePeer}): ${peersSynced.length} pair(s) processed`;
     peerLastSyncAt = executedAt;
     const anyFailed = peersSynced.some((p) => !p.inboundOk || !p.outboundOk);
     peerLastSyncOk = !anyFailed;
@@ -3600,6 +3719,26 @@ export function triggerPeerWriteSyncDebounce(sourcePeer = 'local-write'): void {
     void runBidirectionalPeerSyncCycle(sourcePeer).catch(() => {});
   }, 3000);
   peerReplDebounceTimer.unref?.();
+}
+
+export async function runRecoveryProbeWithRearm(): Promise<{
+  checked: number;
+  recovered: string[];
+  stillOffline: string[];
+  clusterRearmed: boolean;
+}> {
+  let clusterRearmed = false;
+  const result = await probeExpiredPoolRecoveries({
+    probeNeonProject: probeNeonProjectMetadataOnly,
+    onDatabasePeersRecovered: async () => {
+      await setupClusterTwoWayPulsedSync();
+      clusterRearmed = true;
+    },
+  });
+  if (result.recovered.length > 0) {
+    triggerPeerWriteSyncDebounce(`recovered:${result.recovered.join(',')}`);
+  }
+  return { ...result, clusterRearmed };
 }
 
 export function stopPeerReplListener(): void {
@@ -3636,6 +3775,13 @@ export async function startPeerReplListener(): Promise<void> {
           receivedAt: new Date().toISOString(),
           status: 'debouncing',
         };
+        for (const listener of peerWakeListeners) {
+          try {
+            listener(src);
+          } catch {
+            // Non-fatal UI listener failure
+          }
+        }
         triggerPeerWriteSyncDebounce(`wake:${src}`);
       }
     });
@@ -3651,14 +3797,7 @@ export async function startPeerReplListener(): Promise<void> {
 
     if (!peerRecoveryTimer) {
       peerRecoveryTimer = setInterval(() => {
-        void (async () => {
-          const rec = await probeExpiredPoolRecoveries({
-            probeNeonProject: probeNeonProjectMetadataOnly,
-          });
-          if (rec.recovered.length > 0) {
-            triggerPeerWriteSyncDebounce(`recovered:${rec.recovered.join(',')}`);
-          }
-        })().catch(() => {});
+        void runRecoveryProbeWithRearm().catch(() => {});
       }, 5 * 60 * 1000);
       peerRecoveryTimer.unref?.();
     }
@@ -3670,8 +3809,7 @@ export async function startPeerReplListener(): Promise<void> {
 async function applyNodeTwoWayReplSql(params: {
   unpooledBaseUrl: string;
   nodeLabel: string;
-  peerTargetBaseUrl: string | null;
-  peerLabel: string;
+  peerTargets: Array<{ targetId: string; peerLabel: string; unpooledBaseUrl: string }>;
   databases: string[];
 }): Promise<
   Array<{
@@ -3766,17 +3904,31 @@ async function applyNodeTwoWayReplSql(params: {
         $$;
       `);
 
-      if (params.peerTargetBaseUrl) {
-        const peerDbDsn = replaceUriDatabase(params.peerTargetBaseUrl, dbName);
+      const activeTargetIds: string[] = [];
+      for (const tgt of params.peerTargets) {
+        const peerDbDsn = replaceUriDatabase(tgt.unpooledBaseUrl, dbName);
+        activeTargetIds.push(tgt.targetId);
         await pool.query(
           `INSERT INTO sync_console._repl_peer_targets (target_id, peer_label, unpooled_dsn, enabled, updated_at)
-           VALUES ('active_writer', $1, $2, TRUE, NOW())
+           VALUES ($1, $2, $3, TRUE, NOW())
            ON CONFLICT (target_id) DO UPDATE SET
              peer_label = EXCLUDED.peer_label,
              unpooled_dsn = EXCLUDED.unpooled_dsn,
              enabled = TRUE,
              updated_at = NOW()`,
-          [params.peerLabel, peerDbDsn]
+          [tgt.targetId, tgt.peerLabel, peerDbDsn]
+        );
+      }
+      if (activeTargetIds.length === 0) {
+        await pool.query(
+          `UPDATE sync_console._repl_peer_targets SET enabled = FALSE, updated_at = NOW() WHERE enabled = TRUE`
+        );
+      } else {
+        await pool.query(
+          `UPDATE sync_console._repl_peer_targets
+           SET enabled = FALSE, updated_at = NOW()
+           WHERE enabled = TRUE AND NOT (target_id = ANY($1::text[]))`,
+          [activeTargetIds]
         );
       }
 
@@ -3819,7 +3971,9 @@ async function applyNodeTwoWayReplSql(params: {
          WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
          ORDER BY subname ASC`
       );
+      const existingSubs = new Set<string>();
       for (const s of subRes.rows) {
+        existingSubs.add(s.subname);
         if (s.suborigin !== 'none') {
           await pool
             .query(`ALTER SUBSCRIPTION ${quotePgIdent(s.subname)} SET (origin = 'none')`)
@@ -3832,20 +3986,31 @@ async function applyNodeTwoWayReplSql(params: {
         }
       }
 
-      if (params.peerTargetBaseUrl && subRes.rows.length === 0) {
+      for (const tgt of params.peerTargets) {
         const peerPubName =
           dbName === 'exonovel' ? 'exo_replication_rev' : `${dbName}_replication_rev`;
-        const peerSubName = `${dbName}_rev_sub`;
-        const peerDbDsn = replaceUriDatabase(params.peerTargetBaseUrl, dbName);
-        await pool
-          .query(
-            `CREATE SUBSCRIPTION ${quotePgIdent(peerSubName)}
-             CONNECTION $1
-             PUBLICATION ${quotePgIdent(peerPubName)}
-             WITH (origin = 'none', copy_data = false, enabled = false)`,
-            [peerDbDsn]
-          )
-          .catch(() => {});
+        const slugSubName = `${dbName}_from_${slugifyPeerId(tgt.targetId)}_sub`;
+        const legacySubName = `${dbName}_rev_sub`;
+        const peerDbDsn = replaceUriDatabase(tgt.unpooledBaseUrl, dbName);
+        if (existingSubs.has(slugSubName)) {
+          await pool
+            .query(`ALTER SUBSCRIPTION ${quotePgIdent(slugSubName)} CONNECTION $1`, [peerDbDsn])
+            .catch(() => {});
+        } else if (existingSubs.has(legacySubName) && params.peerTargets.length === 1) {
+          await pool
+            .query(`ALTER SUBSCRIPTION ${quotePgIdent(legacySubName)} CONNECTION $1`, [peerDbDsn])
+            .catch(() => {});
+        } else {
+          await pool
+            .query(
+              `CREATE SUBSCRIPTION ${quotePgIdent(slugSubName)}
+               CONNECTION $1
+               PUBLICATION ${quotePgIdent(peerPubName)}
+               WITH (origin = 'none', copy_data = false, enabled = false)`,
+              [peerDbDsn]
+            )
+            .catch(() => {});
+        }
       }
 
       const subResAfter = await pool.query<{ subname: string; subenabled: boolean; suborigin: string }>(
@@ -3902,8 +4067,11 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
     reason: string;
     databases: Awaited<ReturnType<typeof applyNodeTwoWayReplSql>>;
   };
+  healthyPeers: string[];
+  quarantinedPeers: string[];
 }> {
   await refreshDualNeonCoordinator(false);
+  await ensureSeededProviderPool();
   const databases = ['exonovel', 'exoflow', 'exofactory'];
   const backupCfg = getNodeConfig('backup');
   const backupProjectId = nodeBundles.backup.lastStatus?.projectId || backupCfg.explicitProjectId;
@@ -3969,19 +4137,17 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
     }
   }
 
-  const backupUrl = nodeBundles.backup.unpooledUrl;
-  const backupDbs = backupUrl
-    ? await applyNodeTwoWayReplSql({
-        unpooledBaseUrl: backupUrl,
-        nodeLabel: 'backup',
-        peerTargetBaseUrl: null,
-        peerLabel: 'Backup Neon',
-        databases,
-      })
-    : [];
+  const dbEntries = await listProviderPoolEntries({ serviceKind: 'database' });
+  const healthyNodes: Array<{
+    entryId: string;
+    label: string;
+    unpooledUrl: string;
+    databases?: Awaited<ReturnType<typeof applyNodeTwoWayReplSql>>;
+  }> = [];
+  const quarantinedPeers: string[] = [];
 
   const primaryCfg = getNodeConfig('primary');
-  let primaryResult = {
+  const primaryResult = {
     apiConfigured: Boolean(primaryCfg.apiKey),
     metadataReachable: false,
     withinBudget: false,
@@ -3992,47 +4158,81 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
     databases: [] as Awaited<ReturnType<typeof applyNodeTwoWayReplSql>>,
   };
 
-  if (primaryCfg.apiKey) {
-    const meta = await probeNeonProjectMetadataOnly(
-      primaryCfg.apiKey,
-      primaryCfg.explicitProjectId
-    );
-    primaryResult.metadataReachable = meta.reachable;
-    primaryResult.withinBudget = meta.withinBudget;
-    primaryResult.usageRatio = meta.usageRatio;
-    primaryResult.quotaResetAt = meta.quotaResetAt;
-    primaryResult.reason = meta.reason;
-
-    if (!meta.reachable || !meta.withinBudget) {
+  for (const peer of dbEntries) {
+    if (!peer.enabled) continue;
+    const resolved = await resolvePeerUnpooledBaseUrl(peer.entryId);
+    if (!resolved.unpooledUrl) {
+      const outcome =
+        resolved.exhaustedReason?.toLowerCase().includes('quota') ||
+        resolved.exhaustedReason?.toLowerCase().includes('cap') ||
+        resolved.exhaustedReason?.includes('423')
+          ? 'exhausted'
+          : 'offline';
       await reportPoolEntryOutcome({
-        entryId: 'db:neon:primary',
-        outcome: meta.withinBudget ? 'offline' : 'exhausted',
-        usageRatio: meta.usageRatio,
-        quotaResetAt: meta.quotaResetAt || '2027-01-01T00:00:00Z',
+        entryId: peer.entryId,
+        outcome,
+        usageRatio: resolved.usageRatio,
+        quotaResetAt: resolved.quotaResetAt || (outcome === 'exhausted' ? '2027-01-01T00:00:00Z' : null),
         cooldownSeconds: 3600,
-        reason: meta.reason,
+        reason: resolved.exhaustedReason || 'Peer excluded and quarantined',
       });
-      primaryResult.quarantined = true;
-    } else {
-      const pUri = await resolveConnectionUriForProject(
-        primaryCfg,
-        primaryCfg.explicitProjectId || DEFAULT_NEON_PROJECT_ID,
-        false
-      );
-      if (pUri.uri) {
-        primaryResult.databases = await applyNodeTwoWayReplSql({
-          unpooledBaseUrl: pUri.uri,
-          nodeLabel: 'primary',
-          peerTargetBaseUrl: backupUrl,
-          peerLabel: 'Backup Neon (Active Writer)',
-          databases,
-        });
+      quarantinedPeers.push(peer.entryId);
+      if (peer.entryId === 'db:neon:primary') {
+        primaryResult.withinBudget = outcome !== 'exhausted';
+        primaryResult.usageRatio = resolved.usageRatio;
+        primaryResult.quotaResetAt = resolved.quotaResetAt;
+        primaryResult.quarantined = true;
+        primaryResult.reason = resolved.exhaustedReason || 'Quarantined';
       }
+      continue;
+    }
+
+    await reportPoolEntryOutcome({
+      entryId: peer.entryId,
+      outcome: 'ok',
+      usageRatio: resolved.usageRatio,
+      reason: 'Healthy for symmetric pulsed peer mesh',
+    });
+    healthyNodes.push({
+      entryId: peer.entryId,
+      label: peer.label,
+      unpooledUrl: resolved.unpooledUrl,
+    });
+    if (peer.entryId === 'db:neon:primary') {
+      primaryResult.metadataReachable = true;
+      primaryResult.withinBudget = true;
+      primaryResult.usageRatio = resolved.usageRatio;
+      primaryResult.quotaResetAt = resolved.quotaResetAt;
+      primaryResult.quarantined = false;
+      primaryResult.reason = 'Healthy peer';
+    }
+  }
+
+  let backupDbs: Awaited<ReturnType<typeof applyNodeTwoWayReplSql>> = [];
+  for (const node of healthyNodes) {
+    const targetsForNode = healthyNodes
+      .filter((other) => other.entryId !== node.entryId)
+      .map((other) => ({
+        targetId: other.entryId,
+        peerLabel: other.label,
+        unpooledBaseUrl: other.unpooledUrl,
+      }));
+    const applied = await applyNodeTwoWayReplSql({
+      unpooledBaseUrl: node.unpooledUrl,
+      nodeLabel: node.label,
+      peerTargets: targetsForNode,
+      databases,
+    });
+    node.databases = applied;
+    if (node.entryId === 'db:neon:backup') {
+      backupDbs = applied;
+    } else if (node.entryId === 'db:neon:primary') {
+      primaryResult.databases = applied;
     }
   }
 
   return {
-    ok: Boolean(backupUrl),
+    ok: healthyNodes.length > 0,
     backup: {
       projectId: backupProjectId,
       logicalReplicationEnabled,
@@ -4040,6 +4240,8 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
       databases: backupDbs,
     },
     primary: primaryResult,
+    healthyPeers: healthyNodes.map((n) => n.entryId),
+    quarantinedPeers,
   };
 }
 

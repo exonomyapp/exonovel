@@ -1,18 +1,20 @@
 use std::{fs, path::Path};
 
+use aes_gcm::aead::OsRng;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
-    Json,
+    response::{Html, IntoResponse},
+    Form, Json,
 };
+use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
 use sha2::{Digest, Sha256};
 
 use crate::{
-    auth::{verify_same_origin, AuthUser, OptionalPrimaryAuthUser},
+    auth::{verify_same_origin, AuthUser, OptionalAuthUser},
     db::{
         get_admin_email, list_provider_pool_secrets, mark_pool_entry_outcome, now_timestamp_us,
         upsert_and_list_siblings,
@@ -4232,6 +4234,7 @@ pub async fn api_cms_dependabot_action(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiblingBootstrapBody {
+    #[serde(default)]
     pub author_email: String,
     pub account_label: Option<String>,
     pub client_host: Option<String>,
@@ -4248,10 +4251,251 @@ fn sha256_const_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn random_hex(bytes_len: usize) -> String {
+    let mut buf = vec![0_u8; bytes_len];
+    OsRng.fill_bytes(&mut buf);
+    hex_encode(&buf)
+}
+
+fn random_user_code() -> String {
+    // Ambiguity-free, vowel-free uppercase charset recommended by RFC 8628 Section 6.1
+    const CHARSET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ23456789";
+    let mut raw = [0_u8; 8];
+    OsRng.fill_bytes(&mut raw);
+    let mut code = String::with_capacity(9);
+    for (idx, &b) in raw.iter().enumerate() {
+        if idx == 4 {
+            code.push('-');
+        }
+        code.push(CHARSET[(b as usize) % CHARSET.len()] as char);
+    }
+    code
+}
+
+fn normalize_user_code(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if clean.len() == 8 {
+        format!("{}-{}", &clean[..4], &clean[4..])
+    } else {
+        raw.trim().to_ascii_uppercase()
+    }
+}
+
+fn device_csrf_secret() -> String {
+    first_env("EXONOVEL_POOL_KEY")
+        .or_else(|| first_env("DID_KEY_ENCRYPTION_SECRET"))
+        .or_else(|| first_env("ADMIN_SESSION_SECRET"))
+        .unwrap_or_else(|| "exonovel-device-csrf-fallback".to_string())
+}
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sign_device_csrf(device_code: &str, admin_did: &str) -> String {
+    let ts = unix_secs_now();
+    let payload = format!("{}:{device_code}:{admin_did}:{ts}", device_csrf_secret());
+    let sig = hex_encode(&Sha256::digest(payload.as_bytes()));
+    format!("{ts}.{sig}")
+}
+
+fn verify_device_csrf(token: &str, device_code: &str, admin_did: &str) -> bool {
+    let Some((ts_str, provided_sig)) = token.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(ts) = ts_str.parse::<u64>() else {
+        return false;
+    };
+    let now = unix_secs_now();
+    if now.saturating_sub(ts) > 960 || ts > now.saturating_add(60) {
+        return false;
+    }
+    let payload = format!("{}:{device_code}:{admin_did}:{ts}", device_csrf_secret());
+    let expected_sig = hex_encode(&Sha256::digest(payload.as_bytes()));
+    sha256_const_eq(provided_sig.trim(), &expected_sig)
+}
+
+async fn ensure_workspace_device_codes_schema(pool: &PgPool) -> Result<(), String> {
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS sync_console")
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS sync_console.workspace_device_codes (
+            device_code TEXT PRIMARY KEY,
+            user_code TEXT NOT NULL,
+            author_email TEXT,
+            account_label TEXT,
+            client_host TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            approved_by_did TEXT,
+            approved_by_email TEXT,
+            expires_at TIMESTAMPTZ NOT NULL,
+            approved_at TIMESTAMPTZ,
+            consumed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_device_codes_user_code ON sync_console.workspace_device_codes (user_code)",
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn collect_sibling_bootstrap_bundle(
+    pool: &PgPool,
+    author_email: &str,
+    account_label: Option<&str>,
+    client_host: Option<&str>,
+) -> Result<(serde_json::Map<String, serde_json::Value>, Vec<crate::db::SiblingAccountRow>, String), String> {
+    let siblings = upsert_and_list_siblings(pool, author_email, account_label, client_host).await?;
+
+    let mut env_map = serde_json::Map::new();
+    for var_name in [
+        "EXONOVEL_POOL_KEY",
+        "DID_KEY_ENCRYPTION_SECRET",
+        "ADMIN_EMAIL",
+        "DATABASE_URL",
+        "DATABASE_URL_UNPOOLED",
+        "DBOS_SYSTEM_DATABASE_URL",
+        "DATABASE_URL_BACKUP",
+        "DATABASE_URL_BACKUP_UNPOOLED",
+        "DBOS_SYSTEM_DATABASE_URL_BACKUP",
+        "DATABASE_MIGRATION_URL_BACKUP",
+        "DATABASE_MIGRATION_URL",
+        "NEON_API_KEY",
+        "NEON_API_KEY_BACKUP",
+        "NEON_PROJECT_ID",
+        "NEON_PROJECT_ID_BACKUP",
+        "NEON_BRANCH_NAME",
+        "NEON_BRANCH_NAME_BACKUP",
+        "NEON_DATABASE_NAME",
+        "NEON_DATABASE_NAME_BACKUP",
+        "NEON_ROLE_NAME",
+        "NEON_ROLE_NAME_BACKUP",
+        "NEON_COMPUTE_HOURS_CAP",
+        "NEON_QUOTA_WATERMARK",
+        "NEON_AUTH_BASE_URL",
+        "NEON_AUTH_BASE_URL_BACKUP",
+        "NEON_AUTH_JWKS_URL",
+        "NEON_AUTH_JWKS_URL_BACKUP",
+        "NEON_PIN_WRITER",
+        "GITHUB_PAT",
+        "GITHUB_TOKEN",
+        "EXONOVEL_GITHUB_REPO",
+        "BREVO_SMTP_KEY",
+        "BREVO_API_KEY",
+        "OPENCODE_API_KEY",
+        "NVIDIA_NIM_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "CEREBRAS_API_KEY",
+        "MISTRAL_API_KEY",
+        "GOOGLE_OAUTH_CLIENT_ID",
+        "GOOGLE_OAUTH_CLIENT_SECRET",
+        "ADMIN_SESSION_SECRET",
+        "SESSION_SIGNING_SECRET",
+        "EXONOVEL_HUB_TOKEN",
+        "EXONOVEL_HUB_URL",
+        "PRODUCTION_SITE_URL",
+        "PUBLIC_SITE_URL",
+    ] {
+        if let Some(val) = first_env(var_name) {
+            env_map.insert(var_name.to_string(), serde_json::Value::String(val));
+        }
+    }
+    env_map.insert(
+        "EXONOVEL_SESSION_AUTHOR".to_string(),
+        serde_json::Value::String(author_email.to_string()),
+    );
+
+    let mut pooled = list_provider_pool_secrets(pool, "inference", None).await;
+    pooled.extend(list_provider_pool_secrets(pool, "email", None).await);
+    pooled.extend(list_provider_pool_secrets(pool, "repo", None).await);
+    pooled.extend(list_provider_pool_secrets(pool, "hub", None).await);
+    pooled.extend(list_provider_pool_secrets(pool, "database", None).await);
+    for entry in pooled {
+        let key_opt = match (entry.service_kind.as_str(), entry.provider.as_str()) {
+            ("repo", "github") => Some("GITHUB_PAT"),
+            ("hub", "exohub") => Some("EXONOVEL_HUB_TOKEN"),
+            ("database", _)
+                if entry.secret.starts_with("postgres")
+                    && entry.label.to_ascii_lowercase().contains("backup") =>
+            {
+                Some("DATABASE_URL_BACKUP")
+            }
+            ("inference", "opencode") => Some("OPENCODE_API_KEY"),
+            ("inference", "nvidia_nim") => Some("NVIDIA_NIM_API_KEY"),
+            ("inference", "openrouter") => Some("OPENROUTER_API_KEY"),
+            ("inference", "google_ai_studio") => Some("GEMINI_API_KEY"),
+            ("inference", "groq") => Some("GROQ_API_KEY"),
+            ("inference", "cerebras") => Some("CEREBRAS_API_KEY"),
+            ("inference", "mistral") => Some("MISTRAL_API_KEY"),
+            ("email", "brevo") => Some("BREVO_SMTP_KEY"),
+            _ => None,
+        };
+        if let Some(env_key) = key_opt {
+            if !env_map.contains_key(env_key) {
+                env_map.insert(
+                    env_key.to_string(),
+                    serde_json::Value::String(entry.secret),
+                );
+            }
+        }
+    }
+
+    let hub_url = first_env("EXONOVEL_HUB_URL")
+        .unwrap_or_else(|| "https://exonovel.exosystems.net".to_string());
+    Ok((env_map, siblings, hub_url))
+}
+
 pub async fn api_cms_sibling_bootstrap(
     State(state): State<AppState>,
     headers: HeaderMap,
-    OptionalPrimaryAuthUser(user_opt): OptionalPrimaryAuthUser,
+    OptionalAuthUser(user_opt): OptionalAuthUser,
     Json(body): Json<SiblingBootstrapBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let is_admin_session = user_opt.as_ref().is_some_and(|u| u.is_admin);
@@ -4278,30 +4522,6 @@ pub async fn api_cms_sibling_bootstrap(
                 .map(str::to_string)
         });
 
-    let token_authorized = candidate_token.as_deref().is_some_and(|tok| {
-        ["EXONOVEL_HUB_TOKEN", "ADMIN_PASSCODE"]
-            .into_iter()
-            .filter_map(first_env)
-            .any(|expected| sha256_const_eq(tok, &expected))
-    });
-
-    if !is_admin_session && !token_authorized {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "Valid EXONOVEL_HUB_TOKEN, ADMIN_PASSCODE, or admin session is required.",
-            })),
-        ));
-    }
-
-    let author_email = body.author_email.trim().to_ascii_lowercase();
-    if author_email.is_empty() || !author_email.contains('@') {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "authorEmail must be a valid email address." })),
-        ));
-    }
-
     let Some(pool_handle) = state.writer_db().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4310,7 +4530,45 @@ pub async fn api_cms_sibling_bootstrap(
     };
     let pool = &pool_handle;
 
-    let siblings = upsert_and_list_siblings(
+    let mut token_authorized = candidate_token.as_deref().is_some_and(|tok| {
+        first_env("EXONOVEL_HUB_TOKEN")
+            .is_some_and(|expected| sha256_const_eq(tok, &expected))
+    });
+    if !token_authorized && !is_admin_session {
+        if let Some(tok) = candidate_token.as_deref() {
+            let hub_entries = list_provider_pool_secrets(pool, "hub", None).await;
+            token_authorized = hub_entries
+                .iter()
+                .any(|entry| sha256_const_eq(tok, &entry.secret));
+        }
+    }
+
+    if !is_admin_session && !token_authorized {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "Valid EXONOVEL_HUB_TOKEN or authenticated ExoNovel administrator session is required.",
+            })),
+        ));
+    }
+
+    let raw_author = if body.author_email.trim().is_empty() {
+        user_opt
+            .as_ref()
+            .and_then(|u| u.email.clone())
+            .unwrap_or_default()
+    } else {
+        body.author_email.clone()
+    };
+    let author_email = raw_author.trim().to_ascii_lowercase();
+    if author_email.is_empty() || !author_email.contains('@') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "authorEmail must be a valid email address." })),
+        ));
+    }
+
+    let (env_map, siblings, hub_url) = collect_sibling_bootstrap_bundle(
         pool,
         &author_email,
         body.account_label.as_deref(),
@@ -4324,82 +4582,652 @@ pub async fn api_cms_sibling_bootstrap(
         )
     })?;
 
-    let mut env_map = serde_json::Map::new();
-    for var_name in [
-        "DATABASE_URL",
-        "DATABASE_URL_UNPOOLED",
-        "DATABASE_URL_BACKUP",
-        "DATABASE_URL_BACKUP_UNPOOLED",
-        "DATABASE_MIGRATION_URL_BACKUP",
-        "DATABASE_MIGRATION_URL",
-        "NEON_PROJECT_ID",
-        "NEON_PROJECT_ID_BACKUP",
-        "NEON_API_KEY_BACKUP",
-        "NEON_AUTH_BASE_URL",
-        "NEON_AUTH_BASE_URL_BACKUP",
-        "NEON_AUTH_JWKS_URL",
-        "NEON_AUTH_JWKS_URL_BACKUP",
-        "NEON_PIN_WRITER",
-        "GITHUB_PAT",
-        "GITHUB_TOKEN",
-        "EXONOVEL_GITHUB_REPO",
-        "BREVO_SMTP_KEY",
-        "OPENCODE_API_KEY",
-        "NVIDIA_NIM_API_KEY",
-        "NVIDIA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GEMINI_API_KEY",
-        "GROQ_API_KEY",
-        "CEREBRAS_API_KEY",
-        "MISTRAL_API_KEY",
-        "DID_KEY_ENCRYPTION_SECRET",
-        "ADMIN_PASSCODE",
-        "ADMIN_SESSION_SECRET",
-        "SESSION_SIGNING_SECRET",
-        "EXONOVEL_HUB_TOKEN",
-        "EXONOVEL_HUB_URL",
-    ] {
-        if let Some(val) = first_env(var_name) {
-            env_map.insert(var_name.to_string(), serde_json::Value::String(val));
-        }
-    }
-    env_map.insert(
-        "EXONOVEL_SESSION_AUTHOR".to_string(),
-        serde_json::Value::String(author_email.clone()),
-    );
-
-    let mut inference_pool = list_provider_pool_secrets(pool, "inference", None).await;
-    let email_pool = list_provider_pool_secrets(pool, "email", None).await;
-    inference_pool.extend(email_pool);
-    for entry in inference_pool {
-        let key_opt = match entry.provider.as_str() {
-            "opencode" => Some("OPENCODE_API_KEY"),
-            "nvidia_nim" => Some("NVIDIA_NIM_API_KEY"),
-            "openrouter" => Some("OPENROUTER_API_KEY"),
-            "google_ai_studio" => Some("GEMINI_API_KEY"),
-            "groq" => Some("GROQ_API_KEY"),
-            "cerebras" => Some("CEREBRAS_API_KEY"),
-            "mistral" => Some("MISTRAL_API_KEY"),
-            "brevo" => Some("BREVO_SMTP_KEY"),
-            _ => None,
-        };
-        if let Some(env_key) = key_opt {
-            if !env_map.contains_key(env_key) {
-                env_map.insert(
-                    env_key.to_string(),
-                    serde_json::Value::String(entry.secret),
-                );
-            }
-        }
-    }
-
-    let hub_url = first_env("EXONOVEL_HUB_URL")
-        .unwrap_or_else(|| "https://exonovel.exosystems.net".to_string());
-
     let mut resp = Json(serde_json::json!({
         "ok": true,
         "hubUrl": hub_url,
         "authorEmail": author_email,
+        "env": env_map,
+        "siblings": siblings,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAuthStartBody {
+    #[serde(default)]
+    pub author_email: String,
+    pub account_label: Option<String>,
+    pub client_host: Option<String>,
+}
+
+pub async fn api_cms_device_auth_start(
+    State(state): State<AppState>,
+    Json(body): Json<DeviceAuthStartBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(pool_handle) = state.writer_db().await else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let pool = &pool_handle;
+
+    if let Err(err) = ensure_workspace_device_codes_schema(pool).await {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        ));
+    }
+
+    let _ = sqlx::query(
+        "DELETE FROM sync_console.workspace_device_codes WHERE expires_at < NOW() - INTERVAL '1 hour'",
+    )
+    .execute(pool)
+    .await;
+
+    let device_code = random_hex(32);
+    let mut user_code = random_user_code();
+    let author_opt = Some(body.author_email.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let label_opt = body
+        .account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let host_opt = body
+        .client_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut inserted = false;
+    for _ in 0..4 {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO sync_console.workspace_device_codes (
+                device_code, user_code, author_email, account_label, client_host, status, expires_at
+            )
+            VALUES ($1, $2, $3, $4, $5, 'pending', NOW() + INTERVAL '15 minutes')
+            "#,
+        )
+        .bind(&device_code)
+        .bind(&user_code)
+        .bind(&author_opt)
+        .bind(&label_opt)
+        .bind(&host_opt)
+        .execute(pool)
+        .await;
+        if res.is_ok() {
+            inserted = true;
+            break;
+        }
+        user_code = random_user_code();
+    }
+    if !inserted {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Unable to allocate device authorization challenge." })),
+        ));
+    }
+
+    let hub_url = first_env("EXONOVEL_HUB_URL")
+        .unwrap_or_else(|| "https://exonovel.exosystems.net".to_string());
+    let base_verification = format!("{}/device-authorize", hub_url.trim_end_matches('/'));
+    let verification_url = format!("{base_verification}?code={user_code}");
+
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "deviceCode": device_code,
+        "userCode": user_code,
+        "verificationUri": base_verification,
+        "verificationUrl": verification_url,
+        "expiresIn": 900,
+        "interval": 3,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeviceAuthorizeQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+fn render_device_auth_html(title: &str, body_html: &str) -> Html<String> {
+    Html(format!(
+        r#"<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} — ExoNovel</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #FAF8F4; color: #1C1917; margin: 0; padding: 24px; display: flex; align-items: center; justify-content: center; min-height: 100vh; }}
+  .card {{ width: 100%; max-width: 480px; background: #FFFFFF; border: 1px solid #E5E0D5; border-radius: 10px; padding: 24px; box-sizing: border-box; }}
+  h1 {{ margin: 0 0 8px; font-size: 20px; font-weight: 600; }}
+  p {{ margin: 0 0 16px; color: #57534E; font-size: 14px; line-height: 1.5; }}
+  .meta {{ background: #FAF8F4; border: 1px solid #E5E0D5; border-radius: 6px; padding: 12px 14px; margin: 16px 0; font-size: 13px; }}
+  .meta div {{ margin: 4px 0; }}
+  .code {{ font-family: ui-monospace, monospace; font-size: 20px; font-weight: 700; letter-spacing: 0.08em; color: #1D4ED8; }}
+  .actions {{ display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }}
+  button, a.btn {{ display: inline-flex; align-items: center; justify-content: center; padding: 10px 16px; border-radius: 6px; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid #E5E0D5; background: #FAF8F4; color: #1C1917; }}
+  button.primary, a.btn.primary {{ background: #1D4ED8; color: #FFFFFF; border-color: #1D4ED8; }}
+  input[type="text"] {{ width: 100%; box-sizing: border-box; padding: 10px 12px; font-size: 15px; font-family: ui-monospace, monospace; text-transform: uppercase; border: 1px solid #E5E0D5; border-radius: 6px; background: #FAF8F4; color: #1C1917; }}
+  @media (prefers-color-scheme: dark) {{
+    body {{ background: #111317; color: #ECEEF2; }}
+    .card {{ background: #171A21; border-color: #262B36; }}
+    p {{ color: #9CA3AF; }}
+    .meta {{ background: #111317; border-color: #262B36; }}
+    .code {{ color: #60A5FA; }}
+    button, a.btn {{ background: #111317; color: #ECEEF2; border-color: #262B36; }}
+    input[type="text"] {{ background: #111317; color: #ECEEF2; border-color: #262B36; }}
+  }}
+</style>
+</head>
+<body><main class="card">{body_html}</main></body>
+</html>"#,
+        title = html_escape(title)
+    ))
+}
+
+pub async fn page_device_authorize(
+    State(state): State<AppState>,
+    OptionalAuthUser(user_opt): OptionalAuthUser,
+    Query(query): Query<DeviceAuthorizeQuery>,
+) -> impl IntoResponse {
+    let raw_code = query.code.as_deref().unwrap_or("");
+    let normalized_code = normalize_user_code(raw_code);
+
+    let Some(user) = user_opt else {
+        let html = render_device_auth_html(
+            "Sign in Required",
+            r#"<h1>Administrator Sign-In Required</h1>
+<p>Sign in with an ExoNovel administrator account first, then return to this page to approve the sibling workspace.</p>
+<div class="actions"><a class="btn primary" href="/signin">Sign in to ExoNovel</a></div>"#,
+        );
+        return (StatusCode::OK, html).into_response();
+    };
+
+    if !user.is_admin {
+        let email_disp = html_escape(user.email.as_deref().unwrap_or("Unknown account"));
+        let html = render_device_auth_html(
+            "Administrator Required",
+            &format!(
+                r#"<h1>Administrator Privileges Required</h1>
+<p>Signed in as <strong>{email_disp}</strong>. Workspace credential provisioning requires an active ExoNovel administrator session.</p>"#
+            ),
+        );
+        return (StatusCode::FORBIDDEN, html).into_response();
+    }
+
+    if normalized_code.is_empty() {
+        let html = render_device_auth_html(
+            "Authorize Workspace",
+            r#"<h1>Authorize Sibling Workspace</h1>
+<p>Enter the verification code shown inside the AI Studio Sync Console or setup script.</p>
+<form method="GET" action="/device-authorize">
+  <input type="text" name="code" placeholder="XXXX-XXXX" required autocomplete="off" />
+  <div class="actions"><button type="submit" class="primary">Continue</button></div>
+</form>"#,
+        );
+        return (StatusCode::OK, html).into_response();
+    }
+
+    let Some(pool_handle) = state.reader_db().await else {
+        let html = render_device_auth_html(
+            "Service Unavailable",
+            "<h1>Database Unavailable</h1><p>Try again in a moment.</p>",
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, html).into_response();
+    };
+    let pool = &pool_handle;
+
+    let row = sqlx::query(
+        r#"
+        SELECT device_code, user_code, author_email, account_label, client_host, status,
+               expires_at <= NOW() AS is_expired,
+               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI "UTC"') AS created_text
+        FROM sync_console.workspace_device_codes
+        WHERE user_code = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(&normalized_code)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(r) = row else {
+        let esc_code = html_escape(&normalized_code);
+        let html = render_device_auth_html(
+            "Code Not Found",
+            &format!(
+                r#"<h1>Verification Code Not Found</h1>
+<p>No workspace authorization request matches <span class="code">{esc_code}</span>.</p>
+<div class="actions"><a class="btn" href="/device-authorize">Try Another Code</a></div>"#
+            ),
+        );
+        return (StatusCode::NOT_FOUND, html).into_response();
+    };
+
+    let device_code: String = r.try_get("device_code").unwrap_or_default();
+    let user_code: String = r.try_get("user_code").unwrap_or_default();
+    let status: String = r.try_get("status").unwrap_or_default();
+    let is_expired: bool = r.try_get("is_expired").unwrap_or(true);
+    let author_email: Option<String> = r.try_get("author_email").ok().flatten();
+    let account_label: Option<String> = r.try_get("account_label").ok().flatten();
+    let client_host: Option<String> = r.try_get("client_host").ok().flatten();
+    let created_text: String = r.try_get("created_text").unwrap_or_default();
+
+    if status != "pending" || is_expired {
+        let reason = if is_expired {
+            "expired"
+        } else {
+            status.as_str()
+        };
+        let html = render_device_auth_html(
+            "Request Inactive",
+            &format!(
+                r#"<h1>Authorization Request Unavailable</h1>
+<p>Code <span class="code">{}</span> is currently <strong>{}</strong>.</p>"#,
+                html_escape(&user_code),
+                html_escape(reason)
+            ),
+        );
+        return (StatusCode::GONE, html).into_response();
+    }
+
+    let admin_did = user.did_peer.as_deref().unwrap_or("");
+    let csrf = sign_device_csrf(&device_code, admin_did);
+    let meta_html = format!(
+        r#"<div class="meta">
+  <div>Verification Code: <span class="code">{}</span></div>
+  <div>Contributor Email: <strong>{}</strong></div>
+  <div>Workspace Label: <strong>{}</strong></div>
+  <div>Workspace Host: <strong>{}</strong></div>
+  <div>Requested At: <strong>{}</strong></div>
+</div>"#,
+        html_escape(&user_code),
+        html_escape(author_email.as_deref().unwrap_or("(will use administrator email)")),
+        html_escape(account_label.as_deref().unwrap_or("AI Studio Workspace")),
+        html_escape(client_host.as_deref().unwrap_or("AI Studio Preview")),
+        html_escape(&created_text),
+    );
+
+    let html = render_device_auth_html(
+        "Approve Workspace",
+        &format!(
+            r#"<h1>Approve Sibling Workspace</h1>
+<p>Confirm the code matches the Sync Console or setup prompt before releasing workspace credentials.</p>
+{meta_html}
+<form method="POST" action="/device-authorize">
+  <input type="hidden" name="device_code" value="{dc}" />
+  <input type="hidden" name="user_code" value="{uc}" />
+  <input type="hidden" name="csrf" value="{csrf}" />
+  <div class="actions">
+    <button type="submit" name="decision" value="approve" class="primary">Approve Workspace</button>
+    <button type="submit" name="decision" value="deny">Deny Request</button>
+  </div>
+</form>"#,
+            dc = html_escape(&device_code),
+            uc = html_escape(&user_code),
+            csrf = html_escape(&csrf),
+        ),
+    );
+    (StatusCode::OK, html).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct DeviceAuthorizeForm {
+    pub device_code: String,
+    pub user_code: String,
+    pub csrf: String,
+    #[serde(default)]
+    pub decision: String,
+}
+
+pub async fn page_device_authorize_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthUser(user): AuthUser,
+    Form(form): Form<DeviceAuthorizeForm>,
+) -> impl IntoResponse {
+    if !verify_same_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            render_device_auth_html(
+                "Origin Rejected",
+                "<h1>Cross-Origin Request Rejected</h1><p>Submit the approval directly from ExoNovel.</p>",
+            ),
+        )
+            .into_response();
+    }
+    if !user.is_admin {
+        return (
+            StatusCode::FORBIDDEN,
+            render_device_auth_html(
+                "Forbidden",
+                "<h1>Administrator Privileges Required</h1>",
+            ),
+        )
+            .into_response();
+    }
+
+    let admin_did = user.did_peer.as_deref().unwrap_or("");
+    if !verify_device_csrf(&form.csrf, form.device_code.trim(), admin_did) {
+        return (
+            StatusCode::FORBIDDEN,
+            render_device_auth_html(
+                "Session Expired",
+                "<h1>Confirmation Token Expired</h1><p>Reload the verification page and try again.</p>",
+            ),
+        )
+            .into_response();
+    }
+
+    let Some(pool_handle) = state.writer_db().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            render_device_auth_html("Unavailable", "<h1>Database Unavailable</h1>"),
+        )
+            .into_response();
+    };
+    let pool = &pool_handle;
+
+    let next_status = if form.decision.trim() == "deny" {
+        "denied"
+    } else {
+        "approved"
+    };
+    let admin_email = user.email.as_deref().unwrap_or("");
+    let norm_code = normalize_user_code(&form.user_code);
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE sync_console.workspace_device_codes
+        SET status = $1,
+            approved_by_did = $2,
+            approved_by_email = $3,
+            approved_at = NOW()
+        WHERE device_code = $4
+          AND user_code = $5
+          AND status = 'pending'
+          AND expires_at > NOW()
+        "#,
+    )
+    .bind(next_status)
+    .bind(admin_did)
+    .bind(admin_email)
+    .bind(form.device_code.trim())
+    .bind(&norm_code)
+    .execute(pool)
+    .await;
+
+    match updated {
+        Ok(res) if res.rows_affected() == 1 => {
+            if next_status == "denied" {
+                (
+                    StatusCode::OK,
+                    render_device_auth_html(
+                        "Request Denied",
+                        "<h1>Workspace Request Denied</h1><p>No credentials were released.</p>",
+                    ),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    render_device_auth_html(
+                        "Workspace Approved",
+                        &format!(
+                            r#"<h1>Workspace Approved</h1>
+<p>Code <span class="code">{}</span> is authorized. Return to your AI Studio workspace — Sync Console will finish connecting automatically.</p>"#,
+                            html_escape(&norm_code)
+                        ),
+                    ),
+                )
+                    .into_response()
+            }
+        }
+        _ => (
+            StatusCode::GONE,
+            render_device_auth_html(
+                "Request Expired",
+                "<h1>Authorization Request Expired</h1><p>Start a new authorization request in Sync Console.</p>",
+            ),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAuthApproveBody {
+    pub user_code: String,
+    #[serde(default)]
+    pub deny: bool,
+}
+
+pub async fn api_cms_device_auth_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AuthUser(user): AuthUser,
+    Json(body): Json<DeviceAuthApproveBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !verify_same_origin(&headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
+        ));
+    }
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Administrator privileges required." })),
+        ));
+    }
+    let norm_code = normalize_user_code(&body.user_code);
+    if norm_code.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "userCode is required." })),
+        ));
+    }
+
+    let Some(pool_handle) = state.writer_db().await else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let pool = &pool_handle;
+
+    let next_status = if body.deny { "denied" } else { "approved" };
+    let res = sqlx::query(
+        r#"
+        UPDATE sync_console.workspace_device_codes
+        SET status = $1,
+            approved_by_did = $2,
+            approved_by_email = $3,
+            approved_at = NOW()
+        WHERE user_code = $4
+          AND status = 'pending'
+          AND expires_at > NOW()
+        "#,
+    )
+    .bind(next_status)
+    .bind(user.did_peer.as_deref().unwrap_or(""))
+    .bind(user.email.as_deref().unwrap_or(""))
+    .bind(&norm_code)
+    .execute(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if res.rows_affected() != 1 {
+        return Err((
+            StatusCode::GONE,
+            Json(serde_json::json!({ "error": "Pending device authorization code not found or expired." })),
+        ));
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "userCode": norm_code,
+        "status": next_status,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAuthExchangeBody {
+    pub device_code: String,
+    #[serde(default)]
+    pub author_email: String,
+}
+
+pub async fn api_cms_device_auth_exchange(
+    State(state): State<AppState>,
+    Json(body): Json<DeviceAuthExchangeBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let device_code = body.device_code.trim();
+    if device_code.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "deviceCode is required." })),
+        ));
+    }
+
+    let Some(pool_handle) = state.writer_db().await else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let pool = &pool_handle;
+
+    if let Err(err) = ensure_workspace_device_codes_schema(pool).await {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        ));
+    }
+
+    let consumed = sqlx::query(
+        r#"
+        UPDATE sync_console.workspace_device_codes
+        SET status = 'consumed',
+            consumed_at = NOW()
+        WHERE device_code = $1
+          AND status = 'approved'
+          AND expires_at > NOW()
+        RETURNING author_email, account_label, client_host, approved_by_email
+        "#,
+    )
+    .bind(device_code)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let Some(row) = consumed else {
+        let state_row = sqlx::query(
+            r#"
+            SELECT status, expires_at <= NOW() AS is_expired
+            FROM sync_console.workspace_device_codes
+            WHERE device_code = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(device_code)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+
+        let Some(sr) = state_row else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "status": "unknown", "error": "Unknown device code." })),
+            ));
+        };
+        let status: String = sr.try_get("status").unwrap_or_default();
+        let is_expired: bool = sr.try_get("is_expired").unwrap_or(false);
+        if status == "denied" {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "status": "denied", "error": "Authorization request was denied." })),
+            ));
+        }
+        if is_expired || status == "expired" || status == "consumed" {
+            return Err((
+                StatusCode::GONE,
+                Json(serde_json::json!({ "status": "expired", "error": "Device authorization code expired or already used." })),
+            ));
+        }
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ok": false, "status": "pending" })),
+        )
+            .into_response());
+    };
+
+    let stored_author: Option<String> = row.try_get("author_email").ok().flatten();
+    let approved_by: Option<String> = row.try_get("approved_by_email").ok().flatten();
+    let account_label: Option<String> = row.try_get("account_label").ok().flatten();
+    let client_host: Option<String> = row.try_get("client_host").ok().flatten();
+
+    let resolved_email = [
+        Some(body.author_email.trim().to_ascii_lowercase()).filter(|s| s.contains('@')),
+        stored_author.filter(|s| s.contains('@')),
+        approved_by.filter(|s| s.contains('@')),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .unwrap_or_else(get_admin_email);
+
+    let (env_map, siblings, hub_url) = collect_sibling_bootstrap_bundle(
+        pool,
+        &resolved_email,
+        account_label.as_deref(),
+        client_host.as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "status": "approved",
+        "hubUrl": hub_url,
+        "authorEmail": resolved_email,
         "env": env_map,
         "siblings": siblings,
     }))

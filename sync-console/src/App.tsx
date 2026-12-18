@@ -6,8 +6,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   Database,
+  ExternalLink,
   GitBranch,
-  Lock,
+  KeyRound,
   Maximize2,
   Minimize2,
   Moon,
@@ -35,22 +36,37 @@ type SyncConsoleTopTab = 'sync' | 'memory' | 'pool';
 
 interface WorkspaceAuthStatus {
   claimed: boolean;
-  source: 'env' | 'claimed' | 'unclaimed';
+  source: string;
   unlocked: boolean;
+  needsOnboarding?: boolean;
+  authorEmail?: string;
+  hubUrl?: string;
+  token?: string;
   aiStudioRestricted?: boolean;
   repo?: string;
   baseBranch?: string;
   siteUrl?: string;
 }
 
+interface DeviceFlowChallenge {
+  deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  intervalSeconds: number;
+}
+
 export default function App() {
   const [authStatus, setAuthStatus] = useState<WorkspaceAuthStatus | null>(null);
-  const [passcode, setPasscode] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [exportingReport, setExportingReport] = useState(false);
+  const [onboardAuthorEmail, setOnboardAuthorEmail] = useState('');
+  const [onboardHubToken, setOnboardHubToken] = useState('');
+  const [showHubTokenFallback, setShowHubTokenFallback] = useState(false);
+  const [onboardBusy, setOnboardBusy] = useState(false);
+  const [onboardError, setOnboardError] = useState<string | null>(null);
+  const [deviceChallenge, setDeviceChallenge] = useState<DeviceFlowChallenge | null>(null);
   const memoryTokenRef = useRef<string | null>(null);
   const reportControlsRef = useRef<SyncConsoleReportControls | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(false);
@@ -377,13 +393,19 @@ export default function App() {
         throw new Error('Unable to verify workspace session.');
       }
       const data = await readJsonSafe<WorkspaceAuthStatus>(res, 'Workspace status');
+      if (typeof data.token === 'string' && data.token) {
+        memoryTokenRef.current = data.token;
+      }
+      if (data.authorEmail && !onboardAuthorEmail) {
+        setOnboardAuthorEmail(data.authorEmail);
+      }
       setAuthStatus(data);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach workspace server.');
-      setAuthStatus({ claimed: true, source: 'env', unlocked: false });
+      setAuthStatus({ claimed: true, source: 'aistudio-workspace', unlocked: true });
     }
-  }, []);
+  }, [onboardAuthorEmail]);
 
   useEffect(() => {
     loadAuthStatus();
@@ -392,49 +414,14 @@ export default function App() {
   const getToken = useCallback(async () => memoryTokenRef.current, []);
 
   const handleUnauthorized = useCallback(() => {
-    memoryTokenRef.current = null;
-    setAuthStatus((prev) => (prev ? { ...prev, unlocked: false } : null));
-  }, []);
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
 
-  const handlePasscodeSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!passcode.trim() || !authStatus) return;
-
-    setSubmitting(true);
-    setError(null);
-    const endpoint = authStatus.claimed
-      ? '/api/workspace-auth/unlock'
-      : '/api/workspace-auth/claim';
-
+  const handleStartDeviceAuth = async () => {
+    setOnboardBusy(true);
+    setOnboardError(null);
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'workspace-sync',
-        },
-        body: JSON.stringify({ passcode }),
-      });
-      const data = (await tryReadJsonSafe<{ error?: string; token?: string }>(res)) || {};
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to unlock workspace.');
-      }
-      if (typeof data.token === 'string' && data.token) {
-        memoryTokenRef.current = data.token;
-      }
-      setPasscode('');
-      await loadAuthStatus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unlock failed.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleLock = async () => {
-    try {
-      await fetch('/api/workspace-auth/lock', {
+      const res = await fetch('/api/admin/workspace/device-start', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -444,10 +431,115 @@ export default function App() {
             ? { Authorization: `Bearer ${memoryTokenRef.current}` }
             : {}),
         },
+        body: JSON.stringify({ authorEmail: onboardAuthorEmail.trim() }),
       });
+      const data = (await tryReadJsonSafe<{
+        ok?: boolean;
+        error?: string;
+        deviceCode?: string;
+        userCode?: string;
+        verificationUrl?: string;
+        interval?: number;
+      }>(res)) || {};
+      if (!res.ok || !data.deviceCode || !data.userCode || !data.verificationUrl) {
+        throw new Error(data.error || 'Unable to start ExoNovel Hub device authorization.');
+      }
+      setDeviceChallenge({
+        deviceCode: data.deviceCode,
+        userCode: data.userCode,
+        verificationUrl: data.verificationUrl,
+        intervalSeconds: typeof data.interval === 'number' && data.interval >= 2 ? data.interval : 3,
+      });
+    } catch (err) {
+      setOnboardError(err instanceof Error ? err.message : 'Unable to start workspace authorization.');
     } finally {
-      memoryTokenRef.current = null;
+      setOnboardBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!deviceChallenge) return;
+    let cancelled = false;
+    const pollMs = Math.max(2000, deviceChallenge.intervalSeconds * 1000);
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch('/api/admin/workspace/device-poll', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'workspace-sync',
+              ...(memoryTokenRef.current
+                ? { Authorization: `Bearer ${memoryTokenRef.current}` }
+                : {}),
+            },
+            body: JSON.stringify({
+              deviceCode: deviceChallenge.deviceCode,
+              authorEmail: onboardAuthorEmail.trim(),
+            }),
+          });
+          const data = (await tryReadJsonSafe<{
+            ok?: boolean;
+            status?: string;
+            error?: string;
+          }>(res)) || {};
+          if (cancelled) return;
+          if (res.ok && data.ok) {
+            setDeviceChallenge(null);
+            setOnboardError(null);
+            await loadAuthStatus();
+            setRefreshTrigger((prev) => prev + 1);
+            return;
+          }
+          if (data.status === 'expired' || (!res.ok && data.status !== 'pending')) {
+            setDeviceChallenge(null);
+            setOnboardError(data.error || 'Device authorization code expired. Request a new code.');
+          }
+        } catch {
+          // Keep polling on transient network drops
+        }
+      })();
+    }, pollMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [deviceChallenge, loadAuthStatus, onboardAuthorEmail]);
+
+  const handleHubTokenOnboard = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onboardHubToken.trim()) return;
+    setOnboardBusy(true);
+    setOnboardError(null);
+    try {
+      const res = await fetch('/api/admin/workspace/onboard', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'workspace-sync',
+          ...(memoryTokenRef.current
+            ? { Authorization: `Bearer ${memoryTokenRef.current}` }
+            : {}),
+        },
+        body: JSON.stringify({
+          hubToken: onboardHubToken.trim(),
+          authorEmail: onboardAuthorEmail.trim(),
+        }),
+      });
+      const data = (await tryReadJsonSafe<{ ok?: boolean; error?: string }>(res)) || {};
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'ExoNovel Hub onboarding failed.');
+      }
+      setOnboardHubToken('');
+      setShowHubTokenFallback(false);
       await loadAuthStatus();
+      setRefreshTrigger((prev) => prev + 1);
+    } catch (err) {
+      setOnboardError(err instanceof Error ? err.message : 'Unable to apply ExoNovel Hub credentials.');
+    } finally {
+      setOnboardBusy(false);
     }
   };
 
@@ -801,18 +893,6 @@ export default function App() {
             )}
             <span className="hidden sm:inline">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
           </button>
-
-          {authStatus?.unlocked && (
-            <button
-              type="button"
-              onClick={handleLock}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#171A21] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
-              aria-label="Lock workspace"
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Lock</span>
-            </button>
-          )}
         </div>
       </header>
 
@@ -834,8 +914,104 @@ export default function App() {
                 'Sync Console is locked to AI Studio preview workspaces and cannot be accessed from external hosts.'}
             </p>
           </div>
-        ) : authStatus.unlocked ? (
+        ) : (
           <div>
+            {authStatus.needsOnboarding && (
+              <section
+                aria-label="Workspace Onboarding"
+                className="mb-4 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3.5 sm:p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="font-display text-sm sm:text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                      Connect Sibling Workspace via ExoNovel Hub
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[#57534E] dark:text-[#9CA3AF]">
+                      Fetch encrypted pool keys, database routes, and shared GitHub credentials from{' '}
+                      <span className="font-mono">{authStatus.hubUrl || 'ExoNovel Hub'}</span> without manual secrets.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="email"
+                      value={onboardAuthorEmail}
+                      onChange={(e) => setOnboardAuthorEmail(e.target.value)}
+                      placeholder="Contributor email (e.g. name@gmail.com)"
+                      aria-label="Contributor email"
+                      className="px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] min-w-[230px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleStartDeviceAuth}
+                      disabled={onboardBusy}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>{onboardBusy ? 'Starting...' : 'Authorize Workspace via ExoNovel'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowHubTokenFallback((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Hub Token</span>
+                    </button>
+                  </div>
+                </div>
+
+                {deviceChallenge && (
+                  <div className="mt-3 p-3 rounded-md border border-[#1D4ED8]/30 bg-[#DBEAFE]/30 dark:bg-[#1E3A8A]/20 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <span className="text-[#57534E] dark:text-[#9CA3AF]">Verification code: </span>
+                      <span className="font-mono font-semibold text-sm text-[#1C1917] dark:text-[#ECEEF2] tracking-wider">
+                        {deviceChallenge.userCode}
+                      </span>
+                      <span className="ml-2 text-[#57534E] dark:text-[#9CA3AF]">
+                        Waiting for administrator approval...
+                      </span>
+                    </div>
+                    <a
+                      href={deviceChallenge.verificationUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Approve on ExoNovel</span>
+                    </a>
+                  </div>
+                )}
+
+                {showHubTokenFallback && (
+                  <form onSubmit={handleHubTokenOnboard} className="mt-3 flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      value={onboardHubToken}
+                      onChange={(e) => setOnboardHubToken(e.target.value)}
+                      placeholder="Paste EXONOVEL_HUB_TOKEN"
+                      aria-label="EXONOVEL_HUB_TOKEN"
+                      className="flex-1 min-w-[240px] px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={onboardBusy || !onboardHubToken.trim()}
+                      className="px-3 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0 disabled:opacity-50"
+                    >
+                      Apply Credentials
+                    </button>
+                  </form>
+                )}
+
+                {onboardError && (
+                  <div className="mt-2.5 text-xs text-red-700 dark:text-red-400">
+                    {onboardError}
+                  </div>
+                )}
+              </section>
+            )}
+
             <nav
               aria-label="Sync Console views"
               className="mb-4 border-b border-[#E5E0D5] dark:border-[#262B36]"
@@ -953,57 +1129,6 @@ export default function App() {
                 onUnauthorized={handleUnauthorized}
               />
             </div>
-          </div>
-        ) : (
-          <div className="max-w-md mx-auto mt-10 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-3 sm:p-4">
-            <h1 className="font-display text-2xl font-semibold tracking-tight">
-              {authStatus.claimed ? 'Unlock Sync Console' : 'Set Sync Passcode'}
-            </h1>
-            <p className="mt-2 text-sm text-[#57534E] dark:text-[#9CA3AF]">
-              {authStatus.claimed
-                ? `Enter workspace passcode to review diffs, pull ${authStatus.baseBranch || 'main'} updates, and push changes${authStatus.repo ? ` to ${authStatus.repo}` : ''}.`
-                : 'Set a workspace passcode to protect GitHub sync actions (browser session stays unlocked for 7 days).'}
-            </p>
-
-            {error && (
-              <div className="mt-4 p-3 rounded-md border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
-                {error}
-              </div>
-            )}
-
-            <form onSubmit={handlePasscodeSubmit} className="mt-5 space-y-4">
-              <div>
-                <label
-                  htmlFor="workspace-passcode"
-                  className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1.5"
-                >
-                  Workspace Passcode
-                </label>
-                <input
-                  id="workspace-passcode"
-                  type="password"
-                  autoComplete="current-password"
-                  autoFocus
-                  required
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
-                  placeholder="Enter passcode"
-                  className="w-full px-3.5 py-2.5 text-sm rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8] focus:border-[#1D4ED8]"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={submitting || !passcode.trim()}
-                className="w-full px-4 py-2.5 text-sm font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50 min-h-[42px]"
-              >
-                {submitting
-                  ? 'Verifying...'
-                  : authStatus.claimed
-                    ? 'Unlock Workspace'
-                    : 'Set Passcode & Unlock'}
-              </button>
-            </form>
           </div>
         )}
       </main>

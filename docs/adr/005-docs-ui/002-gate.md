@@ -23,3 +23,9 @@ Parent: [005-docs-ui](../005-docs-ui.md)
    - Both admin tables pair every user name with `.exo-avatar-inline` (`20px × 20px` circular, `013-presence`) and identify users primarily by `did:peer` (with toolbar copy icon + hover reveal + bottom toast confirmation), while Registered Accounts supports email-click accordion inspection/editing and click-to-populate `did:peer` selection.
 4. **Connected Apps Lifecycle in Preferences (`001-auth` Section 7)**:
    - Every signed-in user sees their **Connected Apps** section in **Preferences** displaying linked SSO identities (`listAccounts()`), active external app grants (starting with **Google Drive**), a **Connect** button (pre-selecting matching Google SSO accounts via `login_hint`), and a confirmed **Disconnect & Revoke** action that revokes the provider grant without terminating their primary ExoNovel login.
+5. **ExoNovel Administrator Definition & Privileges (`is_admin`)**:
+   - An **ExoNovel Administrator** is defined by either of two server-verified identity conditions:
+     1. The authenticated primary account matches `ADMIN_EMAIL` (defaulting to `exonomyapp@gmail.com`), OR
+     2. The authenticated `did:peer` (or lowercase verified account email) holds a record in `docs_access_allowlist` with `enabled = TRUE` and `status = 'admin'`.
+   - Suspended, disabled (`enabled = FALSE`), or lower-tier allowlist entries (`reader`, `moderator`, `pending`, `suspended`) do not hold administrator privileges.
+   - An active **ExoNovel Administrator** session confers authorization across internal Docs & ADRs allowlist management, Registered Accounts role moderation, runtime Tooling Upgrade approvals, unified Provider Pool administration, and **RFC 8628-style Sibling Workspace Device Authorization** (`/device-authorize`) for provisioning new development containers without manual secret copying.

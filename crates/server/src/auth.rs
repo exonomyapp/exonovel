@@ -989,6 +989,53 @@ impl FromRequestParts<AppState> for OptionalPrimaryAuthUser {
     }
 }
 
+pub struct OptionalAuthUser(pub Option<VerifiedSessionUser>);
+
+impl FromRequestParts<AppState> for OptionalAuthUser {
+    type Rejection = (StatusCode, Json<serde_json::Value>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let is_mutation = !matches!(
+            parts.method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        );
+        let bearer_attempt = try_bearer_primary_user(parts, state).await;
+        let auth_pool_handle = if is_mutation {
+            state.writer_db().await
+        } else {
+            state.reader_db().await
+        };
+
+        if let Some(Ok(mut primary_user)) = bearer_attempt {
+            if let Some(pool) = auth_pool_handle.as_ref() {
+                if let Ok(Some((_, mut switched_user))) =
+                    resolve_active_device_user(state, pool, &parts.headers, is_mutation).await
+                {
+                    if switched_user.did_peer != primary_user.did_peer {
+                        switched_user.is_primary_session = false;
+                        return Ok(OptionalAuthUser(Some(switched_user)));
+                    }
+                }
+            }
+            primary_user.is_primary_session = true;
+            return Ok(OptionalAuthUser(Some(primary_user)));
+        }
+
+        if let Some(pool) = auth_pool_handle.as_ref() {
+            if let Ok(Some((_, cookie_user))) =
+                resolve_active_device_user(state, pool, &parts.headers, is_mutation).await
+            {
+                return Ok(OptionalAuthUser(Some(cookie_user)));
+            }
+        }
+
+        Ok(OptionalAuthUser(None))
+    }
+}
+
 pub struct AuthUser(pub VerifiedSessionUser);
 
 impl FromRequestParts<AppState> for AuthUser {

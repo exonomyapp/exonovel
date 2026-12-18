@@ -13,14 +13,14 @@ server.ts                               Root Express + Vite dev/prod server moun
 index.html                              Sync Console HTML entry point
 sync-console/
   src/
-    App.tsx                             Sticky header (`Refresh Diff`, `Report`, `Light`/`Dark` theme, `Lock`), passcode gate, dual-tab navigation (`Inspect differences against...` | `Memory Tooling`), and layout shell
+    App.tsx                             Sticky header (`Refresh Diff`, `Report`, `Light`/`Dark` theme, `Fullscreen`), zero-secret workspace onboarding bar, multi-tab navigation (`Inspect differences against...` | `Memory Tooling` | `Provider & DB Pool`), and layout shell
     components/
       GitHubSyncPanel.tsx               Status summary, live production probe, CI run logs, file diff table, `.gitignore` manager, PR/push form, Merge Review UI, and SSE index/tier progress indicator with live tool-version tooltips
       MemoryToolingPanel.tsx            Dual-Index & Decision Engine tab (`Activity & Services` with collapsible 4-line summary strip & Monitored Tools / Upgrade Proposals, `Architecture Map` SVG + module inspector, `Indexed Docs` reader/editor, `Lessons & Cross-Account` manager, and `Session History` DBOS log + paginated SQL Query View)
       LineDiffViewer.tsx                Line-by-line unified/split diff inspector
   server/
-    index.ts                            Sync Console Express API routes (`/api/admin/github/*`, `/api/admin/memory/*`, `/api/workspace/ui-prefs`, loopback `/internal/mem-dbos/*`)
-    workspaceAuth.ts                    7-day `scrypt` passcode gate (`ws_sync_session` `HttpOnly; Secure; SameSite=None; Partitioned` cookie + Bearer token + lockout + `workspace-sync` CSRF checks)
+    index.ts                            Sync Console Express API routes (`/api/admin/github/*`, `/api/admin/memory/*`, `/api/admin/pool/*`, `/api/admin/workspace/*`, `/api/workspace/ui-prefs`, loopback `/internal/mem-dbos/*`)
+    workspaceAuth.ts                    Passwordless AI Studio workspace access guard (`ws_sync_session` `HttpOnly; Secure; SameSite=None; Partitioned` cookie + Bearer token + AI Studio host isolation + `workspace-sync` CSRF checks)
     gitEngine.ts                        Real system `git` subprocess helpers (`git merge-file` 3-way merge, full-history `--filter=blob:none` deletion inspection, native hash-object/status/diff helpers)
     githubSync.ts                       GitHub API integration, category classification, `.gitignore` enforcement, Layer 2 Git-history deletion push guard, Direct Push, Pull & Merge, Create PR & Merge PR
     syncMerge.ts                        3-way merge helpers delegating text merge to `git merge-file` via `gitEngine.ts` and converging stale baselines
@@ -62,6 +62,7 @@ npm run dev        # tsx server.ts (dev server with Vite middleware on port 3000
 Environment variable names used by Sync Console (set via server secrets / `.env`, never committed):
 - `GITHUB_PAT` — GitHub personal access token with repo push/PR access to the target repository
 - `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BASE_BRANCH`, `PRODUCTION_SITE_URL` — Optional repository and site overrides (owner/repo auto-detected from `.git/config` when unset)
-- `ADMIN_PASSCODE` — Optional pre-configured workspace passcode hash/value
-- `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credential for `sync_console.*` persistence
+- `EXONOVEL_POOL_KEY` — Shared AES-256-GCM wrapping key for decrypting `sync_console.provider_pool` credentials across workspaces and production
+- `EXONOVEL_HUB_TOKEN` — Optional headless service credential for automated workspace onboarding via `/api/cms/sibling-bootstrap`
+- `DATABASE_URL_BACKUP` / `NEON_API_KEY_BACKUP` / `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credentials for `sync_console.*` persistence
 

@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { readJsonSafe } from '../lib/safeJson';
 
-export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth';
+export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth' | 'repo' | 'hub';
 export type PoolEntryStatus = 'healthy' | 'rate_limited' | 'exhausted' | 'offline' | 'disabled';
 
 interface ProviderPoolEntryPublic {
@@ -85,6 +85,8 @@ const SERVICE_FILTERS: Array<{ id: 'all' | PoolServiceKind; label: string }> = [
   { id: 'inference', label: 'Inference' },
   { id: 'email', label: 'Email' },
   { id: 'oauth', label: 'OAuth' },
+  { id: 'repo', label: 'Repo' },
+  { id: 'hub', label: 'Hub' },
 ];
 
 const SERVICE_KEY_PROVIDERS: Array<{ value: string; label: string; kind: PoolServiceKind }> = [
@@ -97,6 +99,8 @@ const SERVICE_KEY_PROVIDERS: Array<{ value: string; label: string; kind: PoolSer
   { value: 'mistral', label: 'Mistral', kind: 'inference' },
   { value: 'brevo', label: 'Brevo SMTP', kind: 'email' },
   { value: 'google', label: 'Google OAuth', kind: 'oauth' },
+  { value: 'github', label: 'GitHub PAT', kind: 'repo' },
+  { value: 'exohub', label: 'ExoNovel Hub Token', kind: 'hub' },
 ];
 
 function formatTs(raw: string | null): string {
@@ -773,7 +777,7 @@ export function ProviderPoolPanel({
           <div className="flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
             <h3 className="font-display text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              Register Inference / Email / OAuth Key
+              Register Inference, Email, OAuth, Repo or Hub Key
             </h3>
           </div>
           <p className="text-xs text-[#57534E] dark:text-[#9CA3AF]">

@@ -3528,6 +3528,16 @@ pub async fn update_identity_account_role(
     Ok(())
 }
 
+pub fn evaluate_allowlist_access(enabled: bool, status: &str) -> (bool, bool) {
+    if !enabled {
+        return (false, false);
+    }
+    let trimmed = status.trim();
+    let active = ["admin", "moderator", "reader"].contains(&trimmed);
+    let is_admin = trimmed == "admin";
+    (active, is_admin)
+}
+
 pub async fn is_authorized_for_docs(
     pool: Option<&PgPool>,
     did_peer: Option<&str>,
@@ -3562,9 +3572,8 @@ pub async fn is_authorized_for_docs(
     match row {
         Some(r) => {
             let status: String = r.try_get("status").unwrap_or_default();
-            let active = ["admin", "moderator", "reader"].contains(&status.as_str());
-            let is_admin = status == "admin";
-            (active, is_admin)
+            let enabled: bool = r.try_get("enabled").unwrap_or(false);
+            evaluate_allowlist_access(enabled, &status)
         }
         None => (false, false),
     }
@@ -5666,11 +5675,11 @@ pub struct PoolSecretCandidate {
 
 fn pool_wrapping_key_bytes() -> [u8; 32] {
     let explicit = [
+        "EXONOVEL_POOL_KEY",
         "DID_KEY_ENCRYPTION_SECRET",
         "ADMIN_SESSION_SECRET",
         "SESSION_SIGNING_SECRET",
         "GITHUB_PAT",
-        "ADMIN_PASSCODE",
     ]
     .into_iter()
     .find_map(|k| {
@@ -6405,5 +6414,13 @@ mod tests {
         assert!(primary_active[0].2);
         assert_eq!(primary_active[1].0, "https://backup.example/auth");
         assert!(primary_active[1].2);
+    }
+
+    #[test]
+    fn allowlist_access_requires_enabled_true_for_admin_and_reader() {
+        assert_eq!(super::evaluate_allowlist_access(true, "admin"), (true, true));
+        assert_eq!(super::evaluate_allowlist_access(false, "admin"), (false, false));
+        assert_eq!(super::evaluate_allowlist_access(true, "reader"), (true, false));
+        assert_eq!(super::evaluate_allowlist_access(false, "moderator"), (false, false));
     }
 }

@@ -389,52 +389,102 @@ def _run_onboard(args: argparse.Namespace) -> int:
         or os.environ.get("EXONOVEL_HUB_URL", "").strip()
         or "https://exonovel.exosystems.net"
     ).rstrip("/")
-    hub_token = (
-        (args.hub_token or "").strip()
-        or os.environ.get("EXONOVEL_HUB_TOKEN", "").strip()
-        or os.environ.get("ADMIN_PASSCODE", "").strip()
-    )
-    if not hub_token:
+    hub_token = (args.hub_token or "").strip() or os.environ.get("EXONOVEL_HUB_TOKEN", "").strip()
+
+    payload = None
+    if hub_token:
+        req_body = json.dumps(
+            {
+                "authorEmail": resolved_author,
+                "accountLabel": args.label.strip() if hasattr(args, "label") and args.label else "",
+                "clientHost": socket.gethostname(),
+                "hubToken": hub_token,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{hub_url}/api/cms/sibling-bootstrap",
+            method="POST",
+            data=req_body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Exonovel-Hub-Token": hub_token,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            print(json.dumps({"ok": False, "error": f"Hub HTTP {exc.code}: {body}"}, indent=2), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"Hub connection failed: {exc}"}, indent=2), file=sys.stderr)
+            return 1
+    else:
+        start_body = json.dumps(
+            {
+                "authorEmail": resolved_author,
+                "accountLabel": args.label.strip() if hasattr(args, "label") and args.label else "",
+                "clientHost": socket.gethostname(),
+            }
+        ).encode("utf-8")
+        start_req = urllib.request.Request(
+            f"{hub_url}/api/cms/device-auth/start",
+            method="POST",
+            data=start_body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(start_req, timeout=15.0) as resp:
+                challenge = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"Device auth start failed: {exc}"}, indent=2), file=sys.stderr)
+            return 1
+        device_code = str(challenge.get("deviceCode", ""))
+        user_code = str(challenge.get("userCode", ""))
+        verification_url = str(challenge.get("verificationUrl", f"{hub_url}/device-authorize"))
+        interval = max(2, int(challenge.get("interval", 3)))
+        expires_in = int(challenge.get("expiresIn", 900))
         print(
             json.dumps(
                 {
-                    "ok": False,
-                    "error": "Provide --hub-token, EXONOVEL_HUB_TOKEN, or ADMIN_PASSCODE to authenticate against the onboarding hub.",
+                    "status": "awaiting_admin_approval",
+                    "userCode": user_code,
+                    "verificationUrl": verification_url,
+                    "expiresInSeconds": expires_in,
                 },
                 indent=2,
             ),
-            file=sys.stderr,
+            flush=True,
         )
-        return 1
-
-    req_body = json.dumps(
-        {
-            "authorEmail": resolved_author,
-            "accountLabel": args.label.strip() if hasattr(args, "label") and args.label else "",
-            "clientHost": socket.gethostname(),
-            "hubToken": hub_token,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{hub_url}/api/cms/sibling-bootstrap",
-        method="POST",
-        data=req_body,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "X-Exonovel-Hub-Token": hub_token,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        print(json.dumps({"ok": False, "error": f"Hub HTTP {exc.code}: {body}"}, indent=2), file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error": f"Hub connection failed: {exc}"}, indent=2), file=sys.stderr)
-        return 1
+        deadline = time.monotonic() + expires_in
+        while time.monotonic() < deadline:
+            time.sleep(interval)
+            poll_req = urllib.request.Request(
+                f"{hub_url}/api/cms/device-auth/exchange",
+                method="POST",
+                data=json.dumps({"deviceCode": device_code, "authorEmail": resolved_author}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(poll_req, timeout=15.0) as resp:
+                    status_code = getattr(resp, "status", 200)
+                    poll_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if status_code == 202 or poll_data.get("status") == "pending":
+                        continue
+                    if poll_data.get("ok"):
+                        payload = poll_data
+                        break
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                print(json.dumps({"ok": False, "error": f"Device auth HTTP {exc.code}: {err_body}"}, indent=2), file=sys.stderr)
+                return 1
+            except Exception:
+                continue
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            print(json.dumps({"ok": False, "error": "Device authorization timed out waiting for admin approval."}, indent=2), file=sys.stderr)
+            return 1
 
     if not isinstance(payload, dict) or not payload.get("ok"):
         print(json.dumps({"ok": False, "error": payload}, indent=2), file=sys.stderr)
@@ -604,11 +654,11 @@ def main() -> int:
     p_ensure.add_argument("--offline", action="store_true")
     p_ensure.add_argument("--force", action="store_true")
 
-    p_onboard = sub.add_parser("onboard", help="Bootstrap a sibling workspace from https://exonovel.exosystems.net hub using a single secret")
+    p_onboard = sub.add_parser("onboard", help="Bootstrap a sibling workspace from https://exonovel.exosystems.net hub via device auth or EXONOVEL_HUB_TOKEN")
     p_onboard.add_argument("--author", default="", help="Sibling account email to register and attribute")
     p_onboard.add_argument("--label", default="", help="Optional friendly workspace label")
     p_onboard.add_argument("--hub-url", default="", help="Hub URL (defaults to EXONOVEL_HUB_URL or https://exonovel.exosystems.net)")
-    p_onboard.add_argument("--hub-token", default="", help="Bootstrap secret (EXONOVEL_HUB_TOKEN or ADMIN_PASSCODE)")
+    p_onboard.add_argument("--hub-token", default="", help="Optional EXONOVEL_HUB_TOKEN for headless non-interactive bootstrap")
 
     sub.add_parser("status", help="Show versions, free models, upstream commit, and live health")
 

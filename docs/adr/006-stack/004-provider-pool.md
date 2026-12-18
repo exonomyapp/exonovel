@@ -17,9 +17,9 @@ Previously, only single environment variables or separate failover lists existed
 ## Decision
 
 ### 1. Single Unified Pool Registry (`sync_console.provider_pool`)
-- Consolidate all service resources, database peers, and provider API keys into `sync_console.provider_pool` plus audit log `sync_console.provider_pool_events`.
-- Each record stores `entry_id`, `service_kind` (`database`, `inference`, `email`, `oauth`), `provider`, `label`, `role_or_tier`, `priority`, `status` (`healthy`, `rate_limited`, `exhausted`, `offline`, `disabled`), a masked preview (`****last4`), an encrypted secret (`enc:v1:...` using AES-256-GCM backed by `DID_KEY_ENCRYPTION_SECRET`) or environment key reference (`env:...`), structured routing `metadata` JSONB, `usage_ratio`, `cooldown_until`, `quota_reset_at`, and `next_probe_at`.
-- Raw secrets never leave server-side processes, REST API responses, or browser UI views.
+- Consolidate all service resources, database peers, source-control credentials, hub credentials, and provider API keys into `sync_console.provider_pool` plus audit log `sync_console.provider_pool_events`.
+- Each record stores `entry_id`, `service_kind` (`database`, `inference`, `email`, `oauth`, `repo`, `hub`), `provider`, `label`, `role_or_tier`, `priority`, `status` (`healthy`, `rate_limited`, `exhausted`, `offline`, `disabled`), a masked preview (`****last4`), an encrypted secret (`enc:v1:...` using AES-256-GCM backed by shared `EXONOVEL_POOL_KEY` or `DID_KEY_ENCRYPTION_SECRET`) or environment key reference (`env:...`), structured routing `metadata` JSONB, `usage_ratio`, `cooldown_until`, `quota_reset_at`, and `next_probe_at`.
+- Production CI/CD and Sync Console encrypt live provider secrets directly inside `sync_console.provider_pool` using the shared pool key so newly bootstrapped workspaces decrypt all active credentials without duplicating individual secrets into environment templates, while raw secrets never leave server-side processes or appear in UI responses.
 
 ### 2. Automatic Rate-Limit Swap & Mid-Task Continuation
 - Both `crates/server/src/cms.rs` and `scripts/memory/mem.py` acquire credentials dynamically from the unified pool prior to inference execution.

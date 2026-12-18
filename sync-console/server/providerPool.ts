@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { Pool, QueryResult } from 'pg';
 import { getSyncNeonPool } from './neonDb.ts';
 
-export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth';
+export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth' | 'repo' | 'hub';
 export type PoolEntryStatus =
   | 'healthy'
   | 'rate_limited'
@@ -58,13 +58,25 @@ interface QueryRunner {
   ) => Promise<QueryResult<T>>;
 }
 
+export function resetProviderPoolCache(): void {
+  poolSchemaReady = false;
+  seedCompleted = false;
+}
+
+function hasExplicitPoolWrappingKey(): boolean {
+  return Boolean(
+    process.env.EXONOVEL_POOL_KEY?.trim() ||
+      process.env.DID_KEY_ENCRYPTION_SECRET?.trim()
+  );
+}
+
 function getPoolWrappingKey(): Buffer {
   const explicit =
+    process.env.EXONOVEL_POOL_KEY?.trim() ||
     process.env.DID_KEY_ENCRYPTION_SECRET?.trim() ||
     process.env.ADMIN_SESSION_SECRET?.trim() ||
     process.env.SESSION_SIGNING_SECRET?.trim() ||
     process.env.GITHUB_PAT?.trim() ||
-    process.env.ADMIN_PASSCODE?.trim() ||
     'exonovel-local-pool-fallback-key';
   return crypto.createHash('sha256').update(`exonovel-pool-v1:${explicit}`).digest();
 }
@@ -363,6 +375,37 @@ function collectEnvSeeds(): EnvSeedDef[] {
     });
   }
 
+  if (process.env.GITHUB_PAT?.trim()) {
+    seeds.push({
+      entryId: 'repo:github:main',
+      serviceKind: 'repo',
+      provider: 'github',
+      label: 'GitHub Repository Sync PAT',
+      roleOrTier: 'rw',
+      priority: 10,
+      envVar: 'GITHUB_PAT',
+      endpointUrl: 'https://api.github.com/repos/exonomyapp/exonovel',
+      metadata: {
+        envVar: 'GITHUB_PAT',
+        repo: `${process.env.GITHUB_OWNER?.trim() || 'exonomyapp'}/${process.env.GITHUB_REPO?.trim() || 'exonovel'}`,
+      },
+    });
+  }
+
+  if (process.env.EXONOVEL_HUB_TOKEN?.trim()) {
+    seeds.push({
+      entryId: 'hub:exohub:bootstrap',
+      serviceKind: 'hub',
+      provider: 'exohub',
+      label: 'ExoNovel Sibling Onboarding Hub Token',
+      roleOrTier: 'bootstrap',
+      priority: 10,
+      envVar: 'EXONOVEL_HUB_TOKEN',
+      endpointUrl: 'https://exonovel.exosystems.net/api/cms/sibling-bootstrap',
+      metadata: { envVar: 'EXONOVEL_HUB_TOKEN' },
+    });
+  }
+
   return seeds;
 }
 
@@ -372,10 +415,15 @@ export async function ensureSeededProviderPool(db?: QueryRunner | null): Promise
   await ensureProviderPoolSchema(runner);
   if (seedCompleted) return;
 
+  const canEncrypt = hasExplicitPoolWrappingKey();
   const seeds = collectEnvSeeds();
   for (const s of seeds) {
     const rawVal = s.envVar ? (process.env[s.envVar] || '').trim() : '';
-    const secretRef = s.envVar ? `env:${s.envVar}` : null;
+    const secretRef = rawVal && canEncrypt
+      ? encryptPoolSecret(rawVal)
+      : s.envVar
+        ? `env:${s.envVar}`
+        : null;
     const preview = maskSecretPreview(rawVal, s.envVar || null);
     await runner.query(
       `INSERT INTO sync_console.provider_pool (
@@ -384,6 +432,15 @@ export async function ensureSeededProviderPool(db?: QueryRunner | null): Promise
        )
        VALUES ($1, $2, $3, $4, $5, $6, TRUE, 'healthy', $7, $8, $9, $10::jsonb)
        ON CONFLICT (entry_id) DO UPDATE SET
+         secret_ref = CASE
+           WHEN EXCLUDED.secret_ref LIKE 'enc:v1:%'
+             AND (
+               sync_console.provider_pool.secret_ref IS NULL
+               OR sync_console.provider_pool.secret_ref LIKE 'env:%'
+             )
+           THEN EXCLUDED.secret_ref
+           ELSE COALESCE(sync_console.provider_pool.secret_ref, EXCLUDED.secret_ref)
+         END,
          secret_preview = COALESCE(EXCLUDED.secret_preview, sync_console.provider_pool.secret_preview),
          endpoint_url = COALESCE(sync_console.provider_pool.endpoint_url, EXCLUDED.endpoint_url),
          metadata = sync_console.provider_pool.metadata || EXCLUDED.metadata,
@@ -1042,6 +1099,7 @@ export async function probeExpiredPoolRecoveries(params?: {
     quotaResetAt: string | null;
     reason: string;
   }>;
+  onDatabasePeersRecovered?: (recoveredIds: string[]) => Promise<void>;
 }): Promise<{ checked: number; recovered: string[]; stillOffline: string[] }> {
   const db = await getSyncNeonPool();
   if (!db) return { checked: 0, recovered: [], stillOffline: [] };
@@ -1056,6 +1114,7 @@ export async function probeExpiredPoolRecoveries(params?: {
   );
 
   const recovered: string[] = [];
+  const recoveredDatabaseIds: string[] = [];
   const stillOffline: string[] = [];
 
   for (const row of dueRes.rows) {
@@ -1071,6 +1130,7 @@ export async function probeExpiredPoolRecoveries(params?: {
     if (String(row.status) === 'rate_limited') {
       await reportPoolEntryOutcome({ entryId, outcome: 'ok', reason: 'Cooldown elapsed' });
       recovered.push(entryId);
+      if (serviceKind === 'database') recoveredDatabaseIds.push(entryId);
       continue;
     }
 
@@ -1088,6 +1148,7 @@ export async function probeExpiredPoolRecoveries(params?: {
             reason: `Neon quota reset / healthy (${res.reason})`,
           });
           recovered.push(entryId);
+          recoveredDatabaseIds.push(entryId);
         } else {
           await reportPoolEntryOutcome({
             entryId,
@@ -1124,6 +1185,7 @@ export async function probeExpiredPoolRecoveries(params?: {
         await testPool.query('SELECT 1');
         await reportPoolEntryOutcome({ entryId, outcome: 'ok', reason: 'PostgreSQL recovery probe succeeded' });
         recovered.push(entryId);
+        recoveredDatabaseIds.push(entryId);
       } catch (err) {
         await reportPoolEntryOutcome({
           entryId,
@@ -1141,6 +1203,11 @@ export async function probeExpiredPoolRecoveries(params?: {
     // Default recovery reset for non-DB cooled items whose probe time expired
     await reportPoolEntryOutcome({ entryId, outcome: 'ok', reason: 'Probe window elapsed' });
     recovered.push(entryId);
+    if (serviceKind === 'database') recoveredDatabaseIds.push(entryId);
+  }
+
+  if (recoveredDatabaseIds.length > 0 && params?.onDatabasePeersRecovered) {
+    await params.onDatabasePeersRecovered(recoveredDatabaseIds);
   }
 
   return { checked: dueRes.rows.length, recovered, stillOffline };
