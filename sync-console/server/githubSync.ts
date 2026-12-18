@@ -678,17 +678,36 @@ function loadPendingCommitMeta(): {
     if (!fs.existsSync(pendingPath)) return null;
     const raw = JSON.parse(fs.readFileSync(pendingPath, 'utf8')) as {
       commitMessage?: unknown;
+      title?: unknown;
+      summary?: unknown;
       branchName?: unknown;
       prTitle?: unknown;
       prBody?: unknown;
     };
-    if (typeof raw?.commitMessage === 'string' && raw.commitMessage.trim()) {
+    const explicitCommit =
+      typeof raw?.commitMessage === 'string' && raw.commitMessage.trim()
+        ? raw.commitMessage.trim()
+        : '';
+    const title =
+      typeof raw?.title === 'string' && raw.title.trim() ? raw.title.trim() : '';
+    const summary =
+      typeof raw?.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : '';
+    const resolvedCommit =
+      explicitCommit || (title && summary ? `${title}\n\n${summary}` : title || summary);
+
+    if (resolvedCommit) {
       return {
-        commitMessage: raw.commitMessage.trim(),
+        commitMessage: resolvedCommit,
         branchName:
-          typeof raw.branchName === 'string' ? raw.branchName.trim() : undefined,
-        prTitle: typeof raw.prTitle === 'string' ? raw.prTitle.trim() : undefined,
-        prBody: typeof raw.prBody === 'string' ? raw.prBody.trim() : undefined,
+          typeof raw.branchName === 'string' && raw.branchName.trim()
+            ? raw.branchName.trim()
+            : undefined,
+        prTitle:
+          (typeof raw.prTitle === 'string' && raw.prTitle.trim() ? raw.prTitle.trim() : undefined) ||
+          (title || undefined),
+        prBody:
+          (typeof raw.prBody === 'string' && raw.prBody.trim() ? raw.prBody.trim() : undefined) ||
+          (summary || undefined),
       };
     }
   } catch {
@@ -708,7 +727,7 @@ function clearPendingCommitMeta(): void {
   }
 }
 
-function buildPreparedCommitSuggestion(
+export function buildPreparedCommitSuggestion(
   files: WorkspaceDiffEntry[]
 ): PreparedCommitSuggestion {
   const authored = loadPendingCommitMeta();

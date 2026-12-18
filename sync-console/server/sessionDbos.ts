@@ -16,6 +16,8 @@ import {
   upsertToolUpgradeSnapshotInDb,
   upsertWorkspaceHeadInDb,
   createToolUpgradeProposalInDb,
+  listOpencodeSessionsFromDb,
+  type OpencodeSessionSummaryRecord,
   type ToolUpgradeProposalRecord,
   type ToolUpgradeRecord,
 } from './neonDb.ts';
@@ -1676,6 +1678,7 @@ function resolveSessionEventOrderBy(sort?: string): string {
 export async function listSessionEvents(filters?: {
   authorEmail?: string;
   actionType?: string;
+  status?: SessionEventStatus | SessionEventStatus[] | string;
   q?: string;
   since?: string | null;
   sort?: SessionEventSort | string;
@@ -1708,6 +1711,22 @@ export async function listSessionEvents(filters?: {
         params.push(actionList);
         clauses.push(`LOWER(e.action_type) = ANY($${params.length}::text[])`);
       }
+    }
+
+    const statusList = Array.isArray(filters?.status)
+      ? filters.status.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean)
+      : typeof filters?.status === 'string' && filters.status.trim() && filters.status.trim().toLowerCase() !== 'all'
+        ? filters.status
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+        : [];
+    if (statusList.length === 1) {
+      params.push(statusList[0]);
+      clauses.push(`LOWER(e.status) = $${params.length}`);
+    } else if (statusList.length > 1) {
+      params.push(statusList);
+      clauses.push(`LOWER(e.status) = ANY($${params.length}::text[])`);
     }
 
     const q = typeof filters?.q === 'string' ? filters.q.trim() : '';
@@ -1818,6 +1837,9 @@ export async function getSessionContextSnapshot(filters?: {
   authorFilter: string | null;
   chatAndDecisions: SessionEventRecord[];
   recentActivity: SessionEventRecord[];
+  openInProgressWork: SessionEventRecord[];
+  activeLeases: FileLeaseRecord[];
+  recentOpencodeSessions: OpencodeSessionSummaryRecord[];
   byAuthor: Array<{
     authorEmail: string;
     totalEvents: number;
@@ -1831,17 +1853,28 @@ export async function getSessionContextSnapshot(filters?: {
       ? filters.authorEmail.trim().toLowerCase()
       : undefined;
 
-  const [chatAndDecisions, recentActivity] = await Promise.all([
-    listSessionEvents({
-      authorEmail: cleanAuthor,
-      actionType: 'chat-turn,decision,discussion',
-      limit: safeLimit,
-    }),
-    listSessionEvents({
-      authorEmail: cleanAuthor,
-      limit: safeLimit,
-    }),
-  ]);
+  const [chatAndDecisions, recentActivity, openInProgressWork, activeLeases, recentOpencodeSessions] =
+    await Promise.all([
+      listSessionEvents({
+        authorEmail: cleanAuthor,
+        actionType: 'chat-turn,decision,discussion',
+        limit: safeLimit,
+      }),
+      listSessionEvents({
+        authorEmail: cleanAuthor,
+        limit: safeLimit,
+      }),
+      listSessionEvents({
+        authorEmail: cleanAuthor,
+        status: ['in_progress', 'blocked'],
+        limit: Math.min(safeLimit, 50),
+      }).catch(() => []),
+      listActiveFileLeases(cleanAuthor ? { ownerEmail: cleanAuthor } : undefined).catch(() => []),
+      listOpencodeSessionsFromDb({
+        authorEmail: cleanAuthor,
+        limit: Math.min(safeLimit, 25),
+      }).catch(() => []),
+    ]);
 
   const pool = await getSessionReadPool();
   const byAuthor: Array<{
@@ -1887,6 +1920,9 @@ export async function getSessionContextSnapshot(filters?: {
     authorFilter: cleanAuthor || null,
     chatAndDecisions,
     recentActivity,
+    openInProgressWork,
+    activeLeases,
+    recentOpencodeSessions,
     byAuthor,
   };
 }

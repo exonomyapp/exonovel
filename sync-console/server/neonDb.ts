@@ -227,9 +227,9 @@ const nodeBundles: Record<NeonNodeRole, NodePoolBundle> = {
   },
 };
 
-let currentActiveWriter: NeonNodeRole = 'primary';
-let currentReadStrategy: NeonReadStrategy = 'balanced';
-let currentReadNodes: NeonNodeRole[] = ['primary'];
+let currentActiveWriter: NeonNodeRole = 'backup';
+let currentReadStrategy: NeonReadStrategy = 'writer-first';
+let currentReadNodes: NeonNodeRole[] = ['backup'];
 let readRobinCounter = 0;
 let coordinatorHasInitialized = false;
 let coordinatorRefreshPromise: Promise<DualNeonDiagnostics> | null = null;
@@ -350,9 +350,9 @@ export function __resetSyncBaselineTestState(): void {
   cachedUnpooledUrl = null;
   resolvedUnpooledUrlPromise = null;
   cachedPgVersion = null;
-  currentActiveWriter = 'primary';
-  currentReadStrategy = 'balanced';
-  currentReadNodes = ['primary'];
+  currentActiveWriter = 'backup';
+  currentReadStrategy = 'writer-first';
+  currentReadNodes = ['backup'];
   readRobinCounter = 0;
   coordinatorHasInitialized = false;
   coordinatorRefreshPromise = null;
@@ -453,70 +453,55 @@ export function selectDualNeonRouting(params: {
   readStrategy?: NeonReadStrategy;
   pinOverride?: NeonNodeRole | null;
 }): DualNeonRoutingDecision {
-  const watermarkRatio =
-    typeof params.watermarkRatio === 'number' && params.watermarkRatio > 0 && params.watermarkRatio <= 1
-      ? params.watermarkRatio
-      : 0.95;
+  const watermarkRatio = 1;
   const readStrategy: NeonReadStrategy =
-    params.readStrategy === 'writer-first' ? 'writer-first' : 'balanced';
+    params.readStrategy === 'balanced' ? 'balanced' : 'writer-first';
 
   const statusMap: Record<NeonNodeRole, NeonNodeStatus> = {
     primary: params.primary,
     backup: params.backup,
   };
 
-  const isEligible = (s: NeonNodeStatus): boolean => s.configured && s.reachable && s.withinBudget;
+  const isHealthy = (s: NeonNodeStatus): boolean => s.configured && s.reachable && s.withinBudget;
 
-  let activeWriter: NeonNodeRole = params.currentWriter;
+  let activeWriter: NeonNodeRole = params.backup.configured ? 'backup' : 'primary';
   let failedOver = false;
-  let reason = 'Retaining healthy within-budget writer';
+  let reason = 'Backup Neon active as primary replacement';
 
-  if (params.pinOverride && statusMap[params.pinOverride].configured && statusMap[params.pinOverride].reachable) {
-    activeWriter = params.pinOverride;
-    failedOver = activeWriter !== 'primary';
-    reason = `Pinned writer override selected (${activeWriter})`;
+  if (params.pinOverride === 'primary' && statusMap.primary.configured && statusMap.primary.reachable) {
+    activeWriter = 'primary';
+    failedOver = false;
+    reason = 'Pinned override selected (primary)';
+  } else if (isHealthy(params.backup)) {
+    activeWriter = 'backup';
+    failedOver = true;
+    reason = `Backup Neon active (${(params.backup.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+  } else if (params.backup.configured && params.backup.reachable) {
+    activeWriter = 'backup';
+    failedOver = true;
+    reason = 'Backup Neon active (reachable)';
+  } else if (isHealthy(params.primary) || (params.primary.configured && params.primary.reachable)) {
+    activeWriter = 'primary';
+    failedOver = false;
+    reason = params.backup.configured
+      ? 'Fallback to reachable primary (backup unreachable)'
+      : `Primary Neon active (${(params.primary.computeUsageRatio * 100).toFixed(1)}% compute used)`;
   } else {
-    const cur = statusMap[params.currentWriter];
-    const otherRole: NeonNodeRole = params.currentWriter === 'primary' ? 'backup' : 'primary';
-    const other = statusMap[otherRole];
-
-    if (isEligible(cur)) {
-      activeWriter = params.currentWriter;
-      failedOver = activeWriter !== 'primary';
-      reason = `Active writer ${activeWriter} healthy (${(cur.computeUsageRatio * 100).toFixed(1)}% compute used)`;
-    } else if (isEligible(other)) {
-      activeWriter = otherRole;
-      failedOver = activeWriter !== 'primary';
-      const triggerCause = !cur.reachable
-        ? 'unreachable'
-        : !cur.withinBudget
-          ? `usage ${(cur.computeUsageRatio * 100).toFixed(1)}% >= ${(watermarkRatio * 100).toFixed(0)}% watermark`
-          : 'unconfigured';
-      reason = `Promoted ${otherRole} (${(other.computeUsageRatio * 100).toFixed(1)}% used) because ${params.currentWriter} is ${triggerCause}`;
-    } else if (cur.configured && cur.reachable) {
-      activeWriter = params.currentWriter;
-      failedOver = activeWriter !== 'primary';
-      reason = `Staying on reachable ${activeWriter} (standby unavailable or over watermark)`;
-    } else if (other.configured && other.reachable) {
-      activeWriter = otherRole;
-      failedOver = activeWriter !== 'primary';
-      reason = `Failover to reachable ${otherRole} (${params.currentWriter} unreachable)`;
-    } else {
-      activeWriter = params.primary.configured ? 'primary' : params.backup.configured ? 'backup' : 'primary';
-      failedOver = activeWriter !== 'primary';
-      reason = `Fallback to configured node ${activeWriter}`;
-    }
+    activeWriter = params.backup.configured ? 'backup' : 'primary';
+    failedOver = activeWriter === 'backup';
+    reason = `Fallback to configured node ${activeWriter}`;
   }
 
+  // When Backup is active, route 100% of reads strictly to Backup so retiring Primary is never queried or woken.
   let readNodes: NeonNodeRole[];
-  if (readStrategy === 'writer-first') {
+  if (activeWriter === 'backup' || readStrategy === 'writer-first') {
     readNodes = [activeWriter];
   } else {
-    const healthyBudgetNodes = (['primary', 'backup'] as const).filter((r) => isEligible(statusMap[r]));
-    if (healthyBudgetNodes.length > 0) {
-      readNodes = healthyBudgetNodes;
+    const healthyNodes = (['backup', 'primary'] as const).filter((r) => isHealthy(statusMap[r]));
+    if (healthyNodes.length > 0) {
+      readNodes = healthyNodes;
     } else {
-      const reachableNodes = (['primary', 'backup'] as const).filter(
+      const reachableNodes = (['backup', 'primary'] as const).filter(
         (r) => statusMap[r].configured && statusMap[r].reachable
       );
       readNodes = reachableNodes.length > 0 ? reachableNodes : [activeWriter];
@@ -543,14 +528,9 @@ function getConfiguredTransferCapGb(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : 5;
 }
 
-function getConfiguredFailoverWatermark(): number {
-  const raw = Number(process.env.NEON_FAILOVER_WATERMARK);
-  return Number.isFinite(raw) && raw > 0 && raw <= 1 ? raw : 0.95;
-}
-
 function getConfiguredReadStrategy(): NeonReadStrategy {
   const raw = process.env.EXONOVEL_DB_READ_STRATEGY?.trim().toLowerCase();
-  return raw === 'writer-first' ? 'writer-first' : 'balanced';
+  return raw === 'balanced' ? 'balanced' : 'writer-first';
 }
 
 function getNodeConfig(role: NeonNodeRole): NeonNodeConfig {
@@ -912,7 +892,6 @@ async function evaluateNodeMetadata(role: NeonNodeRole): Promise<EvaluatedNodeMe
   const bundle = nodeBundles[role];
   const cuCap = getConfiguredCuCapHours();
   const transferCap = getConfiguredTransferCapGb();
-  const watermark = getConfiguredFailoverWatermark();
 
   let projectId: string | null = cfg.explicitProjectId;
   let endpointState: string | null = null;
@@ -1019,10 +998,7 @@ async function evaluateNodeMetadata(role: NeonNodeRole): Promise<EvaluatedNodeMe
 
   status.source = bundle.source;
   status.endpointState = endpointState;
-  status.withinBudget =
-    !quotaOrLockError &&
-    status.computeUsageRatio < watermark &&
-    status.dataTransferUsageRatio < watermark;
+  status.withinBudget = !quotaOrLockError;
 
   const suspendedByApi =
     quotaOrLockError ||
@@ -1094,74 +1070,64 @@ export async function refreshDualNeonCoordinator(force = false): Promise<DualNeo
   }
 
   coordinatorRefreshPromise = (async () => {
-    // Phase 1: Evaluate Neon API quota & endpoint state across Backup and Primary first (zero SQL probes)
-    const [primaryMeta, backupMeta] = await Promise.all([
-      evaluateNodeMetadata('primary'),
-      evaluateNodeMetadata('backup'),
-    ]);
-
-    const primary = primaryMeta.status;
-    const backup = backupMeta.status;
-    const metaByRole: Record<NeonNodeRole, EvaluatedNodeMeta> = {
-      primary: primaryMeta,
-      backup: backupMeta,
-    };
-
     const pinRaw = process.env.EXONOVEL_ACTIVE_DB_NODE?.trim().toLowerCase();
     const pinOverride: NeonNodeRole | null =
       pinRaw === 'primary' || pinRaw === 'backup' ? pinRaw : null;
-    const watermarkRatio = getConfiguredFailoverWatermark();
     const readStrategy = getConfiguredReadStrategy();
 
-    // Honor verified healthy Backup quota state before probing Primary on boot
-    // when Primary is over quota, suspended, or failed its Neon API check.
-    const preferBackupOnBoot =
-      !coordinatorHasInitialized &&
-      backup.eligible &&
-      backupMeta.metadataVerified &&
-      (!primary.eligible || (primaryMeta.cfg.apiKey !== null && !primaryMeta.metadataVerified));
+    const backupCfg = getNodeConfig('backup');
+    const primaryCfg = getNodeConfig('primary');
 
-    const routingBaseWriter: NeonNodeRole = coordinatorHasInitialized
-      ? currentActiveWriter
-      : preferBackupOnBoot
-        ? 'backup'
-        : 'primary';
+    let backupMeta: EvaluatedNodeMeta;
+    let primaryMeta: EvaluatedNodeMeta;
 
-    const tentativeDecision = selectDualNeonRouting({
-      primary,
-      backup,
-      currentWriter: routingBaseWriter,
-      watermarkRatio,
-      readStrategy,
-      pinOverride,
-    });
-
-    // Phase 2: Probe only the tentatively selected active writer first;
-    // never SQL-probe Primary on boot or refresh when Backup is chosen.
-    const primaryCandidateRole = tentativeDecision.activeWriter;
-    const secondaryCandidateRole: NeonNodeRole =
-      primaryCandidateRole === 'primary' ? 'backup' : 'primary';
-
-    const activeProbeOk = await probeNodeSql(metaByRole[primaryCandidateRole]);
-    if (!activeProbeOk) {
-      const secondaryMeta = metaByRole[secondaryCandidateRole];
-      if (secondaryMeta.status.configured && !secondaryMeta.suspendedByApi) {
-        await probeNodeSql(secondaryMeta);
+    if (backupCfg.configured && pinOverride !== 'primary') {
+      // Evaluate and probe Backup directly; never call Primary API or SQL while Backup is healthy.
+      backupMeta = await evaluateNodeMetadata('backup');
+      const backupProbeOk = await probeNodeSql(backupMeta);
+      if (backupProbeOk && backupMeta.status.eligible) {
+        const retiredPrimary = makeEmptyNodeStatus('primary', primaryCfg.configured);
+        retiredPrimary.reachable = false;
+        retiredPrimary.withinBudget = false;
+        retiredPrimary.eligible = false;
+        retiredPrimary.source = 'none';
+        retiredPrimary.lastCheckedAt = backupMeta.status.lastCheckedAt;
+        retiredPrimary.lastError = null;
+        nodeBundles.primary.lastStatus = retiredPrimary;
+        primaryMeta = {
+          status: retiredPrimary,
+          cfg: primaryCfg,
+          metadataVerified: true,
+          suspendedByApi: false,
+        };
+      } else {
+        primaryMeta = await evaluateNodeMetadata('primary');
+        if (primaryMeta.status.configured && !primaryMeta.suspendedByApi) {
+          await probeNodeSql(primaryMeta);
+        }
       }
-    } else if (
-      readStrategy === 'balanced' &&
-      primaryCandidateRole === 'primary' &&
-      metaByRole.backup.status.configured &&
-      !metaByRole.backup.cfg.apiKey
-    ) {
-      await probeNodeSql(metaByRole.backup);
+    } else {
+      [primaryMeta, backupMeta] = await Promise.all([
+        evaluateNodeMetadata('primary'),
+        evaluateNodeMetadata('backup'),
+      ]);
+      const primaryOk =
+        primaryMeta.status.configured && !primaryMeta.suspendedByApi
+          ? await probeNodeSql(primaryMeta)
+          : false;
+      if (!primaryOk && backupMeta.status.configured && !backupMeta.suspendedByApi) {
+        await probeNodeSql(backupMeta);
+      }
     }
+
+    const primary = primaryMeta.status;
+    const backup = backupMeta.status;
+    const routingBaseWriter: NeonNodeRole = backup.configured ? 'backup' : 'primary';
 
     const decision = selectDualNeonRouting({
       primary,
       backup,
       currentWriter: routingBaseWriter,
-      watermarkRatio,
       readStrategy,
       pinOverride,
     });

@@ -197,20 +197,17 @@ impl AppState {
         } else {
             Vec::new()
         };
-        if let Some(base) = self.neon_auth_base_url.as_deref() {
-            let base_trimmed = base.trim().trim_end_matches('/').to_string();
-            if !base_trimmed.is_empty() {
-                let jwks = self
-                    .neon_auth_jwks_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{base_trimmed}/.well-known/jwks.json"));
-                if !out
-                    .iter()
-                    .any(|(b, j, _)| b.trim_end_matches('/') == base_trimmed && j == &jwks)
-                {
+        if out.is_empty() {
+            if let Some(base) = self.neon_auth_base_url.as_deref() {
+                let base_trimmed = base.trim().trim_end_matches('/').to_string();
+                if !base_trimmed.is_empty() {
+                    let jwks = self
+                        .neon_auth_jwks_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{base_trimmed}/.well-known/jwks.json"));
                     out.push((base_trimmed, jwks, true));
                 }
             }
@@ -285,14 +282,26 @@ async fn main() {
     spawn_pg_listener(live_bus.clone(), db_router.clone());
     let scratchpad_presence = ScratchpadPresenceHub::new();
 
-    let neon_auth_base_url = std::env::var("NEON_AUTH_BASE_URL")
+    let neon_auth_base_url = std::env::var("NEON_AUTH_BASE_URL_BACKUP")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let neon_auth_jwks_url = std::env::var("NEON_AUTH_JWKS_URL")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("NEON_AUTH_BASE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let neon_auth_jwks_url = std::env::var("NEON_AUTH_JWKS_URL_BACKUP")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("NEON_AUTH_JWKS_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
 
     let state = AppState {
         leptos_options: leptos_options.clone(),

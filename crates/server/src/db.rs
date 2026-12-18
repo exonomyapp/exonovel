@@ -262,10 +262,9 @@ pub fn get_admin_email() -> String {
 }
 
 pub async fn connect_pool() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    if url.trim().is_empty() {
-        return None;
-    }
+    let url = non_empty_env("DATABASE_URL_BACKUP")
+        .or_else(|| non_empty_env("DATABASE_URL_BACKUP_UNPOOLED"))
+        .or_else(|| non_empty_env("DATABASE_URL"))?;
     PgPoolOptions::new()
         .max_connections(10)
         .min_connections(0)
@@ -276,14 +275,10 @@ pub async fn connect_pool() -> Option<PgPool> {
 }
 
 pub async fn connect_migration_pool() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL_UNPOOLED")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("DATABASE_URL").ok())?;
-    if url.trim().is_empty() {
-        return None;
-    }
+    let url = non_empty_env("DATABASE_URL_BACKUP_UNPOOLED")
+        .or_else(|| non_empty_env("DATABASE_URL_BACKUP"))
+        .or_else(|| non_empty_env("DATABASE_URL_UNPOOLED"))
+        .or_else(|| non_empty_env("DATABASE_URL"))?;
     PgPoolOptions::new()
         .max_connections(4)
         .connect(&url)
@@ -453,37 +448,26 @@ pub fn parse_neon_usage(
 pub fn select_dual_neon_routing(
     primary: &NeonNodeTelemetry,
     backup: &NeonNodeTelemetry,
-    current_writer: NeonNodeRole,
-    watermark_ratio: f64,
+    _current_writer: NeonNodeRole,
+    _watermark_ratio: f64,
     read_strategy: NeonReadStrategy,
     pin_override: Option<NeonNodeRole>,
 ) -> DualNeonRoutingDecision {
-    let wm = if watermark_ratio > 0.0 && watermark_ratio <= 1.0 {
-        watermark_ratio
-    } else {
-        0.95
-    };
     let status_for = |r: NeonNodeRole| match r {
         NeonNodeRole::Primary => primary,
         NeonNodeRole::Backup => backup,
     };
 
-    let (active_writer, reason) = if let Some(pin) = pin_override {
-        let s = status_for(pin);
-        if s.configured && s.reachable {
-            (
-                pin,
-                format!("Pinned writer override selected ({})", pin.as_str()),
-            )
-        } else if primary.is_eligible() {
+    let (active_writer, reason) = if let Some(NeonNodeRole::Primary) = pin_override {
+        if primary.configured && primary.reachable {
             (
                 NeonNodeRole::Primary,
-                "Pinned override unavailable; using primary".to_string(),
+                "Pinned override selected (primary)".to_string(),
             )
-        } else if backup.is_eligible() {
+        } else if backup.is_eligible() || (backup.configured && backup.reachable) {
             (
                 NeonNodeRole::Backup,
-                "Pinned override unavailable; using backup".to_string(),
+                "Pinned primary unavailable; using backup".to_string(),
             )
         } else {
             (
@@ -491,96 +475,82 @@ pub fn select_dual_neon_routing(
                 "Fallback to primary node".to_string(),
             )
         }
-    } else {
-        let cur = status_for(current_writer);
-        let other_role = current_writer.other();
-        let other = status_for(other_role);
-
-        if cur.is_eligible() {
+    } else if let Some(pin) = pin_override {
+        let s = status_for(pin);
+        if s.configured && s.reachable {
             (
-                current_writer,
-                format!(
-                    "Active writer {} healthy ({:.1}% compute used)",
-                    current_writer.as_str(),
-                    cur.compute_usage_ratio * 100.0
-                ),
+                pin,
+                format!("Pinned writer override selected ({})", pin.as_str()),
             )
-        } else if other.is_eligible() {
-            let cause = if !cur.reachable {
-                "unreachable".to_string()
-            } else if !cur.within_budget {
-                format!(
-                    "usage {:.1}% >= {:.0}% watermark",
-                    cur.compute_usage_ratio * 100.0,
-                    wm * 100.0
-                )
-            } else {
-                "unconfigured".to_string()
-            };
+        } else if primary.configured && primary.reachable {
             (
-                other_role,
-                format!(
-                    "Promoted {} ({:.1}% used) because {} is {}",
-                    other_role.as_str(),
-                    other.compute_usage_ratio * 100.0,
-                    current_writer.as_str(),
-                    cause
-                ),
-            )
-        } else if cur.configured && cur.reachable {
-            (
-                current_writer,
-                format!(
-                    "Staying on reachable {} (standby unavailable or over watermark)",
-                    current_writer.as_str()
-                ),
-            )
-        } else if other.configured && other.reachable {
-            (
-                other_role,
-                format!(
-                    "Failover to reachable {} ({} unreachable)",
-                    other_role.as_str(),
-                    current_writer.as_str()
-                ),
+                NeonNodeRole::Primary,
+                "Pinned backup unavailable; using primary".to_string(),
             )
         } else {
-            let fallback = if primary.configured {
-                NeonNodeRole::Primary
-            } else if backup.configured {
-                NeonNodeRole::Backup
-            } else {
-                NeonNodeRole::Primary
-            };
-            (
-                fallback,
-                format!("Fallback to configured node {}", fallback.as_str()),
-            )
+            (pin, format!("Fallback to configured node {}", pin.as_str()))
         }
+    } else if backup.is_eligible() {
+        (
+            NeonNodeRole::Backup,
+            format!(
+                "Backup Neon active ({:.1}% compute used)",
+                backup.compute_usage_ratio * 100.0
+            ),
+        )
+    } else if backup.configured && backup.reachable {
+        (
+            NeonNodeRole::Backup,
+            "Backup Neon active (reachable)".to_string(),
+        )
+    } else if primary.is_eligible() || (primary.configured && primary.reachable) {
+        (
+            NeonNodeRole::Primary,
+            if backup.configured {
+                "Fallback to reachable primary (backup unreachable)".to_string()
+            } else {
+                format!(
+                    "Primary Neon active ({:.1}% compute used)",
+                    primary.compute_usage_ratio * 100.0
+                )
+            },
+        )
+    } else {
+        let fallback = if backup.configured {
+            NeonNodeRole::Backup
+        } else {
+            NeonNodeRole::Primary
+        };
+        (
+            fallback,
+            format!("Fallback to configured node {}", fallback.as_str()),
+        )
     };
 
-    let read_nodes = match read_strategy {
-        NeonReadStrategy::WriterFirst => vec![active_writer],
-        NeonReadStrategy::Balanced => {
-            let eligible: Vec<NeonNodeRole> = [NeonNodeRole::Primary, NeonNodeRole::Backup]
+    // When Backup is active, route 100% of reads strictly to Backup so retiring Primary is never queried or woken.
+    let read_nodes = if active_writer == NeonNodeRole::Backup
+        || matches!(read_strategy, NeonReadStrategy::WriterFirst)
+    {
+        vec![active_writer]
+    } else {
+        let eligible: Vec<NeonNodeRole> = [NeonNodeRole::Backup, NeonNodeRole::Primary]
+            .into_iter()
+            .filter(|r| status_for(*r).is_eligible())
+            .collect();
+        if !eligible.is_empty() {
+            eligible
+        } else {
+            let reachable: Vec<NeonNodeRole> = [NeonNodeRole::Backup, NeonNodeRole::Primary]
                 .into_iter()
-                .filter(|r| status_for(*r).is_eligible())
+                .filter(|r| {
+                    let s = status_for(*r);
+                    s.configured && s.reachable
+                })
                 .collect();
-            if !eligible.is_empty() {
-                eligible
+            if !reachable.is_empty() {
+                reachable
             } else {
-                let reachable: Vec<NeonNodeRole> = [NeonNodeRole::Primary, NeonNodeRole::Backup]
-                    .into_iter()
-                    .filter(|r| {
-                        let s = status_for(*r);
-                        s.configured && s.reachable
-                    })
-                    .collect();
-                if !reachable.is_empty() {
-                    reachable
-                } else {
-                    vec![active_writer]
-                }
+                vec![active_writer]
             }
         }
     };
@@ -589,7 +559,7 @@ pub fn select_dual_neon_routing(
         active_writer,
         read_nodes,
         read_strategy,
-        watermark_ratio: wm,
+        watermark_ratio: 1.0,
         failed_over: active_writer != NeonNodeRole::Primary,
         reason,
     }
@@ -619,21 +589,15 @@ fn is_api_quota_or_suspension_msg(msg: &str) -> bool {
 }
 
 fn select_boot_base_writer(
-    has_initialized: bool,
-    current_writer: NeonNodeRole,
-    primary: &NeonNodeTelemetry,
-    primary_api_configured: bool,
-    primary_metadata_verified: bool,
+    _has_initialized: bool,
+    _current_writer: NeonNodeRole,
+    _primary: &NeonNodeTelemetry,
+    _primary_api_configured: bool,
+    _primary_metadata_verified: bool,
     backup: &NeonNodeTelemetry,
-    backup_metadata_verified: bool,
+    _backup_metadata_verified: bool,
 ) -> NeonNodeRole {
-    if has_initialized {
-        return current_writer;
-    }
-    let prefer_backup_on_boot = backup.is_eligible()
-        && backup_metadata_verified
-        && (!primary.is_eligible() || (primary_api_configured && !primary_metadata_verified));
-    if prefer_backup_on_boot {
+    if backup.configured && (backup.is_eligible() || backup.reachable) {
         NeonNodeRole::Backup
     } else {
         NeonNodeRole::Primary
@@ -676,21 +640,14 @@ fn configured_transfer_cap_gb() -> f64 {
         .unwrap_or(5.0)
 }
 
-fn configured_watermark_ratio() -> f64 {
-    non_empty_env("NEON_FAILOVER_WATERMARK")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
-        .unwrap_or(0.95)
-}
-
 fn configured_read_strategy() -> NeonReadStrategy {
     match non_empty_env("EXONOVEL_DB_READ_STRATEGY")
-        .unwrap_or_else(|| "balanced".to_string())
+        .unwrap_or_else(|| "writer-first".to_string())
         .to_ascii_lowercase()
         .as_str()
     {
-        "writer-first" => NeonReadStrategy::WriterFirst,
-        _ => NeonReadStrategy::Balanced,
+        "balanced" => NeonReadStrategy::Balanced,
+        _ => NeonReadStrategy::WriterFirst,
     }
 }
 
@@ -1164,11 +1121,16 @@ impl DualNeonRouter {
             cu_cap,
             transfer_cap,
         );
+        let initial_writer = if backup_cfg.configured {
+            NeonNodeRole::Backup
+        } else {
+            NeonNodeRole::Primary
+        };
         let initial_decision = select_dual_neon_routing(
             &initial_primary,
             &initial_backup,
-            NeonNodeRole::Primary,
-            configured_watermark_ratio(),
+            initial_writer,
+            1.0,
             configured_read_strategy(),
             configured_pin_override(),
         );
@@ -1247,7 +1209,6 @@ impl DualNeonRouter {
         let cfg = load_node_config(role);
         let cu_cap = configured_cu_cap_hours();
         let transfer_cap = configured_transfer_cap_gb();
-        let watermark = configured_watermark_ratio();
         let mut rt = DualNeonNodeRuntime::new(role, cfg.configured, cu_cap, transfer_cap);
         rt.pooled_url = existing_pooled_url.or_else(|| cfg.explicit_pooled_url.clone());
         rt.unpooled_url = existing_unpooled_url.or_else(|| cfg.explicit_unpooled_url.clone());
@@ -1351,9 +1312,7 @@ impl DualNeonRouter {
                 .as_deref()
                 .is_some_and(is_api_quota_or_suspension_msg);
 
-        rt.status.within_budget = !quota_or_lock_err
-            && rt.status.compute_usage_ratio < watermark
-            && rt.status.data_transfer_usage_ratio < watermark;
+        rt.status.within_budget = !quota_or_lock_err;
 
         let suspended_by_api = quota_or_lock_err
             || matches!(
@@ -1467,82 +1426,100 @@ impl DualNeonRouter {
             )
         };
 
-        // Phase 1: Evaluate Neon API quota & endpoint state across Backup and Primary first (zero SQL probes)
-        let (
-            (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
-            (mut next_backup, b_api_cfg, b_meta_ok, b_suspended),
-        ) = tokio::join!(
-            self.evaluate_node_metadata(
-                NeonNodeRole::Primary,
-                p_pooled,
-                p_unpooled,
-                p_auth_base,
-                p_auth_jwks,
-                p_pool,
-            ),
-            self.evaluate_node_metadata(
-                NeonNodeRole::Backup,
-                b_pooled,
-                b_unpooled,
-                b_auth_base,
-                b_auth_jwks,
-                b_pool,
-            ),
-        );
-
-        let watermark = configured_watermark_ratio();
         let read_strategy = configured_read_strategy();
         let pin_override = configured_pin_override();
+        let backup_cfg = load_node_config(NeonNodeRole::Backup);
+        let primary_cfg = load_node_config(NeonNodeRole::Primary);
 
-        let routing_base_writer = select_boot_base_writer(
-            has_initialized,
-            prev_writer,
-            &next_primary.status,
-            p_api_cfg,
-            p_meta_ok,
-            &next_backup.status,
-            b_meta_ok,
-        );
-
-        let tentative = select_dual_neon_routing(
-            &next_primary.status,
-            &next_backup.status,
-            routing_base_writer,
-            watermark,
-            read_strategy,
-            pin_override,
-        );
-
-        // Phase 2: Probe only the tentatively elected writer via SQL first;
-        // never SQL-probe Primary on boot or refresh when Backup is chosen.
-        let active_probe_ok = match tentative.active_writer {
-            NeonNodeRole::Primary => Self::probe_node_sql(&mut next_primary, p_suspended).await,
-            NeonNodeRole::Backup => Self::probe_node_sql(&mut next_backup, b_suspended).await,
-        };
-
-        if !active_probe_ok {
-            match tentative.active_writer {
-                NeonNodeRole::Primary if next_backup.status.configured && !b_suspended => {
+        let (next_primary, next_backup, b_meta_ok, routing_base_writer) =
+            if backup_cfg.configured && !matches!(pin_override, Some(NeonNodeRole::Primary)) {
+                let (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended) = self
+                    .evaluate_node_metadata(
+                        NeonNodeRole::Backup,
+                        b_pooled,
+                        b_unpooled,
+                        b_auth_base,
+                        b_auth_jwks,
+                        b_pool,
+                    )
+                    .await;
+                let backup_ok = Self::probe_node_sql(&mut next_backup, b_suspended).await;
+                let next_primary = if backup_ok && next_backup.status.is_eligible() {
+                    // Backup is healthy: never call Primary Neon API or SQL while Backup is sole active database.
+                    let mut retired = DualNeonNodeRuntime::new(
+                        NeonNodeRole::Primary,
+                        primary_cfg.configured,
+                        configured_cu_cap_hours(),
+                        configured_transfer_cap_gb(),
+                    );
+                    retired.status.reachable = false;
+                    retired.status.within_budget = false;
+                    retired
+                } else {
+                    let (mut p_rt, _p_api_cfg, _p_meta_ok, p_suspended) = self
+                        .evaluate_node_metadata(
+                            NeonNodeRole::Primary,
+                            p_pooled,
+                            p_unpooled,
+                            p_auth_base,
+                            p_auth_jwks,
+                            p_pool,
+                        )
+                        .await;
+                    if p_rt.status.configured && !p_suspended {
+                        Self::probe_node_sql(&mut p_rt, p_suspended).await;
+                    }
+                    p_rt
+                };
+                (next_primary, next_backup, b_meta_ok, NeonNodeRole::Backup)
+            } else {
+                let (
+                    (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
+                    (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended),
+                ) = tokio::join!(
+                    self.evaluate_node_metadata(
+                        NeonNodeRole::Primary,
+                        p_pooled,
+                        p_unpooled,
+                        p_auth_base,
+                        p_auth_jwks,
+                        p_pool,
+                    ),
+                    self.evaluate_node_metadata(
+                        NeonNodeRole::Backup,
+                        b_pooled,
+                        b_unpooled,
+                        b_auth_base,
+                        b_auth_jwks,
+                        b_pool,
+                    ),
+                );
+                let p_ok = if next_primary.status.configured && !p_suspended {
+                    Self::probe_node_sql(&mut next_primary, p_suspended).await
+                } else {
+                    false
+                };
+                if !p_ok && next_backup.status.configured && !b_suspended {
                     Self::probe_node_sql(&mut next_backup, b_suspended).await;
                 }
-                NeonNodeRole::Backup if next_primary.status.configured && !p_suspended => {
-                    Self::probe_node_sql(&mut next_primary, p_suspended).await;
-                }
-                _ => {}
-            }
-        } else if matches!(read_strategy, NeonReadStrategy::Balanced)
-            && tentative.active_writer == NeonNodeRole::Primary
-            && next_backup.status.configured
-            && !b_api_cfg
-        {
-            Self::probe_node_sql(&mut next_backup, b_suspended).await;
-        }
+                let base_writer = select_boot_base_writer(
+                    has_initialized,
+                    prev_writer,
+                    &next_primary.status,
+                    p_api_cfg,
+                    p_meta_ok,
+                    &next_backup.status,
+                    b_meta_ok,
+                );
+                (next_primary, next_backup, b_meta_ok, base_writer)
+            };
 
+        let _ = b_meta_ok;
         let decision = select_dual_neon_routing(
             &next_primary.status,
             &next_backup.status,
             routing_base_writer,
-            watermark,
+            1.0,
             read_strategy,
             pin_override,
         );
@@ -2292,6 +2269,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
 fn wrapping_key_bytes() -> [u8; 32] {
     let secret = std::env::var("DID_KEY_ENCRYPTION_SECRET")
         .or_else(|_| std::env::var("NEON_AUTH_COOKIE_SECRET"))
+        .or_else(|_| std::env::var("DATABASE_URL_BACKUP"))
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "exonovel-dev-wrapping-fallback".to_string());
     let mut hasher = Sha256::new();
@@ -5927,102 +5905,93 @@ mod tests {
     }
 
     #[test]
-    fn dual_neon_routing_promotes_backup_at_watermark_and_splits_healthy_reads() {
+    fn dual_neon_routing_prefers_backup_unconditionally_and_isolates_reads_to_backup() {
         let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
         let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
 
-        primary.compute_hours_used = 40.0;
-        primary.compute_usage_ratio = 0.40;
+        primary.compute_hours_used = 10.0;
+        primary.compute_usage_ratio = 0.10;
         primary.within_budget = true;
 
-        backup.compute_hours_used = 0.14;
-        backup.compute_usage_ratio = 0.0014;
+        backup.compute_hours_used = 2.85;
+        backup.compute_usage_ratio = 0.0285;
         backup.within_budget = true;
 
         let balanced = select_dual_neon_routing(
             &primary,
             &backup,
             NeonNodeRole::Primary,
-            0.95,
+            1.0,
             NeonReadStrategy::Balanced,
             None,
         );
-        assert_eq!(balanced.active_writer, NeonNodeRole::Primary);
-        assert!(!balanced.failed_over);
-        assert_eq!(
-            balanced.read_nodes,
-            vec![NeonNodeRole::Primary, NeonNodeRole::Backup]
-        );
+        assert_eq!(balanced.active_writer, NeonNodeRole::Backup);
+        assert!(balanced.failed_over);
+        assert_eq!(balanced.read_nodes, vec![NeonNodeRole::Backup]);
 
         let writer_first = select_dual_neon_routing(
             &primary,
             &backup,
             NeonNodeRole::Primary,
-            0.95,
+            1.0,
             NeonReadStrategy::WriterFirst,
             None,
         );
-        assert_eq!(writer_first.read_nodes, vec![NeonNodeRole::Primary]);
+        assert_eq!(writer_first.active_writer, NeonNodeRole::Backup);
+        assert_eq!(writer_first.read_nodes, vec![NeonNodeRole::Backup]);
 
-        primary.compute_hours_used = 98.59;
-        primary.compute_usage_ratio = 0.9859;
-        primary.within_budget = false;
-
-        let cutover = select_dual_neon_routing(
-            &primary,
+        // Unconfigured Primary -> Backup still operates normally without error
+        let primary_missing = NeonNodeTelemetry::empty(NeonNodeRole::Primary, false, 100.0, 5.0);
+        let backup_only = select_dual_neon_routing(
+            &primary_missing,
             &backup,
+            NeonNodeRole::Backup,
+            1.0,
+            NeonReadStrategy::Balanced,
+            None,
+        );
+        assert_eq!(backup_only.active_writer, NeonNodeRole::Backup);
+        assert_eq!(backup_only.read_nodes, vec![NeonNodeRole::Backup]);
+
+        // Only when Backup is unconfigured or unreachable does Primary serve traffic
+        let backup_unconfigured = NeonNodeTelemetry::empty(NeonNodeRole::Backup, false, 100.0, 5.0);
+        let primary_fallback = select_dual_neon_routing(
+            &primary,
+            &backup_unconfigured,
             NeonNodeRole::Primary,
-            0.95,
-            NeonReadStrategy::Balanced,
+            1.0,
+            NeonReadStrategy::WriterFirst,
             None,
         );
-        assert_eq!(cutover.active_writer, NeonNodeRole::Backup);
-        assert!(cutover.failed_over);
-        assert_eq!(cutover.read_nodes, vec![NeonNodeRole::Backup]);
-
-        // Sticky on backup even if primary appears within budget later until failover or restart
-        primary.compute_hours_used = 10.0;
-        primary.compute_usage_ratio = 0.10;
-        primary.within_budget = true;
-        let sticky = select_dual_neon_routing(
-            &primary,
-            &backup,
-            cutover.active_writer,
-            0.95,
-            NeonReadStrategy::Balanced,
-            None,
-        );
-        assert_eq!(sticky.active_writer, NeonNodeRole::Backup);
+        assert_eq!(primary_fallback.active_writer, NeonNodeRole::Primary);
+        assert!(!primary_fallback.failed_over);
+        assert_eq!(primary_fallback.read_nodes, vec![NeonNodeRole::Primary]);
     }
 
     #[test]
     fn parse_neon_usage_reads_project_seconds_and_defaults_free_tier_cap() {
         let json = serde_json::json!({
             "project": {
-                "id": "curly-pine-66858617",
-                "compute_time_seconds": 354920,
-                "data_transfer_bytes": 2584605497_u64
+                "id": "frosty-smoke-40063762",
+                "compute_time_seconds": 10260,
+                "data_transfer_bytes": 86192947_u64
             }
         });
         let usage = parse_neon_usage(&json, 100.0, 5.0);
-        assert!((usage.compute_hours_used - 98.588).abs() < 0.01);
-        assert!((usage.compute_usage_ratio - 0.98588).abs() < 0.001);
-        assert!(usage.data_transfer_gb_used > 2.4 && usage.data_transfer_gb_used < 2.5);
+        assert!((usage.compute_hours_used - 2.85).abs() < 0.01);
+        assert!((usage.compute_usage_ratio - 0.0285).abs() < 0.001);
+        assert!(usage.data_transfer_gb_used > 0.07 && usage.data_transfer_gb_used < 0.09);
     }
 
     #[test]
-    fn dual_neon_boot_coordinator_honors_backup_before_probing_exhausted_or_unverified_primary() {
-        let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
+    fn dual_neon_boot_coordinator_prioritizes_backup_whenever_configured() {
+        let primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
         let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
 
-        backup.compute_hours_used = 0.48;
-        backup.compute_usage_ratio = 0.0048;
+        backup.compute_hours_used = 2.85;
+        backup.compute_usage_ratio = 0.0285;
         backup.within_budget = true;
 
-        // 1. Primary over watermark -> boot selects Backup before any SQL probe
-        primary.compute_hours_used = 99.13;
-        primary.compute_usage_ratio = 0.9913;
-        primary.within_budget = false;
         assert_eq!(
             super::select_boot_base_writer(
                 false,
@@ -6036,24 +6005,7 @@ mod tests {
             NeonNodeRole::Backup
         );
 
-        // 2. Primary Neon API failed while Backup API verified healthy -> boot honors Backup
-        primary.compute_hours_used = 0.0;
-        primary.compute_usage_ratio = 0.0;
-        primary.within_budget = true;
-        assert_eq!(
-            super::select_boot_base_writer(
-                false,
-                NeonNodeRole::Primary,
-                &primary,
-                true,
-                false,
-                &backup,
-                true,
-            ),
-            NeonNodeRole::Backup
-        );
-
-        // 3. Both verified healthy on boot -> boot selects Primary
+        let backup_unconfigured = NeonNodeTelemetry::empty(NeonNodeRole::Backup, false, 100.0, 5.0);
         assert_eq!(
             super::select_boot_base_writer(
                 false,
@@ -6061,8 +6013,8 @@ mod tests {
                 &primary,
                 true,
                 true,
-                &backup,
-                true,
+                &backup_unconfigured,
+                false,
             ),
             NeonNodeRole::Primary
         );

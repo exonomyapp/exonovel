@@ -33,8 +33,17 @@ function getGithubPat(): string {
   return (process.env.GITHUB_PAT || '').trim();
 }
 
-function isPostgresConfigured(): boolean {
-  return Boolean(process.env.DATABASE_URL?.trim() || process.env.NEON_API_KEY?.trim());
+export function isPostgresConfigured(): boolean {
+  return Boolean(
+    process.env.DATABASE_URL?.trim() ||
+      process.env.DATABASE_URL_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL?.trim() ||
+      process.env.NEON_API_KEY?.trim() ||
+      process.env.DATABASE_URL_BACKUP?.trim() ||
+      process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() ||
+      process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP?.trim() ||
+      process.env.NEON_API_KEY_BACKUP?.trim()
+  );
 }
 
 function getOrCreateLocalSigningSecret(): string {

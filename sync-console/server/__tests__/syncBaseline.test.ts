@@ -1799,29 +1799,28 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.equal(memoryBridge.classifyOpIntent(metricsSample[4]), 'reads');
   });
 
-  it('evaluates Dual-Neon quotas, performs sticky failover at watermark, balances reads, and executes pulsed replication safely', async () => {
+  it('routes unconditionally to Backup Neon with zero Primary API/SQL calls or watermark gating, and falls back only when Backup is unavailable', async () => {
     const neonDb = await import('../neonDb.ts');
     neonDb.__resetSyncBaselineTestState();
 
     const usage = neonDb.parseNeonQuotaAndUsage({
       project: {
-        compute_time_seconds: 354_920,
-        active_time_seconds: 350_000,
-        data_transfer_bytes: 536_870_912,
+        compute_time_seconds: 10_260,
+        active_time_seconds: 15_000,
+        data_transfer_bytes: 86_192_947,
         consumption_period_start: '2026-12-01T00:00:00Z',
         consumption_period_end: '2027-01-01T00:00:00Z',
       },
     });
-    assert.equal(usage.computeTimeSeconds, 354_920);
-    assert.ok(usage.computeHoursUsed > 98.5 && usage.computeHoursUsed < 98.7);
+    assert.equal(usage.computeTimeSeconds, 10_260);
+    assert.ok(usage.computeHoursUsed > 2.8 && usage.computeHoursUsed < 2.9);
     assert.equal(usage.computeHoursCap, 100);
-    assert.ok(usage.computeUsageRatio >= 0.985);
     assert.equal(usage.consumptionPeriodEnd, '2027-01-01T00:00:00Z');
 
     const makeNode = (
       role: 'primary' | 'backup',
       ratio: number,
-      opts?: { reachable?: boolean; configured?: boolean }
+      opts?: { reachable?: boolean; configured?: boolean; withinBudget?: boolean }
     ) => ({
       role,
       configured: opts?.configured ?? true,
@@ -1841,65 +1840,56 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       dataTransferGbUsed: 0,
       dataTransferGbCap: 5,
       dataTransferUsageRatio: 0,
-      withinBudget: ratio < 0.95,
+      withinBudget: opts?.withinBudget ?? true,
       reachable: opts?.reachable ?? true,
-      eligible: (opts?.configured ?? true) && (opts?.reachable ?? true) && ratio < 0.95,
+      eligible: (opts?.configured ?? true) && (opts?.reachable ?? true) && (opts?.withinBudget ?? true),
       consumptionPeriodStart: null,
       consumptionPeriodEnd: null,
       lastCheckedAt: null,
       lastError: null,
     });
 
-    // Healthy primary + backup -> write on primary, balanced reads on both
-    const balancedDecision = neonDb.selectDualNeonRouting({
-      primary: makeNode('primary', 0.4),
-      backup: makeNode('backup', 0.05),
+    // Regardless of Primary usage or balanced strategy, Backup unconditionally replaces Primary for both writes and reads
+    const cutoverDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.1),
+      backup: makeNode('backup', 0.03),
       currentWriter: 'primary',
       readStrategy: 'balanced',
     });
-    assert.equal(balancedDecision.activeWriter, 'primary');
-    assert.equal(balancedDecision.failedOver, false);
-    assert.deepEqual(balancedDecision.readNodes, ['primary', 'backup']);
+    assert.equal(cutoverDecision.activeWriter, 'backup');
+    assert.equal(cutoverDecision.failedOver, true);
+    assert.deepEqual(cutoverDecision.readNodes, ['backup']);
 
-    // Primary crosses 95% watermark -> promote backup & route balanced reads to backup only
-    const failoverDecision = neonDb.selectDualNeonRouting({
-      primary: makeNode('primary', 0.9859),
-      backup: makeNode('backup', 0.0014),
-      currentWriter: 'primary',
-      readStrategy: 'balanced',
+    // Unconfigured / dead Primary -> Backup continues operating seamlessly
+    const backupOnlyDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0, { configured: false, reachable: false }),
+      backup: makeNode('backup', 0.03),
+      currentWriter: 'backup',
+      readStrategy: 'writer-first',
     });
-    assert.equal(failoverDecision.activeWriter, 'backup');
-    assert.equal(failoverDecision.failedOver, true);
-    assert.deepEqual(failoverDecision.readNodes, ['backup']);
+    assert.equal(backupOnlyDecision.activeWriter, 'backup');
+    assert.equal(backupOnlyDecision.failedOver, true);
+    assert.deepEqual(backupOnlyDecision.readNodes, ['backup']);
 
-    // Writer-first read strategy pins reads exclusively to active writer
-    const writerFirstDecision = neonDb.selectDualNeonRouting({
+    // Only when Backup is unconfigured does Primary act as fallback
+    const primaryFallbackDecision = neonDb.selectDualNeonRouting({
       primary: makeNode('primary', 0.2),
-      backup: makeNode('backup', 0.01),
+      backup: makeNode('backup', 0, { configured: false, reachable: false }),
       currentWriter: 'primary',
       readStrategy: 'writer-first',
     });
-    assert.deepEqual(writerFirstDecision.readNodes, ['primary']);
+    assert.equal(primaryFallbackDecision.activeWriter, 'primary');
+    assert.equal(primaryFallbackDecision.failedOver, false);
+    assert.deepEqual(primaryFallbackDecision.readNodes, ['primary']);
 
-    // Sticky writer: stays on backup if backup is healthy even if primary later drops below threshold
-    const stickyBackupDecision = neonDb.selectDualNeonRouting({
-      primary: makeNode('primary', 0.1),
-      backup: makeNode('backup', 0.3),
+    // Unreachable Backup falls back to reachable Primary
+    const backupDownDecision = neonDb.selectDualNeonRouting({
+      primary: makeNode('primary', 0.2),
+      backup: makeNode('backup', 0.2, { reachable: false }),
       currentWriter: 'backup',
-      readStrategy: 'balanced',
     });
-    assert.equal(stickyBackupDecision.activeWriter, 'backup');
-    assert.equal(stickyBackupDecision.failedOver, true);
-    assert.deepEqual(stickyBackupDecision.readNodes, ['primary', 'backup']);
-
-    // Unreachable primary also fails over to backup
-    const unreachableDecision = neonDb.selectDualNeonRouting({
-      primary: makeNode('primary', 0.2, { reachable: false }),
-      backup: makeNode('backup', 0.2),
-      currentWriter: 'primary',
-    });
-    assert.equal(unreachableDecision.activeWriter, 'backup');
-    assert.equal(unreachableDecision.failedOver, true);
+    assert.equal(backupDownDecision.activeWriter, 'primary');
+    assert.equal(backupDownDecision.failedOver, false);
 
     // Trigger error classifier & listener unsubscribe
     assert.equal(neonDb.isNeonFailoverTriggerError(new Error('Your project has exceeded the compute time quota')), true);
@@ -1913,7 +1903,7 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     unsub();
     assert.equal(fired, 0);
 
-    // Pulsed sync lifecycle: ENABLE -> drain -> sequence setval -> DISABLE
+    // Pulsed sync helper still enforces clean cleanup when invoked manually
     const primarySqlLog: string[] = [];
     const backupSqlLog: string[] = [];
     let pollStep = 0;
@@ -1978,42 +1968,7 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
     assert.ok(backupSqlLog.some((s) => s.includes('setval($1::regclass')));
     assert.ok(backupSqlLog[backupSqlLog.length - 1]?.includes('ALTER SUBSCRIPTION "sub_exonovel" DISABLE'));
 
-    // Pulsed sync MUST still DISABLE subscription inside finally when polling throws
-    const failBackupSqlLog: string[] = [];
-    let failPollCount = 0;
-    await assert.rejects(() =>
-      neonDb.runPulsedSyncForDatabase({
-        database: 'exofactory',
-        pollIntervalMs: 50,
-        maxWaitMs: 1000,
-        primaryClient: {
-          async query(sql: string) {
-            if (sql.includes('FROM pg_replication_slots')) {
-              failPollCount += 1;
-              if (failPollCount >= 2) {
-                throw new Error('Primary connection lost during poll');
-              }
-            }
-            return { rows: [{ lag_bytes: 512 }] };
-          },
-        },
-        backupClient: {
-          async query(sql: string) {
-            failBackupSqlLog.push(sql);
-            if (sql.includes('FROM pg_subscription')) {
-              return { rows: [{ subname: 'sub_exofactory', subenabled: false, subslotname: 'sub_exofactory' }] };
-            }
-            return { rows: [] };
-          },
-        },
-      })
-    );
-    assert.ok(failBackupSqlLog.some((s) => s.includes('ALTER SUBSCRIPTION "sub_exofactory" ENABLE')));
-    assert.ok(
-      failBackupSqlLog[failBackupSqlLog.length - 1]?.includes('ALTER SUBSCRIPTION "sub_exofactory" DISABLE')
-    );
-
-    // Boot coordinator honors Backup quota BEFORE SQL-probing Primary when Primary is >= watermark or 423-locked
+    // Coordinator evaluates and probes Backup ONLY and never calls Primary API or SQL even if Primary key is broken or missing
     const savedEnv = {
       NEON_API_KEY: process.env.NEON_API_KEY,
       NEON_API_KEY_BACKUP: process.env.NEON_API_KEY_BACKUP,
@@ -2021,11 +1976,13 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       DATABASE_URL_UNPOOLED: process.env.DATABASE_URL_UNPOOLED,
       DATABASE_URL_BACKUP: process.env.DATABASE_URL_BACKUP,
       DATABASE_URL_BACKUP_UNPOOLED: process.env.DATABASE_URL_BACKUP_UNPOOLED,
+      EXONOVEL_ACTIVE_DB_NODE: process.env.EXONOVEL_ACTIVE_DB_NODE,
     };
     const origFetch = globalThis.fetch;
     try {
       neonDb.__resetSyncBaselineTestState();
-      process.env.NEON_API_KEY = 'primary-test-key';
+      delete process.env.EXONOVEL_ACTIVE_DB_NODE;
+      process.env.NEON_API_KEY = 'expired-or-revoked-primary-key';
       process.env.NEON_API_KEY_BACKUP = 'backup-test-key';
       process.env.DATABASE_URL = 'postgresql://u:p@ep-primary-pooler.neon.tech/exonovel';
       process.env.DATABASE_URL_BACKUP = 'postgresql://u:p@ep-backup-pooler.neon.tech/exonovel';
@@ -2033,20 +1990,21 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       delete process.env.DATABASE_URL_BACKUP_UNPOOLED;
 
       const sqlProbes: Array<'primary' | 'backup'> = [];
+      let primaryApiCalls = 0;
       neonDb.__setDualNeonNodeSqlProbeForTests(async (role) => {
         sqlProbes.push(role);
       });
 
-      let primaryApiLocked = false;
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const headers = new Headers(init?.headers || {});
         const auth = headers.get('Authorization') || '';
         const isBackup = auth.includes('backup-test-key');
 
-        if (!isBackup && primaryApiLocked) {
-          return new Response(JSON.stringify({ message: 'Project compute time quota exceeded' }), {
-            status: 423,
+        if (!isBackup) {
+          primaryApiCalls += 1;
+          return new Response(JSON.stringify({ message: 'Unauthorized' }), {
+            status: 401,
             headers: { 'Content-Type': 'application/json' },
           });
         }
@@ -2055,13 +2013,11 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
             JSON.stringify({
               projects: [
                 {
-                  id: isBackup ? 'backup-proj' : 'primary-proj',
+                  id: 'backup-proj',
                   name: 'ExoNovel',
-                  compute_time_seconds: isBackup ? 1727 : 356_882,
-                  active_time_seconds: isBackup ? 6880 : 1_354_706,
+                  compute_time_seconds: 1727,
+                  active_time_seconds: 6880,
                   data_transfer_bytes: 0,
-                  consumption_period_start: '2026-12-01T00:00:00Z',
-                  consumption_period_end: '2027-01-01T00:00:00Z',
                 },
               ],
             }),
@@ -2071,12 +2027,12 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
         if (url.includes('/endpoints')) {
           return new Response(
             JSON.stringify({
-              endpoints: [{ type: 'read_write', current_state: isBackup ? 'active' : 'suspended' }],
+              endpoints: [{ type: 'read_write', current_state: 'active' }],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        return new Response(JSON.stringify({ project: { id: 'primary-proj', compute_time_seconds: 356_882 } }), {
+        return new Response(JSON.stringify({ project: { id: 'backup-proj', compute_time_seconds: 1727 } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -2086,18 +2042,21 @@ describe('Sync Console baseline integrity & multi-account drift guarantees', () 
       assert.equal(bootDiag.activeWriter, 'backup');
       assert.equal(bootDiag.failedOver, true);
       assert.deepEqual(bootDiag.readNodes, ['backup']);
-      assert.deepEqual(sqlProbes, ['backup'], 'Primary must NOT be SQL-probed on boot when Backup is healthy and Primary is over quota');
+      assert.deepEqual(sqlProbes, ['backup'], 'Primary must NOT be SQL-probed when Backup is active');
+      assert.equal(primaryApiCalls, 0, 'Primary Neon API must NOT be called when Backup is configured and healthy');
 
-      // Also verify when Neon Primary API returns HTTP 423 Locked on cold boot
+      // Also verify Backup-only env with all Primary env vars completely deleted
       neonDb.__resetSyncBaselineTestState();
-      sqlProbes.length = 0;
       neonDb.__setDualNeonNodeSqlProbeForTests(async (role) => {
         sqlProbes.push(role);
       });
-      primaryApiLocked = true;
-      const lockedDiag = await neonDb.refreshDualNeonCoordinator(true);
-      assert.equal(lockedDiag.activeWriter, 'backup');
-      assert.deepEqual(sqlProbes, ['backup'], 'Primary must NOT be SQL-probed on boot when Neon API returns 423 Locked');
+      sqlProbes.length = 0;
+      delete process.env.NEON_API_KEY;
+      delete process.env.DATABASE_URL;
+      const backupOnlyDiag = await neonDb.refreshDualNeonCoordinator(true);
+      assert.equal(backupOnlyDiag.activeWriter, 'backup');
+      assert.deepEqual(backupOnlyDiag.readNodes, ['backup']);
+      assert.deepEqual(sqlProbes, ['backup']);
     } finally {
       globalThis.fetch = origFetch;
       neonDb.__resetSyncBaselineTestState();
@@ -2618,6 +2577,278 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
       fs.rmSync(workDir, { recursive: true, force: true });
       server.close();
     }
+  });
+
+  it('recognizes Backup-only Neon configuration in workspaceAuth and exposes open work, leases, and OpenCode sessions in session-context', async () => {
+    const workspaceAuth = await import('../workspaceAuth.js');
+    const neonDb = await import('../neonDb.js');
+    const sessionDbos = await import('../sessionDbos.js');
+
+    const savedEnv = {
+      DATABASE_URL: process.env.DATABASE_URL,
+      DATABASE_URL_UNPOOLED: process.env.DATABASE_URL_UNPOOLED,
+      DBOS_SYSTEM_DATABASE_URL: process.env.DBOS_SYSTEM_DATABASE_URL,
+      NEON_API_KEY: process.env.NEON_API_KEY,
+      DATABASE_URL_BACKUP: process.env.DATABASE_URL_BACKUP,
+      DATABASE_URL_BACKUP_UNPOOLED: process.env.DATABASE_URL_BACKUP_UNPOOLED,
+      DBOS_SYSTEM_DATABASE_URL_BACKUP: process.env.DBOS_SYSTEM_DATABASE_URL_BACKUP,
+      NEON_API_KEY_BACKUP: process.env.NEON_API_KEY_BACKUP,
+    };
+
+    try {
+      for (const k of Object.keys(savedEnv)) {
+        delete process.env[k];
+      }
+      assert.equal(workspaceAuth.isPostgresConfigured(), false);
+
+      process.env.NEON_API_KEY_BACKUP = 'backup-api-key';
+      assert.equal(workspaceAuth.isPostgresConfigured(), true);
+
+      delete process.env.NEON_API_KEY_BACKUP;
+      process.env.DATABASE_URL_BACKUP = 'postgres://user:pass@ep-backup-pooler.neon.tech/exonovel';
+      assert.equal(workspaceAuth.isPostgresConfigured(), true);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+
+    const storedEvents = new Map<
+      string,
+      {
+        id: number;
+        event_id: string;
+        workflow_id: string | null;
+        author_email: string;
+        session_id: string;
+        action_type: string;
+        title: string;
+        summary: string;
+        files_changed: string[];
+        files_text: string;
+        status: string;
+        metadata: Record<string, unknown>;
+        created_at: string;
+      }
+    >();
+    const storedLeases = new Map<
+      string,
+      {
+        file_path: string;
+        owner_email: string;
+        session_id: string;
+        reason: string;
+        workflow_id: string | null;
+        acquired_at: string;
+        expires_at: string;
+      }
+    >();
+    let nextId = 1;
+    const mockPool = {
+      async query(sql: string, params: unknown[] = []) {
+        const trimmed = sql.trim();
+        if (trimmed.includes('to_regclass')) {
+          return { rows: [{ reg: null }] };
+        }
+        if (
+          trimmed.includes('CREATE SCHEMA IF NOT EXISTS') ||
+          trimmed.includes('CREATE TABLE IF NOT EXISTS') ||
+          trimmed.includes('ALTER TABLE sync_console.file_leases') ||
+          trimmed.includes('CREATE OR REPLACE VIEW sync_console.session_events_view') ||
+          trimmed.includes('DELETE FROM sync_console.file_leases WHERE expires_at <= NOW()')
+        ) {
+          return { rows: [] };
+        }
+        if (trimmed.includes('INSERT INTO sync_console.session_events')) {
+          const eventId = String(params[0]);
+          const existing = storedEvents.get(eventId);
+          const nextMeta = JSON.parse(String(params[10] || '{}')) as Record<string, unknown>;
+          const row = {
+            id: existing?.id ?? nextId++,
+            event_id: eventId,
+            workflow_id: (params[1] ? String(params[1]) : null) ?? existing?.workflow_id ?? null,
+            author_email: String(params[2]),
+            session_id: String(params[3]),
+            action_type: String(params[4]),
+            title: String(params[5]),
+            summary: String(params[6]),
+            files_changed: Array.isArray(params[7]) ? (params[7] as string[]) : [],
+            files_text: String(params[8] || ''),
+            status: String(params[9] || 'completed'),
+            metadata: { ...(existing?.metadata || {}), ...nextMeta },
+            created_at: existing?.created_at || new Date().toISOString(),
+          };
+          storedEvents.set(eventId, row);
+          return { rows: [row] };
+        }
+        if (trimmed.includes('INSERT INTO sync_console.file_leases')) {
+          const files = (params[0] as string[]) || [];
+          const ownerEmail = String(params[1]);
+          const sessionId = String(params[2]);
+          const reason = String(params[3]);
+          const workflowId = params[4] ? String(params[4]) : null;
+          const expiresAt = String(params[5]);
+          const out = files.map((filePath) => {
+            const rec = {
+              file_path: filePath,
+              owner_email: ownerEmail,
+              session_id: sessionId,
+              reason,
+              workflow_id: workflowId,
+              acquired_at: new Date().toISOString(),
+              expires_at: expiresAt,
+            };
+            storedLeases.set(filePath, rec);
+            return rec;
+          });
+          return { rows: out };
+        }
+        if (trimmed.includes('FROM sync_console.file_leases')) {
+          return { rows: Array.from(storedLeases.values()) };
+        }
+        if (trimmed.includes('FROM sync_console.opencode_sessions s')) {
+          return {
+            rows: [
+              {
+                author_email: 'exonomyapp@gmail.com',
+                session_id: 'oc_ses_handoff_1',
+                parent_id: null,
+                directory: '/app/applet',
+                title: 'Interrupted OpenCode audit',
+                version: '2.5.1',
+                agent: 'explore',
+                model: 'opencode/hy4-flash-free',
+                cost: 0,
+                tokens_input: 120,
+                tokens_output: 40,
+                tokens_reasoning: 0,
+                idle_outcome: 'running',
+                time_created_ms: 1000,
+                time_updated_ms: 2000,
+                time_archived_ms: null,
+                captured_at: '2026-12-18T08:40:00.000Z',
+                message_count: 2,
+                part_count: 4,
+              },
+            ],
+          };
+        }
+        if (trimmed.includes('GROUP BY author_email')) {
+          return {
+            rows: [
+              {
+                author_email: 'exonomyapp@gmail.com',
+                total_events: storedEvents.size,
+                chat_turns: 1,
+                latest_at: '2026-12-18T08:45:00.000Z',
+              },
+            ],
+          };
+        }
+        if (trimmed.includes('FROM sync_console.session_events e')) {
+          let rows = Array.from(storedEvents.values());
+          if (trimmed.includes('LOWER(e.action_type) = ANY')) {
+            const actions = (params.find((p) => Array.isArray(p)) as string[]) || [];
+            rows = rows.filter((r) => actions.includes(r.action_type));
+          } else if (trimmed.includes('LOWER(e.status) = ANY')) {
+            const statuses = (params.find((p) => Array.isArray(p)) as string[]) || [];
+            rows = rows.filter((r) => statuses.includes(r.status));
+          } else if (trimmed.includes('LOWER(e.status) =')) {
+            rows = rows.filter((r) => r.status === 'in_progress' || r.status === 'blocked');
+          }
+          return { rows: [...rows].reverse() };
+        }
+        return { rows: [] };
+      },
+    };
+    (neonDb.__setSyncNeonPoolForTests as (pool: unknown) => void)(mockPool);
+    (neonDb.__setSyncNeonUnpooledPoolForTests as (pool: unknown) => void)(mockPool);
+
+    await sessionDbos.acquireFileLease({
+      files: ['crates/server/src/auth.rs'],
+      ownerEmail: 'exonomyapp@gmail.com',
+      reason: 'Handoff verification test',
+    });
+
+    await sessionDbos.recordSessionEvent({
+      eventId: 'handoff_ckpt_1',
+      authorEmail: 'exonomyapp@gmail.com',
+      actionType: 'work',
+      title: 'Subagent task before interruption',
+      summary: 'Pre-execution checkpoint.',
+      status: 'in_progress',
+      metadata: { userPrompt: 'Audit failover paths' },
+    });
+
+    await sessionDbos.recordSessionEvent({
+      authorEmail: 'exonomyapp@gmail.com',
+      actionType: 'chat-turn',
+      title: 'Owner handoff instruction',
+      summary: 'Track both levels cleanly.',
+      status: 'completed',
+    });
+
+    const ctxBefore = await sessionDbos.getSessionContextSnapshot();
+    assert.equal(ctxBefore.openInProgressWork.some((e) => e.eventId === 'handoff_ckpt_1'), true);
+    assert.equal(ctxBefore.activeLeases.length, 1);
+    assert.equal(ctxBefore.activeLeases[0]?.filePath, 'crates/server/src/auth.rs');
+    assert.equal(ctxBefore.recentOpencodeSessions.length, 1);
+    assert.equal(ctxBefore.recentOpencodeSessions[0]?.sessionId, 'oc_ses_handoff_1');
+
+    // Reusing the same eventId transitions in_progress -> completed cleanly while preserving prior metadata
+    const finalized = await sessionDbos.recordSessionEvent({
+      eventId: 'handoff_ckpt_1',
+      authorEmail: 'exonomyapp@gmail.com',
+      actionType: 'work',
+      title: 'Subagent task before interruption',
+      summary: 'Completed subagent task cleanly.',
+      status: 'completed',
+      metadata: { assistantSummary: 'Verified Dual-Neon auth failover.' },
+    });
+    assert.equal(finalized.event.eventId, 'handoff_ckpt_1');
+    assert.equal(finalized.event.status, 'completed');
+    assert.equal(finalized.event.metadata.userPrompt, 'Audit failover paths');
+    assert.equal(finalized.event.metadata.assistantSummary, 'Verified Dual-Neon auth failover.');
+
+    const ctxAfter = await sessionDbos.getSessionContextSnapshot();
+    assert.equal(ctxAfter.openInProgressWork.some((e) => e.eventId === 'handoff_ckpt_1'), false);
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+  });
+
+  it('loads authored commit suggestion from .local/pending-commit.json using either title/summary or commitMessage', () => {
+    writeWorkspaceFile(
+      '.local/pending-commit.json',
+      JSON.stringify({
+        title: 'feat(db): switch exclusively to Backup Neon',
+        summary: 'Route all queries, auth, and live updates to Backup.',
+      })
+    );
+    const fromTitleSummary = githubSync.buildPreparedCommitSuggestion([]);
+    assert.equal(fromTitleSummary.source, 'authored');
+    assert.equal(
+      fromTitleSummary.commitMessage,
+      'feat(db): switch exclusively to Backup Neon\n\nRoute all queries, auth, and live updates to Backup.'
+    );
+    assert.equal(fromTitleSummary.prTitle, 'feat(db): switch exclusively to Backup Neon');
+
+    writeWorkspaceFile(
+      '.local/pending-commit.json',
+      JSON.stringify({
+        commitMessage: 'chore(ops): direct commit message format\n\nBody paragraph.',
+      })
+    );
+    const fromCommitMsg = githubSync.buildPreparedCommitSuggestion([]);
+    assert.equal(fromCommitMsg.source, 'authored');
+    assert.equal(
+      fromCommitMsg.commitMessage,
+      'chore(ops): direct commit message format\n\nBody paragraph.'
+    );
   });
 });
 

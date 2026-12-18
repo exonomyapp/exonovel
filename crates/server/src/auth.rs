@@ -37,6 +37,7 @@ pub const LEGACY_ACTIVE_ACCOUNT_COOKIE: &str = "exo_active_account";
 fn cookie_hmac_key() -> [u8; 32] {
     let secret = std::env::var("DID_KEY_ENCRYPTION_SECRET")
         .or_else(|_| std::env::var("NEON_AUTH_COOKIE_SECRET"))
+        .or_else(|_| std::env::var("DATABASE_URL_BACKUP"))
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "exonovel-dev-cookie-hmac-fallback".to_string());
     let mut hasher = Sha256::new();

@@ -230,16 +230,20 @@ async fn resolve_listener_url(db_router: Option<&crate::db::DualNeonRouter>) -> 
             }
         }
     }
-    std::env::var("DATABASE_URL_UNPOOLED")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("DATABASE_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+    for key in [
+        "DATABASE_URL_BACKUP_UNPOOLED",
+        "DATABASE_URL_BACKUP",
+        "DATABASE_URL_UNPOOLED",
+        "DATABASE_URL",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
 }
 
 pub fn spawn_pg_listener(bus: LiveBus, db_router: Option<crate::db::DualNeonRouter>) {

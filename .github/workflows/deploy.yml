@@ -462,8 +462,9 @@ jobs:
             upsert_env_value "DATABASE_RUNTIME_ROLE" "exonovel_app"
             upsert_env_value "EXONOVEL_GIT_SHA" "${EXONOVEL_GIT_SHA:-}"
             upsert_env_value "EXONOVEL_BUILD_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            ensure_env_default "NEON_FAILOVER_WATERMARK" "0.95"
-            ensure_env_default "EXONOVEL_DB_READ_STRATEGY" "balanced"
+            sudo sed -i '/^NEON_FAILOVER_WATERMARK=/d' /opt/exonovel/env || true
+            upsert_env_value "EXONOVEL_ACTIVE_DB_NODE" "backup"
+            upsert_env_value "EXONOVEL_DB_READ_STRATEGY" "writer-first"
             ensure_env_default "NEON_SYNC_PULSE_HOURS" "6"
             ensure_env_default "BREVO_SENDER_NOTES_EMAIL" "notes@exosystems.net"
             ensure_env_default "BREVO_SENDER_NOTES_NAME" "Notes from ExoNovel"
