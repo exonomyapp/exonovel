@@ -800,10 +800,39 @@ def main() -> int:
         child_env.setdefault("XDG_CONFIG_HOME", "/root/.config")
         if resolved_author:
             child_env["EXONOVEL_SESSION_AUTHOR"] = resolved_author
+        else:
+            print(
+                "[mem.py] Notice: --author / EXONOVEL_SESSION_AUTHOR omitted; DBOS opencode-run delegation checkpoints skipped.",
+                file=sys.stderr,
+            )
+
+        try:
+            sys.path.insert(0, str(APPLET_ROOT / "scripts" / "memory"))
+            import opencode_sqlite_sync  # noqa: E402
+            opencode_sqlite_sync.ensure_and_flush(author_email=resolved_author, flush_rows=False)
+        except Exception:
+            pass
 
         timeout_sec = int(args.timeout or 0)
         run_timeout = max(15, timeout_sec) if timeout_sec > 0 else None
         category = (args.category or "general").strip().lower()[:32] or "general"
+        if resolved_author:
+            _bridge_request(
+                "POST",
+                "/internal/mem-dbos/session-events",
+                {
+                    "title": f"Started OpenCode {tier_key} delegation: {args.prompt}",
+                    "summary": f"Delegated {category} task to {chosen}. Live step flushes active via SQLite outbox + plugin.",
+                    "actionType": "work",
+                    "status": "in_progress",
+                    "filesChanged": [fp for fp in args.file if fp.strip()],
+                    "authorEmail": resolved_author,
+                    "metadata": {
+                        "verificationTarget": chosen,
+                        "category": category,
+                    },
+                },
+            )
         started = time.monotonic()
         status_label = "ok"
         detail_msg = f"{chosen} [{category}]"

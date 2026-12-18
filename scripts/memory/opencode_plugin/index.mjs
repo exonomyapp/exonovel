@@ -103,6 +103,7 @@ export default {
             const evType = typeof ev?.type === 'string' ? ev.type : '';
             if (!evType || FLUSH_EVENTS.has(evType)) {
               const immediate =
+                evType === 'session.step.ended' ||
                 evType === 'session.idle' ||
                 evType === 'session.execution.succeeded' ||
                 evType === 'session.execution.failed' ||

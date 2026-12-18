@@ -64,10 +64,10 @@ python3 scripts/memory/mem.py ensure
   ```bash
   python3 scripts/memory/mem.py opencode-models
   ```
-- Run a focused task on a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`). Automatically executes `--standalone --auto --archived`, propagates `OPENCODE_CONFIG_DIR` (`/root/.config/opencode/AGENTS.md` + `opencode.jsonc` linking all 3 MCP servers), enforces memory-first + read-only defaults (unless `--read-write` or `--raw-prompt` is passed), lets tasks finish naturally by default (`--timeout 0`, or explicit seconds if bounded), tags `--category` (e.g. `search`, `audit`, `summarize`, `triage`), and records `opencode` telemetry to `sync_console.memory_op_events`:
+- Run a focused task on a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`). Automatically executes `--standalone --auto`, propagates `OPENCODE_CONFIG_DIR` (`/root/.config/opencode/AGENTS.md` + `opencode.jsonc` linking all 3 MCP servers + `exonovel-opencode-sync` step-flush plugin), passes `EXONOVEL_SESSION_AUTHOR` when `--author` is supplied, records pre-launch `in_progress` and post-run DBOS checkpoints, lets tasks finish naturally by default (`--timeout 0`), tags `--category` (e.g. `search`, `audit`, `summarize`, `triage`), and flushes SQLite outbox rows immediately on every step completion into shared Neon:
   ```bash
-  python3 scripts/memory/mem.py opencode-run --tier S --category audit "Query ladybug-memory and codebase-memory first, then summarize crate dependencies"
-  python3 scripts/memory/mem.py opencode-run --tier M --format json -f path/to/file.rs "Audit feature flags"
+  python3 scripts/memory/mem.py opencode-run --tier S --category audit --author <session-account-email> "Query ladybug-memory and codebase-memory first, then summarize crate dependencies"
+  python3 scripts/memory/mem.py opencode-run --tier M --format json --author <session-account-email> -f path/to/file.rs "Audit feature flags"
   ```
 
 ### 4. Cross-Account Lesson Persistence
