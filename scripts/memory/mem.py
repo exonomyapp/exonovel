@@ -7,6 +7,8 @@ import argparse
 import datetime
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import time
@@ -273,6 +275,234 @@ def _resolve_tier_flag(raw_tier: str) -> str:
     return mapping.get(t, "D")
 
 
+_PROVIDER_ENV_MAP: dict[str, tuple[str, ...]] = {
+    "opencode": ("OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"),
+    "nvidia_nim": ("NVIDIA_NIM_API_KEY", "NVIDIA_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "google_ai_studio": ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"),
+    "groq": ("GROQ_API_KEY",),
+    "cerebras": ("CEREBRAS_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+}
+
+
+def _pool_acquire_inference(provider: str, exclude_ids: list[str] | None = None) -> dict | None:
+    res = _bridge_request(
+        "POST",
+        "/internal/mem-dbos/pool/acquire",
+        {
+            "serviceKind": "inference",
+            "provider": provider,
+            "excludeIds": exclude_ids or [],
+            "allowKeylessFallback": True,
+        },
+    )
+    if res.get("ok") and isinstance(res.get("credential"), dict):
+        return res["credential"]
+    return None
+
+
+def _pool_report_outcome(
+    entry_id: str,
+    outcome: str,
+    reason: str = "",
+    cooldown_sec: int = 300,
+) -> dict | None:
+    if not entry_id:
+        return None
+    res = _bridge_request(
+        "POST",
+        "/internal/mem-dbos/pool/report",
+        {
+            "entryId": entry_id,
+            "outcome": outcome,
+            "reason": reason,
+            "cooldownSeconds": cooldown_sec,
+        },
+    )
+    return res if res.get("ok") else None
+
+
+def _apply_credential_to_env(child_env: dict[str, str], cred: dict | None) -> None:
+    if not cred:
+        return
+    prov = str(cred.get("provider") or "").strip().lower()
+    secret = cred.get("secret")
+    if isinstance(secret, str) and secret.strip():
+        clean = secret.strip()
+        for var_name in _PROVIDER_ENV_MAP.get(prov, ()):
+            child_env[var_name] = clean
+        explicit_var = cred.get("envVarName")
+        if isinstance(explicit_var, str) and explicit_var.strip():
+            child_env[explicit_var.strip()] = clean
+
+
+def _is_rate_or_quota_error(rc: int, stdout_text: str, stderr_text: str) -> bool:
+    if rc == 0:
+        return False
+    combined = f"{stderr_text}\n{stdout_text}".lower()
+    needles = (
+        "429",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "insufficient_quota",
+        "quota",
+        "credit",
+        "402",
+        "unauthorized",
+        "invalid api key",
+        "401",
+    )
+    return any(n in combined for n in needles)
+
+
+def _format_env_line(key: str, value: str) -> str:
+    clean_val = value.replace("\r", "").replace("\n", "")
+    if re.search(r"[\s#\"'$]", clean_val):
+        escaped = clean_val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{key}="{escaped}"'
+    return f"{key}={clean_val}"
+
+
+def _run_onboard(args: argparse.Namespace) -> int:
+    resolved_author = (
+        args.author.strip()
+        or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
+    )
+    if not resolved_author or "@" not in resolved_author:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "Explicit --author <sibling-account-email> or EXONOVEL_SESSION_AUTHOR is required for onboarding.",
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    hub_url = (
+        (args.hub_url or "").strip()
+        or os.environ.get("EXONOVEL_HUB_URL", "").strip()
+        or "https://exonovel.exosystems.net"
+    ).rstrip("/")
+    hub_token = (
+        (args.hub_token or "").strip()
+        or os.environ.get("EXONOVEL_HUB_TOKEN", "").strip()
+        or os.environ.get("ADMIN_PASSCODE", "").strip()
+    )
+    if not hub_token:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "Provide --hub-token, EXONOVEL_HUB_TOKEN, or ADMIN_PASSCODE to authenticate against the onboarding hub.",
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    req_body = json.dumps(
+        {
+            "authorEmail": resolved_author,
+            "accountLabel": args.label.strip() if hasattr(args, "label") and args.label else "",
+            "clientHost": socket.gethostname(),
+            "hubToken": hub_token,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{hub_url}/api/cms/sibling-bootstrap",
+        method="POST",
+        data=req_body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Exonovel-Hub-Token": hub_token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        print(json.dumps({"ok": False, "error": f"Hub HTTP {exc.code}: {body}"}, indent=2), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Hub connection failed: {exc}"}, indent=2), file=sys.stderr)
+        return 1
+
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        print(json.dumps({"ok": False, "error": payload}, indent=2), file=sys.stderr)
+        return 1
+
+    env_map = payload.get("env") if isinstance(payload.get("env"), dict) else {}
+    env_map["EXONOVEL_SESSION_AUTHOR"] = resolved_author
+    env_local_path = APPLET_ROOT / ".env.local"
+    existing: dict[str, str] = {}
+    if env_local_path.is_file():
+        for raw_line in env_local_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k:
+                existing[k] = v.strip().strip('"').strip("'")
+
+    keys_written: list[str] = []
+    for k, v in env_map.items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            existing[k.strip()] = v.strip()
+            keys_written.append(k.strip())
+
+    ordered_lines = [_format_env_line(k, existing[k]) for k in sorted(existing.keys())]
+    env_local_path.write_text("\n".join(ordered_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(env_local_path, 0o600)
+    except Exception:
+        pass
+
+    subprocess.run(
+        ["python3", str(BOOTSTRAP_SCRIPT), "--reason", "onboard"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+    if DBOS_BRIDGE_FILE.is_file():
+        _bridge_request(
+            "POST",
+            "/internal/mem-dbos/session-events",
+            {
+                "actionType": "work",
+                "status": "completed",
+                "authorEmail": resolved_author,
+                "title": f"Onboarded sibling account {resolved_author}",
+                "summary": f"Bootstrapped {len(keys_written)} workspace environment entries from {hub_url} and synced memory runtime.",
+                "metadata": {"hubUrl": hub_url, "keysCount": len(keys_written)},
+            },
+        )
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "authorEmail": resolved_author,
+                "hubUrl": hub_url,
+                "keysWrittenCount": len(keys_written),
+                "siblings": payload.get("siblings", []),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _ensure(offline: bool = False, force: bool = False) -> None:
     cmd = ["python3", str(BOOTSTRAP_SCRIPT), "--reason", "manual-cli"]
     if offline:
@@ -373,6 +603,12 @@ def main() -> int:
     p_ensure = sub.add_parser("ensure", help="Check/sync memory engines & OpenCode v2 from Excalidraw-rs")
     p_ensure.add_argument("--offline", action="store_true")
     p_ensure.add_argument("--force", action="store_true")
+
+    p_onboard = sub.add_parser("onboard", help="Bootstrap a sibling workspace from https://exonovel.exosystems.net hub using a single secret")
+    p_onboard.add_argument("--author", default="", help="Sibling account email to register and attribute")
+    p_onboard.add_argument("--label", default="", help="Optional friendly workspace label")
+    p_onboard.add_argument("--hub-url", default="", help="Hub URL (defaults to EXONOVEL_HUB_URL or https://exonovel.exosystems.net)")
+    p_onboard.add_argument("--hub-token", default="", help="Bootstrap secret (EXONOVEL_HUB_TOKEN or ADMIN_PASSCODE)")
 
     sub.add_parser("status", help="Show versions, free models, upstream commit, and live health")
 
@@ -647,6 +883,9 @@ def main() -> int:
             print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
+    if args.cmd == "onboard":
+        return _run_onboard(args)
+
     if args.cmd == "ensure":
         _ensure(offline=args.offline, force=args.force)
     elif args.cmd == "status":
@@ -816,6 +1055,8 @@ def main() -> int:
         timeout_sec = int(args.timeout or 0)
         run_timeout = max(15, timeout_sec) if timeout_sec > 0 else None
         category = (args.category or "general").strip().lower()[:32] or "general"
+        provider_name = chosen.split("/", 1)[0].strip().lower() if "/" in chosen else "opencode"
+
         if resolved_author:
             _bridge_request(
                 "POST",
@@ -833,37 +1074,96 @@ def main() -> int:
                     },
                 },
             )
+
         started = time.monotonic()
         status_label = "ok"
         detail_msg = f"{chosen} [{category}]"
         stdout_text = ""
         stderr_text = ""
         rc = 0
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(APPLET_ROOT),
-                env=child_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=run_timeout,
-                check=False,
-            )
-            rc = proc.returncode
-            stdout_text = proc.stdout or ""
-            stderr_text = proc.stderr or ""
-            if rc != 0:
+        exclude_ids: list[str] = []
+        max_swaps = 4
+        current_prompt = effective_prompt
+        active_cred: dict | None = None
+
+        for attempt in range(max_swaps + 1):
+            attempt_env = dict(child_env)
+            active_cred = _pool_acquire_inference(provider_name, exclude_ids)
+            _apply_credential_to_env(attempt_env, active_cred)
+
+            attempt_cmd = list(cmd[:-1]) + [current_prompt]
+            try:
+                proc = subprocess.run(
+                    attempt_cmd,
+                    cwd=str(APPLET_ROOT),
+                    env=attempt_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=run_timeout,
+                    check=False,
+                )
+                rc = proc.returncode
+                stdout_text = proc.stdout or ""
+                stderr_text = proc.stderr or ""
+                if rc == 0:
+                    status_label = "ok"
+                    if active_cred and isinstance(active_cred.get("entryId"), str):
+                        _pool_report_outcome(active_cred["entryId"], "ok", f"Completed {chosen} [{category}]")
+                    break
                 status_label = "error"
                 err_note = stderr_text.strip() or stdout_text.strip()
                 detail_msg = f"{chosen} [{category}] (rc={rc})" + (f": {err_note}" if err_note else "")
-        except subprocess.TimeoutExpired as exc:
-            rc = 124
-            status_label = "timeout"
-            stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            stderr_text = f"opencode run timed out after {run_timeout}s"
-            detail_msg = f"{chosen} [{category}] ({stderr_text})"
+            except subprocess.TimeoutExpired as exc:
+                rc = 124
+                status_label = "timeout"
+                stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+                stderr_text = f"opencode run timed out after {run_timeout}s"
+                detail_msg = f"{chosen} [{category}] ({stderr_text})"
+                break
+
+            if (
+                active_cred
+                and isinstance(active_cred.get("entryId"), str)
+                and attempt < max_swaps
+                and _is_rate_or_quota_error(rc, stdout_text, stderr_text)
+            ):
+                entry_id = active_cred["entryId"]
+                exclude_ids.append(entry_id)
+                try:
+                    sys.path.insert(0, str(APPLET_ROOT / "scripts" / "memory"))
+                    import opencode_sqlite_sync  # noqa: E402
+                    opencode_sqlite_sync.ensure_and_flush(author_email=resolved_author, flush_rows=True)
+                except Exception:
+                    pass
+                _pool_report_outcome(entry_id, "rate_limited", detail_msg[:400], cooldown_sec=300)
+                if resolved_author:
+                    _bridge_request(
+                        "POST",
+                        "/internal/mem-dbos/session-events",
+                        {
+                            "title": f"Swapped pooled key mid-task (#{attempt + 1}) for {chosen}",
+                            "summary": f"Entry {entry_id} encountered rate/quota error; flushed SQLite outbox to DBOS and continuing on next healthy credential.",
+                            "actionType": "pool-failover",
+                            "status": "in_progress",
+                            "filesChanged": [fp for fp in args.file if fp.strip()],
+                            "authorEmail": resolved_author,
+                            "metadata": {"swappedEntryId": entry_id, "errorOutput": detail_msg},
+                        },
+                    )
+                next_probe = _pool_acquire_inference(provider_name, exclude_ids)
+                if not next_probe:
+                    break
+                partial_hint = stdout_text.strip()[-1200:] if stdout_text.strip() else ""
+                current_prompt = (
+                    f"[Continuation after pooled credential rotation #{attempt + 1}]\n"
+                    f"The previous attempt hit an upstream rate/quota limit and flushed completed steps to DBOS.\n"
+                    + (f"Partial output before limit:\n{partial_hint}\n\n" if partial_hint else "")
+                    + f"Continue and complete cleanly without restarting finished work:\n\n{effective_prompt}"
+                )
+                continue
+            break
 
         duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
         if stdout_text:

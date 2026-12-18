@@ -37,4 +37,5 @@ ExoNovel spans a web application and native installations across **Linux, macOS,
 - [006-rls-tenancy](002-data/006-rls-tenancy.md) — PostgreSQL Row-Level Security, PgBouncer transaction context & shared-content authorization
 - [007-neon-failover](002-data/007-neon-failover.md) — Dual-Neon compute budget balancing, pulsed replication & automated failover
 - [008-key-pool](002-data/008-key-pool.md) — Multi-account encrypted credential pool, metadata co-retrieval & load-balanced rotation (Neon, OpenCode, NVIDIA NIM, OpenRouter)
-- [009-backup-cutover](002-data/009-backup-cutover.md) — Unconditional cutover to replacement Neon database without Primary dependency
+- [009-backup-cutover](002-data/009-backup-cutover.md) — Selectable active writer cutover & non-retiring peer operation
+- [010-peer-pool-sync](002-data/010-peer-pool-sync.md) — Multi-peer managed & self-hosted PostgreSQL pool, `dblink`+`NOTIFY` data-triggered pulsed sync (`origin = 'none'`), and automatic exhaustion/recovery quarantine

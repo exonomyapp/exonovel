@@ -13,6 +13,7 @@ import {
   Moon,
   RefreshCw,
   Save,
+  Server,
   ShieldAlert,
   Sun,
 } from 'lucide-react';
@@ -27,9 +28,10 @@ import {
   sanitizeTimeWindowsMap,
   type IndexedDocPrefs,
 } from './components/MemoryToolingPanel';
+import { ProviderPoolPanel } from './components/ProviderPoolPanel';
 import { readJsonSafe, tryReadJsonSafe } from './lib/safeJson';
 
-type SyncConsoleTopTab = 'sync' | 'memory';
+type SyncConsoleTopTab = 'sync' | 'memory' | 'pool';
 
 interface WorkspaceAuthStatus {
   claimed: boolean;
@@ -77,6 +79,7 @@ export default function App() {
   });
   const syncTabRef = useRef<HTMLButtonElement | null>(null);
   const memoryTabRef = useRef<HTMLButtonElement | null>(null);
+  const poolTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -123,7 +126,7 @@ export default function App() {
           if (!active) return;
           if (data) {
             setDarkMode(data.theme === 'dark');
-            if (data.activeTab === 'memory' || data.activeTab === 'sync') {
+            if (data.activeTab === 'memory' || data.activeTab === 'sync' || data.activeTab === 'pool') {
               setActiveTab(data.activeTab);
             }
             const validSubTab =
@@ -247,21 +250,27 @@ export default function App() {
 
   const handleTopTabKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>, current: SyncConsoleTopTab) => {
+      const order: SyncConsoleTopTab[] = ['sync', 'memory', 'pool'];
+      const idx = order.indexOf(current);
       let target: SyncConsoleTopTab | null = null;
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        target = current === 'sync' ? 'memory' : 'sync';
+      if (e.key === 'ArrowRight') {
+        target = order[(idx + 1) % order.length];
+      } else if (e.key === 'ArrowLeft') {
+        target = order[(idx - 1 + order.length) % order.length];
       } else if (e.key === 'Home') {
-        target = 'sync';
+        target = order[0];
       } else if (e.key === 'End') {
-        target = 'memory';
+        target = order[order.length - 1];
       }
       if (!target) return;
       e.preventDefault();
       selectTopTab(target);
       if (target === 'sync') {
         syncTabRef.current?.focus();
-      } else {
+      } else if (target === 'memory') {
         memoryTabRef.current?.focus();
+      } else {
+        poolTabRef.current?.focus();
       }
     },
     [selectTopTab]
@@ -875,6 +884,26 @@ export default function App() {
                   <Database className="w-3.5 h-3.5 shrink-0" />
                   <span>Memory Tooling</span>
                 </button>
+
+                <button
+                  ref={poolTabRef}
+                  id="tab-pool"
+                  role="tab"
+                  type="button"
+                  aria-selected={activeTab === 'pool'}
+                  aria-controls="panel-pool"
+                  tabIndex={activeTab === 'pool' ? 0 : -1}
+                  onClick={() => selectTopTab('pool')}
+                  onKeyDown={(e) => handleTopTabKeyDown(e, 'pool')}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'pool'
+                      ? 'border-[#1D4ED8] dark:border-[#60A5FA] text-[#1C1917] dark:text-[#ECEEF2]'
+                      : 'border-transparent text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]'
+                  }`}
+                >
+                  <Server className="w-3.5 h-3.5 shrink-0" />
+                  <span>Provider &amp; DB Pool</span>
+                </button>
               </div>
             </nav>
 
@@ -908,6 +937,20 @@ export default function App() {
                 uiPrefsLoaded={uiPrefsLoaded}
                 indexedDocPrefs={indexedDocPrefs}
                 onPatchIndexedDocPrefs={patchIndexedDocPrefs}
+              />
+            </div>
+
+            <div
+              id="panel-pool"
+              role="tabpanel"
+              aria-labelledby="tab-pool"
+              hidden={activeTab !== 'pool'}
+            >
+              <ProviderPoolPanel
+                visible={activeTab === 'pool'}
+                refreshTrigger={refreshTrigger}
+                getToken={getToken}
+                onUnauthorized={handleUnauthorized}
               />
             </div>
           </div>

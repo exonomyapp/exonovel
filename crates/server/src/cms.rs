@@ -2,16 +2,21 @@ use std::{fs, path::Path};
 
 use axum::{
     extract::{Path as AxumPath, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
+use sha2::{Digest, Sha256};
+
 use crate::{
-    auth::{verify_same_origin, AuthUser},
-    db::{get_admin_email, now_timestamp_us},
+    auth::{verify_same_origin, AuthUser, OptionalPrimaryAuthUser},
+    db::{
+        get_admin_email, list_provider_pool_secrets, mark_pool_entry_outcome, now_timestamp_us,
+        upsert_and_list_siblings,
+    },
     docs::{extract_title_and_headings, render_safe_gfm_html, DocHeading},
     live::{emit_live_patch, LiveBus},
     notify::{dispatch_notification_full, get_or_init_preferences},
@@ -3285,119 +3290,158 @@ pub async fn api_cms_generate_proposal(
         diag_notes.push("Local CLI binary not found on host.".to_string());
     }
 
-    // 2. Direct OpenAI-compatible & Gemini HTTP inference failover across configured providers
+    // 2. Direct OpenAI-compatible & Gemini HTTP inference failover across provider_pool + env keys
     if generated_text.is_none() {
-        for cand in candidates {
+        let pool_inference_entries = list_provider_pool_secrets(pool, "inference", None).await;
+        'cand_loop: for cand in candidates {
             let prov: String = cand.try_get("provider").unwrap_or_default();
             let mid: String = cand.try_get("model_id").unwrap_or_default();
             if mid.starts_with("gemini-2.5") || mid.contains("qwen2.5") || mid.contains("distill-qwen-32b") {
                 continue;
             }
 
-            let (endpoint_opt, api_key_opt, is_gemini) = match prov.as_str() {
-                "google_ai_studio" => (
-                    Some(format!(
-                        "https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent"
-                    )),
-                    first_env("GEMINI_API_KEY"),
-                    true,
-                ),
-                "nvidia_nim" => (
-                    Some("https://integrate.api.nvidia.com/v1/chat/completions".to_string()),
-                    nvidia_nim_key(),
-                    false,
-                ),
-                "openrouter" => (
-                    Some("https://openrouter.ai/api/v1/chat/completions".to_string()),
-                    first_env("OPENROUTER_API_KEY"),
-                    false,
-                ),
-                "groq" => (
-                    Some("https://api.groq.com/openai/v1/chat/completions".to_string()),
-                    first_env("GROQ_API_KEY"),
-                    false,
-                ),
-                _ => (None, None, false),
+            let is_gemini = prov == "google_ai_studio";
+            let default_endpoint = match prov.as_str() {
+                "google_ai_studio" => Some(format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent"
+                )),
+                "nvidia_nim" => Some("https://integrate.api.nvidia.com/v1/chat/completions".to_string()),
+                "openrouter" => Some("https://openrouter.ai/api/v1/chat/completions".to_string()),
+                "groq" => Some("https://api.groq.com/openai/v1/chat/completions".to_string()),
+                "cerebras" => Some("https://api.cerebras.ai/v1/chat/completions".to_string()),
+                "mistral" => Some("https://api.mistral.ai/v1/chat/completions".to_string()),
+                _ => None,
             };
-
-            let (Some(url), Some(key)) = (endpoint_opt, api_key_opt) else {
+            let Some(base_url) = default_endpoint else {
                 continue;
             };
 
-            let res = if is_gemini {
-                client
-                    .post(&url)
-                    .header("x-goog-api-key", key.trim())
-                    .json(&serde_json::json!({
-                        "contents": [{ "parts": [{ "text": &prompt }] }]
-                    }))
-                    .send()
-                    .await
-            } else {
-                client
-                    .post(&url)
-                    .bearer_auth(key.trim())
-                    .json(&serde_json::json!({
-                        "model": mid,
-                        "messages": [{ "role": "user", "content": &prompt }],
-                        "max_tokens": 350
-                    }))
-                    .send()
-                    .await
-            };
+            let mut key_attempts: Vec<(Option<String>, String, String)> = pool_inference_entries
+                .iter()
+                .filter(|p| p.provider == prov)
+                .map(|p| {
+                    let url = p
+                        .endpoint_url
+                        .clone()
+                        .filter(|u| !is_gemini && !u.trim().is_empty())
+                        .unwrap_or_else(|| base_url.clone());
+                    (Some(p.entry_id.clone()), p.secret.clone(), url)
+                })
+                .collect();
 
-            match res {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        let txt = if is_gemini {
-                            json.get("candidates")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("content"))
-                                .and_then(|c| c.get("parts"))
-                                .and_then(|p| p.get(0))
-                                .and_then(|p| p.get("text"))
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                        } else {
-                            json.get("choices")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("message"))
-                                .and_then(|m| m.get("content"))
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                        };
-                        if let Some(clean_txt) = txt.filter(|t| !t.trim().is_empty()) {
-                            chosen_provider = prov;
-                            chosen_model = mid;
-                            generated_text = Some(clean_txt);
-                            break;
+            if key_attempts.is_empty() {
+                let env_key = match prov.as_str() {
+                    "google_ai_studio" => first_env("GEMINI_API_KEY"),
+                    "nvidia_nim" => nvidia_nim_key(),
+                    "openrouter" => first_env("OPENROUTER_API_KEY"),
+                    "groq" => first_env("GROQ_API_KEY"),
+                    "cerebras" => first_env("CEREBRAS_API_KEY"),
+                    "mistral" => first_env("MISTRAL_API_KEY"),
+                    _ => None,
+                };
+                if let Some(k) = env_key {
+                    key_attempts.push((None, k, base_url.clone()));
+                }
+            }
+
+            if key_attempts.is_empty() {
+                continue;
+            }
+
+            for (entry_id_opt, key, url) in key_attempts {
+                let res = if is_gemini {
+                    client
+                        .post(&url)
+                        .header("x-goog-api-key", key.trim())
+                        .json(&serde_json::json!({
+                            "contents": [{ "parts": [{ "text": &prompt }] }]
+                        }))
+                        .send()
+                        .await
+                } else {
+                    client
+                        .post(&url)
+                        .bearer_auth(key.trim())
+                        .json(&serde_json::json!({
+                            "model": mid,
+                            "messages": [{ "role": "user", "content": &prompt }],
+                            "max_tokens": 350
+                        }))
+                        .send()
+                        .await
+                };
+
+                match res {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            let txt = if is_gemini {
+                                json.get("candidates")
+                                    .and_then(|c| c.get(0))
+                                    .and_then(|c| c.get("content"))
+                                    .and_then(|c| c.get("parts"))
+                                    .and_then(|p| p.get(0))
+                                    .and_then(|p| p.get("text"))
+                                    .and_then(|t| t.as_str())
+                                    .map(str::to_string)
+                            } else {
+                                json.get("choices")
+                                    .and_then(|c| c.get(0))
+                                    .and_then(|c| c.get("message"))
+                                    .and_then(|m| m.get("content"))
+                                    .and_then(|t| t.as_str())
+                                    .map(str::to_string)
+                            };
+                            if let Some(clean_txt) = txt.filter(|t| !t.trim().is_empty()) {
+                                if let Some(eid) = entry_id_opt.as_deref() {
+                                    mark_pool_entry_outcome(pool, eid, "ok", "Proposal generated").await;
+                                }
+                                chosen_provider = prov;
+                                chosen_model = mid;
+                                generated_text = Some(clean_txt);
+                                break 'cand_loop;
+                            }
                         }
                     }
-                }
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    diag_notes.push(format!("{prov} ({mid}) HTTP {code}"));
-                    if code == 404 || code == 410 {
-                        let _ = sqlx::query(
-                            "UPDATE provider_models SET is_active = FALSE, deprecated_at = NOW() WHERE provider = $1 AND model_id = $2",
-                        )
-                        .bind(&prov)
-                        .bind(&mid)
-                        .execute(pool)
-                        .await;
-                    } else if code == 429 {
-                        let _ = sqlx::query(
-                            "UPDATE provider_models SET cooldown_until = NOW() + INTERVAL '5 minutes' WHERE provider = $1 AND model_id = $2",
-                        )
-                        .bind(&prov)
-                        .bind(&mid)
-                        .execute(pool)
-                        .await;
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        diag_notes.push(format!("{prov} ({mid}) HTTP {code}"));
+                        if let Some(eid) = entry_id_opt.as_deref() {
+                            let outcome = if code == 429 {
+                                "rate_limited"
+                            } else if code == 402 {
+                                "exhausted"
+                            } else if code == 401 || code == 403 {
+                                "offline"
+                            } else {
+                                "rate_limited"
+                            };
+                            mark_pool_entry_outcome(pool, eid, outcome, &format!("HTTP {code}")).await;
+                        }
+                        if code == 404 || code == 410 {
+                            let _ = sqlx::query(
+                                "UPDATE provider_models SET is_active = FALSE, deprecated_at = NOW() WHERE provider = $1 AND model_id = $2",
+                            )
+                            .bind(&prov)
+                            .bind(&mid)
+                            .execute(pool)
+                            .await;
+                            continue 'cand_loop;
+                        } else if code == 429 {
+                            let _ = sqlx::query(
+                                "UPDATE provider_models SET cooldown_until = NOW() + INTERVAL '5 minutes' WHERE provider = $1 AND model_id = $2",
+                            )
+                            .bind(&prov)
+                            .bind(&mid)
+                            .execute(pool)
+                            .await;
+                        }
                     }
-                }
-                Err(e) => {
-                    diag_notes.push(format!("{prov} ({mid}) request error: {e}"));
-                    continue;
+                    Err(e) => {
+                        diag_notes.push(format!("{prov} ({mid}) request error: {e}"));
+                        if let Some(eid) = entry_id_opt.as_deref() {
+                            mark_pool_entry_outcome(pool, eid, "offline", &e.to_string()).await;
+                        }
+                    }
                 }
             }
         }
@@ -4183,6 +4227,188 @@ pub async fn api_cms_dependabot_action(
         "runId": run_id,
         "htmlUrl": html_url,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiblingBootstrapBody {
+    pub author_email: String,
+    pub account_label: Option<String>,
+    pub client_host: Option<String>,
+    pub hub_token: Option<String>,
+}
+
+fn sha256_const_eq(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    let mut diff: u8 = 0;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub async fn api_cms_sibling_bootstrap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OptionalPrimaryAuthUser(user_opt): OptionalPrimaryAuthUser,
+    Json(body): Json<SiblingBootstrapBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let is_admin_session = user_opt.as_ref().is_some_and(|u| u.is_admin);
+    let candidate_token = headers
+        .get("x-exonovel-hub-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            body.hub_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let token_authorized = candidate_token.as_deref().is_some_and(|tok| {
+        ["EXONOVEL_HUB_TOKEN", "ADMIN_PASSCODE"]
+            .into_iter()
+            .filter_map(first_env)
+            .any(|expected| sha256_const_eq(tok, &expected))
+    });
+
+    if !is_admin_session && !token_authorized {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "Valid EXONOVEL_HUB_TOKEN, ADMIN_PASSCODE, or admin session is required.",
+            })),
+        ));
+    }
+
+    let author_email = body.author_email.trim().to_ascii_lowercase();
+    if author_email.is_empty() || !author_email.contains('@') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "authorEmail must be a valid email address." })),
+        ));
+    }
+
+    let Some(pool_handle) = state.writer_db().await else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Database unavailable." })),
+        ));
+    };
+    let pool = &pool_handle;
+
+    let siblings = upsert_and_list_siblings(
+        pool,
+        &author_email,
+        body.account_label.as_deref(),
+        body.client_host.as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+
+    let mut env_map = serde_json::Map::new();
+    for var_name in [
+        "DATABASE_URL",
+        "DATABASE_URL_UNPOOLED",
+        "DATABASE_URL_BACKUP",
+        "DATABASE_URL_BACKUP_UNPOOLED",
+        "DATABASE_MIGRATION_URL_BACKUP",
+        "DATABASE_MIGRATION_URL",
+        "NEON_PROJECT_ID",
+        "NEON_PROJECT_ID_BACKUP",
+        "NEON_API_KEY_BACKUP",
+        "NEON_AUTH_BASE_URL",
+        "NEON_AUTH_BASE_URL_BACKUP",
+        "NEON_AUTH_JWKS_URL",
+        "NEON_AUTH_JWKS_URL_BACKUP",
+        "NEON_PIN_WRITER",
+        "GITHUB_PAT",
+        "GITHUB_TOKEN",
+        "EXONOVEL_GITHUB_REPO",
+        "BREVO_SMTP_KEY",
+        "OPENCODE_API_KEY",
+        "NVIDIA_NIM_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "CEREBRAS_API_KEY",
+        "MISTRAL_API_KEY",
+        "DID_KEY_ENCRYPTION_SECRET",
+        "ADMIN_PASSCODE",
+        "ADMIN_SESSION_SECRET",
+        "SESSION_SIGNING_SECRET",
+        "EXONOVEL_HUB_TOKEN",
+        "EXONOVEL_HUB_URL",
+    ] {
+        if let Some(val) = first_env(var_name) {
+            env_map.insert(var_name.to_string(), serde_json::Value::String(val));
+        }
+    }
+    env_map.insert(
+        "EXONOVEL_SESSION_AUTHOR".to_string(),
+        serde_json::Value::String(author_email.clone()),
+    );
+
+    let mut inference_pool = list_provider_pool_secrets(pool, "inference", None).await;
+    let email_pool = list_provider_pool_secrets(pool, "email", None).await;
+    inference_pool.extend(email_pool);
+    for entry in inference_pool {
+        let key_opt = match entry.provider.as_str() {
+            "opencode" => Some("OPENCODE_API_KEY"),
+            "nvidia_nim" => Some("NVIDIA_NIM_API_KEY"),
+            "openrouter" => Some("OPENROUTER_API_KEY"),
+            "google_ai_studio" => Some("GEMINI_API_KEY"),
+            "groq" => Some("GROQ_API_KEY"),
+            "cerebras" => Some("CEREBRAS_API_KEY"),
+            "mistral" => Some("MISTRAL_API_KEY"),
+            "brevo" => Some("BREVO_SMTP_KEY"),
+            _ => None,
+        };
+        if let Some(env_key) = key_opt {
+            if !env_map.contains_key(env_key) {
+                env_map.insert(
+                    env_key.to_string(),
+                    serde_json::Value::String(entry.secret),
+                );
+            }
+        }
+    }
+
+    let hub_url = first_env("EXONOVEL_HUB_URL")
+        .unwrap_or_else(|| "https://exonovel.exosystems.net".to_string());
+
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "hubUrl": hub_url,
+        "authorEmail": author_email,
+        "env": env_map,
+        "siblings": siblings,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
 }
 
 #[cfg(test)]

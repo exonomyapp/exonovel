@@ -271,6 +271,7 @@ pub fn spawn_pg_listener(bus: LiveBus, db_router: Option<crate::db::DualNeonRout
                     if let Err(err) = listener.listen("exonovel_live").await {
                         eprintln!("PgListener listen warning: {err}");
                     } else {
+                        let _ = listener.listen("exo_repl_wake").await;
                         backoff_secs = 2;
                         loop {
                             if !bus.has_active_sse_clients() {
@@ -293,7 +294,21 @@ pub fn spawn_pg_listener(bus: LiveBus, db_router: Option<crate::db::DualNeonRout
                                 }
                                 recv_res = listener.recv() => match recv_res {
                                     Ok(notification) => {
-                                        if let Ok(ev) =
+                                        if notification.channel() == "exo_repl_wake" {
+                                            bus.publish_event(LivePatchEvent {
+                                                seq: 0,
+                                                scope_did: "authorized".to_string(),
+                                                entity_kind: "replication".to_string(),
+                                                entity_id: "peer_wake".to_string(),
+                                                op: "update".to_string(),
+                                                changed_fields: vec!["peerSync".to_string()],
+                                                payload: serde_json::json!({
+                                                    "source": notification.payload(),
+                                                }),
+                                                origin: "cloud".to_string(),
+                                                emitted_at_ms: 0,
+                                            });
+                                        } else if let Ok(ev) =
                                             serde_json::from_str::<LivePatchEvent>(notification.payload())
                                         {
                                             bus.publish_event(ev);

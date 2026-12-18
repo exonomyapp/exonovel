@@ -1,29 +1,28 @@
-# 002-009. Unconditional Cutover to Replacement Neon Database Without Primary Dependency
+# 002-009. Selectable Active Writer Cutover & Non-Retiring Peer Operation
 
 Date: 2026-12-18
 Status: Accepted
 Parent: [002-data](../002-data.md)
-Related: [002-001](001-neon.md), [002-007](007-neon-failover.md)
+Related: [002-001](001-neon.md), [002-007](007-neon-failover.md), [002-008](008-key-pool.md), [002-010](010-peer-pool-sync.md)
 
 ## Context
 
-ExoNovel persisted its relational state, Better Auth schema, DBOS workflows, and Sync Console operational history on a legacy Neon instance (`curly-pine-66858617`) while provisioning a replacement Neon instance (`frosty-smoke-40063762`, branch `main`) under `NEON_API_KEY_BACKUP` and `DATABASE_URL_BACKUP`. Retaining any runtime dependency, fallback read balancing, startup API verification, or billing-cycle failover condition on the legacy Primary risks application downtime, stale read inconsistency, and Better Auth disruption whenever access to the legacy Primary expires or terminates.
+ExoNovel migrated active production traffic onto the secondary Neon project (`frosty-smoke-40063762`, branch `main`, configured via `NEON_API_KEY_BACKUP`) while `curly-pine-66858617` (`NEON_API_KEY`) approached its monthly Free-plan compute allowance. An initial cutover treated `curly-pine-66858617` as permanently retired and disabled logical replication unconditionally. However, multi-peer deployments require `frosty-smoke-40063762` to serve as the selected active writer without permanently severing peer synchronization or preventing `curly-pine-66858617` and additional managed or self-hosted PostgreSQL instances from participating whenever healthy and within compute budgets.
 
 ## Options Considered
 
-1. **Retain Dual-Node Quota Threshold Switching**: Keep Primary as the nominal default and switch only while usage exceeds a percentage cap, leaving production vulnerable to stale-data reversals and outage when Primary access ends.
-2. **Unconditional Backup-First Cutover**: Treat Backup Neon (`frosty-smoke-40063762`) as the sole active writer, sole reader, sole DBOS host, and sole Better Auth issuer whenever Backup configuration is present, eliminating all runtime reliance on the legacy Primary and removing percentage-quota gating.
+1. **Permanent Single-Node Severance**: Lock ExoNovel solely onto `frosty-smoke-40063762` and disable replication permanently, losing cross-peer parity and external write propagation.
+2. **Selectable Active Writer With Peer-Pool Sync (`002-010`)**: Keep `frosty-smoke-40063762` as the explicitly selected active writer (`EXONOVEL_ACTIVE_DB_NODE="backup"`, `EXONOVEL_DB_READ_STRATEGY="writer-first"`) so ExoNovel does not idly wake standby Neon computes, while participating peers remain enrolled in data-triggered bidirectional pulsed synchronization (`002-010`) and automatic exhaustion/recovery quarantine.
 
 ## Decision
 
-Adopt **Option 2** across the ExoNovel application (`crates/server`), Sync Console / DBOS runtime (`sync-console`), and CI/CD deployment configuration (`.github/workflows/deploy.yml`):
+Adopt **Option 2** across `crates/server`, `sync-console`, and `.github/workflows/deploy.yml`:
 
-1. **Backup as Sole Active Database**: Whenever Backup Neon credentials (`NEON_API_KEY_BACKUP`, `DATABASE_URL_BACKUP`, `DATABASE_URL_BACKUP_UNPOOLED`, `DBOS_SYSTEM_DATABASE_URL_BACKUP`, or `NEON_AUTH_BASE_URL_BACKUP`) are configured and `EXONOVEL_ACTIVE_DB_NODE` is not explicitly pinned to `primary`, Backup serves 100% of writes, reads, schema migrations, `LISTEN`/`NOTIFY` streams, DBOS checkpoints, and Sync Console operations.
-2. **Zero Legacy Primary Probes or Read Splits**: While Backup is configured and reachable, startup coordinators, periodic refresh loops, health probes, and read pools neither query the Neon REST API nor open SQL or JWKS connections against the retiring Primary, preventing hangs, spurious errors, or wakeups when legacy Primary keys expire or are removed. Legacy Primary credentials serve only as a cold fallback when Backup is absent or unreachable.
-3. **Removal of Percentage Consumption Gating**: Node availability depends strictly on configuration presence, endpoint operational state, and SQL reachability rather than monthly percentage thresholds.
-4. **Auth & Deployment Independence**: Startup fallback helpers, session cookie signing defaults, and production deployment manifests prioritize Backup database and Backup Better Auth environment variables (`EXONOVEL_ACTIVE_DB_NODE=backup`, `EXONOVEL_DB_READ_STRATEGY=writer-first`), ensuring uninterrupted operation even if legacy Primary secrets are revoked or deleted.
+1. **Selected Active Writer**: `EXONOVEL_ACTIVE_DB_NODE="backup"` directs all application writes, tenant RLS transactions, DBOS workflows, and Neon Managed Auth traffic to `frosty-smoke-40063762` without running idle probes or periodic SQL health checks against `curly-pine-66858617`.
+2. **Automatic Exhaustion Quarantine & Reset Rejoin**: When `curly-pine-66858617` (or any managed peer) reaches its compute/egress ceiling or rejects connections (`423`/locked/timeout), the coordinator marks that peer `exhausted` until its provider billing `quota_reset_at` timestamp (for example monthly cycle reset) and excludes it from sync pulses without stalling ExoNovel. Lightweight metadata-only checks detect reset recovery and trigger an automatic catch-up pulse upon return.
+3. **Non-Blocking Data-Triggered Peer Sync (`002-010`)**: While both peers are online and within budget, external writes on any peer trigger an ephemeral `dblink` `NOTIFY` wake pulse to run a short catch-up cycle (`origin = 'none'` + sequence `setval` + immediate `DISABLE`), keeping continuous replication connections closed.
 
 ## Consequences
 
-- Loss of access, suspension, deletion, or billing reset of the legacy Primary Neon instance cannot degrade ExoNovel authentication, web persistence, Sync Console sync, or DBOS shared memory.
-- Logical replication subscriptions from the legacy Primary remain disabled so Backup operates cleanly as a standalone authoritative primary database.
+- ExoNovel operates without interruption on `frosty-smoke-40063762` even while `curly-pine-66858617` is suspended or exhausted.
+- External writes to `curly-pine-66858617` and additional Neon, managed, or self-hosted PostgreSQL peers synchronize cleanly whenever those peers are within budget and responsive.

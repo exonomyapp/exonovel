@@ -1056,6 +1056,7 @@ async fn resolve_neon_branch_info(
     }
 }
 
+#[derive(Clone)]
 struct DualNeonNodeRuntime {
     pooled_url: Option<String>,
     unpooled_url: Option<String>,
@@ -1083,6 +1084,7 @@ struct DualNeonState {
     backup: DualNeonNodeRuntime,
     decision: DualNeonRoutingDecision,
     last_checked: Option<Instant>,
+    last_primary_meta_probe: Option<Instant>,
 }
 
 struct DualNeonRouterInner {
@@ -1158,6 +1160,7 @@ impl DualNeonRouter {
                     ),
                     decision: initial_decision,
                     last_checked: None,
+                    last_primary_meta_probe: None,
                 }),
                 refresh_lock: Mutex::new(()),
                 invalidated: AtomicBool::new(false),
@@ -1398,6 +1401,8 @@ impl DualNeonRouter {
         let (
             has_initialized,
             prev_writer,
+            prev_primary,
+            p_last_meta_probe,
             p_pooled,
             p_unpooled,
             p_auth_base,
@@ -1413,6 +1418,8 @@ impl DualNeonRouter {
             (
                 guard.last_checked.is_some(),
                 guard.decision.active_writer,
+                guard.primary.clone(),
+                guard.last_primary_meta_probe,
                 guard.primary.pooled_url.clone(),
                 guard.primary.unpooled_url.clone(),
                 guard.primary.auth_base_url.clone(),
@@ -1431,7 +1438,7 @@ impl DualNeonRouter {
         let backup_cfg = load_node_config(NeonNodeRole::Backup);
         let primary_cfg = load_node_config(NeonNodeRole::Primary);
 
-        let (next_primary, next_backup, b_meta_ok, routing_base_writer) =
+        let (next_primary, next_backup, b_meta_ok, routing_base_writer, next_primary_meta_probe) =
             if backup_cfg.configured && !matches!(pin_override, Some(NeonNodeRole::Primary)) {
                 let (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended) = self
                     .evaluate_node_metadata(
@@ -1444,17 +1451,37 @@ impl DualNeonRouter {
                     )
                     .await;
                 let backup_ok = Self::probe_node_sql(&mut next_backup, b_suspended).await;
-                let next_primary = if backup_ok && next_backup.status.is_eligible() {
-                    // Backup is healthy: never call Primary Neon API or SQL while Backup is sole active database.
-                    let mut retired = DualNeonNodeRuntime::new(
-                        NeonNodeRole::Primary,
-                        primary_cfg.configured,
-                        configured_cu_cap_hours(),
-                        configured_transfer_cap_gb(),
-                    );
-                    retired.status.reachable = false;
-                    retired.status.within_budget = false;
-                    retired
+                let (next_primary, meta_probe_ts) = if backup_ok && next_backup.status.is_eligible()
+                {
+                    if primary_cfg.configured
+                        && p_last_meta_probe
+                            .map_or(true, |t| t.elapsed() >= Duration::from_secs(1800))
+                    {
+                        // Metadata-only check via Neon REST API (zero SQL wake) every 30 min to detect quota recovery.
+                        let (p_rt, _, _, _) = self
+                            .evaluate_node_metadata(
+                                NeonNodeRole::Primary,
+                                p_pooled,
+                                p_unpooled,
+                                p_auth_base,
+                                p_auth_jwks,
+                                p_pool,
+                            )
+                            .await;
+                        (p_rt, Some(Instant::now()))
+                    } else if primary_cfg.configured {
+                        (prev_primary, p_last_meta_probe)
+                    } else {
+                        (
+                            DualNeonNodeRuntime::new(
+                                NeonNodeRole::Primary,
+                                false,
+                                configured_cu_cap_hours(),
+                                configured_transfer_cap_gb(),
+                            ),
+                            p_last_meta_probe,
+                        )
+                    }
                 } else {
                     let (mut p_rt, _p_api_cfg, _p_meta_ok, p_suspended) = self
                         .evaluate_node_metadata(
@@ -1469,9 +1496,15 @@ impl DualNeonRouter {
                     if p_rt.status.configured && !p_suspended {
                         Self::probe_node_sql(&mut p_rt, p_suspended).await;
                     }
-                    p_rt
+                    (p_rt, Some(Instant::now()))
                 };
-                (next_primary, next_backup, b_meta_ok, NeonNodeRole::Backup)
+                (
+                    next_primary,
+                    next_backup,
+                    b_meta_ok,
+                    NeonNodeRole::Backup,
+                    meta_probe_ts,
+                )
             } else {
                 let (
                     (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
@@ -1511,7 +1544,13 @@ impl DualNeonRouter {
                     &next_backup.status,
                     b_meta_ok,
                 );
-                (next_primary, next_backup, b_meta_ok, base_writer)
+                (
+                    next_primary,
+                    next_backup,
+                    b_meta_ok,
+                    base_writer,
+                    Some(Instant::now()),
+                )
             };
 
         let _ = b_meta_ok;
@@ -1535,6 +1574,7 @@ impl DualNeonRouter {
             guard.backup = next_backup;
             guard.decision = decision;
             guard.last_checked = Some(Instant::now());
+            guard.last_primary_meta_probe = next_primary_meta_probe;
         }
 
         if writer_switched || (!has_initialized && next_writer == NeonNodeRole::Backup) {
@@ -5597,6 +5637,11 @@ pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
                         EXECUTE 'GRANT USAGE ON SCHEMA public TO {runtime_role}';
                         EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {runtime_role}';
                         EXECUTE 'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {runtime_role}';
+                        BEGIN
+                            EXECUTE format('GRANT {runtime_role} TO %I WITH SET TRUE', current_user);
+                        EXCEPTION WHEN OTHERS THEN
+                            NULL;
+                        END;
                     END IF;
                 END $$;
                 "#
@@ -5606,6 +5651,299 @@ pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
     }
 
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct PoolSecretCandidate {
+    pub entry_id: String,
+    pub service_kind: String,
+    pub provider: String,
+    pub label: String,
+    pub endpoint_url: Option<String>,
+    pub secret: String,
+    pub priority: i32,
+}
+
+fn pool_wrapping_key_bytes() -> [u8; 32] {
+    let explicit = [
+        "DID_KEY_ENCRYPTION_SECRET",
+        "ADMIN_SESSION_SECRET",
+        "SESSION_SIGNING_SECRET",
+        "GITHUB_PAT",
+        "ADMIN_PASSCODE",
+    ]
+    .into_iter()
+    .find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+    .unwrap_or_else(|| "exonovel-local-pool-fallback-key".to_string());
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("exonovel-pool-v1:{explicit}").as_bytes());
+    hasher.finalize().into()
+}
+
+pub fn decrypt_pool_secret(secret_ref: Option<&str>) -> Option<String> {
+    let raw = secret_ref.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(var_name) = raw.strip_prefix("env:") {
+        let var_trimmed = var_name.trim();
+        if var_trimmed.is_empty() {
+            return None;
+        }
+        return std::env::var(var_trimmed)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+    }
+    if let Some(payload) = raw.strip_prefix("enc:v1:") {
+        let parts: Vec<&str> = payload.split(':').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let iv_bytes = B64.decode(parts[0]).ok()?;
+        let tag_bytes = B64.decode(parts[1]).ok()?;
+        let ct_bytes = B64.decode(parts[2]).ok()?;
+        let iv_arr: [u8; 12] = iv_bytes.try_into().ok()?;
+        let mut combined = Vec::with_capacity(ct_bytes.len() + tag_bytes.len());
+        combined.extend_from_slice(&ct_bytes);
+        combined.extend_from_slice(&tag_bytes);
+        let key = pool_wrapping_key_bytes();
+        let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+        let plain = cipher
+            .decrypt(aes_gcm::Nonce::from_slice(&iv_arr), combined.as_slice())
+            .ok()?;
+        return String::from_utf8(plain)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    None
+}
+
+pub async fn list_provider_pool_secrets(
+    pool: &PgPool,
+    service_kind: &str,
+    provider_opt: Option<&str>,
+) -> Vec<PoolSecretCandidate> {
+    let rows = sqlx::query(
+        r#"
+        SELECT entry_id, service_kind, provider, label, endpoint_url, secret_ref, priority
+        FROM sync_console.provider_pool
+        WHERE service_kind = $1
+          AND enabled = TRUE
+          AND status = 'healthy'
+          AND (cooldown_until IS NULL OR cooldown_until <= NOW())
+        ORDER BY priority ASC, failure_count ASC, last_used_at ASC NULLS FIRST, created_at ASC
+        "#,
+    )
+    .bind(service_kind.trim())
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let prov_filter = provider_opt.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for r in rows {
+        let provider: String = r.try_get("provider").unwrap_or_default();
+        if let Some(pf) = prov_filter {
+            if provider != pf {
+                continue;
+            }
+        }
+        let secret_ref: Option<String> = r.try_get("secret_ref").ok().flatten();
+        let Some(secret) = decrypt_pool_secret(secret_ref.as_deref()) else {
+            continue;
+        };
+        out.push(PoolSecretCandidate {
+            entry_id: r.try_get("entry_id").unwrap_or_default(),
+            service_kind: r.try_get("service_kind").unwrap_or_default(),
+            provider,
+            label: r.try_get("label").unwrap_or_default(),
+            endpoint_url: r.try_get("endpoint_url").ok().flatten(),
+            secret,
+            priority: r.try_get("priority").unwrap_or(100),
+        });
+    }
+    out
+}
+
+pub async fn mark_pool_entry_outcome(pool: &PgPool, entry_id: &str, outcome: &str, reason: &str) {
+    let eid = entry_id.trim();
+    if eid.is_empty() {
+        return;
+    }
+    let clean_reason: String = reason.trim().chars().take(500).collect();
+    let (sql, to_status) = match outcome.trim() {
+        "ok" => (
+            r#"
+            UPDATE sync_console.provider_pool
+            SET status = 'healthy',
+                cooldown_until = NULL,
+                next_probe_at = NULL,
+                failure_count = 0,
+                last_error = NULL,
+                last_used_at = NOW(),
+                last_success_at = NOW(),
+                last_checked_at = NOW(),
+                updated_at = NOW()
+            WHERE entry_id = $1
+            "#,
+            "healthy",
+        ),
+        "rate_limited" => (
+            r#"
+            UPDATE sync_console.provider_pool
+            SET status = 'rate_limited',
+                cooldown_until = NOW() + INTERVAL '5 minutes',
+                next_probe_at = NOW() + INTERVAL '5 minutes',
+                failure_count = failure_count + 1,
+                last_error = NULLIF($2, ''),
+                last_used_at = NOW(),
+                last_checked_at = NOW(),
+                updated_at = NOW()
+            WHERE entry_id = $1
+            "#,
+            "rate_limited",
+        ),
+        "exhausted" => (
+            r#"
+            UPDATE sync_console.provider_pool
+            SET status = 'exhausted',
+                cooldown_until = NOW() + INTERVAL '1 hour',
+                next_probe_at = NOW() + INTERVAL '1 hour',
+                quota_reset_at = COALESCE(quota_reset_at, NOW() + INTERVAL '1 hour'),
+                failure_count = failure_count + 1,
+                last_error = NULLIF($2, ''),
+                last_used_at = NOW(),
+                last_checked_at = NOW(),
+                updated_at = NOW()
+            WHERE entry_id = $1
+            "#,
+            "exhausted",
+        ),
+        _ => (
+            r#"
+            UPDATE sync_console.provider_pool
+            SET status = 'offline',
+                cooldown_until = NOW() + INTERVAL '5 minutes',
+                next_probe_at = NOW() + INTERVAL '5 minutes',
+                failure_count = failure_count + 1,
+                last_error = NULLIF($2, ''),
+                last_used_at = NOW(),
+                last_checked_at = NOW(),
+                updated_at = NOW()
+            WHERE entry_id = $1
+            "#,
+            "offline",
+        ),
+    };
+
+    if to_status == "healthy" {
+        let _ = sqlx::query(sql).bind(eid).execute(pool).await;
+    } else {
+        let _ = sqlx::query(sql).bind(eid).bind(&clean_reason).execute(pool).await;
+    }
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, to_status, detail)
+        VALUES ($1, 'outcome', $2, NULLIF($3, ''))
+        "#,
+    )
+    .bind(eid)
+    .bind(to_status)
+    .bind(&clean_reason)
+    .execute(pool)
+    .await;
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiblingAccountRow {
+    pub author_email: String,
+    pub account_label: Option<String>,
+    pub client_host: Option<String>,
+    pub last_onboarded_at: String,
+}
+
+pub async fn upsert_and_list_siblings(
+    pool: &PgPool,
+    author_email: &str,
+    account_label: Option<&str>,
+    client_host: Option<&str>,
+) -> Result<Vec<SiblingAccountRow>, String> {
+    let email = author_email.trim().to_ascii_lowercase();
+    if email.is_empty() || !email.contains('@') {
+        return Err("Valid authorEmail is required.".to_string());
+    }
+
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS sync_console")
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS sync_console.sibling_accounts (
+            author_email TEXT PRIMARY KEY,
+            account_label TEXT,
+            client_host TEXT,
+            last_onboarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let label_opt = account_label.map(str::trim).filter(|s| !s.is_empty());
+    let host_opt = client_host.map(str::trim).filter(|s| !s.is_empty());
+
+    sqlx::query(
+        r#"
+        INSERT INTO sync_console.sibling_accounts (
+            author_email, account_label, client_host, last_onboarded_at
+        )
+        VALUES ($1, $2, $3, NOW())
+        ON CONFLICT (author_email) DO UPDATE SET
+            account_label = COALESCE(EXCLUDED.account_label, sync_console.sibling_accounts.account_label),
+            client_host = COALESCE(EXCLUDED.client_host, sync_console.sibling_accounts.client_host),
+            last_onboarded_at = NOW()
+        "#,
+    )
+    .bind(&email)
+    .bind(label_opt)
+    .bind(host_opt)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT author_email, account_label, client_host, last_onboarded_at::TEXT AS onboarded_text
+        FROM sync_console.sibling_accounts
+        ORDER BY last_onboarded_at DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| SiblingAccountRow {
+            author_email: r.try_get("author_email").unwrap_or_default(),
+            account_label: r.try_get("account_label").ok().flatten(),
+            client_host: r.try_get("client_host").ok().flatten(),
+            last_onboarded_at: r.try_get("onboarded_text").unwrap_or_default(),
+        })
+        .collect())
 }
 
 #[cfg(test)]

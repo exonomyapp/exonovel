@@ -1,0 +1,1215 @@
+import crypto from 'node:crypto';
+import type { Pool, QueryResult } from 'pg';
+import { getSyncNeonPool } from './neonDb.ts';
+
+export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth';
+export type PoolEntryStatus =
+  | 'healthy'
+  | 'rate_limited'
+  | 'exhausted'
+  | 'offline'
+  | 'disabled';
+
+export interface ProviderPoolEntryPublic {
+  entryId: string;
+  serviceKind: PoolServiceKind;
+  provider: string;
+  label: string;
+  roleOrTier: string | null;
+  priority: number;
+  enabled: boolean;
+  status: PoolEntryStatus;
+  secretPreview: string | null;
+  secretSource: 'env' | 'encrypted' | 'none';
+  endpointUrl: string | null;
+  metadata: Record<string, unknown>;
+  usageRatio: number | null;
+  quotaResetAt: string | null;
+  cooldownUntil: string | null;
+  nextProbeAt: string | null;
+  failureCount: number;
+  lastError: string | null;
+  lastUsedAt: string | null;
+  lastSuccessAt: string | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AcquiredPoolCredential {
+  entryId: string;
+  serviceKind: PoolServiceKind;
+  provider: string;
+  label: string;
+  roleOrTier: string | null;
+  endpointUrl: string | null;
+  metadata: Record<string, unknown>;
+  secret: string | null;
+  envVarName: string | null;
+}
+
+let poolSchemaReady = false;
+let seedCompleted = false;
+
+interface QueryRunner {
+  query: <T extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    values?: unknown[]
+  ) => Promise<QueryResult<T>>;
+}
+
+function getPoolWrappingKey(): Buffer {
+  const explicit =
+    process.env.DID_KEY_ENCRYPTION_SECRET?.trim() ||
+    process.env.ADMIN_SESSION_SECRET?.trim() ||
+    process.env.SESSION_SIGNING_SECRET?.trim() ||
+    process.env.GITHUB_PAT?.trim() ||
+    process.env.ADMIN_PASSCODE?.trim() ||
+    'exonovel-local-pool-fallback-key';
+  return crypto.createHash('sha256').update(`exonovel-pool-v1:${explicit}`).digest();
+}
+
+export function encryptPoolSecret(plaintext: string): string {
+  const key = getPoolWrappingKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+export function decryptPoolSecret(secretRef: string | null | undefined): {
+  secret: string | null;
+  envVarName: string | null;
+  source: 'env' | 'encrypted' | 'none';
+} {
+  const raw = (secretRef || '').trim();
+  if (!raw) {
+    return { secret: null, envVarName: null, source: 'none' };
+  }
+  if (raw.startsWith('env:')) {
+    const varName = raw.slice(4).trim();
+    const val = varName ? (process.env[varName] || '').trim() : '';
+    return {
+      secret: val || null,
+      envVarName: varName || null,
+      source: 'env',
+    };
+  }
+  if (raw.startsWith('enc:v1:')) {
+    const parts = raw.slice(7).split(':');
+    if (parts.length === 3) {
+      try {
+        const key = getPoolWrappingKey();
+        const iv = Buffer.from(parts[0], 'base64');
+        const tag = Buffer.from(parts[1], 'base64');
+        const data = Buffer.from(parts[2], 'base64');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAuthTag(tag);
+        const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+        return { secret: plain, envVarName: null, source: 'encrypted' };
+      } catch {
+        return { secret: null, envVarName: null, source: 'encrypted' };
+      }
+    }
+  }
+  return { secret: null, envVarName: null, source: 'none' };
+}
+
+export function maskSecretPreview(secret: string | null | undefined, envVarName?: string | null): string | null {
+  const clean = (secret || '').trim();
+  if (clean.length >= 4) {
+    return `****${clean.slice(-4)}`;
+  }
+  if (envVarName) {
+    return `env:${envVarName}`;
+  }
+  return null;
+}
+
+export async function ensureProviderPoolSchema(db: QueryRunner): Promise<void> {
+  if (poolSchemaReady) return;
+  await db.query(`
+    CREATE SCHEMA IF NOT EXISTS sync_console;
+    CREATE TABLE IF NOT EXISTS sync_console.provider_pool (
+      entry_id TEXT PRIMARY KEY,
+      service_kind TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      label TEXT NOT NULL,
+      role_or_tier TEXT,
+      priority INTEGER NOT NULL DEFAULT 100,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      status TEXT NOT NULL DEFAULT 'healthy',
+      secret_ref TEXT,
+      secret_preview TEXT,
+      endpoint_url TEXT,
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      usage_ratio DOUBLE PRECISION,
+      quota_reset_at TIMESTAMPTZ,
+      cooldown_until TIMESTAMPTZ,
+      next_probe_at TIMESTAMPTZ,
+      failure_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      last_used_at TIMESTAMPTZ,
+      last_success_at TIMESTAMPTZ,
+      last_checked_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS provider_pool_lookup_idx
+      ON sync_console.provider_pool (service_kind, provider, enabled, status, priority ASC);
+    CREATE TABLE IF NOT EXISTS sync_console.provider_pool_events (
+      id BIGSERIAL PRIMARY KEY,
+      entry_id TEXT NOT NULL,
+      event_kind TEXT NOT NULL,
+      from_status TEXT,
+      to_status TEXT,
+      detail TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS provider_pool_events_idx
+      ON sync_console.provider_pool_events (entry_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS sync_console.sibling_accounts (
+      author_email TEXT PRIMARY KEY,
+      account_label TEXT,
+      client_host TEXT,
+      last_onboarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+    );
+  `);
+  poolSchemaReady = true;
+}
+
+interface EnvSeedDef {
+  entryId: string;
+  serviceKind: PoolServiceKind;
+  provider: string;
+  label: string;
+  roleOrTier: string | null;
+  priority: number;
+  envVar: string;
+  endpointUrl: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+function collectEnvSeeds(): EnvSeedDef[] {
+  const seeds: EnvSeedDef[] = [];
+
+  if (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP?.trim()) {
+    seeds.push({
+      entryId: 'db:neon:backup',
+      serviceKind: 'database',
+      provider: 'neon',
+      label: 'Backup Neon (Active Writer)',
+      roleOrTier: 'backup',
+      priority: 10,
+      envVar: process.env.NEON_API_KEY_BACKUP?.trim()
+        ? 'NEON_API_KEY_BACKUP'
+        : 'DATABASE_URL_BACKUP',
+      endpointUrl: process.env.NEON_AUTH_BASE_URL_BACKUP?.trim() || null,
+      metadata: { nodeRole: 'backup', managedType: 'neon', defaultActive: true },
+    });
+  }
+
+  if (process.env.NEON_API_KEY?.trim() || process.env.DATABASE_URL?.trim()) {
+    seeds.push({
+      entryId: 'db:neon:primary',
+      serviceKind: 'database',
+      provider: 'neon',
+      label: 'Primary Neon (Peer)',
+      roleOrTier: 'primary',
+      priority: 20,
+      envVar: process.env.NEON_API_KEY?.trim() ? 'NEON_API_KEY' : 'DATABASE_URL',
+      endpointUrl: process.env.NEON_AUTH_BASE_URL?.trim() || null,
+      metadata: { nodeRole: 'primary', managedType: 'neon', defaultActive: false },
+    });
+  }
+
+  const inferenceSpecs: Array<{
+    provider: string;
+    label: string;
+    roleOrTier: string;
+    endpointUrl: string;
+    vars: string[];
+  }> = [
+    {
+      provider: 'opencode',
+      label: 'OpenCode CLI / Gateway',
+      roleOrTier: 'L/M/S',
+      endpointUrl: 'https://opencode.ai/zen/v1',
+      vars: ['OPENCODE_API_KEY', 'OPENCODE_API_KEY_1', 'OPENCODE_API_KEY_2', 'OPENCODE_API_KEY_3', 'OPENCODE_API_KEY_4', 'OPENCODE_API_KEY_5'],
+    },
+    {
+      provider: 'nvidia_nim',
+      label: 'NVIDIA NIM Inference',
+      roleOrTier: 'L/M',
+      endpointUrl: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      vars: ['NVIDIA_NIM_API_KEY', 'NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY_2', 'NVIDIA_NIM_API_KEY_3'],
+    },
+    {
+      provider: 'openrouter',
+      label: 'OpenRouter Inference',
+      roleOrTier: 'L/M/S',
+      endpointUrl: 'https://openrouter.ai/api/v1/chat/completions',
+      vars: ['OPENROUTER_API_KEY', 'OPENROUTER_API_KEY_2', 'OPENROUTER_API_KEY_3'],
+    },
+    {
+      provider: 'google_ai_studio',
+      label: 'Google AI Studio Gemini',
+      roleOrTier: 'L/M',
+      endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      vars: ['GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3'],
+    },
+    {
+      provider: 'groq',
+      label: 'Groq Inference',
+      roleOrTier: 'S/M',
+      endpointUrl: 'https://api.groq.com/openai/v1/chat/completions',
+      vars: ['GROQ_API_KEY', 'GROQ_API_KEY_2'],
+    },
+    {
+      provider: 'cerebras',
+      label: 'Cerebras Inference',
+      roleOrTier: 'S/M',
+      endpointUrl: 'https://api.cerebras.ai/v1/chat/completions',
+      vars: ['CEREBRAS_API_KEY', 'CEREBRAS_API_KEY_2'],
+    },
+    {
+      provider: 'mistral',
+      label: 'Mistral AI Inference',
+      roleOrTier: 'M',
+      endpointUrl: 'https://api.mistral.ai/v1/chat/completions',
+      vars: ['MISTRAL_API_KEY', 'MISTRAL_API_KEY_2'],
+    },
+  ];
+
+  for (const spec of inferenceSpecs) {
+    spec.vars.forEach((envVar, idx) => {
+      const val = (process.env[envVar] || '').trim();
+      if (!val) return;
+      seeds.push({
+        entryId: `inf:${spec.provider}:${envVar.toLowerCase()}`,
+        serviceKind: 'inference',
+        provider: spec.provider,
+        label: idx === 0 ? spec.label : `${spec.label} (#${idx + 1})`,
+        roleOrTier: spec.roleOrTier,
+        priority: 20 + idx * 10,
+        envVar,
+        endpointUrl: spec.endpointUrl,
+        metadata: { envVar },
+      });
+    });
+  }
+
+  // OpenCode built-in zero-key Zen Free channel works even without an API key
+  seeds.push({
+    entryId: 'inf:opencode:zen-free',
+    serviceKind: 'inference',
+    provider: 'opencode',
+    label: 'OpenCode Zen Free (No-Key)',
+    roleOrTier: 'L/M/S',
+    priority: 100,
+    envVar: '',
+    endpointUrl: 'https://opencode.ai/zen/v1',
+    metadata: { keylessFree: true },
+  });
+
+  if (process.env.BREVO_SMTP_KEY?.trim()) {
+    seeds.push({
+      entryId: 'email:brevo:smtp-main',
+      serviceKind: 'email',
+      provider: 'brevo',
+      label: 'Brevo Auth SMTP Relay',
+      roleOrTier: 'smtp',
+      priority: 10,
+      envVar: 'BREVO_SMTP_KEY',
+      endpointUrl: 'smtp-relay.brevo.com:587',
+      metadata: {
+        username: 'b9ff03001@smtp-brevo.com',
+        senderEmail: process.env.BREVO_SENDER_NOREPLY_EMAIL?.trim() || 'noreply@exosystems.net',
+        senderName: process.env.BREVO_SENDER_NOREPLY_NAME?.trim() || 'Exosystems',
+      },
+    });
+  }
+
+  if (process.env.BREVO_API_KEY?.trim()) {
+    seeds.push({
+      entryId: 'email:brevo:api-main',
+      serviceKind: 'email',
+      provider: 'brevo',
+      label: 'Brevo Transactional REST API',
+      roleOrTier: 'rest',
+      priority: 10,
+      envVar: 'BREVO_API_KEY',
+      endpointUrl: 'https://api.brevo.com/v3/smtp/email',
+      metadata: { senderDomain: 'exosystems.net' },
+    });
+  }
+
+  if (process.env.GOOGLE_OAUTH_CLIENT_ID?.trim()) {
+    seeds.push({
+      entryId: 'oauth:google:main',
+      serviceKind: 'oauth',
+      provider: 'google',
+      label: 'Google OAuth 2.0 Web Client',
+      roleOrTier: 'sso',
+      priority: 10,
+      envVar: 'GOOGLE_OAUTH_CLIENT_SECRET',
+      endpointUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+      metadata: {
+        clientId: process.env.GOOGLE_OAUTH_CLIENT_ID.trim(),
+        gatewayCallbackUri: 'https://exonovel.exosystems.net/api/oauth/google/callback',
+      },
+    });
+  }
+
+  return seeds;
+}
+
+export async function ensureSeededProviderPool(db?: QueryRunner | null): Promise<void> {
+  const runner = db ?? (await getSyncNeonPool());
+  if (!runner) return;
+  await ensureProviderPoolSchema(runner);
+  if (seedCompleted) return;
+
+  const seeds = collectEnvSeeds();
+  for (const s of seeds) {
+    const rawVal = s.envVar ? (process.env[s.envVar] || '').trim() : '';
+    const secretRef = s.envVar ? `env:${s.envVar}` : null;
+    const preview = maskSecretPreview(rawVal, s.envVar || null);
+    await runner.query(
+      `INSERT INTO sync_console.provider_pool (
+         entry_id, service_kind, provider, label, role_or_tier, priority,
+         enabled, status, secret_ref, secret_preview, endpoint_url, metadata
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, TRUE, 'healthy', $7, $8, $9, $10::jsonb)
+       ON CONFLICT (entry_id) DO UPDATE SET
+         secret_preview = COALESCE(EXCLUDED.secret_preview, sync_console.provider_pool.secret_preview),
+         endpoint_url = COALESCE(sync_console.provider_pool.endpoint_url, EXCLUDED.endpoint_url),
+         metadata = sync_console.provider_pool.metadata || EXCLUDED.metadata,
+         updated_at = NOW()`,
+      [
+        s.entryId,
+        s.serviceKind,
+        s.provider,
+        s.label,
+        s.roleOrTier,
+        s.priority,
+        secretRef,
+        preview,
+        s.endpointUrl,
+        JSON.stringify(s.metadata || {}),
+      ]
+    );
+  }
+  seedCompleted = true;
+}
+
+function rowToPublic(row: Record<string, unknown>): ProviderPoolEntryPublic {
+  const decrypted = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
+  const isoOrNull = (val: unknown): string | null => {
+    if (!val) return null;
+    if (val instanceof Date) return val.toISOString();
+    const s = String(val);
+    return s.trim() ? s : null;
+  };
+  return {
+    entryId: String(row.entry_id || ''),
+    serviceKind: (String(row.service_kind || 'inference') as PoolServiceKind),
+    provider: String(row.provider || ''),
+    label: String(row.label || ''),
+    roleOrTier: row.role_or_tier ? String(row.role_or_tier) : null,
+    priority: Number(row.priority ?? 100),
+    enabled: Boolean(row.enabled),
+    status: (String(row.status || 'healthy') as PoolEntryStatus),
+    secretPreview:
+      (row.secret_preview ? String(row.secret_preview) : null) ||
+      maskSecretPreview(decrypted.secret, decrypted.envVarName),
+    secretSource: decrypted.source,
+    endpointUrl: row.endpoint_url ? String(row.endpoint_url) : null,
+    metadata:
+      row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? (row.metadata as Record<string, unknown>)
+        : {},
+    usageRatio:
+      typeof row.usage_ratio === 'number' && Number.isFinite(row.usage_ratio)
+        ? row.usage_ratio
+        : null,
+    quotaResetAt: isoOrNull(row.quota_reset_at),
+    cooldownUntil: isoOrNull(row.cooldown_until),
+    nextProbeAt: isoOrNull(row.next_probe_at),
+    failureCount: Number(row.failure_count ?? 0),
+    lastError: row.last_error ? String(row.last_error) : null,
+    lastUsedAt: isoOrNull(row.last_used_at),
+    lastSuccessAt: isoOrNull(row.last_success_at),
+    lastCheckedAt: isoOrNull(row.last_checked_at),
+    createdAt: isoOrNull(row.created_at) || new Date().toISOString(),
+    updatedAt: isoOrNull(row.updated_at) || new Date().toISOString(),
+  };
+}
+
+export async function listProviderPoolEntries(filter?: {
+  serviceKind?: string;
+  provider?: string;
+}): Promise<ProviderPoolEntryPublic[]> {
+  const db = await getSyncNeonPool();
+  if (!db) return [];
+  await ensureSeededProviderPool(db);
+
+  // Release any expired rate-limit cooldowns before listing
+  await db.query(
+    `UPDATE sync_console.provider_pool
+     SET status = 'healthy',
+         cooldown_until = NULL,
+         updated_at = NOW()
+     WHERE status = 'rate_limited'
+       AND cooldown_until IS NOT NULL
+       AND cooldown_until <= NOW()`
+  );
+
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (filter?.serviceKind?.trim()) {
+    params.push(filter.serviceKind.trim());
+    clauses.push(`service_kind = $${params.length}`);
+  }
+  if (filter?.provider?.trim()) {
+    params.push(filter.provider.trim());
+    clauses.push(`provider = $${params.length}`);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const res = await db.query(
+    `SELECT * FROM sync_console.provider_pool
+     ${whereSql}
+     ORDER BY service_kind ASC, priority ASC, failure_count ASC, entry_id ASC`,
+    params
+  );
+  return res.rows.map(rowToPublic);
+}
+
+export async function listProviderPoolEvents(limit = 50): Promise<
+  Array<{
+    id: number;
+    entryId: string;
+    eventKind: string;
+    fromStatus: string | null;
+    toStatus: string | null;
+    detail: string | null;
+    createdAt: string;
+  }>
+> {
+  const db = await getSyncNeonPool();
+  if (!db) return [];
+  await ensureProviderPoolSchema(db);
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  const res = await db.query(
+    `SELECT id, entry_id, event_kind, from_status, to_status, detail, created_at
+     FROM sync_console.provider_pool_events
+     ORDER BY id DESC
+     LIMIT $1`,
+    [safeLimit]
+  );
+  return res.rows.map((r) => ({
+    id: Number(r.id),
+    entryId: String(r.entry_id),
+    eventKind: String(r.event_kind),
+    fromStatus: r.from_status ? String(r.from_status) : null,
+    toStatus: r.to_status ? String(r.to_status) : null,
+    detail: r.detail ? String(r.detail) : null,
+    createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+  }));
+}
+
+export async function upsertProviderPoolEntry(input: {
+  entryId?: string;
+  serviceKind: PoolServiceKind;
+  provider: string;
+  label: string;
+  roleOrTier?: string | null;
+  priority?: number;
+  enabled?: boolean;
+  secretValue?: string | null;
+  envVarName?: string | null;
+  endpointUrl?: string | null;
+  metadata?: Record<string, unknown>;
+}): Promise<ProviderPoolEntryPublic> {
+  const db = await getSyncNeonPool();
+  if (!db) {
+    throw new Error('Active Neon PostgreSQL pool is unavailable.');
+  }
+  await ensureSeededProviderPool(db);
+
+  const cleanKind = input.serviceKind;
+  const cleanProvider = input.provider.trim().toLowerCase();
+  const cleanLabel = input.label.trim();
+  if (!cleanProvider || !cleanLabel) {
+    throw new Error('Provider and label are required.');
+  }
+
+  const slug = cleanLabel
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+  const entryId =
+    input.entryId?.trim() ||
+    `${cleanKind.slice(0, 3)}:${cleanProvider}:${slug || crypto.randomBytes(4).toString('hex')}`;
+
+  let secretRef: string | null = null;
+  let secretPreview: string | null = null;
+  if (input.envVarName?.trim()) {
+    const varName = input.envVarName.trim();
+    secretRef = `env:${varName}`;
+    secretPreview = maskSecretPreview(process.env[varName] || '', varName);
+  } else if (input.secretValue?.trim()) {
+    const raw = input.secretValue.trim();
+    secretRef = encryptPoolSecret(raw);
+    secretPreview = maskSecretPreview(raw);
+  }
+
+  const res = await db.query(
+    `INSERT INTO sync_console.provider_pool (
+       entry_id, service_kind, provider, label, role_or_tier, priority,
+       enabled, status, secret_ref, secret_preview, endpoint_url, metadata
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'healthy', $8, $9, $10, $11::jsonb)
+     ON CONFLICT (entry_id) DO UPDATE SET
+       service_kind = EXCLUDED.service_kind,
+       provider = EXCLUDED.provider,
+       label = EXCLUDED.label,
+       role_or_tier = COALESCE(EXCLUDED.role_or_tier, sync_console.provider_pool.role_or_tier),
+       priority = EXCLUDED.priority,
+       enabled = EXCLUDED.enabled,
+       secret_ref = COALESCE(EXCLUDED.secret_ref, sync_console.provider_pool.secret_ref),
+       secret_preview = COALESCE(EXCLUDED.secret_preview, sync_console.provider_pool.secret_preview),
+       endpoint_url = COALESCE(EXCLUDED.endpoint_url, sync_console.provider_pool.endpoint_url),
+       metadata = sync_console.provider_pool.metadata || EXCLUDED.metadata,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      entryId,
+      cleanKind,
+      cleanProvider,
+      cleanLabel,
+      input.roleOrTier?.trim() || null,
+      Number.isFinite(input.priority) ? Math.max(1, Math.min(999, Math.round(Number(input.priority)))) : 50,
+      input.enabled ?? true,
+      secretRef,
+      secretPreview,
+      input.endpointUrl?.trim() || null,
+      JSON.stringify(input.metadata || {}),
+    ]
+  );
+
+  await db.query(
+    `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, to_status, detail)
+     VALUES ($1, 'upserted', 'healthy', $2)`,
+    [entryId, `${cleanKind}/${cleanProvider} registered (${cleanLabel})`]
+  );
+
+  return rowToPublic(res.rows[0]);
+}
+
+export async function removeProviderPoolEntry(entryId: string): Promise<boolean> {
+  const db = await getSyncNeonPool();
+  if (!db) return false;
+  await ensureProviderPoolSchema(db);
+  const res = await db.query(
+    `DELETE FROM sync_console.provider_pool WHERE entry_id = $1`,
+    [entryId.trim()]
+  );
+  if ((res.rowCount ?? 0) > 0) {
+    await db.query(
+      `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, to_status, detail)
+       VALUES ($1, 'removed', 'disabled', 'Removed from unified provider pool')`,
+      [entryId.trim()]
+    );
+    return true;
+  }
+  return false;
+}
+
+export async function acquirePoolCredential(params: {
+  serviceKind: PoolServiceKind;
+  provider?: string;
+  excludeIds?: string[];
+  allowKeylessFallback?: boolean;
+}): Promise<AcquiredPoolCredential | null> {
+  const db = await getSyncNeonPool();
+  if (!db) return null;
+  await ensureSeededProviderPool(db);
+
+  // Re-enable any entries whose cooldown elapsed
+  await db.query(
+    `UPDATE sync_console.provider_pool
+     SET status = 'healthy', cooldown_until = NULL, updated_at = NOW()
+     WHERE status = 'rate_limited'
+       AND cooldown_until IS NOT NULL
+       AND cooldown_until <= NOW()`
+  );
+
+  const excludeSet = new Set(
+    (params.excludeIds || []).map((id) => id.trim()).filter(Boolean)
+  );
+
+  const queryParams: unknown[] = [params.serviceKind];
+  let providerClause = '';
+  if (params.provider?.trim()) {
+    queryParams.push(params.provider.trim().toLowerCase());
+    providerClause = `AND provider = $${queryParams.length}`;
+  }
+
+  const res = await db.query(
+    `SELECT * FROM sync_console.provider_pool
+     WHERE service_kind = $1
+       ${providerClause}
+       AND enabled = TRUE
+       AND status = 'healthy'
+       AND (cooldown_until IS NULL OR cooldown_until <= NOW())
+     ORDER BY priority ASC, failure_count ASC, COALESCE(last_used_at, '1970-01-01T00:00:00Z') ASC, entry_id ASC`,
+    queryParams
+  );
+
+  for (const row of res.rows) {
+    const entryId = String(row.entry_id || '');
+    if (excludeSet.has(entryId)) continue;
+    const dec = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
+    const isKeyless = Boolean((row.metadata as Record<string, unknown> | null)?.keylessFree);
+    if (!dec.secret && !isKeyless && row.secret_ref) {
+      continue;
+    }
+    if (!dec.secret && isKeyless && params.allowKeylessFallback === false) {
+      continue;
+    }
+    await db.query(
+      `UPDATE sync_console.provider_pool SET last_used_at = NOW(), updated_at = NOW() WHERE entry_id = $1`,
+      [entryId]
+    );
+    return {
+      entryId,
+      serviceKind: params.serviceKind,
+      provider: String(row.provider || ''),
+      label: String(row.label || ''),
+      roleOrTier: row.role_or_tier ? String(row.role_or_tier) : null,
+      endpointUrl: row.endpoint_url ? String(row.endpoint_url) : null,
+      metadata:
+        row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+          ? (row.metadata as Record<string, unknown>)
+          : {},
+      secret: dec.secret,
+      envVarName: dec.envVarName,
+    };
+  }
+  return null;
+}
+
+export async function reportPoolEntryOutcome(params: {
+  entryId: string;
+  outcome: 'ok' | 'rate_limited' | 'exhausted' | 'offline';
+  reason?: string;
+  cooldownSeconds?: number;
+  quotaResetAt?: string | null;
+  usageRatio?: number | null;
+}): Promise<ProviderPoolEntryPublic | null> {
+  const db = await getSyncNeonPool();
+  if (!db) return null;
+  await ensureSeededProviderPool(db);
+
+  const curRes = await db.query(
+    `SELECT * FROM sync_console.provider_pool WHERE entry_id = $1`,
+    [params.entryId.trim()]
+  );
+  const current = curRes.rows[0];
+  if (!current) return null;
+
+  const prevStatus = String(current.status || 'healthy');
+  const prevFailures = Number(current.failure_count ?? 0);
+
+  if (params.outcome === 'ok') {
+    const upd = await db.query(
+      `UPDATE sync_console.provider_pool
+       SET status = 'healthy',
+           failure_count = 0,
+           cooldown_until = NULL,
+           next_probe_at = NULL,
+           last_error = NULL,
+           usage_ratio = COALESCE($2, usage_ratio),
+           last_success_at = NOW(),
+           last_checked_at = NOW(),
+           updated_at = NOW()
+       WHERE entry_id = $1
+       RETURNING *`,
+      [params.entryId.trim(), params.usageRatio ?? null]
+    );
+    if (prevStatus !== 'healthy') {
+      await db.query(
+        `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, from_status, to_status, detail)
+         VALUES ($1, 'recovered', $2, 'healthy', $3)`,
+        [params.entryId.trim(), prevStatus, params.reason || 'Recovered and passed health check']
+      );
+    }
+    return rowToPublic(upd.rows[0]);
+  }
+
+  const nextFailures = prevFailures + 1;
+  const cooldownSec =
+    typeof params.cooldownSeconds === 'number' && Number.isFinite(params.cooldownSeconds)
+      ? Math.max(15, Math.min(86_400, Math.round(params.cooldownSeconds)))
+      : params.outcome === 'rate_limited'
+        ? Math.min(1800, 60 * Math.pow(2, Math.min(4, prevFailures)))
+        : Math.min(3600, 120 * Math.pow(2, Math.min(4, prevFailures)));
+
+  const cooldownUntil =
+    params.outcome === 'rate_limited'
+      ? new Date(Date.now() + cooldownSec * 1000).toISOString()
+      : null;
+
+  const validResetAt =
+    params.quotaResetAt && !Number.isNaN(Date.parse(params.quotaResetAt))
+      ? new Date(Date.parse(params.quotaResetAt)).toISOString()
+      : null;
+
+  const nextProbeAt =
+    validResetAt || new Date(Date.now() + cooldownSec * 1000).toISOString();
+
+  const upd = await db.query(
+    `UPDATE sync_console.provider_pool
+     SET status = $2,
+         failure_count = $3,
+         cooldown_until = $4::timestamptz,
+         quota_reset_at = COALESCE($5::timestamptz, quota_reset_at),
+         next_probe_at = $6::timestamptz,
+         last_error = $7,
+         usage_ratio = COALESCE($8, usage_ratio),
+         last_checked_at = NOW(),
+         updated_at = NOW()
+     WHERE entry_id = $1
+     RETURNING *`,
+    [
+      params.entryId.trim(),
+      params.outcome,
+      nextFailures,
+      cooldownUntil,
+      validResetAt,
+      nextProbeAt,
+      params.reason || `Marked ${params.outcome}`,
+      params.usageRatio ?? null,
+    ]
+  );
+
+  await db.query(
+    `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, from_status, to_status, detail)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [
+      params.entryId.trim(),
+      params.outcome === 'rate_limited' ? 'rate-limit-swap' : 'quarantined',
+      prevStatus,
+      params.outcome,
+      params.reason || `Transitioned ${prevStatus} -> ${params.outcome}`,
+    ]
+  );
+
+  return rowToPublic(upd.rows[0]);
+}
+
+export async function provisionSelfHostedOrManagedPeer(params: {
+  label: string;
+  provider: 'neon' | 'supabase' | 'postgres_self_hosted';
+  dsnOrApiKey: string;
+  priority?: number;
+  databases?: string[];
+  activeWriterUnpooledUrl?: string | null;
+}): Promise<{
+  ok: boolean;
+  entry: ProviderPoolEntryPublic;
+  steps: string[];
+  pgVersionNum: number | null;
+}> {
+  const { Pool: PgPool } = await import('pg');
+  const steps: string[] = [];
+  const raw = params.dsnOrApiKey.trim();
+  if (!raw) {
+    throw new Error('Connection string (DSN) or Neon API key is required.');
+  }
+
+  let unpooledUrl = '';
+  let neonProjectId: string | null = null;
+  let neonBranchId: string | null = null;
+  let neonAuthBaseUrl: string | null = null;
+  const dbNames = params.databases?.length ? params.databases : ['exonovel', 'exoflow', 'exofactory'];
+
+  if (params.provider === 'neon' && !raw.startsWith('postgres://') && !raw.startsWith('postgresql://')) {
+    // Discover Neon project, branch, unpooled URI, and configure logical replication + Brevo SMTP
+    const listRes = await fetch('https://console.neon.tech/api/v2/projects', {
+      headers: { Authorization: `Bearer ${raw}` },
+    });
+    if (!listRes.ok) {
+      throw new Error(`Neon API key rejected with HTTP ${listRes.status}.`);
+    }
+    const listJson = (await listRes.json()) as {
+      projects?: Array<{
+        id: string;
+        name?: string;
+        settings?: { enable_logical_replication?: boolean };
+      }>;
+    };
+    const project = listJson.projects?.[0];
+    if (!project) {
+      throw new Error('No Neon projects found for the provided Neon API key.');
+    }
+    neonProjectId = project.id;
+    steps.push(`Discovered Neon project ${project.id}`);
+
+    if (!project.settings?.enable_logical_replication) {
+      const patchProj = await fetch(`https://console.neon.tech/api/v2/projects/${project.id}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${raw}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ project: { settings: { enable_logical_replication: true } } }),
+      });
+      if (patchProj.ok) {
+        steps.push('Enabled wal_level = logical on Neon project');
+      }
+    }
+
+    const brRes = await fetch(`https://console.neon.tech/api/v2/projects/${project.id}/branches`, {
+      headers: { Authorization: `Bearer ${raw}` },
+    });
+    const brJson = (await brRes.json()) as {
+      branches?: Array<{ id: string; name?: string; primary?: boolean; default?: boolean }>;
+    };
+    const branch =
+      brJson.branches?.find((b) => b.primary || b.default || b.name === 'production' || b.name === 'main') ||
+      brJson.branches?.[0];
+    if (!branch) {
+      throw new Error(`No branch found in Neon project ${project.id}.`);
+    }
+    neonBranchId = branch.id;
+
+    const uriRes = await fetch(
+      `https://console.neon.tech/api/v2/projects/${project.id}/connection_uri?branch_id=${encodeURIComponent(
+        branch.id
+      )}&database_name=exonovel&role_name=neondb_owner&pooled=false`,
+      { headers: { Authorization: `Bearer ${raw}` } }
+    );
+    if (!uriRes.ok) {
+      throw new Error(`Unable to resolve Neon unpooled URI (HTTP ${uriRes.status}).`);
+    }
+    const uriJson = (await uriRes.json()) as { uri?: string };
+    unpooledUrl = (uriJson.uri || '').trim();
+    if (!unpooledUrl) {
+      throw new Error('Neon connection_uri API returned an empty URI.');
+    }
+
+    // Configure Managed Auth Brevo SMTP & trusted domain if Auth is active on branch
+    const authRes = await fetch(
+      `https://console.neon.tech/api/v2/projects/${project.id}/branches/${branch.id}/auth`,
+      { headers: { Authorization: `Bearer ${raw}` } }
+    );
+    if (authRes.ok) {
+      const authJson = (await authRes.json()) as { base_url?: string };
+      neonAuthBaseUrl = authJson.base_url || null;
+      const smtpKey = process.env.BREVO_SMTP_KEY?.trim();
+      if (smtpKey) {
+        const smtpPatch = await fetch(
+          `https://console.neon.tech/api/v2/projects/${project.id}/branches/${branch.id}/auth/email_provider`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${raw}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              type: 'standard',
+              host: 'smtp-relay.brevo.com',
+              port: 587,
+              username: 'b9ff03001@smtp-brevo.com',
+              password: smtpKey,
+              sender_email: process.env.BREVO_SENDER_NOREPLY_EMAIL?.trim() || 'noreply@exosystems.net',
+              sender_name: process.env.BREVO_SENDER_NOREPLY_NAME?.trim() || 'Exosystems',
+            }),
+          }
+        );
+        if (smtpPatch.ok) {
+          steps.push('Provisioned Brevo SMTP on Neon Auth');
+        }
+      }
+    }
+  } else {
+    unpooledUrl = raw;
+  }
+
+  // Probe PostgreSQL connectivity, PG 18 version parity, runtime role, and dblink readiness
+  const peerPool = new PgPool({
+    connectionString: unpooledUrl,
+    max: 1,
+    connectionTimeoutMillis: 8000,
+    ssl: unpooledUrl.includes('sslmode=disable') ? false : { rejectUnauthorized: true },
+  });
+  peerPool.on('error', () => {});
+
+  let pgVersionNum: number | null = null;
+  let walLevel = 'unknown';
+  try {
+    const verRes = await peerPool.query<{ ver_num: number; wal_level: string }>(
+      `SELECT current_setting('server_version_num')::int AS ver_num,
+              current_setting('wal_level') AS wal_level`
+    );
+    pgVersionNum = Number(verRes.rows[0]?.ver_num ?? 0);
+    walLevel = String(verRes.rows[0]?.wal_level || 'unknown');
+    steps.push(`Connected PostgreSQL server_version_num=${pgVersionNum}, wal_level=${walLevel}`);
+    if (pgVersionNum > 0 && pgVersionNum < 180000) {
+      throw new Error(
+        `Peer PostgreSQL version ${pgVersionNum} is below ExoNovel baseline PostgreSQL 18 (180000).`
+      );
+    }
+
+    await peerPool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'exonovel_app') THEN
+          CREATE ROLE exonovel_app LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+        ELSE
+          ALTER ROLE exonovel_app NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+        END IF;
+        EXECUTE format('GRANT exonovel_app TO %I WITH SET TRUE', current_user);
+      EXCEPTION WHEN OTHERS THEN
+        NULL;
+      END $$;
+      CREATE EXTENSION IF NOT EXISTS dblink;
+    `);
+    steps.push('Ensured exonovel_app (WITH SET TRUE) and dblink extension');
+
+    // Configure dblink wake trigger helper + restricted target table (never stores DSN inside pg_proc)
+    await peerPool.query(`
+      CREATE SCHEMA IF NOT EXISTS sync_console;
+      CREATE TABLE IF NOT EXISTS sync_console._repl_peer_targets (
+        target_id TEXT PRIMARY KEY,
+        peer_label TEXT NOT NULL,
+        unpooled_dsn TEXT NOT NULL,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      REVOKE ALL ON sync_console._repl_peer_targets FROM PUBLIC;
+      REVOKE ALL ON SCHEMA sync_console FROM PUBLIC;
+    `);
+
+    if (params.activeWriterUnpooledUrl) {
+      await peerPool.query(
+        `INSERT INTO sync_console._repl_peer_targets (target_id, peer_label, unpooled_dsn, enabled, updated_at)
+         VALUES ('active_writer', $1, $2, TRUE, NOW())
+         ON CONFLICT (target_id) DO UPDATE SET
+           peer_label = EXCLUDED.peer_label,
+           unpooled_dsn = EXCLUDED.unpooled_dsn,
+           enabled = TRUE,
+           updated_at = NOW()`,
+        [params.label, params.activeWriterUnpooledUrl]
+      );
+      steps.push('Stored restricted active_writer notify target in sync_console._repl_peer_targets');
+    }
+  } finally {
+    await peerPool.end().catch(() => {});
+  }
+
+  const entry = await upsertProviderPoolEntry({
+    serviceKind: 'database',
+    provider: params.provider,
+    label: params.label,
+    roleOrTier: params.provider === 'postgres_self_hosted' ? 'self_hosted' : 'managed',
+    priority: params.priority ?? 40,
+    secretValue: raw,
+    endpointUrl: neonAuthBaseUrl || null,
+    metadata: {
+      managedType: params.provider,
+      projectId: neonProjectId,
+      branchId: neonBranchId,
+      pgVersionNum,
+      walLevel,
+      databases: dbNames,
+    },
+  });
+
+  return { ok: true, entry, steps, pgVersionNum };
+}
+
+export async function probeExpiredPoolRecoveries(params?: {
+  probeNeonProject?: (apiKey: string, projectId?: string | null) => Promise<{
+    reachable: boolean;
+    withinBudget: boolean;
+    usageRatio: number | null;
+    quotaResetAt: string | null;
+    reason: string;
+  }>;
+}): Promise<{ checked: number; recovered: string[]; stillOffline: string[] }> {
+  const db = await getSyncNeonPool();
+  if (!db) return { checked: 0, recovered: [], stillOffline: [] };
+  await ensureSeededProviderPool(db);
+
+  const dueRes = await db.query(
+    `SELECT * FROM sync_console.provider_pool
+     WHERE enabled = TRUE
+       AND status IN ('rate_limited', 'exhausted', 'offline')
+       AND (next_probe_at IS NULL OR next_probe_at <= NOW())
+     ORDER BY priority ASC`
+  );
+
+  const recovered: string[] = [];
+  const stillOffline: string[] = [];
+
+  for (const row of dueRes.rows) {
+    const entryId = String(row.entry_id || '');
+    const serviceKind = String(row.service_kind || '') as PoolServiceKind;
+    const provider = String(row.provider || '');
+    const dec = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
+    const meta =
+      row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? (row.metadata as Record<string, unknown>)
+        : {};
+
+    if (String(row.status) === 'rate_limited') {
+      await reportPoolEntryOutcome({ entryId, outcome: 'ok', reason: 'Cooldown elapsed' });
+      recovered.push(entryId);
+      continue;
+    }
+
+    if (serviceKind === 'database' && provider === 'neon' && dec.secret && params?.probeNeonProject) {
+      try {
+        const res = await params.probeNeonProject(
+          dec.secret,
+          typeof meta.projectId === 'string' ? meta.projectId : null
+        );
+        if (res.reachable && res.withinBudget) {
+          await reportPoolEntryOutcome({
+            entryId,
+            outcome: 'ok',
+            usageRatio: res.usageRatio,
+            reason: `Neon quota reset / healthy (${res.reason})`,
+          });
+          recovered.push(entryId);
+        } else {
+          await reportPoolEntryOutcome({
+            entryId,
+            outcome: res.withinBudget ? 'offline' : 'exhausted',
+            usageRatio: res.usageRatio,
+            quotaResetAt: res.quotaResetAt,
+            cooldownSeconds: 3600,
+            reason: res.reason,
+          });
+          stillOffline.push(entryId);
+        }
+      } catch (err) {
+        await reportPoolEntryOutcome({
+          entryId,
+          outcome: 'offline',
+          cooldownSeconds: 1800,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        stillOffline.push(entryId);
+      }
+      continue;
+    }
+
+    if (serviceKind === 'database' && dec.secret && (dec.secret.startsWith('postgres://') || dec.secret.startsWith('postgresql://'))) {
+      const { Pool: PgPool } = await import('pg');
+      const testPool = new PgPool({
+        connectionString: dec.secret,
+        max: 1,
+        connectionTimeoutMillis: 4000,
+        ssl: dec.secret.includes('sslmode=disable') ? false : { rejectUnauthorized: true },
+      });
+      testPool.on('error', () => {});
+      try {
+        await testPool.query('SELECT 1');
+        await reportPoolEntryOutcome({ entryId, outcome: 'ok', reason: 'PostgreSQL recovery probe succeeded' });
+        recovered.push(entryId);
+      } catch (err) {
+        await reportPoolEntryOutcome({
+          entryId,
+          outcome: 'offline',
+          cooldownSeconds: 900,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        stillOffline.push(entryId);
+      } finally {
+        await testPool.end().catch(() => {});
+      }
+      continue;
+    }
+
+    // Default recovery reset for non-DB cooled items whose probe time expired
+    await reportPoolEntryOutcome({ entryId, outcome: 'ok', reason: 'Probe window elapsed' });
+    recovered.push(entryId);
+  }
+
+  return { checked: dueRes.rows.length, recovered, stillOffline };
+}
+
+export interface RegisteredSiblingAccount {
+  authorEmail: string;
+  accountLabel: string | null;
+  clientHost: string | null;
+  lastOnboardedAt: string;
+  metadata: Record<string, unknown>;
+}
+
+export async function upsertRegisteredSibling(params: {
+  authorEmail: string;
+  accountLabel?: string | null;
+  clientHost?: string | null;
+  metadata?: Record<string, unknown>;
+}): Promise<RegisteredSiblingAccount | null> {
+  const email = params.authorEmail.trim().toLowerCase();
+  if (!email) return null;
+  const db = await getSyncNeonPool();
+  if (!db) return null;
+  await ensureProviderPoolSchema(db);
+  const res = await db.query(
+    `INSERT INTO sync_console.sibling_accounts (
+       author_email, account_label, client_host, last_onboarded_at, metadata
+     )
+     VALUES ($1, $2, $3, NOW(), $4::jsonb)
+     ON CONFLICT (author_email) DO UPDATE SET
+       account_label = COALESCE(EXCLUDED.account_label, sync_console.sibling_accounts.account_label),
+       client_host = COALESCE(EXCLUDED.client_host, sync_console.sibling_accounts.client_host),
+       last_onboarded_at = NOW(),
+       metadata = sync_console.sibling_accounts.metadata || EXCLUDED.metadata
+     RETURNING *`,
+    [
+      email,
+      params.accountLabel?.trim() || null,
+      params.clientHost?.trim() || null,
+      JSON.stringify(params.metadata || {}),
+    ]
+  );
+  const r = res.rows[0];
+  if (!r) return null;
+  return {
+    authorEmail: String(r.author_email),
+    accountLabel: r.account_label ? String(r.account_label) : null,
+    clientHost: r.client_host ? String(r.client_host) : null,
+    lastOnboardedAt: r.last_onboarded_at instanceof Date ? r.last_onboarded_at.toISOString() : String(r.last_onboarded_at),
+    metadata: r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata)
+      ? (r.metadata as Record<string, unknown>)
+      : {},
+  };
+}
+
+export async function listRegisteredSiblings(): Promise<RegisteredSiblingAccount[]> {
+  const db = await getSyncNeonPool();
+  if (!db) return [];
+  await ensureProviderPoolSchema(db);
+  const res = await db.query(
+    `SELECT * FROM sync_console.sibling_accounts ORDER BY last_onboarded_at DESC`
+  );
+  return res.rows.map((r) => ({
+    authorEmail: String(r.author_email),
+    accountLabel: r.account_label ? String(r.account_label) : null,
+    clientHost: r.client_host ? String(r.client_host) : null,
+    lastOnboardedAt: r.last_onboarded_at instanceof Date ? r.last_onboarded_at.toISOString() : String(r.last_onboarded_at),
+    metadata: r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata)
+      ? (r.metadata as Record<string, unknown>)
+      : {},
+  }));
+}

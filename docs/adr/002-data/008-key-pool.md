@@ -1,9 +1,9 @@
 # 002-008. Multi-Account Encrypted Credential Pool & Load-Balanced Routing
 
 Date: 2026-12-17
-Status: Proposed
+Status: Accepted
 Parent: [002-data](../002-data.md)
-Related: [002-006](006-rls-tenancy.md), [002-007](007-neon-failover.md), [005-003](../005-docs-ui/003-maturity-cms.md), [006-002](../006-stack/002-sync-workflows.md), [014-agent-memory](../014-agent-memory.md)
+Related: [002-006](006-rls-tenancy.md), [002-007](007-neon-failover.md), [002-010](010-peer-pool-sync.md), [005-003](../005-docs-ui/003-maturity-cms.md), [006-002](../006-stack/002-sync-workflows.md), [006-004](../006-stack/004-provider-pool.md), [014-agent-memory](../014-agent-memory.md)
 
 ## Context
 

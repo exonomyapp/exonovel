@@ -2850,6 +2850,225 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
       'chore(ops): direct commit message format\n\nBody paragraph.'
     );
   });
+
+  it('encrypts, masks, and rotates unified provider pool credentials on rate limits without exposing secrets', async () => {
+    const providerPool = await import('../providerPool.ts');
+    const typedNeonDb = await import('../neonDb.ts');
+
+    const prevWrapping = process.env.DID_KEY_ENCRYPTION_SECRET;
+    process.env.DID_KEY_ENCRYPTION_SECRET = 'unit-test-wrapping-secret-key';
+    try {
+      const cipher = providerPool.encryptPoolSecret('nvapi-secret-token-9876');
+      assert.ok(cipher.startsWith('enc:v1:'));
+      assert.equal(cipher.includes('9876'), false);
+
+      const dec = providerPool.decryptPoolSecret(cipher);
+      assert.equal(dec.secret, 'nvapi-secret-token-9876');
+      assert.equal(dec.source, 'encrypted');
+
+      assert.equal(providerPool.maskSecretPreview('nvapi-secret-token-9876'), '****9876');
+      assert.equal(providerPool.maskSecretPreview('', 'NVIDIA_NIM_API_KEY'), 'env:NVIDIA_NIM_API_KEY');
+
+      interface FakePoolRow {
+        entry_id: string;
+        service_kind: string;
+        provider: string;
+        label: string;
+        role_or_tier: string | null;
+        priority: number;
+        enabled: boolean;
+        status: string;
+        secret_ref: string | null;
+        secret_preview: string | null;
+        endpoint_url: string | null;
+        metadata: Record<string, unknown>;
+        usage_ratio: number | null;
+        quota_reset_at: string | null;
+        cooldown_until: string | null;
+        next_probe_at: string | null;
+        failure_count: number;
+        last_error: string | null;
+        last_used_at: string | null;
+        last_success_at: string | null;
+        last_checked_at: string | null;
+        created_at: string;
+        updated_at: string;
+      }
+
+      const poolRows = new Map<string, FakePoolRow>();
+      const eventRows: Array<Record<string, unknown>> = [];
+      let nextEventId = 1;
+
+      const fakeDb = {
+        async query(sql: string, values: unknown[] = []) {
+          const norm = sql.replace(/\s+/g, ' ').trim();
+          if (norm.startsWith('CREATE SCHEMA') || norm.startsWith('CREATE TABLE') || norm.startsWith('CREATE INDEX')) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (norm.includes('UPDATE sync_console.provider_pool SET status = \'healthy\'')) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (norm.includes('INSERT INTO sync_console.provider_pool_events')) {
+            eventRows.unshift({
+              id: nextEventId++,
+              entry_id: values[0],
+              event_kind: values[1],
+              from_status: values[2] ?? null,
+              to_status: values[3] ?? null,
+              detail: values[4] ?? null,
+              created_at: new Date().toISOString(),
+            });
+            return { rows: [], rowCount: 1 };
+          }
+          if (norm.includes('INSERT INTO sync_console.provider_pool (')) {
+            const entryId = String(values[0]);
+            const now = new Date().toISOString();
+            const row: FakePoolRow = {
+              entry_id: entryId,
+              service_kind: String(values[1]),
+              provider: String(values[2]),
+              label: String(values[3]),
+              role_or_tier: values[4] ? String(values[4]) : null,
+              priority: Number(values[5]),
+              enabled: Boolean(values[6]),
+              status: 'healthy',
+              secret_ref: values[7] ? String(values[7]) : null,
+              secret_preview: values[8] ? String(values[8]) : null,
+              endpoint_url: values[9] ? String(values[9]) : null,
+              metadata: JSON.parse(String(values[10] || '{}')),
+              usage_ratio: null,
+              quota_reset_at: null,
+              cooldown_until: null,
+              next_probe_at: null,
+              failure_count: 0,
+              last_error: null,
+              last_used_at: null,
+              last_success_at: null,
+              last_checked_at: null,
+              created_at: now,
+              updated_at: now,
+            };
+            poolRows.set(entryId, row);
+            return { rows: [row], rowCount: 1 };
+          }
+          if (norm.startsWith('SELECT * FROM sync_console.provider_pool WHERE entry_id = $1')) {
+            const found = poolRows.get(String(values[0]));
+            return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+          }
+          if (norm.startsWith('SELECT * FROM sync_console.provider_pool WHERE service_kind = $1')) {
+            const kind = String(values[0]);
+            const prov = typeof values[1] === 'string' && norm.includes('AND provider = $2') ? values[1] : null;
+            const requireHealthy = norm.includes("status = 'healthy'");
+            const filtered = Array.from(poolRows.values())
+              .filter(
+                (r) =>
+                  r.service_kind === kind &&
+                  (!prov || r.provider === prov) &&
+                  (!requireHealthy || (r.enabled && r.status === 'healthy'))
+              )
+              .sort((a, b) => a.priority - b.priority || a.failure_count - b.failure_count);
+            return { rows: filtered, rowCount: filtered.length };
+          }
+          if (norm.startsWith('UPDATE sync_console.provider_pool SET last_used_at = NOW()')) {
+            const found = poolRows.get(String(values[0]));
+            if (found) found.last_used_at = new Date().toISOString();
+            return { rows: [], rowCount: found ? 1 : 0 };
+          }
+          if (norm.startsWith('UPDATE sync_console.provider_pool SET status = $2')) {
+            const found = poolRows.get(String(values[0]));
+            if (!found) return { rows: [], rowCount: 0 };
+            found.status = String(values[1]);
+            found.failure_count = Number(values[2]);
+            found.cooldown_until = values[3] ? String(values[3]) : null;
+            found.quota_reset_at = values[4] ? String(values[4]) : found.quota_reset_at;
+            found.next_probe_at = values[5] ? String(values[5]) : null;
+            found.last_error = values[6] ? String(values[6]) : null;
+            return { rows: [found], rowCount: 1 };
+          }
+          if (norm.startsWith('UPDATE sync_console.provider_pool SET status = \'healthy\'')) {
+            const found = poolRows.get(String(values[0]));
+            if (!found) return { rows: [], rowCount: 0 };
+            found.status = 'healthy';
+            found.failure_count = 0;
+            found.cooldown_until = null;
+            found.last_error = null;
+            return { rows: [found], rowCount: 1 };
+          }
+          if (norm.startsWith('SELECT * FROM sync_console.provider_pool')) {
+            return { rows: Array.from(poolRows.values()), rowCount: poolRows.size };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      };
+
+      typedNeonDb.__setSyncNeonPoolForTests(fakeDb as never);
+      await providerPool.upsertProviderPoolEntry({
+        entryId: 'inf:nvidia_nim:key-a',
+        serviceKind: 'inference',
+        provider: 'nvidia_nim',
+        label: 'NIM Key A',
+        priority: 10,
+        secretValue: 'nvapi-first-1111',
+      });
+      await providerPool.upsertProviderPoolEntry({
+        entryId: 'inf:nvidia_nim:key-b',
+        serviceKind: 'inference',
+        provider: 'nvidia_nim',
+        label: 'NIM Key B',
+        priority: 20,
+        secretValue: 'nvapi-second-2222',
+      });
+
+      const firstAcquire = await providerPool.acquirePoolCredential({
+        serviceKind: 'inference',
+        provider: 'nvidia_nim',
+      });
+      assert.equal(firstAcquire?.entryId, 'inf:nvidia_nim:key-a');
+      assert.equal(firstAcquire?.secret, 'nvapi-first-1111');
+
+      // Mark Key A rate-limited and confirm immediate rotation to Key B
+      await providerPool.reportPoolEntryOutcome({
+        entryId: 'inf:nvidia_nim:key-a',
+        outcome: 'rate_limited',
+        cooldownSeconds: 300,
+        reason: 'HTTP 429 rate limit test',
+      });
+
+      const secondAcquire = await providerPool.acquirePoolCredential({
+        serviceKind: 'inference',
+        provider: 'nvidia_nim',
+      });
+      assert.equal(secondAcquire?.entryId, 'inf:nvidia_nim:key-b');
+      assert.equal(secondAcquire?.secret, 'nvapi-second-2222');
+
+      const publicEntries = await providerPool.listProviderPoolEntries({ serviceKind: 'inference' });
+      const keyA = publicEntries.find((e) => e.entryId === 'inf:nvidia_nim:key-a');
+      assert.equal(keyA?.secretPreview, '****1111');
+      assert.equal(JSON.stringify(publicEntries).includes('nvapi-first-1111'), false);
+    } finally {
+      typedNeonDb.__resetSyncBaselineTestState();
+      if (prevWrapping === undefined) {
+        delete process.env.DID_KEY_ENCRYPTION_SECRET;
+      } else {
+        process.env.DID_KEY_ENCRYPTION_SECRET = prevWrapping;
+      }
+    }
+  });
+
+  it('probeNeonProjectMetadataOnly classifies Neon HTTP 423 quota lock as exhausted without SQL wakeup', async () => {
+    const typedNeonDb = await import('../neonDb.ts');
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ message: 'Compute quota exceeded' }), {
+        status: 423,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    const res = await typedNeonDb.probeNeonProjectMetadataOnly('napi_test_key', 'curly-pine-66858617');
+    assert.equal(res.reachable, false);
+    assert.equal(res.withinBudget, false);
+    assert.equal(res.usageRatio, 1.0);
+    assert.ok(res.reason.includes('423'));
+  });
 });
 
 process.on('exit', () => {

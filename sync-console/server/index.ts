@@ -33,16 +33,34 @@ import {
 import {
   getDualNeonDiagnostics,
   getNeonPostgresVersion,
+  getPeerReplRuntimeStatus,
+  getSyncNeonUnpooledConnectionString,
   hydrateSyncBaselinesFromDb,
   listOpencodeSessionsFromDb,
+  probeNeonProjectMetadataOnly,
   pulseNeonLogicalReplication,
+  runBidirectionalPeerSyncCycle,
+  setupClusterTwoWayPulsedSync,
   startNeonPulseScheduler,
+  startPeerReplListener,
   stopNeonPulseScheduler,
+  stopPeerReplListener,
   syncOpencodeTranscriptBatchInDb,
   type OpencodeMessageSyncRow,
   type OpencodePartSyncRow,
   type OpencodeSessionSyncRow,
 } from './neonDb.ts';
+import {
+  acquirePoolCredential,
+  listProviderPoolEntries,
+  listProviderPoolEvents,
+  probeExpiredPoolRecoveries,
+  provisionSelfHostedOrManagedPeer,
+  removeProviderPoolEntry,
+  reportPoolEntryOutcome,
+  upsertProviderPoolEntry,
+  type PoolServiceKind,
+} from './providerPool.ts';
 import {
   claimWorkspacePasscode,
   clearWorkspaceSessionCookie,
@@ -550,6 +568,160 @@ async function startServer() {
     }
   });
 
+  const VALID_POOL_KINDS = new Set<PoolServiceKind>(['database', 'inference', 'email', 'oauth']);
+
+  app.get('/internal/mem-dbos/pool', requireLoopbackBridge, async (req, res) => {
+    try {
+      const serviceKind =
+        typeof req.query?.serviceKind === 'string' && VALID_POOL_KINDS.has(req.query.serviceKind as PoolServiceKind)
+          ? (req.query.serviceKind as PoolServiceKind)
+          : undefined;
+      const provider = typeof req.query?.provider === 'string' ? req.query.provider : undefined;
+      const [entries, events] = await Promise.all([
+        listProviderPoolEntries({ serviceKind, provider }),
+        listProviderPoolEvents(40),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        entries,
+        events,
+        peerRepl: getPeerReplRuntimeStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to list provider pool entries.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/pool/acquire', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawKind = typeof body.serviceKind === 'string' ? body.serviceKind.trim() : '';
+    if (!VALID_POOL_KINDS.has(rawKind as PoolServiceKind)) {
+      res.status(400).json({ ok: false, error: 'Valid serviceKind is required.' });
+      return;
+    }
+    const provider = typeof body.provider === 'string' ? body.provider : undefined;
+    const excludeIds = Array.isArray(body.excludeIds)
+      ? body.excludeIds.filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const allowKeylessFallback = body.allowKeylessFallback !== false;
+    try {
+      const credential = await acquirePoolCredential({
+        serviceKind: rawKind as PoolServiceKind,
+        provider,
+        excludeIds,
+        allowKeylessFallback,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, credential });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to acquire pool credential.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/pool/report', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+    const rawOutcome = typeof body.outcome === 'string' ? body.outcome.trim() : '';
+    if (
+      !entryId ||
+      (rawOutcome !== 'ok' &&
+        rawOutcome !== 'rate_limited' &&
+        rawOutcome !== 'exhausted' &&
+        rawOutcome !== 'offline')
+    ) {
+      res.status(400).json({ ok: false, error: 'entryId and valid outcome are required.' });
+      return;
+    }
+    try {
+      const entry = await reportPoolEntryOutcome({
+        entryId,
+        outcome: rawOutcome,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        cooldownSeconds: typeof body.cooldownSeconds === 'number' ? body.cooldownSeconds : undefined,
+        quotaResetAt: typeof body.quotaResetAt === 'string' ? body.quotaResetAt : undefined,
+        usageRatio: typeof body.usageRatio === 'number' ? body.usageRatio : undefined,
+      });
+      if (entry) {
+        notifyWorkspaceChange('pool');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: Boolean(entry), entry });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to report pool entry outcome.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/pool/probe-recovery', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const result = await probeExpiredPoolRecoveries({
+        probeNeonProject: probeNeonProjectMetadataOnly,
+      });
+      if (result.recovered.length > 0) {
+        notifyWorkspaceChange('pool');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to probe pool recoveries.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/pool/setup-sync', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const report = await setupClusterTwoWayPulsedSync();
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to configure two-way pulsed sync.',
+      });
+    }
+  });
+
+  app.get('/internal/mem-dbos/github/diff', requireLoopbackBridge, async (_req, res) => {
+    try {
+      const diff = await computeWorkspaceDiff();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...diff });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to compute workspace diff.',
+      });
+    }
+  });
+
+  app.post('/internal/mem-dbos/github/pull', requireLoopbackBridge, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const paths = Array.isArray(body.paths) ? body.paths.map((p: unknown) => String(p)) : [];
+    try {
+      const result = await pullFilesFromGitHub(paths);
+      notifyWorkspaceChange('diff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to pull files from GitHub.',
+      });
+    }
+  });
+
   app.use(requireAiStudioEnvironment);
 
   app.get('/api/workspace-auth/status', async (req, res) => {
@@ -736,6 +908,199 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to run pulsed Neon sync.',
+      });
+    }
+  });
+
+  app.get('/api/admin/pool', requireWorkspaceSession, async (req, res) => {
+    try {
+      const serviceKind =
+        typeof req.query?.serviceKind === 'string' && VALID_POOL_KINDS.has(req.query.serviceKind as PoolServiceKind)
+          ? (req.query.serviceKind as PoolServiceKind)
+          : undefined;
+      const provider = typeof req.query?.provider === 'string' ? req.query.provider : undefined;
+      const [entries, events] = await Promise.all([
+        listProviderPoolEntries({ serviceKind, provider }),
+        listProviderPoolEvents(60),
+      ]);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        entries,
+        events,
+        peerRepl: getPeerReplRuntimeStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to read unified provider pool.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pool/entries', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawKind = typeof body.serviceKind === 'string' ? body.serviceKind.trim() : '';
+    if (!VALID_POOL_KINDS.has(rawKind as PoolServiceKind)) {
+      res.status(400).json({ ok: false, error: 'Valid serviceKind is required.' });
+      return;
+    }
+    try {
+      const entry = await upsertProviderPoolEntry({
+        entryId: typeof body.entryId === 'string' ? body.entryId : undefined,
+        serviceKind: rawKind as PoolServiceKind,
+        provider: typeof body.provider === 'string' ? body.provider : '',
+        label: typeof body.label === 'string' ? body.label : '',
+        roleOrTier: typeof body.roleOrTier === 'string' ? body.roleOrTier : undefined,
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        secretValue: typeof body.secretValue === 'string' ? body.secretValue : undefined,
+        envVarName: typeof body.envVarName === 'string' ? body.envVarName : undefined,
+        endpointUrl: typeof body.endpointUrl === 'string' ? body.endpointUrl : undefined,
+        metadata:
+          body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : undefined,
+      });
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, entry });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to save provider pool entry.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/pool/entries/:entryId', requireWorkspaceSession, async (req, res) => {
+    const entryId = typeof req.params?.entryId === 'string' ? decodeURIComponent(req.params.entryId) : '';
+    if (!entryId.trim()) {
+      res.status(400).json({ ok: false, error: 'entryId is required.' });
+      return;
+    }
+    try {
+      const removed = await removeProviderPoolEntry(entryId);
+      if (removed) {
+        notifyWorkspaceChange('pool');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, removed });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to remove pool entry.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pool/entries/:entryId/status', requireWorkspaceSession, async (req, res) => {
+    const entryId = typeof req.params?.entryId === 'string' ? decodeURIComponent(req.params.entryId) : '';
+    const outcome = typeof req.body?.outcome === 'string' ? req.body.outcome.trim() : '';
+    if (
+      !entryId.trim() ||
+      (outcome !== 'ok' &&
+        outcome !== 'rate_limited' &&
+        outcome !== 'exhausted' &&
+        outcome !== 'offline')
+    ) {
+      res.status(400).json({ ok: false, error: 'Valid entryId and outcome are required.' });
+      return;
+    }
+    try {
+      const entry = await reportPoolEntryOutcome({
+        entryId,
+        outcome,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+        cooldownSeconds:
+          typeof req.body?.cooldownSeconds === 'number' ? req.body.cooldownSeconds : undefined,
+        quotaResetAt:
+          typeof req.body?.quotaResetAt === 'string' ? req.body.quotaResetAt : undefined,
+        usageRatio: typeof req.body?.usageRatio === 'number' ? req.body.usageRatio : undefined,
+      });
+      if (!entry) {
+        res.status(404).json({ ok: false, error: 'Pool entry not found.' });
+        return;
+      }
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, entry });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to update pool entry status.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pool/onboard-db', requireWorkspaceSession, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const label = typeof body.label === 'string' ? body.label.trim() : '';
+    const rawProvider = typeof body.provider === 'string' ? body.provider.trim() : '';
+    const dsnOrApiKey = typeof body.dsnOrApiKey === 'string' ? body.dsnOrApiKey.trim() : '';
+    if (
+      !label ||
+      !dsnOrApiKey ||
+      (rawProvider !== 'neon' && rawProvider !== 'supabase' && rawProvider !== 'postgres_self_hosted')
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: 'label, provider (neon | supabase | postgres_self_hosted), and dsnOrApiKey are required.',
+      });
+      return;
+    }
+    try {
+      const activeWriterUnpooledUrl = await getSyncNeonUnpooledConnectionString();
+      const result = await provisionSelfHostedOrManagedPeer({
+        label,
+        provider: rawProvider,
+        dsnOrApiKey,
+        priority: typeof body.priority === 'number' ? body.priority : undefined,
+        databases: Array.isArray(body.databases)
+          ? body.databases.filter((d: unknown): d is string => typeof d === 'string')
+          : undefined,
+        activeWriterUnpooledUrl,
+      });
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to onboard database peer.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pool/probe-recovery', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const result = await probeExpiredPoolRecoveries({
+        probeNeonProject: probeNeonProjectMetadataOnly,
+      });
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to probe pool recoveries.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pool/pulse-sync', requireWorkspaceSession, async (req, res) => {
+    try {
+      const source = typeof req.body?.source === 'string' && req.body.source.trim()
+        ? req.body.source.trim()
+        : 'manual';
+      const result = await runBidirectionalPeerSyncCycle(source);
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to execute bidirectional peer sync cycle.',
       });
     }
   });
@@ -1505,6 +1870,7 @@ ORDER BY time_updated_ms DESC;`,
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sync Console listening on http://0.0.0.0:${PORT}`);
     startNeonPulseScheduler();
+    void startPeerReplListener();
     void startMemoryBridge();
     void getGitHubSyncStatus().catch(() => {});
     void scanToolUpgradesIfStale(6 * 60 * 60 * 1000, 'startup').catch(() => {});
@@ -1512,6 +1878,7 @@ ORDER BY time_updated_ms DESC;`,
 
   const handleShutdown = () => {
     stopNeonPulseScheduler();
+    stopPeerReplListener();
     try {
       if (fs.existsSync(DBOS_BRIDGE_FILE)) {
         fs.rmSync(DBOS_BRIDGE_FILE, { force: true });
