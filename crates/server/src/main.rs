@@ -58,14 +58,15 @@ use crate::{
     },
     db::{
         claim_invite, connect_migration_pool, connect_pool, create_group, create_invite,
-        create_persona, delete_allowlist_entry, ensure_rls_policies, ensure_schema,
-        forget_device_session, get_admin_email, list_allowlist,
+        create_persona, delete_allowlist_entry, delete_system_admin_entry, ensure_rls_policies,
+        ensure_schema, forget_device_session, get_admin_email, list_allowlist,
         list_device_sessions_for_slots, list_groups_for_user, list_identities,
         list_invites_and_referrals, list_personas, list_received_scratchpad_invites,
-        load_media_variant, preview_invite, remember_device_session, save_avatar_asset,
-        set_group_member_role, touch_device_slot, update_identity_account_role, update_persona,
-        update_user_email, update_user_profile, upsert_allowlist_entry, verify_device_slot,
-        DualNeonRouter, EmailUpdateError, PersonaUpdateInput, ProfileUpdateInput,
+        list_system_admin_allowlist, load_media_variant, preview_invite, remember_device_session,
+        save_avatar_asset, set_group_member_role, touch_device_slot, update_identity_account_role,
+        update_persona, update_user_email, update_user_profile, upsert_allowlist_entry,
+        upsert_system_admin_entry, verify_device_slot, DualNeonRouter, EmailUpdateError,
+        PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
         extract_title_and_headings, get_docs_tree_for_locale, render_safe_gfm_html,
@@ -429,6 +430,12 @@ pub fn build_api_routes() -> Router<AppState> {
             get(api_admin_list)
                 .post(api_admin_upsert)
                 .delete(api_admin_delete),
+        )
+        .route(
+            "/api/admin/system-admins",
+            get(api_admin_system_admins_list)
+                .post(api_admin_system_admins_upsert)
+                .delete(api_admin_system_admins_delete),
         )
         .route("/api/admin/identities", get(api_admin_identities))
         .route(
@@ -1751,6 +1758,120 @@ async fn api_admin_delete(
         &state.live_bus,
         "admin",
         "allowlist",
+        query.did_peer.as_deref().or(query.email.as_deref()).unwrap_or(""),
+        "delete",
+        vec![],
+        serde_json::json!({ "removed": removed }),
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+async fn api_admin_system_admins_list(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Admin access required." })),
+        ));
+    }
+    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let entries = list_system_admin_allowlist(&pool_handle).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "entries": entries })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertSystemAdminBody {
+    did_peer: Option<String>,
+    email: Option<String>,
+    enabled: Option<bool>,
+    note: Option<String>,
+}
+
+async fn api_admin_system_admins_upsert(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(body): Json<UpsertSystemAdminBody>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Admin access required." })),
+        ));
+    }
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let added_by = user.email.unwrap_or_else(get_admin_email);
+    let enabled = body.enabled.unwrap_or(true);
+    let entry = upsert_system_admin_entry(
+        &pool_handle,
+        body.did_peer.as_deref(),
+        body.email.as_deref(),
+        enabled,
+        body.note.as_deref().unwrap_or(""),
+        &added_by,
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+    state.auth_cache.invalidate_all().await;
+
+    emit_live_patch(
+        Some(&pool_handle),
+        &state.live_bus,
+        "admin",
+        "system_admin",
+        &entry.email,
+        "update",
+        vec!["enabled".to_string()],
+        serde_json::json!({ "entry": entry }),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({ "entry": entry })))
+}
+
+async fn api_admin_system_admins_delete(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(query): Query<DeleteAllowlistQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !user.is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Admin access required." })),
+        ));
+    }
+    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let removed = delete_system_admin_entry(
+        &pool_handle,
+        query.did_peer.as_deref(),
+        query.email.as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+    })?;
+    state.auth_cache.invalidate_all().await;
+    emit_live_patch(
+        Some(&pool_handle),
+        &state.live_bus,
+        "admin",
+        "system_admin",
         query.did_peer.as_deref().or(query.email.as_deref()).unwrap_or(""),
         "delete",
         vec![],

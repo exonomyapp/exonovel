@@ -23,8 +23,9 @@ use tokio::sync::RwLock;
 
 use crate::{
     db::{
-        is_authorized_for_docs, load_identity_sync_by_did, resolve_and_sync_identity,
-        touch_device_slot, verify_device_slot, AuthCaptureContext, UserPersona, UserProfile,
+        is_authorized_for_docs, is_system_admin, load_identity_sync_by_did,
+        resolve_and_sync_identity, touch_device_slot, verify_device_slot, AuthCaptureContext,
+        UserPersona, UserProfile,
     },
     AppState,
 };
@@ -779,10 +780,18 @@ pub async fn verify_neon_auth_token(
             ),
         };
 
-    let (authorized, is_admin) = is_authorized_for_docs(
+    let authorized = is_authorized_for_docs(
         writer_pool_handle.as_ref(),
         did_peer.as_deref(),
         email.as_deref(),
+    )
+    .await;
+    let is_admin = is_system_admin(
+        writer_pool_handle.as_ref(),
+        did_peer.as_deref(),
+        email.as_deref(),
+        &account_role,
+        &account_status,
     )
     .await;
 
@@ -825,8 +834,16 @@ pub async fn build_verified_user_from_did(
     let Some((t_auth_id, t_email, t_name, out)) = loaded else {
         return Ok(None);
     };
-    let (authorized, is_admin) =
+    let authorized =
         is_authorized_for_docs(Some(pool), Some(&out.did_peer), t_email.as_deref()).await;
+    let is_admin = is_system_admin(
+        Some(pool),
+        Some(&out.did_peer),
+        t_email.as_deref(),
+        &out.account_role,
+        &out.account_status,
+    )
+    .await;
     let active_did = out.profile.active_persona_did.clone();
     let active_p = out
         .personas

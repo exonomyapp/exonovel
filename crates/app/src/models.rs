@@ -833,6 +833,25 @@ pub struct AllowlistResponse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SystemAdminEntry {
+    pub did_peer: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_thumb_url: String,
+    pub email: String,
+    pub enabled: bool,
+    pub note: String,
+    pub added_by: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SystemAdminsResponse {
+    pub entries: Vec<SystemAdminEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IdentityRecord {
     pub did_peer: String,
     pub public_key: String,

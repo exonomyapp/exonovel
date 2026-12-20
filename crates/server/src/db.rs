@@ -144,6 +144,19 @@ pub struct AllowlistEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SystemAdminEntry {
+    pub did_peer: Option<String>,
+    pub display_name: String,
+    pub avatar_thumb_url: String,
+    pub email: String,
+    pub enabled: bool,
+    pub note: String,
+    pub added_by: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReferrerInfo {
     pub did_peer: String,
     pub display_name: String,
@@ -2160,24 +2173,99 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .await;
 
     let admin_email = get_admin_email();
-    sqlx::query(
+    let _ = sqlx::query(
         r#"
         INSERT INTO docs_access_allowlist (email, status, enabled, role, note, added_by)
-        VALUES ($1, 'admin', TRUE, 'admin', 'Primary ExoNovel documentation owner', 'system')
-        ON CONFLICT (email) DO UPDATE
-        SET status = 'admin', enabled = TRUE, role = 'admin', updated_at = NOW();
+        SELECT $1, 'admin', TRUE, 'admin', 'Initial documentation access entry', 'system'
+        WHERE NOT EXISTS (SELECT 1 FROM docs_access_allowlist)
+        ON CONFLICT (email) DO NOTHING;
         "#,
     )
     .bind(&admin_email)
     .execute(pool)
+    .await;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS system_admin_allowlist (
+            email TEXT PRIMARY KEY,
+            did_peer TEXT,
+            enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            note TEXT NOT NULL DEFAULT '',
+            added_by TEXT NOT NULL DEFAULT 'system',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_system_admin_allowlist_did_peer ON system_admin_allowlist(did_peer) WHERE did_peer IS NOT NULL;",
+    )
+    .execute(pool)
     .await?;
 
     let _ = sqlx::query(
-        "UPDATE user_identities SET account_role = 'admin', account_status = 'active' WHERE LOWER(email) = LOWER($1);",
+        r#"
+        UPDATE system_admin_allowlist s
+        SET did_peer = ui.did_peer
+        FROM user_identities ui
+        WHERE s.did_peer IS NULL
+          AND ui.email IS NOT NULL
+          AND LOWER(ui.email) = LOWER(s.email);
+        "#,
     )
-    .bind(&admin_email)
     .execute(pool)
     .await;
+
+    // One-time bootstrap when system_admin_allowlist is empty: migrate active DB admins or initial ADMIN_EMAIL.
+    // Once populated, admins can rotate/remove any entry (including the initial owner) without forced re-seeding.
+    let admin_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if admin_count == 0 {
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by)
+            SELECT LOWER(TRIM(email)), did_peer, TRUE, 'Migrated system administrator account', 'system'
+            FROM user_identities
+            WHERE account_role = 'admin'
+              AND account_status = 'active'
+              AND email IS NOT NULL
+              AND TRIM(email) <> ''
+            ON CONFLICT (email) DO NOTHING;
+            "#,
+        )
+        .execute(pool)
+        .await;
+
+        let seeded_after_identities: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
+                .fetch_one(pool)
+                .await
+                .unwrap_or(0);
+        if seeded_after_identities == 0 {
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO system_admin_allowlist (email, enabled, note, added_by)
+                VALUES ($1, TRUE, 'Initial ExoNovel system administrator', 'system')
+                ON CONFLICT (email) DO NOTHING;
+                "#,
+            )
+            .bind(&admin_email)
+            .execute(pool)
+            .await;
+
+            let _ = sqlx::query(
+                "UPDATE user_identities SET account_role = 'admin', account_status = 'active' WHERE LOWER(email) = LOWER($1);",
+            )
+            .bind(&admin_email)
+            .execute(pool)
+            .await;
+        }
+    }
 
     sqlx::query(
         r#"
@@ -2535,11 +2623,17 @@ pub async fn resolve_and_sync_identity(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "neon-better-auth".to_string());
 
-    let admin_email = get_admin_email();
-    let is_owner_admin = ctx
-        .email
-        .as_deref()
-        .is_some_and(|em| em.eq_ignore_ascii_case(&admin_email));
+    let is_listed_system_admin = if let Some(email) = ctx.email.as_deref() {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM system_admin_allowlist WHERE enabled = TRUE AND LOWER(email) = LOWER($1))",
+        )
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
 
     let existing_row = sqlx::query(
         r#"
@@ -2563,12 +2657,11 @@ pub async fn resolve_and_sync_identity(
             let mut acc_role: String = row
                 .try_get("account_role")
                 .unwrap_or_else(|_| "user".to_string());
-            let mut acc_status: String = row
+            let acc_status: String = row
                 .try_get("account_status")
                 .unwrap_or_else(|_| "active".to_string());
-            if is_owner_admin {
+            if is_listed_system_admin && acc_status == "active" {
                 acc_role = "admin".to_string();
-                acc_status = "active".to_string();
             }
 
             let next_email = ctx.email.as_deref().or(existing_email.as_deref());
@@ -2586,7 +2679,7 @@ pub async fn resolve_and_sync_identity(
             (existing_did, pub_k, enc_k, acc_role, acc_status)
         } else {
             let (minted_did, pub_b58, encrypted_priv) = mint_did_peer_keypair()?;
-            let init_role = if is_owner_admin { "admin" } else { "user" };
+            let init_role = if is_listed_system_admin { "admin" } else { "user" };
             let inserted = sqlx::query(
                 r#"
                 INSERT INTO user_identities (did_peer, public_key, encrypted_private_key, auth_user_id, email, provider, account_role, account_status)
@@ -2621,6 +2714,13 @@ pub async fn resolve_and_sync_identity(
     if let Some(email) = ctx.email.as_deref() {
         let _ = sqlx::query(
             "UPDATE docs_access_allowlist SET did_peer = $1 WHERE LOWER(email) = LOWER($2) AND (did_peer IS NULL OR did_peer = '')",
+        )
+        .bind(&did_peer)
+        .bind(email)
+        .execute(pool)
+        .await;
+        let _ = sqlx::query(
+            "UPDATE system_admin_allowlist SET did_peer = $1 WHERE LOWER(email) = LOWER($2) AND (did_peer IS NULL OR did_peer = '')",
         )
         .bind(&did_peer)
         .bind(email)
@@ -3482,6 +3582,54 @@ pub async fn load_media_variant(
     ))
 }
 
+async fn count_active_system_admins_excluding(
+    pool: &PgPool,
+    exclude_email: Option<&str>,
+    exclude_did: Option<&str>,
+) -> Result<i64, String> {
+    let allowlist_remaining: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM system_admin_allowlist s
+        WHERE s.enabled = TRUE
+          AND NOT (
+              ($1::text IS NOT NULL AND LOWER(s.email) = LOWER($1))
+              OR ($2::text IS NOT NULL AND s.did_peer = $2)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM user_identities ui
+              WHERE (ui.did_peer = s.did_peer OR (ui.email IS NOT NULL AND LOWER(ui.email) = LOWER(s.email)))
+                AND ui.account_status <> 'active'
+          )
+        "#,
+    )
+    .bind(exclude_email.map(str::trim).filter(|s| !s.is_empty()))
+    .bind(exclude_did.map(str::trim).filter(|s| !s.is_empty()))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let identities_remaining: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM user_identities ui
+        WHERE ui.account_role = 'admin'
+          AND ui.account_status = 'active'
+          AND NOT (
+              ($1::text IS NOT NULL AND ui.email IS NOT NULL AND LOWER(ui.email) = LOWER($1))
+              OR ($2::text IS NOT NULL AND ui.did_peer = $2)
+          )
+        "#,
+    )
+    .bind(exclude_email.map(str::trim).filter(|s| !s.is_empty()))
+    .bind(exclude_did.map(str::trim).filter(|s| !s.is_empty()))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(allowlist_remaining + identities_remaining)
+}
+
 pub async fn update_identity_account_role(
     pool: &PgPool,
     did_peer: &str,
@@ -3498,16 +3646,31 @@ pub async fn update_identity_account_role(
             return Err("Account status must be active, restricted, or suspended.".to_string());
         }
     }
-    let row = sqlx::query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
-        .bind(did_peer)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(r) = row {
-        let em: Option<String> = r.try_get("email").unwrap_or(None);
-        if em.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&get_admin_email())) {
-            return Ok(());
-        }
+
+    let row = sqlx::query(
+        "SELECT email, account_role, account_status FROM user_identities WHERE did_peer = $1 LIMIT 1",
+    )
+    .bind(did_peer)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(r) = row else {
+        return Err("Identity record not found.".to_string());
+    };
+    let existing_email: Option<String> = r.try_get("email").unwrap_or(None);
+    let current_role: String = r.try_get("account_role").unwrap_or_else(|_| "user".to_string());
+    let current_status: String = r.try_get("account_status").unwrap_or_else(|_| "active".to_string());
+    let next_role = account_role.map(str::trim).unwrap_or(current_role.as_str());
+    let next_status = account_status.map(str::trim).unwrap_or(current_status.as_str());
+
+    let removing_admin =
+        current_role == "admin" && (next_role != "admin" || next_status != "active");
+    if removing_admin
+        && count_active_system_admins_excluding(pool, existing_email.as_deref(), Some(did_peer)).await?
+            == 0
+    {
+        return Err("Cannot remove or suspend the last remaining active system administrator.".to_string());
     }
 
     sqlx::query(
@@ -3525,36 +3688,57 @@ pub async fn update_identity_account_role(
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
+
+    if let Some(em) = existing_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if next_role == "admin" && next_status == "active" {
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by, updated_at)
+                VALUES ($1, $2, TRUE, 'Synced from Registered Accounts role', 'system', NOW())
+                ON CONFLICT (email) DO UPDATE
+                SET did_peer = COALESCE(EXCLUDED.did_peer, system_admin_allowlist.did_peer),
+                    enabled = TRUE,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(em.to_lowercase())
+            .bind(did_peer)
+            .execute(pool)
+            .await;
+        } else if removing_admin {
+            let _ = sqlx::query(
+                "UPDATE system_admin_allowlist SET enabled = FALSE, updated_at = NOW() WHERE did_peer = $1 OR LOWER(email) = LOWER($2)",
+            )
+            .bind(did_peer)
+            .bind(em)
+            .execute(pool)
+            .await;
+        }
+    }
     Ok(())
 }
 
-pub fn evaluate_allowlist_access(enabled: bool, status: &str) -> (bool, bool) {
+pub fn evaluate_allowlist_access(enabled: bool, status: &str) -> bool {
     if !enabled {
-        return (false, false);
+        return false;
     }
     let trimmed = status.trim();
-    let active = ["admin", "moderator", "reader"].contains(&trimmed);
-    let is_admin = trimmed == "admin";
-    (active, is_admin)
+    ["admin", "moderator", "reader"].contains(&trimmed)
 }
 
 pub async fn is_authorized_for_docs(
     pool: Option<&PgPool>,
     did_peer: Option<&str>,
     email: Option<&str>,
-) -> (bool, bool) {
+) -> bool {
     let normalized_email = email.map(|e| e.trim().to_lowercase());
-    if normalized_email.as_deref() == Some(get_admin_email().as_str()) {
-        return (true, true);
-    }
-
     let Some(db) = pool else {
-        return (false, false);
+        return false;
     };
 
     let row = sqlx::query(
         r#"
-        SELECT status, enabled, role
+        SELECT status, enabled
         FROM docs_access_allowlist
         WHERE ($1::text IS NOT NULL AND did_peer = $1)
            OR ($2::text IS NOT NULL AND LOWER(email) = LOWER($2))
@@ -3575,8 +3759,60 @@ pub async fn is_authorized_for_docs(
             let enabled: bool = r.try_get("enabled").unwrap_or(false);
             evaluate_allowlist_access(enabled, &status)
         }
-        None => (false, false),
+        None => false,
     }
+}
+
+pub fn evaluate_system_admin_access(
+    account_role: &str,
+    account_status: &str,
+    system_allowlist_enabled: Option<bool>,
+) -> bool {
+    let status = account_status.trim();
+    if status == "suspended" || status == "restricted" {
+        return false;
+    }
+    if let Some(enabled) = system_allowlist_enabled {
+        return enabled;
+    }
+    account_role.trim() == "admin" && (status.is_empty() || status == "active")
+}
+
+pub async fn is_system_admin(
+    pool: Option<&PgPool>,
+    did_peer: Option<&str>,
+    email: Option<&str>,
+    account_role: &str,
+    account_status: &str,
+) -> bool {
+    let status = account_status.trim();
+    if status == "suspended" || status == "restricted" {
+        return false;
+    }
+
+    let normalized_email = email.map(|e| e.trim().to_lowercase());
+    let allowlist_enabled = if let Some(db) = pool {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT enabled
+            FROM system_admin_allowlist
+            WHERE ($1::text IS NOT NULL AND did_peer = $1)
+               OR ($2::text IS NOT NULL AND LOWER(email) = LOWER($2))
+            ORDER BY enabled DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(did_peer)
+        .bind(normalized_email)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    evaluate_system_admin_access(account_role, account_status, allowlist_enabled)
 }
 
 pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, String> {
@@ -3784,14 +4020,7 @@ pub async fn upsert_allowlist_entry(
         (None, None) => return Err("Provide a did:peer ID or email address.".to_string()),
     };
 
-    let admin = get_admin_email();
-    let final_status = if resolved_email == admin {
-        "admin".to_string()
-    } else if clean_status == "admin" {
-        "moderator".to_string()
-    } else {
-        clean_status
-    };
+    let final_status = clean_status;
     let final_role = match final_status.as_str() {
         "admin" => "admin",
         "moderator" => "moderator",
@@ -3801,7 +4030,7 @@ pub async fn upsert_allowlist_entry(
 
     let existing_entry = sqlx::query(
         r#"
-        SELECT email, role
+        SELECT email
         FROM docs_access_allowlist
         WHERE ($1::text IS NOT NULL AND did_peer = $1)
            OR LOWER(email) = LOWER($2)
@@ -3816,12 +4045,6 @@ pub async fn upsert_allowlist_entry(
 
     if let Some(row) = existing_entry {
         let existing_email: String = row.try_get("email").map_err(|e| e.to_string())?;
-        let existing_role: String = row.try_get("role").unwrap_or_else(|_| final_role.to_string());
-        let is_primary = existing_role == "admin" || resolved_email == admin;
-        let saved_status = if is_primary { "admin" } else { final_status.as_str() };
-        let saved_role = if is_primary { "admin" } else { final_role };
-        let saved_enabled = if is_primary { true } else { final_enabled };
-
         sqlx::query(
             r#"
             UPDATE docs_access_allowlist
@@ -3836,9 +4059,9 @@ pub async fn upsert_allowlist_entry(
         )
         .bind(&existing_email)
         .bind(resolved_did.as_deref())
-        .bind(saved_status)
-        .bind(saved_enabled)
-        .bind(saved_role)
+        .bind(final_status.as_str())
+        .bind(final_enabled)
+        .bind(final_role)
         .bind(note.trim())
         .execute(pool)
         .await
@@ -3874,28 +4097,6 @@ pub async fn delete_allowlist_entry(
     did_peer: Option<&str>,
     email: Option<&str>,
 ) -> Result<bool, String> {
-    let admin = get_admin_email();
-    if let Some(em) = email {
-        if em.trim().eq_ignore_ascii_case(&admin) {
-            return Err("Cannot remove primary admin account.".to_string());
-        }
-    }
-    if let Some(did) = did_peer {
-        let admin_row = sqlx::query(
-            "SELECT email FROM docs_access_allowlist WHERE did_peer = $1 LIMIT 1",
-        )
-        .bind(did.trim())
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Some(r) = admin_row {
-            let em: String = r.try_get("email").unwrap_or_default();
-            if em.eq_ignore_ascii_case(&admin) {
-                return Err("Cannot remove primary admin account.".to_string());
-            }
-        }
-    }
-
     let res = if let Some(did) = did_peer.map(str::trim).filter(|s| !s.is_empty()) {
         sqlx::query("DELETE FROM docs_access_allowlist WHERE did_peer = $1")
             .bind(did)
@@ -3911,6 +4112,221 @@ pub async fn delete_allowlist_entry(
     } else {
         return Err("Missing did_peer or email parameter.".to_string());
     };
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn list_system_admin_allowlist(pool: &PgPool) -> Result<Vec<SystemAdminEntry>, String> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            COALESCE(s.did_peer, ui.did_peer) AS did_peer,
+            COALESCE(NULLIF(wd.display_name, ''), NULLIF(SPLIT_PART(s.email, '@', 1), ''), COALESCE(s.did_peer, ui.did_peer, s.email)) AS display_name,
+            COALESCE(wd.avatar_thumb_url, '') AS avatar_thumb_url,
+            s.email,
+            s.enabled,
+            s.note,
+            s.added_by,
+            to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS updated_at
+        FROM system_admin_allowlist s
+        LEFT JOIN user_identities ui
+            ON (s.did_peer IS NOT NULL AND ui.did_peer = s.did_peer)
+            OR (s.did_peer IS NULL AND ui.email IS NOT NULL AND LOWER(ui.email) = LOWER(s.email))
+        LEFT JOIN LATERAL exo_writer_display(COALESCE(s.did_peer, ui.did_peer), '') wd ON TRUE
+        ORDER BY s.enabled DESC, display_name ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    rows.into_iter()
+        .map(|r| {
+            Ok(SystemAdminEntry {
+                did_peer: r.try_get("did_peer").unwrap_or(None),
+                display_name: r.try_get("display_name").unwrap_or_default(),
+                avatar_thumb_url: r.try_get("avatar_thumb_url").unwrap_or_default(),
+                email: r.try_get("email").map_err(|e| e.to_string())?,
+                enabled: r.try_get("enabled").map_err(|e| e.to_string())?,
+                note: r.try_get("note").map_err(|e| e.to_string())?,
+                added_by: r.try_get("added_by").map_err(|e| e.to_string())?,
+                updated_at: r.try_get("updated_at").map_err(|e| e.to_string())?,
+            })
+        })
+        .collect()
+}
+
+pub async fn upsert_system_admin_entry(
+    pool: &PgPool,
+    did_peer: Option<&str>,
+    email: Option<&str>,
+    enabled: bool,
+    note: &str,
+    added_by: &str,
+) -> Result<SystemAdminEntry, String> {
+    let clean_did = did_peer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_email = email
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let (resolved_did, resolved_email) = match (clean_did, clean_email) {
+        (Some(did), email_opt) => {
+            let row = sqlx::query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
+                .bind(&did)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            let found_email: Option<String> = row.and_then(|r| r.try_get("email").ok().flatten());
+            let final_email = email_opt.or(found_email).unwrap_or_else(|| did.clone());
+            (Some(did), final_email)
+        }
+        (None, Some(em)) => {
+            let row = sqlx::query(
+                "SELECT did_peer FROM user_identities WHERE LOWER(email) = LOWER($1) LIMIT 1",
+            )
+            .bind(&em)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let found_did: Option<String> = row.and_then(|r| r.try_get("did_peer").ok());
+            (found_did, em)
+        }
+        (None, None) => return Err("Provide a did:peer ID or email address.".to_string()),
+    };
+
+    if !enabled
+        && count_active_system_admins_excluding(
+            pool,
+            Some(&resolved_email),
+            resolved_did.as_deref(),
+        )
+        .await?
+            == 0
+    {
+        return Err("Cannot disable the last remaining active system administrator.".to_string());
+    }
+
+    let existing_entry = sqlx::query(
+        r#"
+        SELECT email
+        FROM system_admin_allowlist
+        WHERE ($1::text IS NOT NULL AND did_peer = $1)
+           OR LOWER(email) = LOWER($2)
+        LIMIT 1
+        "#,
+    )
+    .bind(resolved_did.as_deref())
+    .bind(&resolved_email)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(row) = existing_entry {
+        let existing_email: String = row.try_get("email").map_err(|e| e.to_string())?;
+        sqlx::query(
+            r#"
+            UPDATE system_admin_allowlist
+            SET did_peer = COALESCE($2, did_peer),
+                enabled = $3,
+                note = COALESCE(NULLIF($4, ''), note),
+                updated_at = NOW()
+            WHERE email = $1
+            "#,
+        )
+        .bind(&existing_email)
+        .bind(resolved_did.as_deref())
+        .bind(enabled)
+        .bind(note.trim())
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    } else {
+        sqlx::query(
+            r#"
+            INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by, updated_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            "#,
+        )
+        .bind(&resolved_email)
+        .bind(resolved_did.as_deref())
+        .bind(enabled)
+        .bind(note.trim())
+        .bind(added_by)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let next_role = if enabled { "admin" } else { "user" };
+    let _ = sqlx::query(
+        r#"
+        UPDATE user_identities
+        SET account_role = $1,
+            updated_at = NOW()
+        WHERE ($2::text IS NOT NULL AND did_peer = $2)
+           OR (email IS NOT NULL AND LOWER(email) = LOWER($3))
+        "#,
+    )
+    .bind(next_role)
+    .bind(resolved_did.as_deref())
+    .bind(&resolved_email)
+    .execute(pool)
+    .await;
+
+    let entries = list_system_admin_allowlist(pool).await?;
+    entries
+        .into_iter()
+        .find(|e| (resolved_did.is_some() && e.did_peer == resolved_did) || e.email == resolved_email)
+        .ok_or_else(|| "System administrator entry saved but could not be reloaded.".to_string())
+}
+
+pub async fn delete_system_admin_entry(
+    pool: &PgPool,
+    did_peer: Option<&str>,
+    email: Option<&str>,
+) -> Result<bool, String> {
+    let clean_did = did_peer.map(str::trim).filter(|s| !s.is_empty());
+    let clean_email = email.map(str::trim).filter(|s| !s.is_empty());
+    if clean_did.is_none() && clean_email.is_none() {
+        return Err("Missing did_peer or email parameter.".to_string());
+    }
+
+    if count_active_system_admins_excluding(pool, clean_email, clean_did).await? == 0 {
+        return Err("Cannot remove the last remaining active system administrator.".to_string());
+    }
+
+    let res = if let Some(did) = clean_did {
+        sqlx::query("DELETE FROM system_admin_allowlist WHERE did_peer = $1")
+            .bind(did)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        sqlx::query("DELETE FROM system_admin_allowlist WHERE LOWER(email) = LOWER($1)")
+            .bind(clean_email.unwrap_or_default())
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    if res.rows_affected() > 0 {
+        let _ = sqlx::query(
+            r#"
+            UPDATE user_identities
+            SET account_role = 'user',
+                updated_at = NOW()
+            WHERE ($1::text IS NOT NULL AND did_peer = $1)
+               OR ($2::text IS NOT NULL AND email IS NOT NULL AND LOWER(email) = LOWER($2))
+            "#,
+        )
+        .bind(clean_did)
+        .bind(clean_email)
+        .execute(pool)
+        .await;
+    }
+
     Ok(res.rows_affected() > 0)
 }
 
@@ -4809,6 +5225,14 @@ pub async fn update_user_email(
 
     let _ = sqlx::query(
         "UPDATE docs_access_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM docs_access_allowlist d2 WHERE LOWER(d2.email) = LOWER($2) AND (d2.did_peer IS NULL OR d2.did_peer <> $1))",
+    )
+    .bind(did_peer)
+    .bind(&cleaned)
+    .execute(pool)
+    .await;
+
+    let _ = sqlx::query(
+        "UPDATE system_admin_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM system_admin_allowlist s2 WHERE LOWER(s2.email) = LOWER($2) AND (s2.did_peer IS NULL OR s2.did_peer <> $1))",
     )
     .bind(did_peer)
     .bind(&cleaned)
@@ -6417,10 +6841,19 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_access_requires_enabled_true_for_admin_and_reader() {
-        assert_eq!(super::evaluate_allowlist_access(true, "admin"), (true, true));
-        assert_eq!(super::evaluate_allowlist_access(false, "admin"), (false, false));
-        assert_eq!(super::evaluate_allowlist_access(true, "reader"), (true, false));
-        assert_eq!(super::evaluate_allowlist_access(false, "moderator"), (false, false));
+    fn allowlist_and_system_admin_access_are_strictly_orthogonal() {
+        // Docs allowlist governs Docs access only
+        assert!(super::evaluate_allowlist_access(true, "admin"));
+        assert!(!super::evaluate_allowlist_access(false, "admin"));
+        assert!(super::evaluate_allowlist_access(true, "reader"));
+        assert!(!super::evaluate_allowlist_access(false, "moderator"));
+
+        // System admin access is governed independently by system_admin_allowlist + active account status
+        assert!(super::evaluate_system_admin_access("user", "active", Some(true)));
+        assert!(!super::evaluate_system_admin_access("admin", "active", Some(false)));
+        assert!(!super::evaluate_system_admin_access("admin", "suspended", Some(true)));
+        assert!(!super::evaluate_system_admin_access("admin", "restricted", Some(true)));
+        assert!(super::evaluate_system_admin_access("admin", "active", None));
+        assert!(!super::evaluate_system_admin_access("user", "active", None));
     }
 }

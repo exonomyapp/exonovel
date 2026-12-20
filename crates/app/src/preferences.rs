@@ -6,13 +6,13 @@ use crate::{
     live::use_live_sync,
     models::{
         authed_delete, authed_get, authed_post, authed_put, detect_browser_timezone,
-        display_name_for_user, format_account_role, format_allowlist_status, is_safe_avatar_url,
+        display_name_for_user, format_account_role, is_safe_avatar_url,
         locale_flag_emoji, resolve_fresh_jwt, save_profile_patch, upload_avatar_file,
-        use_alive_guard, use_owner_scope, ActiveTab, AliveGuard,
-        AllowlistEntry, AllowlistResponse, AuthConfigResponse, CopyIcon, IdentitiesResponse,
-        IdentityRecord, LocaleFlag, NotificationDevice, NotificationPreferences,
-        NotificationPrefsResponse, OwnerScope, PreferencesSection, ProfilePatchResponse,
-        VerifiedUser,
+        use_alive_guard, use_owner_scope,
+        ActiveTab, AliveGuard, AllowlistEntry, AllowlistResponse, AuthConfigResponse, CopyIcon,
+        IdentitiesResponse, IdentityRecord, LocaleFlag, NotificationDevice,
+        NotificationPreferences, NotificationPrefsResponse, OwnerScope, PreferencesSection,
+        ProfilePatchResponse, SystemAdminEntry, SystemAdminsResponse, VerifiedUser,
     },
     session::SessionController,
     ui::{
@@ -174,7 +174,11 @@ pub fn PreferencesView(
     let (dev_token, set_dev_token) = signal(String::new());
     let (dev_label, set_dev_label) = signal("My Primary Device".to_string());
 
-    // Admin Allowlist & Identities Directory
+    // System Admins, Docs Allowlist & Identities Directory
+    let (sys_admins, set_sys_admins) = signal::<Vec<SystemAdminEntry>>(Vec::new());
+    let (sys_admin_input, set_sys_admin_input) = signal(String::new());
+    let (sys_admin_note, set_sys_admin_note) = signal(String::new());
+    let (sys_admin_msg, set_sys_admin_msg) = signal::<Option<String>>(None);
     let (entries, set_entries) = signal::<Vec<AllowlistEntry>>(Vec::new());
     let (identities, set_identities) = signal::<Vec<IdentityRecord>>(Vec::new());
     let (grant_did, set_grant_did) = signal(String::new());
@@ -290,6 +294,23 @@ pub fn PreferencesView(
                     }
                 }
                 if admin_flag {
+                    if let Ok(resp) = authed_get("/api/admin/system-admins", Some(&jwt))
+                        .abort_signal(fetch_sig.as_ref())
+                        .send()
+                        .await
+                    {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        if resp.ok() {
+                            if let Ok(data) = resp.json::<SystemAdminsResponse>().await {
+                                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                                    return;
+                                }
+                                let _ = set_sys_admins.try_set(data.entries);
+                            }
+                        }
+                    }
                     if let Ok(resp) = authed_get("/api/admin/allowlist", Some(&jwt))
                         .abort_signal(fetch_sig.as_ref())
                         .send()
@@ -325,6 +346,7 @@ pub fn PreferencesView(
                         }
                     }
                 } else {
+                    let _ = set_sys_admins.try_set(Vec::new());
                     let _ = set_entries.try_set(Vec::new());
                     let _ = set_identities.try_set(Vec::new());
                 }
@@ -358,6 +380,7 @@ pub fn PreferencesView(
         }
         if next_did != prev_did {
             let _ = last_did.try_set_value(next_did.clone());
+            let _ = set_sys_admins.try_set(Vec::new());
             let _ = set_entries.try_set(Vec::new());
             let _ = set_identities.try_set(Vec::new());
             let _ = set_notif_prefs.try_set(NotificationPreferences::default());
@@ -365,6 +388,7 @@ pub fn PreferencesView(
             let _ = set_email_configured.try_set(false);
             let _ = set_expanded_did.try_set(None);
             let _ = set_profile_msg.try_set(None);
+            let _ = set_sys_admin_msg.try_set(None);
             let _ = set_admin_msg.try_set(None);
             let _ = set_edit_msg.try_set(None);
             if let Some(u) = next_user {
@@ -445,6 +469,7 @@ pub fn PreferencesView(
             && live.matches_kind(&[
                 "notification_prefs",
                 "notification_device",
+                "system_admin",
                 "allowlist",
                 "identity",
                 "system",
@@ -839,6 +864,144 @@ pub fn PreferencesView(
         }
     };
 
+    // System Administrator Allowlist CRUD handlers
+    let add_system_admin = {
+        let alive = alive.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let captured_epoch = current_epoch();
+            let val = sys_admin_input
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if val.is_empty() {
+                return;
+            }
+            let note = sys_admin_note
+                .try_get_untracked()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let payload = if val.starts_with("did:peer:") {
+                    serde_json::json!({ "didPeer": val, "enabled": true, "note": note })
+                } else {
+                    serde_json::json!({ "email": val, "enabled": true, "note": note })
+                };
+                if let Ok(req) = authed_post("/api/admin/system-admins", Some(&jwt)).json(&payload) {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_sys_admin_input.try_set(String::new());
+                            let _ = set_sys_admin_note.try_set(String::new());
+                            let _ = set_sys_admin_msg
+                                .try_set(Some("System administrator saved.".to_string()));
+                            reload_channels_and_admin();
+                        } else {
+                            let msg = resp.text().await.unwrap_or_else(|_| "Update failed.".to_string());
+                            let _ = set_sys_admin_msg.try_set(Some(msg));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let toggle_system_admin = {
+        let alive = alive.clone();
+        move |did_opt: Option<String>, email: String, next_enabled: bool| {
+            let captured_epoch = current_epoch();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                if let Ok(req) = authed_post("/api/admin/system-admins", Some(&jwt))
+                    .json(&serde_json::json!({
+                        "didPeer": did_opt,
+                        "email": email,
+                        "enabled": next_enabled,
+                    }))
+                {
+                    if let Ok(resp) = req.send().await {
+                        if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                            return;
+                        }
+                        if resp.ok() {
+                            let _ = set_sys_admin_msg.try_set(None);
+                            reload_channels_and_admin();
+                            on_toast("System administrator updated".to_string());
+                        } else {
+                            let msg = resp.text().await.unwrap_or_else(|_| "Update blocked.".to_string());
+                            let _ = set_sys_admin_msg.try_set(Some(msg));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    let remove_system_admin = {
+        let alive = alive.clone();
+        move |did_opt: Option<String>, email: String| {
+            let captured_epoch = current_epoch();
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let Some(jwt) = resolve_fresh_jwt(auth_config, initial_jwt).await else {
+                    return;
+                };
+                if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                    return;
+                }
+                let query = if let Some(d) = did_opt.filter(|s| !s.is_empty()) {
+                    let enc = js_sys::encode_uri_component(&d).as_string().unwrap_or(d);
+                    format!("didPeer={enc}")
+                } else {
+                    let enc = js_sys::encode_uri_component(&email)
+                        .as_string()
+                        .unwrap_or(email);
+                    format!("email={enc}")
+                };
+                let url = format!("/api/admin/system-admins?{query}");
+                if let Ok(resp) = authed_delete(&url, Some(&jwt)).send().await {
+                    if !alive.is_alive() || !is_epoch_current(captured_epoch) {
+                        return;
+                    }
+                    if resp.ok() {
+                        let _ = set_sys_admin_msg.try_set(None);
+                        reload_channels_and_admin();
+                        on_toast("System administrator removed".to_string());
+                    } else {
+                        let msg = resp.text().await.unwrap_or_else(|_| "Remove blocked.".to_string());
+                        let _ = set_sys_admin_msg.try_set(Some(msg));
+                    }
+                }
+            });
+        }
+    };
+
     let save_identity_accordion = {
         let alive = alive.clone();
         move |target_did: String| {
@@ -1022,6 +1185,7 @@ pub fn PreferencesView(
 
     let allowlist_status_options = Signal::derive(move || {
         vec![
+            select_opt("admin", "Docs Admin"),
             select_opt("reader", "Reader"),
             select_opt("moderator", "Moderator"),
             select_opt("pending", "Pending"),
@@ -1116,7 +1280,7 @@ pub fn PreferencesView(
                 heading: Some("Administration".to_string()),
                 items: vec![DynamicNavItem {
                     icon: SplitNavIcon::Shield,
-                    label: "Docs Allowlist & Accounts".to_string(),
+                    label: "Admins, Docs & Accounts".to_string(),
                     meta: String::new(),
                     is_active: sec == PreferencesSection::AdminDocsAndMaturity,
                     on_click: Callback::new(move |_| {
@@ -1766,9 +1930,110 @@ pub fn PreferencesView(
                         PreferencesSection::AdminDocsAndMaturity => view! {
                             <div lang="en" dir="ltr">
                                 <div class="exo-card">
+                                    <h2 class="exo-h2">"System Administrator Allowlist"</h2>
+                                    <p class="exo-sub">
+                                        "Authorizes full ExoNovel system administrators across Preferences administration, Hub Device Authorization for sibling workspaces, Provider Pool, and Tooling upgrades. Separate from Documentation access."
+                                    </p>
+                                    <form on:submit=add_system_admin style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px;">
+                                        <input
+                                            type="text"
+                                            class="exo-input"
+                                            style="flex: 2; min-width: 240px;"
+                                            required=true
+                                            placeholder="email or did:peer:..."
+                                            prop:value=move || sys_admin_input.get()
+                                            on:input=move |ev| set_sys_admin_input.set(event_target_value(&ev))
+                                        />
+                                        <input
+                                            type="text"
+                                            class="exo-input"
+                                            style="flex: 1; min-width: 160px;"
+                                            placeholder="Note"
+                                            prop:value=move || sys_admin_note.get()
+                                            on:input=move |ev| set_sys_admin_note.set(event_target_value(&ev))
+                                        />
+                                        <button type="submit" class="exo-btn exo-btn-primary">"Grant Admin"</button>
+                                    </form>
+                                    {move || sys_admin_msg.get().map(|m| view! { <p class="exo-sub">{m}</p> })}
+
+                                    <div style="overflow-x: auto; margin-top: 16px;">
+                                        <table class="exo-table">
+                                            <thead>
+                                                <tr>
+                                                    <th>"User"</th>
+                                                    <th>"Email"</th>
+                                                    <th>"Status"</th>
+                                                    <th>"Actions"</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <For
+                                                    each=move || sys_admins.get()
+                                                    key=|e| format!("{}-{}-{}", e.email, e.enabled, e.updated_at)
+                                                    children=move |entry| {
+                                                        let did_toggle = entry.did_peer.clone();
+                                                        let did_del = entry.did_peer.clone();
+                                                        let email_toggle = entry.email.clone();
+                                                        let email_del = entry.email.clone();
+                                                        let did_copy = entry.did_peer.clone().unwrap_or_else(|| entry.email.clone());
+                                                        let cur_enabled = entry.enabled;
+                                                        let entry_av = entry.avatar_thumb_url.clone();
+                                                        let entry_name = entry.display_name.clone();
+                                                        let entry_init = entry_name.chars().next().unwrap_or('A').to_uppercase().to_string();
+                                                        view! {
+                                                            <tr>
+                                                                <td>
+                                                                    <div class="exo-id-cell">
+                                                                        <button type="button" class="exo-copy-btn" on:click=move |_| on_copy_did(did_copy.clone())>
+                                                                            <CopyIcon />
+                                                                        </button>
+                                                                        {if is_safe_avatar_url(&entry_av) {
+                                                                            view! { <img src=entry_av alt=entry_name.clone() class="exo-avatar-inline" /> }.into_any()
+                                                                        } else {
+                                                                            view! { <span class="exo-avatar-inline">{entry_init}</span> }.into_any()
+                                                                        }}
+                                                                        <span>{entry_name}</span>
+                                                                    </div>
+                                                                </td>
+                                                                <td>{entry.email}</td>
+                                                                <td>
+                                                                    {if cur_enabled {
+                                                                        view! { <span class="exo-tag exo-tag-accent">"Active Admin"</span> }.into_any()
+                                                                    } else {
+                                                                        view! { <span class="exo-tag">"Disabled"</span> }.into_any()
+                                                                    }}
+                                                                </td>
+                                                                <td>
+                                                                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                                                        <button
+                                                                            type="button"
+                                                                            class="exo-btn"
+                                                                            on:click=move |_| toggle_system_admin(did_toggle.clone(), email_toggle.clone(), !cur_enabled)
+                                                                        >
+                                                                            {if cur_enabled { "Disable" } else { "Enable" }}
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="exo-btn"
+                                                                            on:click=move |_| remove_system_admin(did_del.clone(), email_del.clone())
+                                                                        >
+                                                                            "Remove"
+                                                                        </button>
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        }
+                                                    }
+                                                />
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+
+                                <div class="exo-card">
                                     <h2 class="exo-h2">"Documentation Access Allowlist"</h2>
                                     <p class="exo-sub">
-                                        "Controls who can view ExoNovel's MADR 4.0.0 CMS and at which tier. Click any did:peer below to populate."
+                                        "Controls exclusively who can view ExoNovel's MADR 4.0.0 Docs & ADRs reader and at which docs tier. Separate from system administration."
                                     </p>
                                     <form on:submit=add_reader style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px;">
                                         <input
@@ -1805,7 +2070,7 @@ pub fn PreferencesView(
                                                 <tr>
                                                     <th>"User"</th>
                                                     <th>"Email"</th>
-                                                    <th>"Status"</th>
+                                                    <th>"Docs Tier"</th>
                                                     <th>"Actions"</th>
                                                 </tr>
                                             </thead>
@@ -1814,14 +2079,12 @@ pub fn PreferencesView(
                                                     each=move || entries.get()
                                                     key=|e| format!("{}-{}-{}", e.email, e.status, e.updated_at)
                                                     children=move |entry| {
-                                                        let is_admin_row = entry.status == "admin" || entry.role == "admin";
                                                         let did_toggle = entry.did_peer.clone();
                                                         let did_del = entry.did_peer.clone();
                                                         let email_toggle = entry.email.clone();
                                                         let email_del = entry.email.clone();
                                                         let did_copy = entry.did_peer.clone().unwrap_or_else(|| entry.email.clone());
                                                         let cur_status = entry.status.clone();
-                                                        let cur_status_lbl = cur_status.clone();
                                                         let entry_av = entry.avatar_thumb_url.clone();
                                                         let entry_name = entry.display_name.clone();
                                                         let entry_init = entry_name.chars().next().unwrap_or('W').to_uppercase().to_string();
@@ -1842,31 +2105,18 @@ pub fn PreferencesView(
                                                                 </td>
                                                                 <td>{entry.email}</td>
                                                                 <td>
-                                                                    {if is_admin_row {
-                                                                        view! { <span class="exo-tag exo-tag-accent">{format_allowlist_status(&cur_status_lbl)}</span> }.into_any()
-                                                                    } else {
-                                                                        let cur_status_sv = cur_status.clone();
-                                                                        view! {
-                                                                            <ExoSelect
-                                                                                value=Signal::derive(move || cur_status_sv.clone())
-                                                                                options=allowlist_status_options
-                                                                                style_extra="min-width: 140px;"
-                                                                                aria_label=Signal::derive(|| "Status".to_string())
-                                                                                on_change=Callback::new(move |val| update_entry_status(did_toggle.clone(), email_toggle.clone(), val))
-                                                                            />
-                                                                        }.into_any()
-                                                                    }}
+                                                                    <ExoSelect
+                                                                        value=Signal::derive(move || cur_status.clone())
+                                                                        options=allowlist_status_options
+                                                                        style_extra="min-width: 140px;"
+                                                                        aria_label=Signal::derive(|| "Docs Tier".to_string())
+                                                                        on_change=Callback::new(move |val| update_entry_status(did_toggle.clone(), email_toggle.clone(), val))
+                                                                    />
                                                                 </td>
                                                                 <td>
-                                                                    {if !is_admin_row {
-                                                                        view! {
-                                                                            <button type="button" class="exo-btn" on:click=move |_| remove_entry(did_del.clone(), email_del.clone())>
-                                                                                "Remove"
-                                                                            </button>
-                                                                        }.into_any()
-                                                                    } else {
-                                                                        view! { <span class="exo-sub">"Owner"</span> }.into_any()
-                                                                    }}
+                                                                    <button type="button" class="exo-btn" on:click=move |_| remove_entry(did_del.clone(), email_del.clone())>
+                                                                        "Remove"
+                                                                    </button>
                                                                 </td>
                                                             </tr>
                                                         }
@@ -1969,7 +2219,10 @@ pub fn PreferencesView(
                                                                             <span
                                                                                 class="exo-mono exo-did-clickable exo-did-trunc"
                                                                                 title=did_title
-                                                                                on:click=move |_| set_grant_did.set(did_populate.clone())
+                                                                                on:click=move |_| {
+                                                                                    set_grant_did.set(did_populate.clone());
+                                                                                    set_sys_admin_input.set(did_populate.clone());
+                                                                                }
                                                                             >
                                                                                 {did_row}
                                                                             </span>

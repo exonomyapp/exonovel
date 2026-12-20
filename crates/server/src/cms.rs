@@ -1908,19 +1908,19 @@ pub async fn api_cms_export_adr(
 }
 
 async fn list_admin_dids(pool: &PgPool) -> Vec<String> {
-    let admin_email = get_admin_email();
     let rows = sqlx::query(
         r#"
         SELECT DISTINCT ui.did_peer
         FROM user_identities ui
-        LEFT JOIN docs_access_allowlist al
-          ON lower(al.email) = lower(ui.email) OR al.did_peer = ui.did_peer
-        WHERE lower(ui.email) = lower($1)
-           OR al.status = 'admin'
-           OR (al.enabled = TRUE AND al.role = 'admin')
+        LEFT JOIN system_admin_allowlist sa
+          ON sa.did_peer = ui.did_peer OR (ui.email IS NOT NULL AND lower(sa.email) = lower(ui.email))
+        WHERE ui.account_status = 'active'
+          AND (
+              sa.enabled = TRUE
+              OR (sa.email IS NULL AND ui.account_role = 'admin')
+          )
         "#,
     )
-    .bind(admin_email)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
