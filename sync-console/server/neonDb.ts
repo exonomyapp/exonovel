@@ -3228,28 +3228,13 @@ export async function pulseNeonLogicalReplication(options?: {
 }
 
 export function startNeonPulseScheduler(): void {
-  if (pulseSchedulerTimer) return;
-  const rawHours = Number(process.env.NEON_SYNC_PULSE_HOURS);
-  const pulseHours = Number.isFinite(rawHours) && rawHours > 0 ? Math.min(36, Math.max(1, rawHours)) : 6;
-  const pulseIntervalMs = pulseHours * 60 * 60 * 1000;
-
-  pulseSchedulerTimer = setInterval(() => {
-    void (async () => {
-      try {
-        const diag = await refreshDualNeonCoordinator(true);
-        if (diag.activeWriter !== 'primary' || !diag.backup.configured) {
-          return;
-        }
-        const lastMs = lastPulseAtIso ? Date.parse(lastPulseAtIso) : 0;
-        if (!lastMs || Date.now() - lastMs >= pulseIntervalMs) {
-          await pulseNeonLogicalReplication();
-        }
-      } catch {
-        // Scheduler errors are logged inside individual operations
-      }
-    })();
-  }, 15 * 60 * 1000);
-  pulseSchedulerTimer.unref?.();
+  // Strictly change-driven: periodic 15-minute Neon coordinator polling is disabled
+  // so idle Neon projects scale to zero without burning compute or egress quota.
+  // Pulsed sync executes only on explicit trigger or real peer write events.
+  if (pulseSchedulerTimer) {
+    clearInterval(pulseSchedulerTimer);
+    pulseSchedulerTimer = null;
+  }
 }
 
 export function stopNeonPulseScheduler(): void {
@@ -3763,6 +3748,12 @@ export async function startPeerReplListener(): Promise<void> {
     await ensureSeededProviderPool();
     const unpooledUrl = await getSyncNeonUnpooledConnectionString();
     if (!unpooledUrl) return;
+    // Never hold a persistent idle LISTEN connection against serverless Neon endpoints
+    // because any open direct session prevents Neon compute from scaling to zero.
+    const isNeonEndpoint = /\.neon\.tech(?:[/:?]|$)/i.test(unpooledUrl);
+    if (isNeonEndpoint && process.env.EXONOVEL_ALLOW_IDLE_PG_LISTEN !== '1') {
+      return;
+    }
     const client = new Client({
       connectionString: unpooledUrl,
       ssl: unpooledUrl.includes('sslmode=disable') ? false : { rejectUnauthorized: true },
@@ -3794,13 +3785,6 @@ export async function startPeerReplListener(): Promise<void> {
     await client.connect();
     await client.query('LISTEN exo_repl_wake');
     peerReplListenerClient = client;
-
-    if (!peerRecoveryTimer) {
-      peerRecoveryTimer = setInterval(() => {
-        void runRecoveryProbeWithRearm().catch(() => {});
-      }, 5 * 60 * 1000);
-      peerRecoveryTimer.unref?.();
-    }
   } catch {
     // Non-fatal if active writer is unreachable on startup
   }

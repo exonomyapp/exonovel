@@ -1188,15 +1188,8 @@ impl DualNeonRouter {
     }
 
     fn spawn_monitor(&self) {
-        let router = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                router.refresh(true).await;
-            }
-        });
+        // Strictly event-driven: DualNeonRouter refreshes on boot, cache-stale real requests,
+        // and reactively inside report_db_error() on quota/network failures — never on a polling timer.
     }
 
     pub fn writer_switch_notify(&self) -> Arc<Notify> {

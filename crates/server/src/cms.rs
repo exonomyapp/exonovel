@@ -4406,6 +4406,7 @@ async fn collect_sibling_bootstrap_bundle(
         "DATABASE_MIGRATION_URL",
         "NEON_API_KEY",
         "NEON_API_KEY_BACKUP",
+        "NEON_TAMIROSLAW",
         "NEON_PROJECT_ID",
         "NEON_PROJECT_ID_BACKUP",
         "NEON_BRANCH_NAME",

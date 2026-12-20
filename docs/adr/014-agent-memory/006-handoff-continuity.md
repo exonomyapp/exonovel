@@ -33,8 +33,28 @@ Adopt **Option 2** across both the orchestration layer and the subagent executio
      2. **Headless Service Bootstrap Token (`POST /api/cms/sibling-bootstrap`)**: Non-interactive automation authenticates in constant time using `EXONOVEL_HUB_TOKEN` or an administrator Bearer/cookie session.
    - Both flows pull active writer/peer DB URLs, shared `EXONOVEL_POOL_KEY`, shared `GITHUB_PAT`, healthy inference keys, and email credentials from encrypted `sync_console.provider_pool`, write mode-`0600` `.env.local`, configure OpenCode and local MCP bridges, register the contributor in `sync_console.sibling_accounts`, activate Sync Console (`EXONOVEL_SESSION_AUTHOR`), and immediately hydrate cross-account leases and `in_progress` checkpoints.
 
+## GitHub Actions Secret Inventory & Sibling Workspace Rationale
+
+GitHub Actions Secrets on `exonomyapp/exonovel` are strictly write-only and exist to configure production deployments on `https://exonovel.exosystems.net`. Sibling AI Studio workspaces do not read values directly from GitHub Actions; authorized workspaces receive only the active runtime subset via **ExoNovel Hub** (`POST /api/cms/device-auth/exchange` or `POST /api/cms/sibling-bootstrap`) from encrypted `sync_console.provider_pool` and production `/opt/exonovel/env`.
+
+- **Deployment-Only (never sent to sibling workspaces)**:
+  - `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_KEY`: SSH deployment target and scoped key used strictly by GitHub Actions to publish releases and docs to the production server.
+- **Shared Sync & Memory Infrastructure (delivered to sibling workspaces via ExoNovel Hub)**:
+  - `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `DATABASE_URL_BACKUP`, `DATABASE_URL_BACKUP_UNPOOLED`: Pooled and direct PostgreSQL 18 connection strings for shared DBOS checkpoints, `file_leases`, `session_events`, Sync Console UI preferences (`sync_console.settings`), and `sync_console.provider_pool`.
+  - `EXONOVEL_POOL_KEY`: Symmetric master key that decrypts credentials stored inside `sync_console.provider_pool` so sibling workspaces read shared provider keys without local secret pasting.
+  - `EXONOVEL_HUB_TOKEN`: Service bootstrap token enabling headless workspace onboarding against `POST /api/cms/sibling-bootstrap`.
+  - `EXONOVEL_GITHUB_PAT` (exported to runtime as `GITHUB_PAT`): Shared repository credential allowing any sibling workspace to push code and inspect CI on `exonomyapp/exonovel` without inviting every contributor account individually as a GitHub collaborator.
+- **Provider Management & Optional Runtime Services (delivered when active in pool)**:
+  - `NEON_API_KEY`, `NEON_API_KEY_BACKUP` *(legacy role-bound naming pending pool-neutral rename)*, `NEON_TAMIROSLAW`: Neon management API keys used by the unified DB pool to inspect quota metadata, detect recovery, and provision PostgreSQL 18 peers without issuing SQL wakeups.
+  - `BREVO_SMTP_KEY`: Transactional email relay credential used by ExoNovel and Neon Auth verification flows.
+  - `GOOGLE_OAUTH_CLIENT_SECRET`: Google OAuth 2.0 web client secret for connected-app and administrator sign-in flows.
+  - `GEMINI_API_KEY`: Optional server-side model API key injected when configured.
+- **Excluded from GitHub Actions & Sibling Exports**:
+  - `ADMIN_PASSCODE`: Retired and removed on every deployment.
+  - `ALIBABA_PEM`, `EXOFACTORY_ROOT`: Infrastructure root credentials reserved strictly for host administration outside CI and sibling workspaces.
+
 ## Consequences
 
-- Sibling accounts inspecting `session-context` immediately observe interrupted `in_progress` parent tasks, active edit locks, updated architectural decisions, and partial OpenCode tool/message transcripts stored in Backup Neon.
+- Sibling accounts inspecting `session-context` immediately observe interrupted `in_progress` parent tasks, active edit locks, updated architectural decisions, and partial OpenCode tool/message transcripts stored in the active pool database.
 - Dual-Neon failover continuity extends across workspace authentication checks without introducing polling timers or Primary wakeups.
-- Onboarding an additional sibling account requires only a single shared bootstrap secret rather than manual secret-by-secret duplication across containers, while zero secrets are stored in Git.
+- Onboarding an additional sibling account requires only ExoNovel Hub device approval (or the single bootstrap token) rather than manual secret-by-secret duplication across containers, while zero secrets are stored in Git.

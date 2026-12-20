@@ -1311,6 +1311,54 @@ async function startServer() {
     }
   });
 
+  function classifyPoolDbError(err: unknown): {
+    status: number;
+    errorCode: 'DATABASE_QUOTA_EXCEEDED' | 'DATABASE_NETWORK_BLOCKED' | 'DATABASE_UNAVAILABLE';
+    error: string;
+    detail: string;
+    hint: string;
+    quotaExceeded: boolean;
+  } {
+    const raw = err instanceof Error ? err.message : String(err || 'Database unavailable.');
+    const lower = raw.toLowerCase();
+    if (
+      lower.includes('exceeded the quota') ||
+      lower.includes('quota') ||
+      lower.includes('data transfer') ||
+      lower.includes('compute time') ||
+      lower.includes('upgrade your plan')
+    ) {
+      return {
+        status: 503,
+        errorCode: 'DATABASE_QUOTA_EXCEEDED',
+        error:
+          'The currently active database has paused connections because it reached its hosting plan usage limit.',
+        detail: raw,
+        hint:
+          'Existing data remains safe. Onboard a healthy PostgreSQL 18+ peer below to resume immediately, wait for the monthly quota reset, or upgrade the hosting plan.',
+        quotaExceeded: true,
+      };
+    }
+    if (lower.includes('blocked network') || lower.includes('ip allow') || lower.includes('pg_hba')) {
+      return {
+        status: 503,
+        errorCode: 'DATABASE_NETWORK_BLOCKED',
+        error: 'The currently active database blocked this connection based on network access rules.',
+        detail: raw,
+        hint: 'Check the database provider IP allowlist or onboard an accessible peer below.',
+        quotaExceeded: false,
+      };
+    }
+    return {
+      status: 503,
+      errorCode: 'DATABASE_UNAVAILABLE',
+      error: 'Unable to reach the currently active database to load pool records.',
+      detail: raw,
+      hint: 'Verify database connectivity or onboard a healthy PostgreSQL 18+ peer below.',
+      quotaExceeded: false,
+    };
+  }
+
   app.get('/api/admin/pool', requireWorkspaceSession, async (req, res) => {
     try {
       const serviceKind =
@@ -1330,9 +1378,16 @@ async function startServer() {
         peerRepl: getPeerReplRuntimeStatus(),
       });
     } catch (err) {
-      res.status(500).json({
+      const info = classifyPoolDbError(err);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(info.status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to read unified provider pool.',
+        errorCode: info.errorCode,
+        error: info.error,
+        detail: info.detail,
+        hint: info.hint,
+        quotaExceeded: info.quotaExceeded,
+        peerRepl: getPeerReplRuntimeStatus(),
       });
     }
   });
@@ -1449,7 +1504,12 @@ async function startServer() {
       return;
     }
     try {
-      const activeWriterUnpooledUrl = await getSyncNeonUnpooledConnectionString();
+      let activeWriterUnpooledUrl: string | null = null;
+      try {
+        activeWriterUnpooledUrl = await getSyncNeonUnpooledConnectionString();
+      } catch {
+        activeWriterUnpooledUrl = null;
+      }
       const result = await provisionSelfHostedOrManagedPeer({
         label,
         provider: rawProvider,
@@ -1478,9 +1538,15 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, ...result });
     } catch (err) {
-      res.status(500).json({
+      const info = classifyPoolDbError(err);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(info.status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to probe pool recoveries.',
+        errorCode: info.errorCode,
+        error: info.error,
+        detail: info.detail,
+        hint: info.hint,
+        quotaExceeded: info.quotaExceeded,
       });
     }
   });
@@ -1495,9 +1561,15 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       res.status(result.ok ? 200 : 502).json(result);
     } catch (err) {
-      res.status(500).json({
+      const info = classifyPoolDbError(err);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(info.status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to execute bidirectional peer sync cycle.',
+        errorCode: info.errorCode,
+        error: info.error,
+        detail: info.detail,
+        hint: info.hint,
+        quotaExceeded: info.quotaExceeded,
       });
     }
   });

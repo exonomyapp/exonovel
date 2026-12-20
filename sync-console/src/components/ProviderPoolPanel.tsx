@@ -142,6 +142,10 @@ export function ProviderPoolPanel({
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorHint, setErrorHint] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
+  const [errorQuotaExceeded, setErrorQuotaExceeded] = useState<boolean>(false);
+  const [showErrorDetail, setShowErrorDetail] = useState<boolean>(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [serviceFilter, setServiceFilter] = useState<'all' | PoolServiceKind>('all');
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
@@ -181,6 +185,10 @@ export function ProviderPoolPanel({
   const loadPool = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setErrorHint(null);
+    setErrorDetail(null);
+    setErrorQuotaExceeded(false);
+    setShowErrorDetail(false);
     try {
       const qs = serviceFilter !== 'all' ? `?serviceKind=${encodeURIComponent(serviceFilter)}` : '';
       const res = await fetch(`/api/admin/pool${qs}`, {
@@ -192,13 +200,27 @@ export function ProviderPoolPanel({
         onUnauthorized();
         return;
       }
-      const data = await readJsonSafe<PoolResponse & { error?: string }>(res);
+      const data = await readJsonSafe<
+        PoolResponse & {
+          error?: string;
+          hint?: string;
+          detail?: string;
+          quotaExceeded?: boolean;
+          peerRepl?: PeerReplRuntimeStatus;
+        }
+      >(res);
+      if (data.peerRepl) {
+        setPeerRepl(data.peerRepl);
+      }
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || `Failed to load provider pool (HTTP ${res.status}).`);
+        setError(data.error || `Unable to load provider pool (HTTP ${res.status}).`);
+        setErrorHint(data.hint || null);
+        setErrorDetail(data.detail || null);
+        setErrorQuotaExceeded(Boolean(data.quotaExceeded));
+        return;
       }
       setEntries(data.entries || []);
       setEvents(data.events || []);
-      setPeerRepl(data.peerRepl || null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load provider pool.');
     } finally {
@@ -496,8 +518,38 @@ export function ProviderPoolPanel({
         )}
 
         {error && (
-          <div className="mt-3 p-3 rounded-md border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 break-words">
-            {error}
+          <div
+            className={`mt-3 p-3.5 rounded-md border text-xs space-y-2 ${
+              errorQuotaExceeded
+                ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+                : 'border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  {errorQuotaExceeded
+                    ? 'Active database paused — usage limit reached'
+                    : 'Database pool records temporarily unavailable'}
+                </p>
+                <p className="leading-relaxed break-words">{error}</p>
+                {errorHint && <p className="opacity-90 leading-relaxed break-words">{errorHint}</p>}
+              </div>
+              {errorDetail && (
+                <button
+                  type="button"
+                  onClick={() => setShowErrorDetail((prev) => !prev)}
+                  className="shrink-0 px-2 py-1 rounded border border-current/25 text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/5"
+                >
+                  {showErrorDetail ? 'Hide details' : 'Provider details'}
+                </button>
+              )}
+            </div>
+            {errorDetail && showErrorDetail && (
+              <pre className="p-2 rounded bg-black/5 dark:bg-black/30 font-mono text-[11px] whitespace-pre-wrap break-words">
+                {errorDetail}
+              </pre>
+            )}
           </div>
         )}
 

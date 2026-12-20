@@ -945,19 +945,57 @@ export async function provisionSelfHostedOrManagedPeer(params: {
     }
     neonBranchId = branch.id;
 
+    const dbsRes = await fetch(
+      `https://console.neon.tech/api/v2/projects/${project.id}/branches/${branch.id}/databases`,
+      { headers: { Authorization: `Bearer ${raw}` } }
+    );
+    let bootstrapDb = 'neondb';
+    let existingNeonDbs: string[] = [];
+    if (dbsRes.ok) {
+      const dbsJson = (await dbsRes.json()) as { databases?: Array<{ name?: string; owner_name?: string }> };
+      existingNeonDbs = (dbsJson.databases || []).map((d) => String(d.name || '').trim()).filter(Boolean);
+      if (existingNeonDbs.includes('exonovel')) bootstrapDb = 'exonovel';
+      else if (existingNeonDbs.includes('neondb')) bootstrapDb = 'neondb';
+      else if (existingNeonDbs.includes('postgres')) bootstrapDb = 'postgres';
+      else if (existingNeonDbs[0]) bootstrapDb = existingNeonDbs[0];
+    }
+
     const uriRes = await fetch(
       `https://console.neon.tech/api/v2/projects/${project.id}/connection_uri?branch_id=${encodeURIComponent(
         branch.id
-      )}&database_name=exonovel&role_name=neondb_owner&pooled=false`,
+      )}&database_name=${encodeURIComponent(bootstrapDb)}&role_name=neondb_owner&pooled=false`,
       { headers: { Authorization: `Bearer ${raw}` } }
     );
     if (!uriRes.ok) {
-      throw new Error(`Unable to resolve Neon unpooled URI (HTTP ${uriRes.status}).`);
+      throw new Error(`Unable to resolve Neon unpooled URI for "${bootstrapDb}" (HTTP ${uriRes.status}).`);
     }
     const uriJson = (await uriRes.json()) as { uri?: string };
     unpooledUrl = (uriJson.uri || '').trim();
     if (!unpooledUrl) {
       throw new Error('Neon connection_uri API returned an empty URI.');
+    }
+
+    // Ensure logical databases exist via Neon API when missing on a fresh project
+    if (dbsRes.ok) {
+      const existingSet = new Set(existingNeonDbs.map((n) => n.toLowerCase()));
+      for (const dbName of dbNames) {
+        if (!existingSet.has(dbName.toLowerCase())) {
+          const createDbRes = await fetch(
+            `https://console.neon.tech/api/v2/projects/${project.id}/branches/${branch.id}/databases`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${raw}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ database: { name: dbName, owner_name: 'neondb_owner' } }),
+            }
+          );
+          if (createDbRes.ok) {
+            steps.push(`Created database "${dbName}" on Neon project ${project.id}`);
+          }
+        }
+      }
     }
 
     // Configure Managed Auth Brevo SMTP & trusted domain if Auth is active on branch
@@ -998,12 +1036,15 @@ export async function provisionSelfHostedOrManagedPeer(params: {
     unpooledUrl = raw;
   }
 
-  // Probe PostgreSQL connectivity, PG 18 version parity, runtime role, and dblink readiness
+  const sslOpt = unpooledUrl.includes('sslmode=disable') ? false : { rejectUnauthorized: true };
+
+  // Probe PostgreSQL connectivity, PG 18 version parity, create missing logical DBs for DSN mode,
+  // and configure runtime role + dblink readiness.
   const peerPool = new PgPool({
     connectionString: unpooledUrl,
     max: 1,
     connectionTimeoutMillis: 8000,
-    ssl: unpooledUrl.includes('sslmode=disable') ? false : { rejectUnauthorized: true },
+    ssl: sslOpt,
   });
   peerPool.on('error', () => {});
 
@@ -1023,6 +1064,25 @@ export async function provisionSelfHostedOrManagedPeer(params: {
       );
     }
 
+    // Ensure logical databases exist when onboarding via direct postgres:// DSN
+    const existingDbsRes = await peerPool.query<{ datname: string }>(
+      `SELECT datname FROM pg_database WHERE NOT datistemplate`
+    );
+    const existingDbs = new Set(existingDbsRes.rows.map((r) => r.datname.toLowerCase()));
+    for (const dbName of dbNames) {
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(dbName)) continue;
+      if (!existingDbs.has(dbName.toLowerCase())) {
+        try {
+          await peerPool.query(`CREATE DATABASE "${dbName}"`);
+          steps.push(`Created database "${dbName}"`);
+        } catch (createErr) {
+          steps.push(
+            `Skipped creating "${dbName}": ${createErr instanceof Error ? createErr.message : String(createErr)}`
+          );
+        }
+      }
+    }
+
     await peerPool.query(`
       DO $$
       BEGIN
@@ -1035,58 +1095,134 @@ export async function provisionSelfHostedOrManagedPeer(params: {
       EXCEPTION WHEN OTHERS THEN
         NULL;
       END $$;
-      CREATE EXTENSION IF NOT EXISTS dblink;
     `);
-    steps.push('Ensured exonovel_app (WITH SET TRUE) and dblink extension');
-
-    // Configure dblink wake trigger helper + restricted target table (never stores DSN inside pg_proc)
-    await peerPool.query(`
-      CREATE SCHEMA IF NOT EXISTS sync_console;
-      CREATE TABLE IF NOT EXISTS sync_console._repl_peer_targets (
-        target_id TEXT PRIMARY KEY,
-        peer_label TEXT NOT NULL,
-        unpooled_dsn TEXT NOT NULL,
-        enabled BOOLEAN NOT NULL DEFAULT TRUE,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      REVOKE ALL ON sync_console._repl_peer_targets FROM PUBLIC;
-      REVOKE ALL ON SCHEMA sync_console FROM PUBLIC;
-    `);
-
-    if (params.activeWriterUnpooledUrl) {
-      await peerPool.query(
-        `INSERT INTO sync_console._repl_peer_targets (target_id, peer_label, unpooled_dsn, enabled, updated_at)
-         VALUES ('active_writer', $1, $2, TRUE, NOW())
-         ON CONFLICT (target_id) DO UPDATE SET
-           peer_label = EXCLUDED.peer_label,
-           unpooled_dsn = EXCLUDED.unpooled_dsn,
-           enabled = TRUE,
-           updated_at = NOW()`,
-        [params.label, params.activeWriterUnpooledUrl]
-      );
-      steps.push('Stored restricted active_writer notify target in sync_console._repl_peer_targets');
-    }
+    steps.push('Ensured exonovel_app role (WITH SET TRUE)');
   } finally {
     await peerPool.end().catch(() => {});
   }
 
-  const entry = await upsertProviderPoolEntry({
-    serviceKind: 'database',
-    provider: params.provider,
-    label: params.label,
-    roleOrTier: params.provider === 'postgres_self_hosted' ? 'self_hosted' : 'managed',
-    priority: params.priority ?? 40,
-    secretValue: raw,
-    endpointUrl: neonAuthBaseUrl || null,
-    metadata: {
-      managedType: params.provider,
-      projectId: neonProjectId,
-      branchId: neonBranchId,
-      pgVersionNum,
-      walLevel,
-      databases: dbNames,
-    },
-  });
+  let localPoolTableReady = false;
+  for (const dbName of dbNames) {
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(dbName)) continue;
+    let targetUrl = unpooledUrl;
+    try {
+      const parsed = new URL(unpooledUrl);
+      parsed.pathname = `/${dbName}`;
+      targetUrl = parsed.toString();
+    } catch {
+      continue;
+    }
+    const dbPool = new PgPool({
+      connectionString: targetUrl,
+      max: 1,
+      connectionTimeoutMillis: 8000,
+      ssl: sslOpt,
+    });
+    dbPool.on('error', () => {});
+    try {
+      await dbPool.query(`
+        CREATE EXTENSION IF NOT EXISTS dblink;
+        CREATE SCHEMA IF NOT EXISTS sync_console;
+        CREATE TABLE IF NOT EXISTS sync_console._repl_peer_targets (
+          target_id TEXT PRIMARY KEY,
+          peer_label TEXT NOT NULL,
+          unpooled_dsn TEXT NOT NULL,
+          enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        REVOKE ALL ON sync_console._repl_peer_targets FROM PUBLIC;
+        REVOKE ALL ON SCHEMA sync_console FROM PUBLIC;
+      `);
+      if (dbName === 'exonovel') {
+        localPoolTableReady = true;
+      }
+      if (params.activeWriterUnpooledUrl) {
+        let targetPeerDsn = params.activeWriterUnpooledUrl;
+        try {
+          const p = new URL(params.activeWriterUnpooledUrl);
+          p.pathname = `/${dbName}`;
+          targetPeerDsn = p.toString();
+        } catch {
+          // keep original DSN if unparseable
+        }
+        await dbPool.query(
+          `INSERT INTO sync_console._repl_peer_targets (target_id, peer_label, unpooled_dsn, enabled, updated_at)
+           VALUES ('active_writer', $1, $2, TRUE, NOW())
+           ON CONFLICT (target_id) DO UPDATE SET
+             peer_label = EXCLUDED.peer_label,
+             unpooled_dsn = EXCLUDED.unpooled_dsn,
+             enabled = TRUE,
+             updated_at = NOW()`,
+          [params.label, targetPeerDsn]
+        );
+      }
+      steps.push(`Prepared dblink and sync_console._repl_peer_targets in "${dbName}"`);
+    } catch (dbErr) {
+      steps.push(
+        `Skipped preparing "${dbName}": ${dbErr instanceof Error ? dbErr.message : String(dbErr)}`
+      );
+    } finally {
+      await dbPool.end().catch(() => {});
+    }
+  }
+
+  let entry: ProviderPoolEntryPublic;
+  const entryMeta = {
+    managedType: params.provider,
+    projectId: neonProjectId,
+    branchId: neonBranchId,
+    pgVersionNum,
+    walLevel,
+    databases: dbNames,
+  };
+  try {
+    entry = await upsertProviderPoolEntry({
+      serviceKind: 'database',
+      provider: params.provider,
+      label: params.label,
+      roleOrTier: params.provider === 'postgres_self_hosted' ? 'self_hosted' : 'managed',
+      priority: params.priority ?? 40,
+      secretValue: raw,
+      endpointUrl: neonAuthBaseUrl || null,
+      metadata: entryMeta,
+    });
+    steps.push('Registered peer in active sync_console.provider_pool');
+  } catch (poolErr) {
+    const errText = poolErr instanceof Error ? poolErr.message : String(poolErr);
+    steps.push(
+      `Peer provisioning succeeded, but active pool database could not store the record (${errText}).`
+    );
+    const nowIso = new Date().toISOString();
+    const slug = params.label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    entry = {
+      entryId: `${params.provider}-${slug || 'peer'}`,
+      serviceKind: 'database',
+      provider: params.provider,
+      label: params.label,
+      roleOrTier: params.provider === 'postgres_self_hosted' ? 'self_hosted' : 'managed',
+      priority: params.priority ?? 40,
+      enabled: true,
+      status: 'healthy',
+      secretPreview: maskSecretPreview(raw),
+      secretSource: localPoolTableReady ? 'encrypted' : 'none',
+      endpointUrl: neonAuthBaseUrl || null,
+      metadata: entryMeta,
+      usageRatio: null,
+      quotaResetAt: null,
+      cooldownUntil: null,
+      nextProbeAt: null,
+      failureCount: 0,
+      lastError: null,
+      lastUsedAt: null,
+      lastSuccessAt: nowIso,
+      lastCheckedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }
 
   return { ok: true, entry, steps, pgVersionNum };
 }
