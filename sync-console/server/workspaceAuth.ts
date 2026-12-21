@@ -88,7 +88,6 @@ function getSessionSigningKey(): Buffer {
     process.env.ADMIN_SESSION_SECRET?.trim() ||
     process.env.SESSION_SIGNING_SECRET?.trim() ||
     process.env.EXO_POOL_KEY?.trim() ||
-    process.env.EXONOVEL_POOL_KEY?.trim() ||
     process.env.DID_KEY_ENCRYPTION_SECRET?.trim() ||
     getGithubPat();
   if (explicitSecret) {

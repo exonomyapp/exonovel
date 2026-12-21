@@ -4313,7 +4313,6 @@ fn normalize_user_code(raw: &str) -> String {
 
 fn device_csrf_secret() -> String {
     first_env("EXO_POOL_KEY")
-        .or_else(|| first_env("EXONOVEL_POOL_KEY"))
         .or_else(|| first_env("DID_KEY_ENCRYPTION_SECRET"))
         .or_else(|| first_env("ADMIN_SESSION_SECRET"))
         .unwrap_or_else(|| "exonovel-device-csrf-fallback".to_string())
@@ -4398,7 +4397,6 @@ async fn collect_sibling_bootstrap_bundle(
         "EXO_POOL_DB_URL",
         "EXO_REBALANCE_INTERVAL_HOURS",
         "EXO_REBALANCE_HYSTERESIS",
-        "EXONOVEL_POOL_KEY",
         "DID_KEY_ENCRYPTION_SECRET",
         "ADMIN_EMAIL",
         "DATABASE_URL",

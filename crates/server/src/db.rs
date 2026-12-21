@@ -1705,7 +1705,9 @@ impl DualNeonRouter {
             b_auth_base,
             b_auth_jwks,
             b_pool,
-            prev_backup_source,
+            prev_active_peer_id,
+            prev_active_peer_cfg,
+            prev_last_rebalance,
         ) = {
             let guard = self.inner.state.read().await;
             (
@@ -6598,7 +6600,6 @@ pub struct PoolSecretCandidate {
 fn pool_wrapping_key_bytes() -> [u8; 32] {
     let explicit = [
         "EXO_POOL_KEY",
-        "EXONOVEL_POOL_KEY",
         "DID_KEY_ENCRYPTION_SECRET",
         "ADMIN_SESSION_SECRET",
         "SESSION_SIGNING_SECRET",

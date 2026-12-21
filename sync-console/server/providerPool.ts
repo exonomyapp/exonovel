@@ -66,7 +66,6 @@ export function resetProviderPoolCache(): void {
 function hasExplicitPoolWrappingKey(): boolean {
   return Boolean(
     process.env.EXO_POOL_KEY?.trim() ||
-      process.env.EXONOVEL_POOL_KEY?.trim() ||
       process.env.DID_KEY_ENCRYPTION_SECRET?.trim()
   );
 }
@@ -74,7 +73,6 @@ function hasExplicitPoolWrappingKey(): boolean {
 function getPoolWrappingKey(): Buffer {
   const explicit =
     process.env.EXO_POOL_KEY?.trim() ||
-    process.env.EXONOVEL_POOL_KEY?.trim() ||
     process.env.DID_KEY_ENCRYPTION_SECRET?.trim() ||
     process.env.ADMIN_SESSION_SECRET?.trim() ||
     process.env.SESSION_SIGNING_SECRET?.trim() ||
