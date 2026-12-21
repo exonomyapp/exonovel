@@ -71,7 +71,13 @@ export default function App() {
   const [deviceChallenge, setDeviceChallenge] = useState<DeviceFlowChallenge | null>(null);
   const memoryTokenRef = useRef<string | null>(null);
   const reportControlsRef = useRef<SyncConsoleReportControls | null>(null);
-  const [darkMode, setDarkMode] = useState<boolean>(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sync_console_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<SyncConsoleTopTab>('sync');
   const [uiPrefsLoaded, setUiPrefsLoaded] = useState<boolean>(false);
@@ -145,7 +151,22 @@ export default function App() {
       .then((data) => {
           if (!active) return;
           if (data) {
-            setDarkMode(data.theme === 'dark');
+            let localTheme: string | null = null;
+            try {
+              localTheme = localStorage.getItem('sync_console_theme');
+            } catch {
+              localTheme = null;
+            }
+            if (localTheme === 'dark' || localTheme === 'light') {
+              setDarkMode(localTheme === 'dark');
+            } else if (data.theme === 'dark' || data.theme === 'light') {
+              setDarkMode(data.theme === 'dark');
+              try {
+                localStorage.setItem('sync_console_theme', data.theme);
+              } catch {
+                // Ignore blocked storage in restricted iframes
+              }
+            }
             if (data.activeTab === 'memory' || data.activeTab === 'sync' || data.activeTab === 'pool') {
               setActiveTab(data.activeTab);
             }
@@ -306,6 +327,12 @@ export default function App() {
   const toggleTheme = useCallback(() => {
     setDarkMode((prev) => {
       const next = !prev;
+      const themeVal = next ? 'dark' : 'light';
+      try {
+        localStorage.setItem('sync_console_theme', themeVal);
+      } catch {
+        // Ignore blocked storage in restricted iframes
+      }
       void fetch('/api/workspace/ui-prefs', {
         method: 'PATCH',
         credentials: 'include',
@@ -313,7 +340,7 @@ export default function App() {
           'Content-Type': 'application/json',
           'X-Requested-With': 'workspace-sync',
         },
-        body: JSON.stringify({ theme: next ? 'dark' : 'light' }),
+        body: JSON.stringify({ theme: themeVal }),
       }).catch(() => {});
       return next;
     });

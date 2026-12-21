@@ -38,8 +38,7 @@ export function isPostgresConfigured(): boolean {
 export function isWorkspaceOnboardingNeeded(): boolean {
   const hasDb = isPostgresConfigured();
   const hasGithub = Boolean(getGithubPat());
-  const hasAuthor = Boolean(process.env.EXONOVEL_SESSION_AUTHOR?.trim());
-  return !hasDb || !hasGithub || !hasAuthor;
+  return !hasDb || !hasGithub;
 }
 
 export function getResolvedWorkspaceAuthorEmail(): string {
