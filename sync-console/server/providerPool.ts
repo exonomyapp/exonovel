@@ -208,22 +208,30 @@ function collectEnvSeeds(): EnvSeedDef[] {
   const seeds: EnvSeedDef[] = [];
 
   if (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP?.trim()) {
+    const backupProjectId =
+      process.env.NEON_PROJECT_ID_BACKUP?.trim() || 'frosty-smoke-40063762';
     seeds.push({
       entryId: 'db:neon:backup',
       serviceKind: 'database',
       provider: 'neon',
-      label: 'Backup Neon (Active Writer)',
+      label: 'Backup Neon (Peer)',
       roleOrTier: 'backup',
       priority: 10,
       envVar: process.env.NEON_API_KEY_BACKUP?.trim()
         ? 'NEON_API_KEY_BACKUP'
         : 'DATABASE_URL_BACKUP',
       endpointUrl: process.env.NEON_AUTH_BASE_URL_BACKUP?.trim() || null,
-      metadata: { nodeRole: 'backup', managedType: 'neon', defaultActive: true },
+      metadata: {
+        nodeRole: 'backup',
+        managedType: 'neon',
+        projectId: backupProjectId,
+      },
     });
   }
 
   if (process.env.NEON_API_KEY?.trim() || process.env.DATABASE_URL?.trim()) {
+    const primaryProjectId =
+      process.env.NEON_PROJECT_ID?.trim() || 'curly-pine-66858617';
     seeds.push({
       entryId: 'db:neon:primary',
       serviceKind: 'database',
@@ -233,7 +241,11 @@ function collectEnvSeeds(): EnvSeedDef[] {
       priority: 20,
       envVar: process.env.NEON_API_KEY?.trim() ? 'NEON_API_KEY' : 'DATABASE_URL',
       endpointUrl: process.env.NEON_AUTH_BASE_URL?.trim() || null,
-      metadata: { nodeRole: 'primary', managedType: 'neon', defaultActive: false },
+      metadata: {
+        nodeRole: 'primary',
+        managedType: 'neon',
+        projectId: primaryProjectId,
+      },
     });
   }
 
@@ -415,9 +427,31 @@ export async function ensureSeededProviderPool(db?: QueryRunner | null): Promise
   await ensureProviderPoolSchema(runner);
   if (seedCompleted) return;
 
+  const existingDbProjectsRes = await runner.query(
+    `SELECT entry_id, metadata->>'projectId' AS project_id
+     FROM sync_console.provider_pool
+     WHERE service_kind = 'database' AND provider = 'neon'`
+  );
+  const existingDbProjects = new Map<string, string>();
+  for (const row of existingDbProjectsRes.rows) {
+    const pid = typeof row.project_id === 'string' ? row.project_id.trim() : '';
+    if (pid) existingDbProjects.set(pid, String(row.entry_id));
+  }
+
   const canEncrypt = hasExplicitPoolWrappingKey();
   const seeds = collectEnvSeeds();
   for (const s of seeds) {
+    const seedProjectId =
+      typeof s.metadata?.projectId === 'string' ? s.metadata.projectId.trim() : '';
+    if (
+      s.serviceKind === 'database' &&
+      s.provider === 'neon' &&
+      seedProjectId &&
+      existingDbProjects.has(seedProjectId) &&
+      existingDbProjects.get(seedProjectId) !== s.entryId
+    ) {
+      continue;
+    }
     const rawVal = s.envVar ? (process.env[s.envVar] || '').trim() : '';
     const secretRef = rawVal && canEncrypt
       ? encryptPoolSecret(rawVal)
@@ -684,6 +718,202 @@ export async function removeProviderPoolEntry(entryId: string): Promise<boolean>
     return true;
   }
   return false;
+}
+
+async function controlNeonProjectEndpoints(params: {
+  apiKey: string;
+  projectId: string;
+  action: 'suspend' | 'start';
+}): Promise<number> {
+  const headers = {
+    Authorization: `Bearer ${params.apiKey}`,
+    Accept: 'application/json',
+  };
+  const listRes = await fetch(
+    `https://console.neon.tech/api/v2/projects/${encodeURIComponent(params.projectId)}/endpoints`,
+    { headers, signal: AbortSignal.timeout(15_000) }
+  );
+  if (!listRes.ok) {
+    throw new Error(`Neon endpoint lookup failed (HTTP ${listRes.status}).`);
+  }
+  const listBody = (await listRes.json()) as {
+    endpoints?: Array<{ id?: string; current_state?: string }>;
+  };
+  const endpoints = Array.isArray(listBody.endpoints) ? listBody.endpoints : [];
+  let changed = 0;
+  for (const ep of endpoints) {
+    const epId = typeof ep.id === 'string' ? ep.id.trim() : '';
+    if (!epId) continue;
+    const state = String(ep.current_state || '').toLowerCase();
+    if (params.action === 'suspend' && (state === 'idle' || state === 'suspended')) continue;
+    if (params.action === 'start' && state === 'active') continue;
+    const actRes = await fetch(
+      `https://console.neon.tech/api/v2/projects/${encodeURIComponent(params.projectId)}/endpoints/${encodeURIComponent(epId)}/${params.action}`,
+      { method: 'POST', headers, signal: AbortSignal.timeout(20_000) }
+    );
+    if (!actRes.ok) {
+      throw new Error(`Neon endpoint ${params.action} failed (HTTP ${actRes.status}).`);
+    }
+    changed += 1;
+  }
+  return changed;
+}
+
+export async function pauseProviderPoolEntry(params: {
+  entryId: string;
+  scope: 'work' | 'resource';
+}): Promise<ProviderPoolEntryPublic | null> {
+  const db = await getSyncNeonPool();
+  if (!db) {
+    throw new Error('Active PostgreSQL pool is unavailable.');
+  }
+  await ensureSeededProviderPool(db);
+
+  const curRes = await db.query(
+    `SELECT * FROM sync_console.provider_pool WHERE entry_id = $1`,
+    [params.entryId.trim()]
+  );
+  const current = curRes.rows[0];
+  if (!current) return null;
+
+  const serviceKind = String(current.service_kind || '') as PoolServiceKind;
+  if (serviceKind !== 'database' && serviceKind !== 'inference' && serviceKind !== 'email') {
+    throw new Error('Pause controls are only available for database, inference, and email pool members.');
+  }
+
+  const provider = String(current.provider || '').toLowerCase();
+  const prevStatus = String(current.status || 'healthy');
+  const metadata =
+    current.metadata && typeof current.metadata === 'object' && !Array.isArray(current.metadata)
+      ? (current.metadata as Record<string, unknown>)
+      : {};
+
+  let remotePaused = false;
+  let detail = 'Paused work — skipped by pool load balancing';
+
+  if (params.scope === 'resource') {
+    if (serviceKind !== 'database' || provider !== 'neon') {
+      throw new Error('Remote resource pause is currently supported only for Neon database endpoints.');
+    }
+    const dec = decryptPoolSecret(typeof current.secret_ref === 'string' ? current.secret_ref : null);
+    const projectId =
+      typeof metadata.projectId === 'string' ? metadata.projectId.trim() : '';
+    if (!dec.secret || dec.secret.startsWith('postgres')) {
+      throw new Error('A Neon API key is required on this entry to pause its remote compute endpoint.');
+    }
+    if (!projectId) {
+      throw new Error('Neon projectId metadata is missing on this entry.');
+    }
+    const suspendedCount = await controlNeonProjectEndpoints({
+      apiKey: dec.secret,
+      projectId,
+      action: 'suspend',
+    });
+    remotePaused = true;
+    detail =
+      suspendedCount > 0
+        ? `Paused resource — suspended ${suspendedCount} Neon compute endpoint(s) and skipped in pool`
+        : 'Paused resource — Neon compute endpoint was already idle/suspended; skipped in pool';
+  }
+
+  const upd = await db.query(
+    `UPDATE sync_console.provider_pool
+     SET enabled = FALSE,
+         status = 'disabled',
+         metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
+         last_checked_at = NOW(),
+         updated_at = NOW()
+     WHERE entry_id = $1
+     RETURNING *`,
+    [
+      params.entryId.trim(),
+      JSON.stringify({ pauseScope: params.scope, remotePaused }),
+    ]
+  );
+
+  await db.query(
+    `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, from_status, to_status, detail)
+     VALUES ($1, $2, $3, 'disabled', $4)`,
+    [
+      params.entryId.trim(),
+      params.scope === 'resource' ? 'paused_resource' : 'paused_work',
+      prevStatus,
+      detail,
+    ]
+  );
+
+  return rowToPublic(upd.rows[0]);
+}
+
+export async function resumeProviderPoolEntry(params: {
+  entryId: string;
+}): Promise<ProviderPoolEntryPublic | null> {
+  const db = await getSyncNeonPool();
+  if (!db) {
+    throw new Error('Active PostgreSQL pool is unavailable.');
+  }
+  await ensureSeededProviderPool(db);
+
+  const curRes = await db.query(
+    `SELECT * FROM sync_console.provider_pool WHERE entry_id = $1`,
+    [params.entryId.trim()]
+  );
+  const current = curRes.rows[0];
+  if (!current) return null;
+
+  const serviceKind = String(current.service_kind || '') as PoolServiceKind;
+  const provider = String(current.provider || '').toLowerCase();
+  const prevStatus = String(current.status || 'disabled');
+  const metadata =
+    current.metadata && typeof current.metadata === 'object' && !Array.isArray(current.metadata)
+      ? (current.metadata as Record<string, unknown>)
+      : {};
+
+  let detail = 'Resumed pool participation';
+  if (
+    serviceKind === 'database' &&
+    provider === 'neon' &&
+    (metadata.pauseScope === 'resource' || metadata.remotePaused === true)
+  ) {
+    const dec = decryptPoolSecret(typeof current.secret_ref === 'string' ? current.secret_ref : null);
+    const projectId =
+      typeof metadata.projectId === 'string' ? metadata.projectId.trim() : '';
+    if (dec.secret && !dec.secret.startsWith('postgres') && projectId) {
+      const startedCount = await controlNeonProjectEndpoints({
+        apiKey: dec.secret,
+        projectId,
+        action: 'start',
+      });
+      detail =
+        startedCount > 0
+          ? `Resumed resource — started ${startedCount} Neon compute endpoint(s)`
+          : 'Resumed resource — Neon compute endpoint was already active';
+    }
+  }
+
+  const upd = await db.query(
+    `UPDATE sync_console.provider_pool
+     SET enabled = TRUE,
+         status = 'healthy',
+         failure_count = 0,
+         cooldown_until = NULL,
+         next_probe_at = NULL,
+         last_error = NULL,
+         metadata = COALESCE(metadata, '{}'::jsonb) - 'pauseScope' - 'remotePaused',
+         last_checked_at = NOW(),
+         updated_at = NOW()
+     WHERE entry_id = $1
+     RETURNING *`,
+    [params.entryId.trim()]
+  );
+
+  await db.query(
+    `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, from_status, to_status, detail)
+     VALUES ($1, 'resumed', $2, 'healthy', $3)`,
+    [params.entryId.trim(), prevStatus, detail]
+  );
+
+  return rowToPublic(upd.rows[0]);
 }
 
 export async function acquirePoolCredential(params: {

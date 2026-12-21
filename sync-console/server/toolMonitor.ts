@@ -7,6 +7,7 @@ import {
   listToolUpgradesFromDb,
   updateToolUpgradeProposalAdrPathInDb,
   updateToolUpgradeProposalStatusInDb,
+  upsertToolUpgradeSnapshotInDb,
   type ToolUpgradeProposalRecord,
   type ToolUpgradeRecord,
 } from './neonDb.ts';
@@ -1140,14 +1141,55 @@ export function buildProposalsFromToolSnapshots(snapshots: ToolUpgradeRecord[]):
 }
 
 export async function getToolUpgradeMonitorStatus(): Promise<ToolMonitorStatusPayload> {
-  const [tools, rawProposals] = await Promise.all([
+  const [rawTools, rawProposals] = await Promise.all([
     listToolUpgradesFromDb(),
     listToolUpgradeProposalsFromDb(),
   ]);
+
+  const localInstalledByTool: Record<string, string | null> = {
+    dbos: normalizeVersionRaw(getDbosSdkVersion()) || readNodePackageInfo(['@dbos-inc', 'dbos-sdk']).version,
+    pg: readNodePackageInfo(['pg']).version,
+  };
+
+  const tools = rawTools.map((tool) => {
+    const liveInstalled = localInstalledByTool[tool.toolKey];
+    if (!liveInstalled || liveInstalled === tool.installedVersion) {
+      return tool;
+    }
+    const upgradeAvailable =
+      Boolean(tool.latestVersion) && compareSemver(tool.latestVersion, liveInstalled) > 0;
+    const nextTool: ToolUpgradeRecord = {
+      ...tool,
+      installedVersion: liveInstalled,
+      upgradeAvailable,
+    };
+    void upsertToolUpgradeSnapshotInDb(nextTool).catch(() => {});
+    return nextTool;
+  });
+
+  const installedLookup = new Map<string, string>();
+  for (const t of tools) {
+    if (t.installedVersion) installedLookup.set(t.toolKey, t.installedVersion);
+  }
+
   const proposals = rawProposals.map((p) => {
     const resolvedAdr = resolveProposalAdrPath(p);
     if (resolvedAdr && p.adrPath !== resolvedAdr) {
       void updateToolUpgradeProposalAdrPathInDb(p.proposalId, resolvedAdr).catch(() => {});
+    }
+    const liveInstalled = installedLookup.get(p.toolKey);
+    const superseded =
+      p.status === 'open' &&
+      Boolean(liveInstalled) &&
+      Boolean(p.toVersion) &&
+      compareSemver(liveInstalled, p.toVersion) >= 0;
+    if (superseded) {
+      void updateToolUpgradeProposalStatusInDb(p.proposalId, 'accepted').catch(() => {});
+      return {
+        ...p,
+        status: 'accepted' as const,
+        adrPath: resolvedAdr,
+      };
     }
     return {
       ...p,

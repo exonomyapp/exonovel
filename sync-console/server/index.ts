@@ -60,10 +60,12 @@ import {
   listProviderPoolEntries,
   listProviderPoolEvents,
   listRegisteredSiblings,
+  pauseProviderPoolEntry,
   provisionSelfHostedOrManagedPeer,
   removeProviderPoolEntry,
   reportPoolEntryOutcome,
   resetProviderPoolCache,
+  resumeProviderPoolEntry,
   upsertProviderPoolEntry,
   upsertRegisteredSibling,
   type PoolServiceKind,
@@ -1487,6 +1489,53 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/pool/entries/:entryId/pause', requireWorkspaceSession, async (req, res) => {
+    const entryId = typeof req.params?.entryId === 'string' ? decodeURIComponent(req.params.entryId) : '';
+    const scope = req.body?.scope === 'resource' ? 'resource' : 'work';
+    if (!entryId.trim()) {
+      res.status(400).json({ ok: false, error: 'Valid entryId is required.' });
+      return;
+    }
+    try {
+      const entry = await pauseProviderPoolEntry({ entryId, scope });
+      if (!entry) {
+        res.status(404).json({ ok: false, error: 'Pool entry not found.' });
+        return;
+      }
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, entry });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to pause pool entry.',
+      });
+    }
+  });
+
+  app.post('/api/admin/pool/entries/:entryId/resume', requireWorkspaceSession, async (req, res) => {
+    const entryId = typeof req.params?.entryId === 'string' ? decodeURIComponent(req.params.entryId) : '';
+    if (!entryId.trim()) {
+      res.status(400).json({ ok: false, error: 'Valid entryId is required.' });
+      return;
+    }
+    try {
+      const entry = await resumeProviderPoolEntry({ entryId });
+      if (!entry) {
+        res.status(404).json({ ok: false, error: 'Pool entry not found.' });
+        return;
+      }
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, entry });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to resume pool entry.',
+      });
+    }
+  });
+
   app.post('/api/admin/pool/onboard-db', requireWorkspaceSession, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const label = typeof body.label === 'string' ? body.label.trim() : '';
@@ -2267,6 +2316,63 @@ ORDER BY time_updated_ms DESC;`,
     }
 
     try {
+      // Layer 1 mechanical governance gate (ADR 014-006): require recent DBOS checkpoint & pending-commit.json
+      const pendingCommitPath = path.join(process.cwd(), '.local', 'pending-commit.json');
+      let missingReasons: string[] = [];
+      let pendingOk = false;
+      try {
+        if (fs.existsSync(pendingCommitPath)) {
+          const parsedPending = JSON.parse(fs.readFileSync(pendingCommitPath, 'utf8'));
+          const hasTitle =
+            typeof parsedPending?.title === 'string' && parsedPending.title.trim().length > 0;
+          const hasSummary =
+            typeof parsedPending?.summary === 'string' && parsedPending.summary.trim().length > 0;
+          const hasCommitMsg =
+            typeof parsedPending?.commitMessage === 'string' &&
+            parsedPending.commitMessage.trim().length > 0;
+          pendingOk = (hasTitle && hasSummary) || hasCommitMsg;
+        }
+      } catch {
+        pendingOk = false;
+      }
+      if (!pendingOk) {
+        missingReasons.push(
+          'Missing or incomplete .local/pending-commit.json (requires title/summary or commitMessage).'
+        );
+      }
+
+      const activeAuthor = resolveDefaultAuthorEmail();
+      try {
+        const recentEvents = await listSessionEvents({
+          authorEmail: activeAuthor || undefined,
+          limit: 20,
+        });
+        const cutoffMs = Date.now() - 12 * 60 * 60 * 1000;
+        const hasRecentCheckpoint = recentEvents.some((ev) => {
+          const ts = Date.parse(ev.createdAt);
+          return (
+            Number.isFinite(ts) &&
+            ts >= cutoffMs &&
+            (ev.status === 'in_progress' || ev.status === 'completed')
+          );
+        });
+        if (!hasRecentCheckpoint) {
+          missingReasons.push(
+            `No DBOS session checkpoint recorded in the last 12 hours for ${activeAuthor || 'active account'} (run mem.py session-record).`
+          );
+        }
+      } catch {
+        // Do not block emergency recovery pushes if the DBOS database itself is unreachable
+      }
+
+      if (missingReasons.length > 0 && req.body?.overrideGovernance !== true) {
+        res.status(412).json({
+          error: `Governance check blocked push: ${missingReasons.join(' ')}`,
+          missing: missingReasons,
+        });
+        return;
+      }
+
       const result = await syncWorkspaceToGitHub({
         mode,
         paths,

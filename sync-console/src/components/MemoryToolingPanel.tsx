@@ -774,7 +774,7 @@ interface CollapsibleSectionCardProps {
   children: ReactNode;
 }
 
-function CollapsibleSectionCard({
+export function CollapsibleSectionCard({
   id,
   title,
   headingLevel = 'h3',
@@ -1491,18 +1491,9 @@ export function MemoryToolingPanel({
     };
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('focus', handleVisibilityOrFocus);
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      void loadAll(true);
-      if (subTab === 'sessions') {
-        void loadSessionEvents({ silent: true });
-        void loadActiveLeases();
-      }
-    }, 30_000);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('focus', handleVisibilityOrFocus);
-      window.clearInterval(timer);
     };
   }, [visible, subTab, loadAll, loadSessionEvents, loadActiveLeases]);
 

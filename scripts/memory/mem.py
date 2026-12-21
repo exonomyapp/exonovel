@@ -799,9 +799,29 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     elif args.cmd == "session-context":
         qs = {"limit": str(max(5, min(100, args.limit)))}
+        author_filter = args.author.strip() or os.environ.get("EXONOVEL_SESSION_AUTHOR", "").strip()
         if args.author.strip():
             qs["authorEmail"] = args.author.strip()
         res = _bridge_request("GET", f"/internal/mem-dbos/session-context?{urllib.parse.urlencode(qs)}")
+        if res.get("ok"):
+            open_work = res.get("openInProgressWork") or []
+            active_leases = res.get("activeLeases") or []
+            opencode_sessions = res.get("recentOpencodeSessions") or []
+            has_open_cp = any(
+                (e.get("status") == "in_progress")
+                and not str(e.get("title") or "").startswith("Claimed ")
+                and (not author_filter or e.get("authorEmail") == author_filter)
+                for e in open_work
+            )
+            res = {
+                "startChecklist": {
+                    "checkpoint": "OK (in_progress recorded)" if has_open_cp else "MISSING (run session-record --status in_progress before edits)",
+                    "leases": f"{len(active_leases)} active" if active_leases else "NONE (run lease-claim before multi-file edits)",
+                    "subagent": f"USED ({len(opencode_sessions)} recent)" if opencode_sessions else "NONE",
+                    "author": author_filter or "unspecified",
+                },
+                **res,
+            }
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     elif args.cmd == "session-search":

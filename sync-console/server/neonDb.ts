@@ -3323,23 +3323,25 @@ export async function probeNeonProjectMetadataOnly(
   const transferBytes = Number(project.written_data_bytes ?? project.data_transfer_bytes ?? 0);
   const transferGb = transferBytes / (1024 * 1024 * 1024);
   const transferCap = Math.max(0.5, Number(process.env.NEON_MONTHLY_TRANSFER_CAP_GB) || 5);
-  const watermark = 0.99;
-  const usageRatio = Math.max(cuUsed / cuCap, transferGb / transferCap);
+  const cuRatio = cuUsed / cuCap;
+  const transferRatio = transferGb / transferCap;
+  const usageRatio = Math.max(cuRatio, transferRatio);
   const resetAt =
     typeof project.quota_reset_at === 'string'
       ? project.quota_reset_at
       : typeof project.consumption_period_end === 'string'
         ? project.consumption_period_end
         : null;
-  const withinBudget = cuUsed / cuCap < watermark && transferGb / transferCap < watermark;
+  const quotaExceededByNeon = cuRatio >= 1.0 || transferRatio >= 1.0;
+  const withinBudget = !quotaExceededByNeon;
   return {
     reachable: true,
     withinBudget,
     usageRatio,
     quotaResetAt: resetAt,
-    reason: withinBudget
-      ? `Healthy (${(usageRatio * 100).toFixed(1)}% compute used)`
-      : `Quota near/at cap (${(usageRatio * 100).toFixed(1)}% used)`,
+    reason: quotaExceededByNeon
+      ? `Quota limit reached (${cuRatio >= 1.0 ? `${(cuRatio * 100).toFixed(1)}% compute` : `${transferGb.toFixed(2)} / ${transferCap.toFixed(2)} GB transfer`})`
+      : `Healthy (${(cuRatio * 100).toFixed(1)}% compute, ${transferGb.toFixed(2)} GB transfer)`,
   };
 }
 
@@ -3576,10 +3578,14 @@ export async function runBidirectionalPeerSyncCycle(sourcePeer = 'manual'): Prom
       }
       const resolved = await resolvePeerUnpooledBaseUrl(peer.entryId);
       if (!resolved.unpooledUrl) {
+        const reasonLower = (resolved.exhaustedReason || '').toLowerCase();
         const outcome =
-          resolved.exhaustedReason?.toLowerCase().includes('quota') ||
-          resolved.exhaustedReason?.toLowerCase().includes('cap') ||
-          resolved.exhaustedReason?.includes('423')
+          reasonLower.includes('quota locked') ||
+          reasonLower.includes('quota limit reached') ||
+          reasonLower.includes('exceeded the quota') ||
+          reasonLower.includes('limit reached') ||
+          reasonLower.includes('423') ||
+          reasonLower.includes('402')
             ? 'exhausted'
             : 'offline';
         await reportPoolEntryOutcome({
@@ -3848,7 +3854,14 @@ async function applyNodeTwoWayReplSql(params: {
           enabled BOOLEAN NOT NULL DEFAULT TRUE,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        CREATE TABLE IF NOT EXISTS sync_console._repl_wake_state (
+          db_name TEXT PRIMARY KEY,
+          last_ping_at TIMESTAMPTZ NOT NULL DEFAULT TO_TIMESTAMP(0),
+          cooldown_seconds INTEGER NOT NULL DEFAULT 15,
+          node_id TEXT
+        );
         REVOKE ALL ON sync_console._repl_peer_targets FROM PUBLIC;
+        REVOKE ALL ON sync_console._repl_wake_state FROM PUBLIC;
         REVOKE ALL ON SCHEMA sync_console FROM PUBLIC;
         CREATE OR REPLACE FUNCTION sync_console.exo_emit_repl_wake()
         RETURNS trigger
@@ -3859,8 +3872,25 @@ async function applyNodeTwoWayReplSql(params: {
         DECLARE
           tgt RECORD;
           conn_name TEXT;
-          payload TEXT := current_database() || ':' || TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
+          v_node_id TEXT;
+          v_should_ping BOOLEAN := FALSE;
+          payload TEXT;
         BEGIN
+          INSERT INTO sync_console._repl_wake_state (db_name, last_ping_at, cooldown_seconds)
+          VALUES (current_database(), TO_TIMESTAMP(0), 15)
+          ON CONFLICT (db_name) DO NOTHING;
+
+          UPDATE sync_console._repl_wake_state
+          SET last_ping_at = clock_timestamp()
+          WHERE db_name = current_database()
+            AND clock_timestamp() - last_ping_at >= make_interval(secs => GREATEST(cooldown_seconds, 1))
+          RETURNING COALESCE(node_id, current_database()) INTO v_node_id;
+
+          IF NOT FOUND THEN
+            RETURN NULL;
+          END IF;
+
+          payload := v_node_id || '|' || current_database() || '|' || TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
           PERFORM pg_notify('exo_repl_wake', payload);
           FOR tgt IN
             SELECT target_id, unpooled_dsn
@@ -3869,7 +3899,7 @@ async function applyNodeTwoWayReplSql(params: {
           LOOP
             conn_name := 'exo_wake_' || md5(tgt.target_id);
             BEGIN
-              PERFORM dblink_connect(conn_name, tgt.unpooled_dsn || ' connect_timeout=2');
+              PERFORM dblink_connect(conn_name, tgt.unpooled_dsn || CASE WHEN tgt.unpooled_dsn LIKE '%connect_timeout=%' THEN '' ELSE ' connect_timeout=2' END);
               PERFORM * FROM dblink(
                 conn_name,
                 format('SELECT pg_notify(%L, %L)::text', 'exo_repl_wake', payload)
@@ -4146,10 +4176,14 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
     if (!peer.enabled) continue;
     const resolved = await resolvePeerUnpooledBaseUrl(peer.entryId);
     if (!resolved.unpooledUrl) {
+      const reasonLower = (resolved.exhaustedReason || '').toLowerCase();
       const outcome =
-        resolved.exhaustedReason?.toLowerCase().includes('quota') ||
-        resolved.exhaustedReason?.toLowerCase().includes('cap') ||
-        resolved.exhaustedReason?.includes('423')
+        reasonLower.includes('quota locked') ||
+        reasonLower.includes('quota limit reached') ||
+        reasonLower.includes('exceeded the quota') ||
+        reasonLower.includes('limit reached') ||
+        reasonLower.includes('423') ||
+        reasonLower.includes('402')
           ? 'exhausted'
           : 'offline';
       await reportPoolEntryOutcome({

@@ -66,6 +66,8 @@ export default function App() {
   const [showHubTokenFallback, setShowHubTokenFallback] = useState(false);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const [onboardError, setOnboardError] = useState<string | null>(null);
+  const [onboardErrorDetail, setOnboardErrorDetail] = useState<string | null>(null);
+  const [showOnboardErrorDetail, setShowOnboardErrorDetail] = useState(false);
   const [deviceChallenge, setDeviceChallenge] = useState<DeviceFlowChallenge | null>(null);
   const memoryTokenRef = useRef<string | null>(null);
   const reportControlsRef = useRef<SyncConsoleReportControls | null>(null);
@@ -417,9 +419,29 @@ export default function App() {
     void loadAuthStatus();
   }, [loadAuthStatus]);
 
+  const formatOnboardError = (rawMessage: string): { summary: string; detail: string | null } => {
+    const trimmed = rawMessage.trim();
+    if (/exceeded the quota|quota.*exceeded|limit reached|over quota/i.test(trimmed)) {
+      return {
+        summary:
+          'ExoNovel Hub cannot start authorization right now because its active database has reached its usage limit.',
+        detail: trimmed,
+      };
+    }
+    if (/error returned from database|pg_|relation .* does not exist|connection refused/i.test(trimmed)) {
+      return {
+        summary: 'ExoNovel Hub could not reach its database while preparing authorization.',
+        detail: trimmed,
+      };
+    }
+    return { summary: trimmed, detail: null };
+  };
+
   const handleStartDeviceAuth = async () => {
     setOnboardBusy(true);
     setOnboardError(null);
+    setOnboardErrorDetail(null);
+    setShowOnboardErrorDetail(false);
     try {
       const res = await fetch('/api/admin/workspace/device-start', {
         method: 'POST',
@@ -451,7 +473,11 @@ export default function App() {
         intervalSeconds: typeof data.interval === 'number' && data.interval >= 2 ? data.interval : 3,
       });
     } catch (err) {
-      setOnboardError(err instanceof Error ? err.message : 'Unable to start workspace authorization.');
+      const parsed = formatOnboardError(
+        err instanceof Error ? err.message : 'Unable to start workspace authorization.'
+      );
+      setOnboardError(parsed.summary);
+      setOnboardErrorDetail(parsed.detail);
     } finally {
       setOnboardBusy(false);
     }
@@ -1005,8 +1031,27 @@ export default function App() {
                 )}
 
                 {onboardError && (
-                  <div className="mt-2.5 text-xs text-red-700 dark:text-red-400">
-                    {onboardError}
+                  <div className="mt-2.5 text-xs space-y-1.5">
+                    {onboardErrorDetail ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setShowOnboardErrorDetail((prev) => !prev)}
+                          aria-expanded={showOnboardErrorDetail}
+                          className="text-left text-amber-800 dark:text-amber-300 hover:underline focus:outline-none focus-visible:underline"
+                          title="Click to reveal the underlying provider message"
+                        >
+                          {onboardError}
+                        </button>
+                        {showOnboardErrorDetail && (
+                          <pre className="p-2 rounded bg-[#FAF8F4] dark:bg-[#111317] border border-[#E5E0D5] dark:border-[#262B36] font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-pre-wrap break-words">
+                            {onboardErrorDetail}
+                          </pre>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-red-700 dark:text-red-400">{onboardError}</div>
+                    )}
                   </div>
                 )}
               </section>
@@ -1127,6 +1172,9 @@ export default function App() {
                 refreshTrigger={refreshTrigger}
                 getToken={getToken}
                 onUnauthorized={handleUnauthorized}
+                uiPrefsLoaded={uiPrefsLoaded}
+                indexedDocPrefs={indexedDocPrefs}
+                onPatchIndexedDocPrefs={patchIndexedDocPrefs}
               />
             </div>
           </div>

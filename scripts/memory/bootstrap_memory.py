@@ -1236,6 +1236,9 @@ def _sync_runtime_scripts(bundle: dict) -> bool:
                 decision_py,
                 required_routes=("/health", "/decide", "/mcp"),
             )
+        if valid_dec and "raw_tok.compile()" not in dec_text and ".token_to_id(" in dec_text:
+            valid_dec = False
+            reason_dec = "missing tokenizers CompiledTokenizer .compile() compatibility patch"
         if not valid_dec:
             _log(f"Upstream decision_mcp.py rejected ({reason_dec}); using vendored fallback")
             fallback_dec = VENDORED_DIR / "decision_mcp.py"

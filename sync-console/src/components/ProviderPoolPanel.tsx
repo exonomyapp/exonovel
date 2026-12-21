@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   Activity,
+  ArrowUpDown,
   ChevronDown,
-  ChevronRight,
+  Clock,
+  Cpu,
   Database,
   KeyRound,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Server,
-  ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import { readJsonSafe } from '../lib/safeJson';
+import { CollapsibleSectionCard, type IndexedDocPrefs } from './MemoryToolingPanel';
 
 export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth' | 'repo' | 'hub';
 export type PoolEntryStatus = 'healthy' | 'rate_limited' | 'exhausted' | 'offline' | 'disabled';
@@ -77,6 +81,9 @@ interface ProviderPoolPanelProps {
   refreshTrigger: number;
   getToken: () => Promise<string | null>;
   onUnauthorized: () => void;
+  uiPrefsLoaded: boolean;
+  indexedDocPrefs: IndexedDocPrefs;
+  onPatchIndexedDocPrefs: (patch: Partial<IndexedDocPrefs>) => void;
 }
 
 const SERVICE_FILTERS: Array<{ id: 'all' | PoolServiceKind; label: string }> = [
@@ -130,11 +137,37 @@ function statusTextClass(status: PoolEntryStatus): string {
   }
 }
 
+function isPausablePoolMember(entry: ProviderPoolEntryPublic): boolean {
+  return (
+    entry.serviceKind === 'database' ||
+    entry.serviceKind === 'inference' ||
+    entry.serviceKind === 'email'
+  );
+}
+
+function canPauseRemoteResource(entry: ProviderPoolEntryPublic): boolean {
+  const projectId =
+    typeof entry.metadata?.projectId === 'string' ? entry.metadata.projectId.trim() : '';
+  return (
+    entry.serviceKind === 'database' &&
+    entry.provider.toLowerCase() === 'neon' &&
+    entry.secretSource !== 'none' &&
+    Boolean(projectId)
+  );
+}
+
+function isEntryPaused(entry: ProviderPoolEntryPublic): boolean {
+  return !entry.enabled || entry.status === 'disabled';
+}
+
 export function ProviderPoolPanel({
   visible,
   refreshTrigger,
   getToken,
   onUnauthorized,
+  uiPrefsLoaded,
+  indexedDocPrefs,
+  onPatchIndexedDocPrefs,
 }: ProviderPoolPanelProps) {
   const [entries, setEntries] = useState<ProviderPoolEntryPublic[]>([]);
   const [events, setEvents] = useState<ProviderPoolEventItem[]>([]);
@@ -150,6 +183,15 @@ export function ProviderPoolPanel({
   const [serviceFilter, setServiceFilter] = useState<'all' | PoolServiceKind>('all');
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
   const [expandedEvents, setExpandedEvents] = useState<Record<number, boolean>>({});
+  const [openPauseMenuId, setOpenPauseMenuId] = useState<string | null>(null);
+  const pauseMenuContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>(
+    indexedDocPrefs.collapsedPanels || {}
+  );
+  const [openHelpPanels, setOpenHelpPanels] = useState<Record<string, boolean>>(
+    indexedDocPrefs.openHelpPanels || {}
+  );
 
   // Onboard DB Peer form state
   const [dbProvider, setDbProvider] = useState<'neon' | 'supabase' | 'postgres_self_hosted'>('neon');
@@ -164,6 +206,86 @@ export function ProviderPoolPanel({
   const [svcSecretMode, setSvcSecretMode] = useState<'secret' | 'env'>('secret');
   const [svcSecretVal, setSvcSecretVal] = useState('');
   const [svcPriority, setSvcPriority] = useState('25');
+
+  useEffect(() => {
+    if (!uiPrefsLoaded) return;
+    if (
+      indexedDocPrefs.collapsedPanels &&
+      typeof indexedDocPrefs.collapsedPanels === 'object'
+    ) {
+      setCollapsedPanels(indexedDocPrefs.collapsedPanels);
+    }
+    if (
+      indexedDocPrefs.openHelpPanels &&
+      typeof indexedDocPrefs.openHelpPanels === 'object'
+    ) {
+      setOpenHelpPanels(indexedDocPrefs.openHelpPanels);
+    }
+  }, [uiPrefsLoaded, indexedDocPrefs.collapsedPanels, indexedDocPrefs.openHelpPanels]);
+
+  useEffect(() => {
+    if (!openPauseMenuId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        pauseMenuContainerRef.current &&
+        !pauseMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenPauseMenuId(null);
+      }
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPauseMenuId(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openPauseMenuId]);
+
+  const togglePanelCollapsed = useCallback(
+    (panelId: string) => {
+      setCollapsedPanels((prev) => {
+        const next = { ...prev, [panelId]: !prev[panelId] };
+        onPatchIndexedDocPrefs({ collapsedPanels: next });
+        return next;
+      });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const togglePanelHelp = useCallback(
+    (panelId: string) => {
+      setOpenHelpPanels((prev) => {
+        const next = { ...prev, [panelId]: !prev[panelId] };
+        onPatchIndexedDocPrefs({ openHelpPanels: next });
+        return next;
+      });
+    },
+    [onPatchIndexedDocPrefs]
+  );
+
+  const toggleEntryExpanded = useCallback((entryId: string) => {
+    setExpandedEntries((prev) => ({
+      ...prev,
+      [entryId]: !prev[entryId],
+    }));
+  }, []);
+
+  const toggleEventExpanded = useCallback((eventId: number) => {
+    setExpandedEvents((prev) => ({
+      ...prev,
+      [eventId]: !prev[eventId],
+    }));
+  }, []);
+
+  const handleRowKeyDown = (e: KeyboardEvent<HTMLDivElement>, onToggle: () => void) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onToggle();
+    }
+  };
 
   const authHeaders = useCallback(
     async (includeJson = false): Promise<HeadersInit> => {
@@ -309,19 +431,17 @@ export function ProviderPoolPanel({
     }
   };
 
-  const handleEntryOutcome = async (
-    entryId: string,
-    outcome: 'ok' | 'exhausted' | 'offline',
-    reason: string
-  ) => {
-    setBusyAction(`status:${entryId}`);
+  const handlePauseEntry = async (entryId: string, scope: 'work' | 'resource') => {
+    setOpenPauseMenuId(null);
+    setBusyAction(`pause:${entryId}`);
     setError(null);
+    setBannerMsg(null);
     try {
-      const res = await fetch(`/api/admin/pool/entries/${encodeURIComponent(entryId)}/status`, {
+      const res = await fetch(`/api/admin/pool/entries/${encodeURIComponent(entryId)}/pause`, {
         method: 'POST',
         credentials: 'include',
         headers: await authHeaders(true),
-        body: JSON.stringify({ outcome, reason }),
+        body: JSON.stringify({ scope }),
       });
       if (res.status === 401) {
         onUnauthorized();
@@ -329,11 +449,38 @@ export function ProviderPoolPanel({
       }
       const data = await readJsonSafe<{ ok: boolean; error?: string }>(res);
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'Unable to update resource status.');
+        throw new Error(data.error || 'Unable to pause pool entry.');
       }
       await loadPool();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to update status.');
+      setError(err instanceof Error ? err.message : 'Unable to pause pool entry.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleResumeEntry = async (entryId: string) => {
+    setBusyAction(`resume:${entryId}`);
+    setError(null);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/admin/pool/entries/${encodeURIComponent(entryId)}/resume`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: await authHeaders(true),
+        body: JSON.stringify({}),
+      });
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe<{ ok: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Unable to resume pool entry.');
+      }
+      await loadPool();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to resume pool entry.');
     } finally {
       setBusyAction(null);
     }
@@ -450,65 +597,68 @@ export function ProviderPoolPanel({
   };
 
   const healthyCount = entries.filter((e) => e.status === 'healthy' && e.enabled).length;
-  const quarantinedCount = entries.filter(
-    (e) => e.status === 'rate_limited' || e.status === 'exhausted' || e.status === 'offline'
+  const pausedOrOfflineCount = entries.filter(
+    (e) =>
+      !e.enabled ||
+      e.status === 'disabled' ||
+      e.status === 'rate_limited' ||
+      e.status === 'exhausted' ||
+      e.status === 'offline'
   ).length;
   const dbCount = entries.filter((e) => e.serviceKind === 'database').length;
 
   return (
     <div className="space-y-6">
-      {/* Top toolbar & peer sync state */}
+      {/* Top summary card with actions anchored bottom-right */}
       <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-4">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
-              Unified Database &amp; Service Credential Pool
-            </h2>
-            <p className="text-xs text-[#57534E] dark:text-[#9CA3AF] font-mono tabular-nums">
-              {entries.length} total · {healthyCount} healthy · {quarantinedCount} quarantined · {dbCount} database peers
-              {peerRepl ? (
-                <>
-                  {' · '}
-                  {peerRepl.listenerActive ? 'exo_repl_wake listener active' : 'listener standby'}
-                  {' · '}
-                  {peerRepl.syncCount} sync pulses
-                  {peerRepl.lastSyncAt ? ` · last pulse ${formatTs(peerRepl.lastSyncAt)}` : ''}
-                </>
-              ) : null}
-            </p>
-          </div>
+        <div className="space-y-1">
+          <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
+            Unified Database &amp; Service Credential Pool
+          </h2>
+          <p className="text-xs text-[#57534E] dark:text-[#9CA3AF] font-mono tabular-nums">
+            {entries.length} total · {healthyCount} healthy · {pausedOrOfflineCount} paused/offline · {dbCount} database peers
+            {peerRepl ? (
+              <>
+                {' · '}
+                {peerRepl.listenerActive ? 'exo_repl_wake listener active' : 'listener standby'}
+                {' · '}
+                {peerRepl.syncCount} sync pulses
+                {peerRepl.lastSyncAt ? ` · last pulse ${formatTs(peerRepl.lastSyncAt)}` : ''}
+              </>
+            ) : null}
+          </p>
+        </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void loadPool()}
-              disabled={loading || busyAction !== null}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
-            </button>
+        <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => void loadPool()}
+            disabled={loading || busyAction !== null}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
 
-            <button
-              type="button"
-              onClick={() => void handleProbeRecoveries()}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>{busyAction === 'probe' ? 'Probing...' : 'Probe Recoveries'}</span>
-            </button>
+          <button
+            type="button"
+            onClick={() => void handleProbeRecoveries()}
+            disabled={busyAction !== null}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{busyAction === 'probe' ? 'Probing...' : 'Probe Recoveries'}</span>
+          </button>
 
-            <button
-              type="button"
-              onClick={() => void handlePulseSync()}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
-            >
-              <Activity className="w-3.5 h-3.5" />
-              <span>{busyAction === 'pulse' ? 'Syncing Peers...' : 'Run Two-Way Sync Pulse'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => void handlePulseSync()}
+            disabled={busyAction !== null}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>{busyAction === 'pulse' ? 'Syncing Peers...' : 'Run Two-Way Sync Pulse'}</span>
+          </button>
         </div>
 
         {peerRepl?.lastSyncError && (
@@ -560,28 +710,40 @@ export function ProviderPoolPanel({
         )}
       </section>
 
-      {/* Filter & Resource Pool Table */}
-      <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-hidden">
-        <div className="px-4 py-3 border-b border-[#E5E0D5] dark:border-[#262B36] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter pool entries by service kind">
-            {SERVICE_FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setServiceFilter(f.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
-                  serviceFilter === f.id
-                    ? 'border-[#1D4ED8] dark:border-[#60A5FA] bg-[#1D4ED8]/10 text-[#1D4ED8] dark:text-[#60A5FA]'
-                    : 'border-transparent text-[#57534E] dark:text-[#9CA3AF] hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
+      {/* Panel 1: Filter & Resource Pool Table */}
+      <CollapsibleSectionCard
+        id="pool-entries"
+        title="Pooled Databases & Service Credentials"
+        headingLevel="h3"
+        titleClassName="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]"
+        icon={<Server className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+        rightMeta={
           <span className="text-xs text-[#57534E] dark:text-[#9CA3AF] font-mono tabular-nums">
             Showing {entries.length} entries
           </span>
+        }
+        explanation="Lists every registered PostgreSQL 18 peer and pooled service credential in sync_console.provider_pool. Click any row to inspect metadata, endpoint URL, timestamps, and error details. Manageable resources (databases, inference keys, email relays) provide Pause and Play icon controls: Pause work skips the member during load balancing while leaving it running; Pause resource skips it and suspends remote compute endpoints where supported (Neon)."
+        collapsed={Boolean(collapsedPanels['pool-entries'])}
+        helpOpen={Boolean(openHelpPanels['pool-entries'])}
+        onToggleCollapse={() => togglePanelCollapsed('pool-entries')}
+        onToggleHelp={() => togglePanelHelp('pool-entries')}
+        expandedClassName="block"
+      >
+        <div className="px-4 py-3 border-b border-[#E5E0D5] dark:border-[#262B36] flex flex-wrap items-center gap-1" role="group" aria-label="Filter pool entries by service kind">
+          {SERVICE_FILTERS.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setServiceFilter(f.id)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
+                serviceFilter === f.id
+                  ? 'border-[#1D4ED8] dark:border-[#60A5FA] bg-[#1D4ED8]/10 text-[#1D4ED8] dark:text-[#60A5FA]'
+                  : 'border-transparent text-[#57534E] dark:text-[#9CA3AF] hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
         </div>
 
         {loading && entries.length === 0 ? (
@@ -596,10 +758,28 @@ export function ProviderPoolPanel({
           <div className="divide-y divide-[#E5E0D5] dark:divide-[#262B36]">
             {entries.map((entry) => {
               const expanded = Boolean(expandedEntries[entry.entryId]);
-              const isQuarantined = entry.status !== 'healthy';
+              const paused = isEntryPaused(entry);
+              const showPausePlay = isPausablePoolMember(entry);
+              const supportsRemotePause = canPauseRemoteResource(entry);
+              const pauseMenuOpen = openPauseMenuId === entry.entryId;
+              const pauseScope =
+                typeof entry.metadata?.pauseScope === 'string'
+                  ? entry.metadata.pauseScope
+                  : null;
+              const resumeTooltip =
+                pauseScope === 'resource'
+                  ? 'Resume work and start remote resource'
+                  : 'Resume work in pool';
               return (
-                <div key={entry.entryId} className="p-4 hover:bg-[#FAF8F4]/60 dark:hover:bg-[#111317]/40 transition-colors">
-                  <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
+                <div key={entry.entryId} className="transition-colors">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={expanded}
+                    onClick={() => toggleEntryExpanded(entry.entryId)}
+                    onKeyDown={(e) => handleRowKeyDown(e, () => toggleEntryExpanded(entry.entryId))}
+                    className="p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
+                  >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                         <span className="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2] break-words">
@@ -612,82 +792,210 @@ export function ProviderPoolPanel({
                         <span className={`text-xs font-mono font-semibold uppercase ${statusTextClass(entry.status)}`}>
                           {entry.status}
                         </span>
+                        {pauseScope && paused && (
+                          <span className="text-[11px] font-mono text-[#57534E] dark:text-[#9CA3AF]">
+                            ({pauseScope})
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
                         <span>priority {entry.priority}</span>
                         <span>secret {entry.secretPreview || (entry.secretSource === 'none' ? 'keyless' : 'configured')}</span>
                         <span>failures {entry.failureCount}</span>
-                        {entry.usageRatio !== null && (
-                          <span>usage {(entry.usageRatio * 100).toFixed(1)}%</span>
-                        )}
+                        {(() => {
+                          const meta = entry.metadata || {};
+                          const computeUsed = Number(meta.computeUsedSec);
+                          const computeQuota = Number(meta.computeQuotaSec);
+                          const hasComputeMeta = Number.isFinite(computeUsed) && Number.isFinite(computeQuota) && computeQuota > 0;
+                          const computePct = hasComputeMeta
+                            ? (computeUsed / computeQuota) * 100
+                            : entry.usageRatio !== null
+                              ? entry.usageRatio * 100
+                              : null;
+
+                          const transferBytes = Number(meta.dataTransferBytes);
+                          const transferLimit = Number(meta.dataTransferLimitBytes);
+                          const hasTransferBytes = Number.isFinite(transferBytes) && transferBytes >= 0;
+                          const hasTransferLimit = Number.isFinite(transferLimit) && transferLimit > 0;
+                          const transferPct =
+                            hasTransferBytes && hasTransferLimit
+                              ? (transferBytes / transferLimit) * 100
+                              : null;
+                          const transferText = hasTransferBytes
+                            ? transferPct !== null
+                              ? `${(transferBytes / 1e9).toFixed(2)} GB (${transferPct.toFixed(0)}%)`
+                              : `${(transferBytes / 1e9).toFixed(2)} GB`
+                            : null;
+
+                          const isExhausted = entry.status === 'exhausted';
+                          const reasonHint = `${entry.metadata?.unavailableReason || ''} ${entry.lastError || ''}`.toLowerCase();
+                          const transferOffending =
+                            isExhausted &&
+                            ((transferPct !== null && transferPct >= 100) ||
+                              reasonHint.includes('transfer') ||
+                              reasonHint.includes('egress'));
+                          const computeOffending =
+                            isExhausted &&
+                            !transferOffending &&
+                            ((computePct !== null && computePct >= 100) ||
+                              reasonHint.includes('compute') ||
+                              reasonHint.includes('cu'));
+
+                          return (
+                            <>
+                              {computePct !== null && (
+                                <span
+                                  className="inline-flex items-center gap-1"
+                                  title={
+                                    hasComputeMeta
+                                      ? `Compute: ${(computeUsed / 3600).toFixed(2)} / ${(computeQuota / 3600).toFixed(0)} CU-hrs`
+                                      : 'Compute usage'
+                                  }
+                                >
+                                  <Cpu
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      computeOffending
+                                        ? 'text-sky-500 dark:text-sky-300'
+                                        : 'text-sky-600/70 dark:text-sky-400/70'
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                  <span
+                                    className={
+                                      computeOffending
+                                        ? 'text-sky-600 dark:text-sky-300 font-semibold'
+                                        : undefined
+                                    }
+                                  >
+                                    {computePct.toFixed(1)}%
+                                  </span>
+                                </span>
+                              )}
+                              {transferText && (
+                                <span
+                                  className="inline-flex items-center gap-1"
+                                  title="Monthly network transfer"
+                                >
+                                  <ArrowUpDown
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      transferOffending
+                                        ? 'text-violet-500 dark:text-violet-300'
+                                        : 'text-violet-600/70 dark:text-violet-400/70'
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                  <span
+                                    className={
+                                      transferOffending
+                                        ? 'text-violet-600 dark:text-violet-300 font-semibold'
+                                        : undefined
+                                    }
+                                  >
+                                    {transferText}
+                                  </span>
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
                         {entry.cooldownUntil && <span>cooldown until {formatTs(entry.cooldownUntil)}</span>}
                         {entry.quotaResetAt && <span>resets {formatTs(entry.quotaResetAt)}</span>}
-                        <span>last used {formatTs(entry.lastUsedAt)}</span>
+                        <span className="inline-flex items-center gap-1" title="Last used">
+                          <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600/65 dark:text-amber-400/65" aria-hidden="true" />
+                          <span>{formatTs(entry.lastUsedAt)}</span>
+                        </span>
                       </div>
-
-                      {entry.lastError && (
-                        <p className="text-xs text-red-700 dark:text-red-400 break-words">
-                          {entry.lastError}
-                        </p>
-                      )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedEntries((prev) => ({
-                            ...prev,
-                            [entry.entryId]: !prev[entry.entryId],
-                          }))
-                        }
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D]"
-                      >
-                        {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                        <span>Details</span>
-                      </button>
+                    <div
+                      className="flex items-center gap-1.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {showPausePlay && (
+                        paused ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleResumeEntry(entry.entryId)}
+                            disabled={busyAction !== null}
+                            title={resumeTooltip}
+                            aria-label={`${resumeTooltip}: ${entry.label}`}
+                            className="inline-flex items-center justify-center w-8 h-8 rounded-md border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <div
+                            className="relative"
+                            ref={pauseMenuOpen ? pauseMenuContainerRef : undefined}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenPauseMenuId((prev) =>
+                                  prev === entry.entryId ? null : entry.entryId
+                                )
+                              }
+                              disabled={busyAction !== null}
+                              aria-haspopup="menu"
+                              aria-expanded={pauseMenuOpen}
+                              aria-label={`Pause options for ${entry.label}`}
+                              title="Pause work or resource"
+                              className="inline-flex items-center justify-center gap-0.5 h-8 px-1.5 rounded-md border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-amber-700 dark:hover:text-amber-400 hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] disabled:opacity-50"
+                            >
+                              <Pause className="w-3.5 h-3.5" />
+                              <ChevronDown className="w-3 h-3" />
+                            </button>
 
-                      {isQuarantined ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleEntryOutcome(
-                              entry.entryId,
-                              'ok',
-                              'Manually marked healthy from Sync Console'
-                            )
-                          }
-                          disabled={busyAction !== null}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>Restore</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleEntryOutcome(
-                              entry.entryId,
-                              'exhausted',
-                              'Manually quarantined from Sync Console'
-                            )
-                          }
-                          disabled={busyAction !== null}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-amber-700 dark:hover:text-amber-400 disabled:opacity-50"
-                        >
-                          <ShieldAlert className="w-3 h-3" />
-                          <span>Quarantine</span>
-                        </button>
+                            {pauseMenuOpen && (
+                              <div
+                                role="menu"
+                                aria-label={`Pause actions for ${entry.label}`}
+                                className="absolute right-0 mt-1 w-48 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] shadow-lg z-30 py-1"
+                              >
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => void handlePauseEntry(entry.entryId, 'work')}
+                                  className="w-full px-3 py-2 text-left text-xs text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D]"
+                                >
+                                  <div className="font-medium">Pause work</div>
+                                  <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                                    Skip in pool; keep running
+                                  </div>
+                                </button>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={!supportsRemotePause}
+                                  title={
+                                    supportsRemotePause
+                                      ? 'Skip in pool and suspend remote Neon compute endpoint'
+                                      : 'Remote suspend is supported only for Neon database entries with an API key'
+                                  }
+                                  onClick={() => void handlePauseEntry(entry.entryId, 'resource')}
+                                  className="w-full px-3 py-2 text-left text-xs text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] disabled:opacity-45 disabled:cursor-not-allowed"
+                                >
+                                  <div className="font-medium">Pause resource</div>
+                                  <div className="text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
+                                    {supportsRemotePause
+                                      ? 'Skip and suspend instance'
+                                      : 'Unavailable for this type'}
+                                  </div>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )
                       )}
 
                       <button
                         type="button"
                         onClick={() => void handleRemoveEntry(entry.entryId)}
                         disabled={busyAction !== null}
+                        title={`Remove ${entry.label} from pool`}
                         aria-label={`Remove ${entry.label}`}
-                        className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
+                        className="inline-flex items-center justify-center w-8 h-8 rounded-md border border-[#E5E0D5] dark:border-[#262B36] text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -695,7 +1003,7 @@ export function ProviderPoolPanel({
                   </div>
 
                   {expanded && (
-                    <div className="mt-3 pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] text-xs font-mono space-y-2 text-[#57534E] dark:text-[#9CA3AF]">
+                    <div className="px-4 pb-4 pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/50 dark:bg-[#111317]/40 text-xs font-mono space-y-2 text-[#57534E] dark:text-[#9CA3AF]">
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                         <div>entryId: {entry.entryId}</div>
                         <div>source: {entry.secretSource}</div>
@@ -722,220 +1030,236 @@ export function ProviderPoolPanel({
             })}
           </div>
         )}
-      </section>
+      </CollapsibleSectionCard>
 
-      {/* Onboarding & Registration Grid */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Form 1: Onboard Managed or Self-Hosted PG 18 Peer */}
-        <form
-          onSubmit={(e) => void handleOnboardDbSubmit(e)}
-          className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-4 space-y-4"
+      {/* Panels 2 & 3: Onboarding & Registration Grid */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        {/* Panel 2: Onboard Managed or Self-Hosted PG 18 Peer */}
+        <CollapsibleSectionCard
+          id="pool-onboard-db"
+          title="Onboard PostgreSQL 18+ Peer"
+          headingLevel="h3"
+          titleClassName="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]"
+          icon={<Database className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          explanation="Provisions a Neon API key or a self-hosted PostgreSQL 18+ unpooled connection URI into the database pool. For Neon projects, onboarding enables logical replication, creates exonovel/exoflow/exofactory databases, installs dblink and peer wake tables, configures Brevo SMTP on Neon Auth, and stores the encrypted credential in sync_console.provider_pool."
+          collapsed={Boolean(collapsedPanels['pool-onboard-db'])}
+          helpOpen={Boolean(openHelpPanels['pool-onboard-db'])}
+          onToggleCollapse={() => togglePanelCollapsed('pool-onboard-db')}
+          onToggleHelp={() => togglePanelHelp('pool-onboard-db')}
+          expandedClassName="block"
         >
-          <div className="flex items-center gap-2">
-            <Database className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
-            <h3 className="font-display text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              Onboard PostgreSQL 18+ Peer
-            </h3>
-          </div>
-          <p className="text-xs text-[#57534E] dark:text-[#9CA3AF]">
-            Register a Neon org/project API key (auto-enables logical replication, extracts URI, configures Brevo SMTP) or a self-hosted PostgreSQL 18 DSN on Tencent, Alibaba, or any Linux host.
-          </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-                Host / Provider Type
-              </label>
-              <select
-                value={dbProvider}
-                onChange={(e) =>
-                  setDbProvider(e.target.value as 'neon' | 'supabase' | 'postgres_self_hosted')
-                }
-                className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              >
-                <option value="neon">Neon (API Key or DSN)</option>
-                <option value="postgres_self_hosted">Self-Hosted PostgreSQL 18+ (Tencent / Alibaba)</option>
-                <option value="supabase">Managed PostgreSQL 18+ DSN</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-                Routing Priority (Lower First)
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={999}
-                value={dbPriority}
-                onChange={(e) => setDbPriority(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-              Peer Label
-            </label>
-            <input
-              type="text"
-              required
-              value={dbLabel}
-              onChange={(e) => setDbLabel(e.target.value)}
-              placeholder="e.g. Neon Account 3 or Tencent PG18 SG"
-              className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-              {dbProvider === 'neon' ? 'Neon API Key (napi_...) or postgres:// URI' : 'PostgreSQL 18 Unpooled URI'}
-            </label>
-            <input
-              type="password"
-              required
-              autoComplete="off"
-              value={dbDsnOrKey}
-              onChange={(e) => setDbDsnOrKey(e.target.value)}
-              placeholder={dbProvider === 'neon' ? 'napi_...' : 'postgresql://user:pass@host:5432/exonovel?sslmode=require'}
-              className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={busyAction !== null || !dbLabel.trim() || !dbDsnOrKey.trim()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
+          <form
+            onSubmit={(e) => void handleOnboardDbSubmit(e)}
+            className="p-4 space-y-4"
           >
-            <Server className="w-3.5 h-3.5" />
-            <span>{busyAction === 'onboard-db' ? 'Verifying & Provisioning...' : 'Provision & Add DB Peer'}</span>
-          </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                  Host / Provider Type
+                </label>
+                <select
+                  value={dbProvider}
+                  onChange={(e) =>
+                    setDbProvider(e.target.value as 'neon' | 'supabase' | 'postgres_self_hosted')
+                  }
+                  className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                >
+                  <option value="neon">Neon (API Key or DSN)</option>
+                  <option value="postgres_self_hosted">Self-Hosted PostgreSQL 18+ (Tencent / Alibaba)</option>
+                  <option value="supabase">Managed PostgreSQL 18+ DSN</option>
+                </select>
+              </div>
 
-          {onboardSteps.length > 0 && (
-            <ul className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1 text-xs font-mono text-[#57534E] dark:text-[#9CA3AF]">
-              {onboardSteps.map((step, i) => (
-                <li key={`${step}-${i}`}>• {step}</li>
-              ))}
-            </ul>
-          )}
-        </form>
-
-        {/* Form 2: Add Service or Inference Credential */}
-        <form
-          onSubmit={(e) => void handleAddKeySubmit(e)}
-          className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-4 space-y-4"
-        >
-          <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
-            <h3 className="font-display text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-              Register Inference, Email, OAuth, Repo or Hub Key
-            </h3>
-          </div>
-          <p className="text-xs text-[#57534E] dark:text-[#9CA3AF]">
-            Add multiple keys per provider. Secrets are encrypted with AES-256-GCM at rest or referenced by environment variable name, enabling automatic mid-task rotation on rate limits.
-          </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-                Provider
-              </label>
-              <select
-                value={svcProvider}
-                onChange={(e) => setSvcProvider(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              >
-                {SERVICE_KEY_PROVIDERS.map((p) => (
-                  <option key={p.value} value={p.value}>
-                    {p.label} ({p.kind})
-                  </option>
-                ))}
-              </select>
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                  Routing Priority (Lower First)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={dbPriority}
+                  onChange={(e) => setDbPriority(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+              </div>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-                Priority (Lower First)
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={999}
-                value={svcPriority}
-                onChange={(e) => setSvcPriority(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-                Credential Label
+                Peer Label
               </label>
               <input
                 type="text"
                 required
-                value={svcLabel}
-                onChange={(e) => setSvcLabel(e.target.value)}
-                placeholder="e.g. NVIDIA NIM Account 2"
+                value={dbLabel}
+                onChange={(e) => setDbLabel(e.target.value)}
+                placeholder="e.g. Neon Account 3 or Tencent PG18 SG"
                 className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-                Storage Mode
+                {dbProvider === 'neon' ? 'Neon API Key (napi_...) or postgres:// URI' : 'PostgreSQL 18 Unpooled URI'}
               </label>
-              <select
-                value={svcSecretMode}
-                onChange={(e) => setSvcSecretMode(e.target.value as 'secret' | 'env')}
-                className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-              >
-                <option value="secret">Encrypt Secret in Pool</option>
-                <option value="env">Reference Environment Variable</option>
-              </select>
+              <input
+                type="password"
+                required
+                autoComplete="off"
+                value={dbDsnOrKey}
+                onChange={(e) => setDbDsnOrKey(e.target.value)}
+                placeholder={dbProvider === 'neon' ? 'napi_...' : 'postgresql://user:pass@host:5432/exonovel?sslmode=require'}
+                className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
             </div>
-          </div>
 
-          <div>
-            <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
-              {svcSecretMode === 'secret' ? 'API Key / Credential Secret' : 'Environment Variable Name'}
-            </label>
-            <input
-              type={svcSecretMode === 'secret' ? 'password' : 'text'}
-              required
-              autoComplete="off"
-              value={svcSecretVal}
-              onChange={(e) => setSvcSecretVal(e.target.value)}
-              placeholder={svcSecretMode === 'secret' ? 'nvapi-... / sk-...' : 'NVIDIA_NIM_API_KEY_2'}
-              className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
-            />
-          </div>
+            <button
+              type="submit"
+              disabled={busyAction !== null || !dbLabel.trim() || !dbDsnOrKey.trim()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
+            >
+              <Server className="w-3.5 h-3.5" />
+              <span>{busyAction === 'onboard-db' ? 'Verifying & Provisioning...' : 'Provision & Add DB Peer'}</span>
+            </button>
 
-          <button
-            type="submit"
-            disabled={busyAction !== null || !svcLabel.trim() || !svcSecretVal.trim()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
+            {onboardSteps.length > 0 && (
+              <ul className="pt-2 border-t border-[#E5E0D5] dark:border-[#262B36] space-y-1 text-xs font-mono text-[#57534E] dark:text-[#9CA3AF]">
+                {onboardSteps.map((step, i) => (
+                  <li key={`${step}-${i}`}>• {step}</li>
+                ))}
+              </ul>
+            )}
+          </form>
+        </CollapsibleSectionCard>
+
+        {/* Panel 3: Add Service or Inference Credential */}
+        <CollapsibleSectionCard
+          id="pool-register-key"
+          title="Register Inference, Email, OAuth, Repo or Hub Key"
+          headingLevel="h3"
+          titleClassName="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]"
+          icon={<KeyRound className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+          explanation="Stores API keys and credentials for inference, email, OAuth, repository sync, or ExoNovel Hub onboarding. Values are either encrypted at rest with AES-256-GCM inside sync_console.provider_pool or stored as environment variable references, enabling lower-priority fallback rotation when an active key hits rate limits."
+          collapsed={Boolean(collapsedPanels['pool-register-key'])}
+          helpOpen={Boolean(openHelpPanels['pool-register-key'])}
+          onToggleCollapse={() => togglePanelCollapsed('pool-register-key')}
+          onToggleHelp={() => togglePanelHelp('pool-register-key')}
+          expandedClassName="block"
+        >
+          <form
+            onSubmit={(e) => void handleAddKeySubmit(e)}
+            className="p-4 space-y-4"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>{busyAction === 'add-key' ? 'Saving...' : 'Add Credential to Pool'}</span>
-          </button>
-        </form>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                  Provider
+                </label>
+                <select
+                  value={svcProvider}
+                  onChange={(e) => setSvcProvider(e.target.value)}
+                  className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                >
+                  {SERVICE_KEY_PROVIDERS.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.label} ({p.kind})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                  Priority (Lower First)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={svcPriority}
+                  onChange={(e) => setSvcPriority(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                  Credential Label
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={svcLabel}
+                  onChange={(e) => setSvcLabel(e.target.value)}
+                  placeholder="e.g. NVIDIA NIM Account 2"
+                  className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                  Storage Mode
+                </label>
+                <select
+                  value={svcSecretMode}
+                  onChange={(e) => setSvcSecretMode(e.target.value as 'secret' | 'env')}
+                  className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+                >
+                  <option value="secret">Encrypt Secret in Pool</option>
+                  <option value="env">Reference Environment Variable</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#57534E] dark:text-[#9CA3AF] mb-1">
+                {svcSecretMode === 'secret' ? 'API Key / Credential Secret' : 'Environment Variable Name'}
+              </label>
+              <input
+                type={svcSecretMode === 'secret' ? 'password' : 'text'}
+                required
+                autoComplete="off"
+                value={svcSecretVal}
+                onChange={(e) => setSvcSecretVal(e.target.value)}
+                placeholder={svcSecretMode === 'secret' ? 'nvapi-... / sk-...' : 'NVIDIA_NIM_API_KEY_2'}
+                className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyAction !== null || !svcLabel.trim() || !svcSecretVal.trim()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{busyAction === 'add-key' ? 'Saving...' : 'Add Credential to Pool'}</span>
+            </button>
+          </form>
+        </CollapsibleSectionCard>
       </section>
 
-      {/* Recent Pool Failover & Recovery Events */}
-      <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] overflow-hidden">
-        <div className="px-4 py-3 border-b border-[#E5E0D5] dark:border-[#262B36] flex items-center justify-between">
-          <h3 className="font-display text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-            Recent Failover, Swap &amp; Recovery Events
-          </h3>
+      {/* Panel 4: Recent Pool Failover & Recovery Events */}
+      <CollapsibleSectionCard
+        id="pool-events"
+        title="Recent Failover, Swap & Recovery Events"
+        headingLevel="h3"
+        titleClassName="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]"
+        icon={<Activity className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
+        rightMeta={
           <span className="text-xs font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
             {events.length} events
           </span>
-        </div>
-
+        }
+        explanation="Audit log recorded in sync_console.provider_pool_events showing registrations, pauses, resumes, failovers, rate limits, and recovery probes. Click any event row to expand its raw JSON record."
+        collapsed={Boolean(collapsedPanels['pool-events'])}
+        helpOpen={Boolean(openHelpPanels['pool-events'])}
+        onToggleCollapse={() => togglePanelCollapsed('pool-events')}
+        onToggleHelp={() => togglePanelHelp('pool-events')}
+        expandedClassName="block"
+      >
         {events.length === 0 ? (
           <div className="p-4 text-xs text-[#57534E] dark:text-[#9CA3AF]">
             No failover or recovery events recorded yet.
@@ -945,52 +1269,52 @@ export function ProviderPoolPanel({
             {events.map((ev) => {
               const evExpanded = Boolean(expandedEvents[ev.id]);
               return (
-                <div key={ev.id} className="px-4 py-3 text-xs">
-                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-baseline gap-x-2 font-mono">
-                        <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                          {ev.eventKind}
-                        </span>
-                        <span className="text-[#57534E] dark:text-[#9CA3AF]">{ev.entryId}</span>
-                        {(ev.fromStatus || ev.toStatus) && (
-                          <span className="text-[#57534E] dark:text-[#9CA3AF]">
-                            {ev.fromStatus || '—'} → {ev.toStatus || '—'}
+                <div key={ev.id} className="text-xs">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={evExpanded}
+                    onClick={() => toggleEventExpanded(ev.id)}
+                    onKeyDown={(e) => handleRowKeyDown(e, () => toggleEventExpanded(ev.id))}
+                    className="px-4 py-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-baseline gap-x-2 font-mono">
+                          <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                            {ev.eventKind}
                           </span>
+                          <span className="text-[#57534E] dark:text-[#9CA3AF]">{ev.entryId}</span>
+                          {(ev.fromStatus || ev.toStatus) && (
+                            <span className="text-[#57534E] dark:text-[#9CA3AF]">
+                              {ev.fromStatus || '—'} → {ev.toStatus || '—'}
+                            </span>
+                          )}
+                        </div>
+                        {ev.detail && (
+                          <p className="text-[#57534E] dark:text-[#9CA3AF] break-words">
+                            {ev.detail}
+                          </p>
                         )}
                       </div>
-                      {ev.detail && (
-                        <p className="text-[#57534E] dark:text-[#9CA3AF] break-words">
-                          {ev.detail}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
+                      <span className="font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF] shrink-0">
                         {formatTs(ev.createdAt)}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedEvents((prev) => ({ ...prev, [ev.id]: !prev[ev.id] }))
-                        }
-                        className="px-2 py-1 text-[11px] font-mono rounded border border-[#E5E0D5] dark:border-[#262B36] text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2]"
-                      >
-                        {evExpanded ? 'Hide' : 'Raw'}
-                      </button>
                     </div>
                   </div>
                   {evExpanded && (
-                    <pre className="mt-2 p-2.5 rounded-md bg-[#FAF8F4] dark:bg-[#111317] border border-[#E5E0D5] dark:border-[#262B36] overflow-x-auto text-[11px] font-mono text-[#1C1917] dark:text-[#ECEEF2]">
-                      {JSON.stringify(ev, null, 2)}
-                    </pre>
+                    <div className="px-4 pb-3">
+                      <pre className="p-2.5 rounded-md bg-[#FAF8F4] dark:bg-[#111317] border border-[#E5E0D5] dark:border-[#262B36] overflow-x-auto text-[11px] font-mono text-[#1C1917] dark:text-[#ECEEF2]">
+                        {JSON.stringify(ev, null, 2)}
+                      </pre>
+                    </div>
                   )}
                 </div>
               );
             })}
           </div>
         )}
-      </section>
+      </CollapsibleSectionCard>
     </div>
   );
 }

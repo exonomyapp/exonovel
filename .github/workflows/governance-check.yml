@@ -1,0 +1,53 @@
+name: ExoNovel Governance Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'sync-console/**'
+      - 'docs/adr/**'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'sync-console/**'
+      - 'docs/adr/**'
+
+concurrency:
+  group: governance-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-adr-and-commit:
+    name: Verify ADR / Commit Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Verify Conventional Commit header and ADR tracking
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUBJECT="$(git log -1 --pretty=%s)"
+          echo "Commit subject: $SUBJECT"
+          if ! echo "$SUBJECT" | grep -qE '^(feat|fix|docs|refactor|chore|ci|perf|test)(\([^)]+\))?!?: .+'; then
+            echo "::error::Commit subject does not follow Conventional Commit format (e.g. feat(pool): ...)."
+            exit 1
+          fi
+          CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qE '^(crates/|sync-console/)' && ! echo "$CHANGED" | grep -qE '^docs/adr/'; then
+            echo "::warning::Code changed under crates/ or sync-console/ without an updated docs/adr/ record; confirm governance checkpoint is logged in DBOS."
+          fi
+          if [ -d target ]; then
+            echo "::error::Local Rust target/ directory must never be committed."
+            exit 1
+          fi
