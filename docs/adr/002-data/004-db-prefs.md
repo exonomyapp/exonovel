@@ -40,8 +40,8 @@ ExoNovel authenticates users via Managed Better Auth and stores preferences in *
   - Compact/mobile stacked layouts (`<= 900px`) remain explicitly scoped via responsive media rules and never confuse vertical mobile navigation stacking with desktop split-rail collapsing.
 
 ### 3. Sync Console Isolated Persistence (`sync_console.settings`)
-- **Zero Container-Local Prefs or `localStorage`**: Sync Console workspace settings (`statusPanelExpanded`, `theme`, and future workspace preferences) persist in ExoNovel's Neon PostgreSQL backend (`curly-pine-66858617`, branch `production`) inside a dedicated isolated schema/table space (`sync_console.settings`) rather than `.local/ui-prefs.json` or browser `localStorage`.
-- When switching to a new AI Studio container session on `exonomyapp/exonovel`, Sync Console reads and writes `sync_console.settings` via `/api/workspace/ui-prefs` (resolved from `DATABASE_URL` or dynamically via `NEON_API_KEY`) so collapse state and theme survive session switches seamlessly.
+- **Zero Container-Local Prefs or `localStorage`**: Sync Console workspace settings (`statusPanelExpanded`, `theme`, `collapsedPanels`, `openHelpPanels`, active tabs, and split-pane sizes) persist in the active PostgreSQL pool database (`002-010`) inside a dedicated isolated schema/table space (`sync_console.settings`) rather than `.local/ui-prefs.json` or browser `localStorage`.
+- When switching to a new AI Studio container session on `exonomyapp/exonovel`, Sync Console reads and writes `sync_console.settings` via `/api/workspace/ui-prefs` so collapse state, theme, and every visible or invisible preference survive device and session switches identically.
 
 ### 4. Strict Pre-Authentication Exceptions
 Do **not** store durable preferences in `localStorage`. The only client state permitted before an account session exists is:

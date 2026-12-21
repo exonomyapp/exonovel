@@ -1418,16 +1418,40 @@ export function GitHubSyncPanel({
                   : 0;
                 const totalProbeCount = prodProbe ? prodProbe.results.length : 0;
 
+                const checkTs = prodProbe?.checkedAt || null;
+                const formattedCheckTime = checkTs
+                  ? (() => {
+                      const parsed = Date.parse(checkTs);
+                      if (Number.isNaN(parsed)) return checkTs.slice(11, 16);
+                      return new Date(parsed).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false,
+                      });
+                    })()
+                  : null;
+
                 return (
                   <>
-                    <div className="flex items-center justify-between gap-2 px-3 py-1 leading-tight">
+                    <div
+                      onClick={toggleStatusPanel}
+                      className="flex items-center justify-between gap-2 px-3 py-1 leading-tight cursor-pointer hover:bg-[#F3F0EA]/70 dark:hover:bg-[#1E232D]/70 transition-colors"
+                    >
                       <button
                         type="button"
                         id="sync-status-panel-btn"
                         aria-expanded={statusPanelExpanded}
                         aria-controls="sync-status-panel-body"
-                        onClick={toggleStatusPanel}
-                        className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 flex-1 text-left hover:opacity-85 transition-opacity"
+                        aria-label={
+                          statusPanelExpanded
+                            ? 'Collapse repository and website status'
+                            : 'Expand repository and website status'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleStatusPanel();
+                        }}
+                        className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 flex-1 text-left"
                       >
                         <span className="font-mono text-[#1C1917] dark:text-[#ECEEF2]">
                           @{githubStatus.tokenUser || 'unknown'}
@@ -1473,36 +1497,26 @@ export function GitHubSyncPanel({
                       </button>
 
                       <div className="flex items-center gap-3 shrink-0">
+                        {formattedCheckTime && (
+                          <span
+                            title={checkTs || undefined}
+                            className="font-mono tabular-nums text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-nowrap"
+                          >
+                            {formattedCheckTime}
+                          </span>
+                        )}
                         {siteUrl && (
                           <a
                             href={siteUrl}
                             target="_blank"
                             rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
                             className="inline-flex items-center gap-1 text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
                           >
                             <Globe className="w-3 h-3" />
                             <span>Open</span>
                           </a>
                         )}
-                        <button
-                          type="button"
-                          onClick={toggleStatusPanel}
-                          aria-expanded={statusPanelExpanded}
-                          aria-controls="sync-status-panel-body"
-                          aria-label={
-                            statusPanelExpanded
-                              ? 'Collapse repository and website status'
-                              : 'Expand repository and website status'
-                          }
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[11px] leading-tight text-[#57534E] dark:text-[#9CA3AF] hover:text-[#1C1917] dark:hover:text-[#ECEEF2] whitespace-nowrap"
-                        >
-                          <span>{statusPanelExpanded ? 'Collapse' : 'Details'}</span>
-                          {statusPanelExpanded ? (
-                            <ChevronUp className="w-3 h-3" />
-                          ) : (
-                            <ChevronDown className="w-3 h-3" />
-                          )}
-                        </button>
                       </div>
                     </div>
 

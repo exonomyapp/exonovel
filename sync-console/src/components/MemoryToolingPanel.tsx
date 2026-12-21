@@ -511,14 +511,17 @@ interface MemoryToolingPanelProps {
   onPatchIndexedDocPrefs: (patch: Partial<IndexedDocPrefs>) => void;
 }
 
-function formatClock(ts?: string | null): string {
+function formatClock(ts?: string | null, opts?: { seconds?: boolean }): string {
   if (!ts) return '—';
   const parsed = Date.parse(ts);
-  if (Number.isNaN(parsed)) return ts.slice(11, 19) || ts;
+  if (Number.isNaN(parsed)) {
+    return opts?.seconds ? ts.slice(11, 19) || ts : ts.slice(11, 16) || ts;
+  }
   return new Date(parsed).toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
+    ...(opts?.seconds ? { second: '2-digit' } : {}),
+    hour12: false,
   });
 }
 
@@ -1450,17 +1453,26 @@ export function MemoryToolingPanel({
         if (actRes.ok) {
           setActivity(await readJsonSafe<MemoryActivityPayload>(actRes, 'Memory activity'));
         }
+        let toolLoadError: string | null = null;
         if (toolsRes.ok) {
-          const toolsPayload = await tryReadJsonSafe<ToolMonitorStatusPayload>(toolsRes);
+          const toolsPayload = await tryReadJsonSafe<ToolMonitorStatusPayload & { error?: string }>(
+            toolsRes
+          );
           if (toolsPayload?.ok) {
             setToolUpgrades(Array.isArray(toolsPayload.tools) ? toolsPayload.tools : []);
             setToolProposals(
               Array.isArray(toolsPayload.proposals) ? toolsPayload.proposals : []
             );
             setToolLastScanAt(toolsPayload.lastScanAt || null);
+          } else if (toolsPayload?.error) {
+            toolLoadError = toolsPayload.error;
           }
+        } else {
+          const errPayload = await tryReadJsonSafe<{ error?: string }>(toolsRes);
+          toolLoadError =
+            errPayload?.error || `Monitored tools request failed (HTTP ${toolsRes.status}).`;
         }
-        setError(null);
+        setError(toolLoadError);
       } catch (err) {
         if (!mountedRef.current) return;
         setError(err instanceof Error ? err.message : 'Unable to load memory telemetry.');
@@ -3497,7 +3509,7 @@ export function MemoryToolingPanel({
                                   fill={fill}
                                   opacity={0.88}
                                 >
-                                  <title>{`${engineMeta.shortLabel} (${engineMeta.tooltip}): ${ev.op} (${ev.durationMs}ms · ${ev.status} · ${formatClock(ev.ts)})`}</title>
+                                  <title>{`${engineMeta.shortLabel} (${engineMeta.tooltip}): ${ev.op} (${ev.durationMs}ms · ${ev.status} · ${formatClock(ev.ts, { seconds: true })})`}</title>
                                 </rect>
                               </g>
                             );
@@ -3513,18 +3525,26 @@ export function MemoryToolingPanel({
                         </svg>
 
                         {/* X-axis chronological ticks */}
-                        <div className="h-6 pt-1.5 flex items-center justify-between gap-2 font-mono tabular-nums text-[10px] text-[#57534E] dark:text-[#9CA3AF]">
-                          <span className="truncate">{formatClock(latencyEvents[0]?.ts)}</span>
-                          {latencyEvents.length >= 3 && (
-                            <span className="truncate opacity-80">
-                              {formatClock(
-                                latencyEvents[Math.floor((latencyEvents.length - 1) / 2)]?.ts
-                              )}
-                            </span>
-                          )}
-                          <span className="truncate">
-                            {formatClock(latencyEvents[latencyEvents.length - 1]?.ts)}
-                          </span>
+                        <div className="h-6 pt-1.5 flex items-center justify-between gap-1 font-mono tabular-nums text-[10px] text-[#57534E] dark:text-[#9CA3AF]">
+                          {(() => {
+                            const last = latencyEvents.length - 1;
+                            const idxs =
+                              last >= 8
+                                ? [0, Math.round(last * 0.25), Math.round(last * 0.5), Math.round(last * 0.75), last]
+                                : last >= 2
+                                  ? [0, Math.round(last * 0.5), last]
+                                  : last === 1
+                                    ? [0, 1]
+                                    : [0];
+                            return idxs.map((idx, pos) => (
+                              <span
+                                key={`${idx}-${pos}`}
+                                className={pos === 0 || pos === idxs.length - 1 ? 'shrink-0' : 'shrink-0 opacity-80'}
+                              >
+                                {formatClock(latencyEvents[idx]?.ts)}
+                              </span>
+                            ));
+                          })()}
                         </div>
                       </div>
                     </div>

@@ -1,7 +1,7 @@
 # 002-007. Dual-Neon Compute Budget Balancing, Pulsed Replication & Automated Failover
 
 Date: 2026-12-17
-Status: Accepted
+Status: Superseded by [002-010](010-peer-pool-sync.md)
 Parent: [002-data](../002-data.md)
 Related: [002-001](001-neon.md), [002-006](006-rls-tenancy.md), [006-002](../006-stack/002-sync-workflows.md)
 

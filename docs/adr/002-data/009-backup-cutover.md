@@ -1,7 +1,7 @@
 # 002-009. Selectable Active Writer Cutover & Non-Retiring Peer Operation
 
 Date: 2026-12-18
-Status: Accepted
+Status: Superseded by [002-010](010-peer-pool-sync.md)
 Parent: [002-data](../002-data.md)
 Related: [002-001](001-neon.md), [002-007](007-neon-failover.md), [002-008](008-key-pool.md), [002-010](010-peer-pool-sync.md)
 
