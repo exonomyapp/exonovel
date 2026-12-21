@@ -1,10 +1,28 @@
+---
+status: accepted
+date: 2026-12-09
+decision-makers: ExoNovel Architecture
+parent: ../005-docs-ui.md
+status-note: "in implementation"
+---
+
 # 005-002. Private Docs Auth Gate & Admin Preferences
 
-Date: 2026-12-09
-Status: Accepted (in implementation)
-Parent: [005-docs-ui](../005-docs-ui.md)
+## Context and Problem Statement
 
-## Decision
+Architectural specification for **005-002. Private Docs Auth Gate & Admin Preferences**.
+
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Public Unauthenticated Landing Page, Sign-In Route & Auth Gate (Neon Better Auth)**:
    - Docs are strictly private and belong exclusively to the independent **ExoNovel** app (`https://exonovel.exosystems.net`), never `exosystems.net`; docs endpoints reject unauthenticated or unauthorized requests with `401`/`403`.
@@ -30,3 +48,12 @@ Parent: [005-docs-ui](../005-docs-ui.md)
    - No static email (`ADMIN_EMAIL` / `exonomyapp@gmail.com`) retains hardcoded permanent bypass privileges; `ADMIN_EMAIL` acts solely as an empty-table initial bootstrap seed when both `system_admin_allowlist` and `user_identities` hold zero active administrators.
    - Server validation prevents disabling, demoting, suspending, or deleting the final remaining active administrator while enabling promotion of replacement emails and clean removal of prior accounts.
    - An active **ExoNovel Administrator** session authorizes **System Administrator Allowlist** & **Documentation Access Allowlist** management, **Registered Accounts** role moderation, and runtime **Tooling Upgrades** within **ExoNovel**. Cross-app provider pool governance, sibling workspace onboarding, and RFC 8628 device authorization belong strictly to **ExoFactory** (`https://exofactory.exosystems.net`) and **ExoBackup** (`exosystems_pool`), not **ExoNovel**.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

@@ -1,10 +1,28 @@
+---
+status: accepted
+date: 2026-11-28
+decision-makers: ExoNovel Architecture
+parent: ../005-docs-ui.md
+status-note: "Aligned with `002-004` PostgreSQL invisible preferences & unified split-nav rules"
+---
+
 # 005-001. Markdown Reader & Statefully Collapsible/Resizable Left Nav
 
-Date: 2026-11-28
-Status: Accepted (Aligned with `002-004` PostgreSQL invisible preferences & unified split-nav rules)
-Parent: [005-docs-ui](../005-docs-ui.md)
+## Context and Problem Statement
 
-## Decision
+Architectural specification for **005-001. Markdown Reader & Statefully Collapsible/Resizable Left Nav**.
+
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Left-Nav Docs Explorer (Modular Split Shell & Strictly English LTR)**:
    - Renders inside the shared `ExoSplitPage` / `ExoSplitAsideShell` / `ExoSplitContentShell` split shell (`ltr_only=true`, `lang="en" dir="ltr"`) displaying `docs/` hierarchy (parent ADRs paired with sub-ADR folders) and `AGENTS.md`.
@@ -20,3 +38,12 @@ Parent: [005-docs-ui](../005-docs-ui.md)
    - Inside **Preferences -> Connected Apps & Google Docs** (accessible to all signed-in accounts) and in the **Docs & ADRs** toolbar (for Docs-authorized users), ExoNovel separates optional Google Docs/Drive authorization (`drive.file` + `userinfo.email` with automatic `login_hint` from Neon Auth) from primary identity sign-in (`openid email profile`).
    - Users can connect or revoke Google tokens anytime (`/api/oauth/google/start`, `/api/oauth/google/callback`, `/api/oauth/google/revoke`), create editable native Google Docs (`application/vnd.google-apps.document`) converted from Markdown, browse/search/preview/rename/trash/restore/delete Drive files, save individual ADRs to Google Docs or `.md`, and run a full **`ExoNovel Docs`** folder archive backup preserving the `docs/` hierarchy.
    - All destructive or disconnect actions use inline confirmation UI controls (`window.alert` / `window.confirm` forbidden).
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

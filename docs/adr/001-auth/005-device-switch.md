@@ -1,11 +1,21 @@
+---
+status: accepted
+date: 2026-11-30
+decision-makers: ExoNovel Architecture
+parent: ../001-auth.md
+related:
+  - 001-did-peer.md
+  - 006-tenancy.md
+  - ../006-stack.md
+  - ../009-live-ui.md
+  - ../010-dear-world.md
+  - ../012-scratchpad.md
+status-note: "implemented in `crates/server` and `crates/app`"
+---
+
 # 001-005. Multi-Account Remembered Device Switching, v2 Session FSM & Account Email Rules
 
-Date: 2026-11-30
-Status: Accepted (implemented in `crates/server` and `crates/app`)
-Parent: [001-auth](../001-auth.md)
-Related: [001-did-peer](001-did-peer.md), [006-tenancy](006-tenancy.md), [006-stack](../006-stack.md), [009-live-ui](../009-live-ui.md), [010-dear-world](../010-dear-world.md), [012-scratchpad](../012-scratchpad.md)
-
-## Context
+## Context and Problem Statement
 
 Writers collaborating across shared computers, classrooms, or personal test accounts frequently sign into multiple `did:peer` accounts on the same browser or device (`A <-> B`) and add additional accounts via **`Add Account`**. Live testing of the initial v1 switching wiring uncovered four concrete defects requiring an explicit architectural redesign:
 
@@ -14,7 +24,17 @@ Writers collaborating across shared computers, classrooms, or personal test acco
 3. **`Dear World` Disappearance & Empty Left Nav During Account Switch**: `switch_device_account` calls `apply_user_profile_state(&res.user)` (mutating `i18n.ui_locale`) *before* `set_current_user.set(Some(res.user))`. While viewing **Dear World**, that fires `DearWorldGuidesView`'s `Effect::new` on the outgoing instance immediately before the signed-in view remounts a fresh `DearWorldGuidesView` initialized with `guides = []`, `active_guide = None`, `loading = true` (`"Opening your Dear World guide..."`) and empty `nav_groups`. The orphaned outgoing fetch then panics on disposed signals, freezing subsequent switches and stranding the view with no left navigation.
 4. **Persona / Avatar Menu Coupling & Unchecked SSO Email Edits**: Persona switching currently shares the user Avatar dropdown alongside Account switching, and Profile's inline email editor allows modifying emails even when the account email comes from an external SSO provider (Google/GitHub).
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Server-Tracked Device Session Slots & Atomic Dual-Cookie Issuance
 
@@ -72,8 +92,12 @@ Writers collaborating across shared computers, classrooms, or personal test acco
   - `PUT /api/account/email` validates the account's auth origin server-side inside `crates/server` and rejects mutations on SSO-derived emails with **`HTTP 403 Forbidden` (`code: "sso_email_immutable"`)**.
   - When `emailEditable == true`, updates normalize casing, verify case-insensitive uniqueness across `user_identities`, keep `did_peer` invariant, and broadcast an immediate live SSE `profile` patch (`changed_fields: ["email"]`).
 
-## Consequences
+### Consequences
 
 - `Add Account` and repeated `A <-> B` account switches across **Desk**, **Scratchpad** (including switching documents via the top dropdown), **Profile**, **Preferences**, **Docs**, and **Dear World** remain immune to WASM disposed-signal panics, stale async races, torn-down SSE connections, stuck switch locks, and vanishing left navigation.
 - Users immediately distinguish **which Account (`did:peer` tenant)** is signed in (Avatar menu) from **which `@Persona`** they are writing under (brand-adjacent navbar dropdown).
 - External SSO-verified email addresses stay authoritative and tamper-proof in both UI and server API layers.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

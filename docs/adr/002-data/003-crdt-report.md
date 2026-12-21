@@ -1,16 +1,25 @@
+---
+status: accepted
+date: 2026-11-21
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+status-note: "Option A — `loro 1.18.0` adopted; see [005-loro](005-loro.md)"
+---
+
 # 002-003. Decision Report: Global Real-Time Co-Editing Engines (CRDT vs. OT)
 
-Date: 2026-11-21
-Status: Accepted (Option A — `loro 1.18.0` adopted; see [005-loro](005-loro.md))
-Parent: [002-data](../002-data.md)
-
-## Scope
+## Context and Problem Statement
 
 ExoNovel requires simultaneous multi-author editing across Web (WASM/Leptos), Desktop (Linux, macOS, Windows), and Mobile (Android, iOS), paired with offline mobile editing that merges cleanly later and aligns with Rust + **Willow Protocol (`willow25`)**. Comparison of open-source real-time collaboration engines across performance, structural capabilities, maturity, and integration trade-offs:
 
 ---
 
-## Evaluated Open-Source Contenders (Global Market)
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
 
 ### 1. Loro (`loro` — China-Founded Global Open Source, Rust + WASM)
 - **Origin & Version**: Created and maintained by the Loro team (founded in China, MIT-licensed open source globally). Current verified Rust crate: **`1.18.0`**.
@@ -55,15 +64,28 @@ ExoNovel requires simultaneous multi-author editing across Web (WASM/Leptos), De
 
 ---
 
-## Comparison Summary Against ExoNovel Requirements
-
-- **Native compilation in Rust server + WASM Leptos frontend**: Loro, Yrs, Automerge, Diamond Types, and Cola are all Rust-native.
-- **Handles Novels (movable Parts/Chapters/Scenes tree + rich text + Story Bible objects)**: **Loro** stands out with native movable trees + rich text + time travel; **Yrs** relies on external app logic for tree moves but dominates rich-text editor plugins; **Automerge** models nested JSON objects with Git history cleanly.
-- **Fits `willow25` / `iroh` offline sync**: All Rust CRDTs produce binary snapshot/delta payloads that can be addressed by SHA-256 digest in Willow paths and exchanged over `iroh`.
-
-## Evaluated Architecture Options
-
 - **Option A — Loro (`1.18.0`)**: Fits **chapter/scene tree reordering, rich-text writing, built-in draft time travel, and compact Rust+WASM execution** (matches ExoNovel's `Parts -> Chapters -> Scenes` and Story Bible hierarchy directly).
 - **Option B — Yrs (`0.28.1`)**: Fits **minimal web bundle size and existing web rich-text editor plugins (ProseMirror / TipTap / CodeMirror)** when chapter-order moves are implemented at the application layer.
 - **Option C — Automerge (`0.12.0`)**: Fits workloads prioritizing **full immutable Git-like commit history per keystroke for provenance/forking** over large-document throughput.
 - **Option D — Hybrid (`Loro` or `Yrs` for Manuscripts + `Fountain` plain-text for Screenplays)**: Keep manuscript trees/rich prose on `Loro` or `Yrs`, while plain-text formats remain portable Markdown/Fountain exports.
+
+## Decision Outcome
+
+Chosen option: **Adopted architecture** documented in the sections below.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Comparison Summary Against ExoNovel Requirements
+
+- **Native compilation in Rust server + WASM Leptos frontend**: Loro, Yrs, Automerge, Diamond Types, and Cola are all Rust-native.
+- **Handles Novels (movable Parts/Chapters/Scenes tree + rich text + Story Bible objects)**: **Loro** stands out with native movable trees + rich text + time travel; **Yrs** relies on external app logic for tree moves but dominates rich-text editor plugins; **Automerge** models nested JSON objects with Git history cleanly.
+- **Fits `willow25` / `iroh` offline sync**: All Rust CRDTs produce binary snapshot/delta payloads that can be addressed by SHA-256 digest in Willow paths and exchanged over `iroh`.

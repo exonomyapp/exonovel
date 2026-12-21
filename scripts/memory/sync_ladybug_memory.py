@@ -224,6 +224,7 @@ def collect_docs() -> list[tuple[str, str, str, str]]:
             ("docs/architecture", "architecture"),
             ("docs/diagrams", "diagrams"),
             ("docs/guides", "guide"),
+            ("docs/ops", "ops"),
             ("docs/testing", "testing"),
             (".agents/skills", "skill"),
         ):

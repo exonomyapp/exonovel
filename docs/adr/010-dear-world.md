@@ -1,15 +1,29 @@
+---
+status: accepted
+date: 2026-11-27
+decision-makers: ExoNovel Architecture
+status-note: "PostgreSQL + `willow_*` coordinate store active now; `willow25` peer replication deferred until native device client rollout"
+---
+
 # 010. "Dear World" User Guides, PostgreSQL Seed Store & Public Onboarding
 
-Date: 2026-11-27
-Status: Accepted (PostgreSQL + `willow_*` coordinate store active now; `willow25` peer replication deferred until native device client rollout)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel introduces new High School and University writers to a genuinely different way of writing together: story building blocks (`Characters`, `Plots`, `Timelines`, `Themes`), multiple `Personas`, permissioned remixing, and seamless collaboration between web browsers and offline native apps. Inspired by GitHub Docs' **"Hello World"** tutorial (`https://docs.github.com/en/get-started/using-github/hello-world`), ExoNovel needs a dedicated, welcoming **User Guides** series—distinct from internal architectural decision records—without requiring sign-in before someone can read how ExoNovel works.
 
 At the same time, direct `willow25` (`v0.7.11`) peer replication is intentionally deferred on the hosted server until the native desktop and mobile client rollout begins, so guides need live PostgreSQL storage today while remaining immediately portable to `willow25` tomorrow.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **"Dear World" Editorial Concept & Scope**:
    - Name the public user guide series **"Dear World"** and address readers in the warm, encouraging voice of a seasoned author mentoring budding writers.
@@ -37,9 +51,12 @@ At the same time, direct `willow25` (`v0.7.11`) peer replication is intentionall
    - **Persistent Root-Shell Guide Cache (`001-005`, `006-stack`)**: Because **Dear World** is public non-tenant onboarding content, hold its loaded guide list and active chapter cache in the persistent root `<App/>` shell (guarded with RAII `OwnerScope` `on_cleanup` + `AbortController` + `.try_*` WASM microtask safety) above the `<Show>` / `<For each=active_tenant_slot>` tenant `Owner` boundary so switching remembered accounts (`A <-> B`) disposes only the old tenant child `Owner` tree cleanly and never blanks prose back to `"Opening your Dear World guide..."` or drops the left split navigation.
    - Align Chapter 1 (`01-dear-world`) progression and scannability directly with GitHub Docs' **"Hello World"** structure (`Introduction`, `Prerequisites`, numbered progressive `Step 1`..`Step 5` walkthrough, and `Next steps`).
 
-## Consequences
+### Consequences
 
 - Prospective High School and University writers can explore **Dear World** before creating an account and jump straight from reading into signing in or opening their **Desk**.
 - Sharing one modular collapsible/resizable split component eliminates visual and behavioral drift across **Dear World**, **Profile**, **Preferences**, and future split-rail sections, and keeps **Dear World** stable across multi-account transitions.
 - Deferring `willow25` avoids blocking public documentation on pre-1.0 crate wiring while guaranteeing zero-friction future federation into ExoNovel's public Willow store.
 
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

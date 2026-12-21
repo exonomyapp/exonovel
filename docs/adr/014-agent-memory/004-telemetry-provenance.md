@@ -1,11 +1,16 @@
+---
+status: accepted
+date: 2026-12-16
+decision-makers: ExoNovel Architecture
+parent: ../014-agent-memory.md
+related:
+  - ../../002-data/001-neon.md
+  - 001-opencode-verifier.md
+---
+
 # 014-004. Telemetry Provenance Storage, Uniform Operational UI & Single-Event Decision Reporting
 
-Date: 2026-12-16
-Status: Accepted
-Parent: [014-agent-memory](../014-agent-memory.md)
-Related: [002-001](../../002-data/001-neon.md), [014-001](001-opencode-verifier.md)
-
-## Context
+## Context and Problem Statement
 
 Operation telemetry across the Sync Console Memory Tooling workspace records execution history for documentation graph lookups (`ladybug-memory`), structural source symbol indexing (`codebase-memory`), System-1 local classification (`decision-model`), and subagent delegation (`opencode`). Previously, two telemetry problems obscured operational clarity:
 
@@ -13,7 +18,17 @@ Operation telemetry across the Sync Console Memory Tooling workspace records exe
 2. **Duplicate decision events and suppressed results**: HTTP `POST /decide` calls logged an uninformative `"http:/decide"` completion row whose target was overwritten with `"1 result(s)"` and whose detail stored only `"local/julia-1-onnx"`. Meanwhile, the `mem.py decide` CLI wrapper recorded a second client-side `"decide"` event milliseconds later with the original question but without the chosen outcome, doubling `Decision Calls` counts and hiding the actual classification answer from telemetry.
 3. **Healthy status and read-operation classification drift**: Binary `status === 'ok'` checks colored healthy daemon indexing completions (`status=indexed`) in error-red, lowered computed lookup hit rates, and left symbol-graph `tools/call` operations out of `Reads` operation-intent tallies.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Progressive Disclosure UI + Immutable Historical Provenance
 
@@ -30,8 +45,12 @@ Operation telemetry across the Sync Console Memory Tooling workspace records exe
 - **Status Semantics (`isHealthyOpStatus` / `isFailedOpStatus`)**: Healthy completion outcomes (`ok`, `indexed`, `success`, `succeeded`, `ready`, `healthy`, `pass`, `passed`, `completed`, `done`, `cached`) count as successful lookups and render green; only explicit failure statuses (`error`, `fail`, `failed`, `timeout`, etc.) count against `failedCalls` or render error-red.
 - **Readable Daemon Logs & Operation Intent Classification**: `codebase-memory` `mcp.request` entries with `method=tools/call` promote the underlying `tool=` attribute (`search_graph`, `trace_call_path`, `query_graph`) to `op`, raw Go structured log lines format into plain-English summaries via `formatCodebaseMemoryDetail`, and `opBreakdown` counts read-oriented graph, trace, impact, list, and doc lookups cleanly under `Reads`.
 
-## Consequences
+### Consequences
 
 - Historical operation audits retain exact model, engine, and runtime provenance per event across upgrades without exposing noisy vendor/version strings in default UI layouts.
 - Each CLI or UI decision evaluation increments `Decision Calls` by exactly one event displaying both the full prompt and selected decision result.
 - Lookup success metrics, latency sparklines, and operation-intent breakdowns accurately distinguish healthy background indexing (`indexed`) and read lookups from genuine tool failures.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

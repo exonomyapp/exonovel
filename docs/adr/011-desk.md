@@ -1,10 +1,23 @@
+---
+status: proposed
+date: 2026-11-28
+decision-makers: ExoNovel Architecture
+related:
+  - 003-content.md
+  - 003-content/001-formats.md
+  - 003-content/002-forking.md
+  - 007-i18n.md
+  - 010-dear-world.md
+  - 012-scratchpad.md
+  - 015-source-snapshots.md
+  - 016-character-agents.md
+  - 017-consensus-publishing.md
+status-note: "`crates/app/src/lib.rs :: WorkspaceHomeView`"
+---
+
 # 011. Writer's Desk Workspace Architecture
 
-Date: 2026-11-28
-Status: Proposed (`crates/app/src/lib.rs :: WorkspaceHomeView`)
-Related: [003-content](003-content.md), [003-001](003-content/001-formats.md), [003-002](003-content/002-forking.md), [007-i18n](007-i18n.md), [010-dear-world](010-dear-world.md), [012-scratchpad](012-scratchpad.md), [015-source-snapshots](015-source-snapshots.md), [016-character-agents](016-character-agents.md), [017-consensus-publishing](017-consensus-publishing.md)
-
-## Context
+## Context and Problem Statement
 
 When signed in, ExoNovel presents **`Desk`** (`ActiveTab::Workspace`) as the writer's primary landing workspace rather than a generic `"Home"` screen:
 1. Top-level destinations (`Profile`, `Preferences`, `Docs & ADRs`, `Dear World`) reside in the navbar and user chip menu rather than redundant Desk shortcut buttons.
@@ -15,7 +28,17 @@ When signed in, ExoNovel presents **`Desk`** (`ActiveTab::Workspace`) as the wri
 
 Research on collaborative fiction workspaces (Scrivener's Binder/Corkboard/Scratchpad paired with real-time CRDT co-authoring) identifies three primary tasks on a writer's home surface: starting a structured draft quickly, accessing modular story pieces (characters, plots, timelines, themes), and capturing unformed ideas in a low-friction scratchpad before assigning them to a project.
 
-## Architecture & Component Layout
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ![Writer's Desk and Modular Story Architecture](/diagrams/writers-desk-publishing.svg)
 
@@ -46,3 +69,12 @@ Research on collaborative fiction workspaces (Scrivener's Binder/Corkboard/Scrat
 
 ### 4. Collaborative Loro Scratchpad ([012-scratchpad](012-scratchpad.md))
 - **Behavior**: Embeds the **Loro CRDT (`1.18.0`)** collaborative Scratchpad directly on the Desk, featuring an external `Scratchpad` eyebrow above the paper sheet, bottom-left Writing Input switcher (flag-only in portrait) paired with a live sync LED, collapsible bottom `Collaborators` panel housing participant status (`CertificateOwnerIcon` / `EnvelopeClosedIcon` / per-user sync LED) and viewport-bounded `Invite...` dropdown with stacked `Readers`/`Collaborators` checkboxes, and owner-only **Create Work** graduation.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

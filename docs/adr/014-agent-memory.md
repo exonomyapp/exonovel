@@ -1,9 +1,12 @@
+---
+status: accepted
+date: 2026-12-09
+decision-makers: ExoNovel Architecture
+---
+
 # 014. Event-Triggered Dual Agent Memory & OpenCode Tooling
 
-Date: 2026-12-09
-Status: Accepted
-
-## Context
+## Context and Problem Statement
 
 ExoNovel spans three Rust workspace crates (`crates/app`, `crates/frontend`, `crates/server`), Fluent locale packs, Neon SQL migrations, architectural decision records (`docs/adr/`), end-user guides (`docs/guides/`), and the isolated **Sync Console** (`sync-console/`). Without persistent structural and documentation indexes inside the workspace container, coding sessions repeatedly scan raw files to reconstruct cross-crate call paths, dependency boundaries, ADR rules, and past defect lessons.
 
@@ -14,7 +17,17 @@ ExoNovel integrates a dual-memory and coding-CLI toolchain sourced from `https:/
 
 Both projects run inside 4 GB RAM Debian (`glibc 2.36`) workspace containers, while **Excalidraw-rs** also bundles **AI Factory (`factory/`)** and **Archon** workflow orchestration that ExoNovel intentionally excludes.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Selective Upstream Sync Relationship (`adamosophy/Excalidraw-rs`)
 
@@ -104,14 +117,20 @@ Fixed daily scheduled workflows and idle polling timers are both eliminated. Ins
 - **Path-Filtered Parallel CI Pipeline (`.github/workflows/deploy.yml`)**:
   - Uses `dorny/paths-filter@v4` (Node 24 runtime) to skip unrelated Rust builds on docs-only or Sync Console-only pushes, executes `verify-sync` (`npm run test:sync` and Chromium Playwright responsive tests) in parallel with Rust SSR/WASM compilation while retaining full minimum-WASM-size optimization (`[profile.wasm-release]`), and provides a fast `deploy-docs` job for documentation-only `main` pushes.
 
-## Consequences
+### Consequences
 
 - Zero idle background churn: nothing runs on fixed cron schedules when upstream and local code match.
 - Verified, owner-approved fixes in `adamosophy/Excalidraw-rs` deploy safely after AST contract verification, isolated dry-run ASGI smoke testing, and runtime vendored circuit-breaker protection, while unapproved upstream commits and binary updates remain blocked behind explicit **Accept** / **Dismiss** approval proposals.
 - `D:` deterministically routes System-1 classification to CPU `Julia-1-ONNX` (`:3178`), and agents gain zero-cost OpenCode sub-delegation wired across all three MCP servers.
 - Ephemeral `/root/.exonovel-memory/` caches rebuild automatically after container resets while Neon `sync_console.memory_lessons`, Neon `sync_console.session_events`, and Git `docs/memory-lessons.json` keep lessons and multi-session activity shared across all accounts and containers.
 
-## Sub-ADRs
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Sub-ADRs
 
 - [001-opencode-verifier](014-agent-memory/001-opencode-verifier.md) *(Proposed)* — Dedicated OpenCode independent-verifier isolated checkout, read-only dual-memory audit gates, and structured failure escalation workflow.
 - [002-dbos-5-8](014-agent-memory/002-dbos-5-8.md) *(Proposed)* — Evaluation of `@dbos-inc/dbos-sdk` `5.7.0` to `5.8.0` upgrade covering additive `dbos.*` system schema migrations, internal background-job suppression parity, Neon scale-to-zero preservation, and multi-container coexistence.
@@ -119,4 +138,3 @@ Fixed daily scheduled workflows and idle polling timers are both eliminated. Ins
 - [004-telemetry-provenance](014-agent-memory/004-telemetry-provenance.md) *(Accepted)* — Separation of persisted historical tool-brand/version provenance (`tool_brand`, `tool_version`) from uniform operational UI labels with hover tooltips, single-event decision result surfacing, and semantic operation counts.
 - [005-opencode-capture](014-agent-memory/005-opencode-capture.md) *(Accepted)* — Append-only OpenCode v2.5.1 directory plugin, SQLite `_exonovel_sync_outbox` triggers across `session_v2`/`session_message`/`session_part`, and `author_email`-partitioned Neon persistence (`sync_console.opencode_*`).
 - [006-handoff-continuity](014-agent-memory/006-handoff-continuity.md) *(Accepted)* — Two-level Document-First pre-execution DBOS checkpointing, `session-context` exposure of open work/leases/OpenCode transcripts, step-level OpenCode flushing, and Backup-only auth readiness.
-

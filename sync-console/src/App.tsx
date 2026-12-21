@@ -982,14 +982,6 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="email"
-                      value={onboardAuthorEmail}
-                      onChange={(e) => setOnboardAuthorEmail(e.target.value)}
-                      placeholder="Contributor email (e.g. name@gmail.com)"
-                      aria-label="Contributor email"
-                      className="px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] min-w-[230px]"
-                    />
                     <button
                       type="button"
                       onClick={handleStartDeviceAuth}

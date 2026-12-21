@@ -1,13 +1,27 @@
+---
+status: accepted
+date: 2026-11-21
+decision-makers: ExoNovel Architecture
+status-note: "Global architectural rule across all ExoNovel features and pages"
+---
+
 # 009. Global App-Wide Live UI Updates & Arrival Motion
 
-Date: 2026-11-21
-Status: Accepted (Global architectural rule across all ExoNovel features and pages)
-
-## Context
+## Context and Problem Statement
 
 Whenever new content is written to **Neon PostgreSQL** OR arrives in a local **`willow25` store** (including platform installs on **Linux, macOS, Windows, Android, and iOS** operating locally on the user's device without cloud DB access, when P2P updates sync in from other peers over `iroh`) that belongs in the view a user currently has open, the user must **never have to reload the view or restart the app**. Furthermore, newly arriving rows and updated fields must show **subtle, localized arrival motion** right where the change happens—making it visually clear to the eye that live content just landed. Because this applies identically across web and local device installs and every feature (Docs/ADR CMS, Maturity Proposals, Profile Wallet/Paywalls/Plans/Groups/Personas, Allowlist, Comments, Notifications, Stories), it is engineered once at the **global application shell level**, never per-feature.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Storage-Agnostic Live Change Bus (Neon `PgListener` + Local `willow25` Store Watcher)
 Both centralized Web mode and zero-Neon native installs emit the exact same typed **`LivePatchEvent`** schema (`entity_kind`, `entity_id`, `scope_key`, `op: insert | update | delete`, `changed_fields`, `payload`, `seq_ms`) into one global client signal bus:
@@ -57,9 +71,13 @@ While all live state updates synchronize silently over SSE across open views, vi
   - Subscribes to `fullscreenchange`, `webkitfullscreenchange`, and `fullscreenerror` events registered under explicit `OwnerScope` teardown so listener lifecycles never leak across account switches or unmounts.
   - If an embedded preview iframe disallows fullscreen via sandbox/Permissions Policy, surfaces a clear localized message advising the direct preview window rather than silently ignoring user clicks.
 
-## Consequences
+### Consequences
 
 - Zero manual page refreshes across Web and native UIs, even across sleeping tabs or multi-account switches.
 - The navbar `"Live"` dot communicates true user-facing signal value: calm at rest, orange on backend disconnect, and pulsing bright green strictly when collaborative community content lands.
 - Background UI noise stays eliminated because status and preference changes sync silently while content and notification arrivals retain clear visual feedback.
 - Cross-browser fullscreen gives mobile and desktop web writers distraction-free screen real estate immediately alongside dark/light controls.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

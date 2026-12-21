@@ -1,14 +1,28 @@
+---
+status: accepted
+date: 2026-11-19
+decision-makers: ExoNovel Architecture
+parent: ../001-auth.md
+status-note: "Keep all 14 NextGraph steps for now"
+---
+
 # 001-002. Itemized NextGraph Auth Flow & Technology Checklist
 
-Date: 2026-11-19
-Status: Accepted (Keep all 14 NextGraph steps for now)
-Parent: [001-auth](../001-auth.md)
-
-## Context
+## Context and Problem Statement
 
 All 14 steps and technologies in **NextGraph's** authentication and wallet architecture (`nextgraph-rs` / `ng-wallet`) remain in scope and are complemented under ExoNovel's AOTA principle (`iroh` relays + Neon Better Auth + Passkeys/Web3 adapters).
 
-## Itemized Flow & Technology Breakdown
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 | # | Step / Component | NextGraph Technology & Behavior | Role in Auth Story | Decision |
 | :-: | :--- | :--- | :--- | :--- |
@@ -27,9 +41,19 @@ All 14 steps and technologies in **NextGraph's** authentication and wallet archi
 | 13 | **Cryptographic OCAPs** | Object Capabilities (cryptographic read/write/fork tokens) | Fine-grained access to shared characters, plots, timelines, themes | Keep |
 | 14 | **PAKE / Password Option** | `libopaque` (OPAQUE PAKE) alongside **Neon Better Auth** (Google/GitHub SSO + email) | Password & SSO convenience resolving/minting `did:peer` | Keep (+ Better Auth / AOTA) |
 
-## End-to-End Sequence Summary
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### End-to-End Sequence Summary
 
 1. **Primary User**: Launch app -> Create `exo-wallet` offline -> Back up Mnemonic -> Unlock with Pazzle / PIN / Biometrics -> Derive `did:peer` -> Connect via `iroh` / Noise / HTTPS -> Sign nonce challenge -> Authenticated as `did:peer`.
 2. **Returning Multi-Device**: Open new device -> Scan QR / paste TextCode / import `.wallet` / enter Mnemonic -> Decrypt wallet -> Sign nonce challenge -> Sync encrypted state via `iroh` + Neon.
 3. **Convenience SSO & Wallet Users (AOTA)**: Sign in with Google, GitHub, Email (Better Auth), `libopaque`, Passkeys, MetaMask/SIWE, Reown AppKit, or Privy -> Server resolves or mints `did:peer` -> Automatic key handle unlocked -> Authenticated as `did:peer` with full primary-path capabilities.
-

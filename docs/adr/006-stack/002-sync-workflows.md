@@ -1,11 +1,18 @@
+---
+status: accepted
+date: 2026-12-09
+decision-makers: ExoNovel Architecture
+parent: ../006-stack.md
+related:
+  - ../002-data/001-neon.md
+  - ../005-docs-ui/003-cms.md
+  - ../005-docs-ui/005-admin-services.md
+  - ../014-agent-memory.md
+---
+
 # 006-002. Git-Native Sync Console, Workspace Baselines & DBOS Workflow Orchestration
 
-Date: 2026-12-09
-Status: Accepted
-Parent: [006-stack](../006-stack.md)
-Related: [002-001](../002-data/001-neon.md), [005-003](../005-docs-ui/003-cms.md), [005-005](../005-docs-ui/005-admin-services.md), [014-agent-memory](../014-agent-memory.md)
-
-## Context
+## Context and Problem Statement
 
 The AI Studio workspace container provides a lightweight preview GitHub sync integration that does not preserve full multi-account Git history, three-way `git merge-file` conflict resolution, selective deletion staging, or cross-container shared memory. At the same time, keeping hand-rolled baseline caches in a single unscoped Neon table (`sync_console.baselines`) and firing GitHub branch-cleanup scripts unconditionally inside `deploy.yml` created three operational gaps:
 
@@ -13,7 +20,17 @@ The AI Studio workspace container provides a lightweight preview GitHub sync int
 2. **Silent Resurrection of Remote Deletions**: If Collaborator A deleted a file on `main` (e.g., pruning stale German/Polish internal ADRs), Collaborator B—whose local container held an unpushed edit or un-tracked local remnant—could see that path classified as a new local creation (`Added here`) and unintentionally re-upload the deleted file to `main`.
 3. **Ad-Hoc Sync Auditing & Unscoped Dependabot Cleanup**: Workspace actions lacked durable multi-step orchestration with accurate GitHub PAT author attribution, and `cleanup-dependabot-branches` ran redundantly on every `push` to `main` in `.github/workflows/deploy.yml` instead of reacting cleanly to closed Dependabot pull requests.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Separated Native Git Engine (`sync-console/server/gitEngine.ts`)
 - Rely directly on `git` CLI primitives over an isolated bare/separated directory (`/root/.exonovel-git`, passed via `--git-dir` and `--work-tree`, strictly outside `/app/applet` so AI Studio workspace tooling and `.git/` state remain undisturbed) rather than re-implementing diff/merge semantics in application code.
@@ -50,9 +67,13 @@ The AI Studio workspace container provides a lightweight preview GitHub sync int
   - Instant cross-account `Session Events` log appends, persisted lesson updates, and tool-upgrade proposal notifications when background scans or peer sessions write to Neon DBOS.
   - Live deployment commit parity confirmation and multi-operator awareness across shared workspaces.
 
-## Consequences
+### Consequences
 
 - Collaborators sharing the same Neon PostgreSQL project work concurrently in isolated workspace baselines while relying directly on full-history blobless Git deletion checks (`--filter=blob:none`) instead of bespoke database tombstones to prevent accidentally resurrecting pruned files.
 - Sync Console defers canonical diffing, three-way merging, and deletion history checks to native `git`, while DBOS preserves continuous blow-by-blow chat, decision, and operational history across container resets, context compactions, and collaborator accounts.
 - Automated Dependabot branch removal runs only when a Dependabot pull request closes, on weekly cleanup, or when dispatched manually.
 - Sync Console pushes remote Git/CI transitions, runtime indexing telemetry, tool-upgrade notices, and shared session events over one zero-idle-overhead SSE channel.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

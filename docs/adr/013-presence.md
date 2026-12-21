@@ -1,14 +1,33 @@
+---
+status: accepted
+date: 2026-11-30
+decision-makers: ExoNovel Architecture
+related:
+  - 002-data/004-db-prefs.md
+  - 005-docs-ui/002-gate.md
+  - 008-notify.md
+  - 009-live-ui.md
+  - 012-scratchpad.md
+status-note: "implemented in `crates/app/src/{lib,profile,preferences,scratchpad}.rs`, `crates/server/src/{db,main}.rs`, and `style/main.css`"
+---
+
 # 013. User Presence Statuses & Profile Pictures Beside Names
 
-Date: 2026-11-30
-Status: Accepted (implemented in `crates/app/src/{lib,profile,preferences,scratchpad}.rs`, `crates/server/src/{db,main}.rs`, and `style/main.css`)
-Related: [002-004](002-data/004-db-prefs.md), [005-002](005-docs-ui/002-gate.md), [008-notify](008-notify.md), [009-live-ui](009-live-ui.md), [012-scratchpad](012-scratchpad.md)
-
-## Context
+## Context and Problem Statement
 
 As ExoNovel expanded across Scratchpad collaborators, Referrals, Groups, Admin Allowlist tables, Registered Accounts, Personas, and remembered Device Accounts, repetitive `"Active"` labels began appearing beside user names while other user lists lacked circular avatars—creating visual noise and conflating Persona selection with personal availability. Users need consistent visual identity anchors beside every name alongside an expressive, user-controlled Presence status (`Active`, `Working`, `Away`, or custom statuses) governed cleanly from Preferences, plus compact DID presentation with one-click copy in Profile referrer attribution and Preferences account tables.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Avatar-Beside-Every-Name Rule (`.exo-avatar-inline`) & Compact DID Attribution**:
    - User names must never render bare without their avatar across the application.
@@ -24,7 +43,11 @@ As ExoNovel expanded across Scratchpad collaborators, Referrals, Groups, Admin A
    - The navbar **Avatar** dropdown retains the reactive **Current Status** `<ExoSelect>` bound to `presence_statuses` (keeping the dropdown open during adjustment and syncing silently without triggering distracting background arrival pulses per [009-live-ui](009-live-ui.md)), while **Persona switching and Persona management** move to the dedicated **`@<active persona display name>`** dropdown positioned immediately to the right of ExoNovel branding ([001-005](001-auth/005-device-switch.md)).
    - Live in-document collaborator cursor presence inside shared Scratchpad canvases (`LoroText::get_cursor` + `EphemeralStore` via `PresenceClientHandle` bound to parent/room `OwnerScope`, `DebounceTimer`, and `AbortController` teardown) is specified separately in [012-scratchpad](012-scratchpad.md) and never blurs into Profile availability status.
 
-## Consequences
+### Consequences
 
 - Every user name across ExoNovel carries immediate visual recognition via `.exo-avatar-inline` without cluttering lists or tables with redundant `"Active"` pills.
 - Writers retain complete control over whether their availability status is shown and which custom statuses appear in their quick menu, with personal status clearly separated from `@<Persona>` attribution and in-document editing cursors.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

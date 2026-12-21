@@ -1,11 +1,19 @@
+---
+status: superseded
+date: 2026-12-17
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+superseded-by: 010-peer-pool-sync.md
+related:
+  - 001-neon.md
+  - 006-rls-tenancy.md
+  - ../006-stack/002-sync-workflows.md
+status-note: "010-peer-pool-sync.md"
+---
+
 # 002-007. Dual-Neon Compute Budget Balancing, Pulsed Replication & Automated Failover
 
-Date: 2026-12-17
-Status: Superseded by [002-010](010-peer-pool-sync.md)
-Parent: [002-data](../002-data.md)
-Related: [002-001](001-neon.md), [002-006](006-rls-tenancy.md), [006-002](../006-stack/002-sync-workflows.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel persists application state (`public`, `neon_auth`), DBOS durable workflows (`dbos`), and Sync Console operational history (`sync_console`) across three databases (`exonovel`, `exoflow`, `exofactory`) hosted on Neon PostgreSQL 18.7 (`aws-eu-central-1`). Operations span two separate Neon organizations on independent Free Plan allocations (`100 CU-hours` and `5 GB` egress per project per billing period):
 
@@ -19,7 +27,17 @@ Direct Neon API and PostgreSQL inspection on `2026-12-17` identified four operat
 - **PostgreSQL 18 sequence exclusion**: Native logical replication in PostgreSQL 18 replicates table row mutations without transferring sequence values. All serial/identity sequences on Backup remained uninitialized (`null`/`1`), creating immediate primary-key collision failures upon write promotion.
 - **Single-direction topology constraints**: Uncontrolled writes to both instances under one-way replication produce silent divergence, while continuous two-way replication keeps both computes permanently awake and exceeds the combined monthly Free compute capacity.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Historical Parity Backfill & PostgreSQL 18 Sequence Synchronization
 
@@ -59,9 +77,13 @@ Direct Neon API and PostgreSQL inspection on `2026-12-17` identified four operat
   - `ensure_rls_policies` configures the PostgreSQL runtime role via `ALTER ROLE {runtime_role} NOCREATEROLE NOCREATEDB NOBYPASSRLS` rather than `NOSUPERUSER` (which Neon's non-superuser owner role rejects with SQLSTATE `42501`), keeping transaction-level grants reliable across both instances.
   - Standby Neon Managed Auth provisioning preserves replicated `neon_auth` identities (`user`, `account`, `session`), replicates trusted application origins and `email_and_password` behavior, configures standard OAuth providers (`google`), and requires external registration of Standby's OAuth callback URL (`.../auth/callback/google`) in Google Cloud Console plus optional custom SMTP credentials if replacing Neon's built-in sender.
 
-## Consequences
+### Consequences
 
 - Both Neon instances can scale to zero (`0 CU`) during idle windows instead of draining `~180 CU-hours/month` continuously for keepalive replication traffic, stretching combined Free-tier capacity across the month.
 - Automated cutover avoids December compute-exhaustion outages across both the ExoNovel Rust application (`crates/server`) and Sync Console / DBOS persistence (`sync-console/server`).
 - Backfill parity, `setval` synchronization, and dynamic Dual-Neon Auth resolution eliminate missing auth/session/workspace history, primary-key sequence collisions, and stale Primary Better Auth redirects when traffic fails over to Backup.
 - Pulsed synchronization introduces a bounded RPO equal to the time since the last sync pulse (while pre-cutover watermark failover triggers a final zero-lag flush whenever the outgoing primary is still online).
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

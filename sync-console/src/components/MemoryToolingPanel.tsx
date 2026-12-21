@@ -5059,7 +5059,7 @@ export function MemoryToolingPanel({
                             type="text"
                             value={docSearch}
                             onChange={(e) => handleDocSearchChange(e.target.value)}
-                            placeholder="Filter indexed ADRs, guides, and skills..."
+                            placeholder="Filter indexed ADRs, guides, ops, and skills..."
                             aria-label="Filter indexed documentation"
                             className="w-full pl-8 pr-3 py-1.5 text-xs rounded border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] focus:outline-none focus:ring-1 focus:ring-[#1D4ED8]"
                           />

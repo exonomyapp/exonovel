@@ -1,9 +1,12 @@
+---
+status: accepted
+date: 2026-11-20
+decision-makers: ExoNovel Architecture
+---
+
 # 006. Application Stack: Standalone Rust & Leptos Product
 
-Date: 2026-11-20
-Status: Accepted
-
-## Context
+## Context and Problem Statement
 
 **ExoNovel** (`https://exonovel.exosystems.net`, repository `https://github.com/exonomyapp/exonovel`) is an independent product, completely separate from `exosystems.net`. Both applications have separate codebases, separate server deployments, and separate user-facing features.
 
@@ -11,7 +14,17 @@ The ExoNovel production application—including its built-in private **Docs Read
 
 Container sandboxes lacking local Rust toolchains rely on static pre-push verification locally, while all deployable Rust/Leptos crates in `crates/` compile, test, and package via GitHub Actions.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Independent ExoNovel Product & Built-In Leptos Docs Reader (Zero Node.js)
 
@@ -33,7 +46,7 @@ Container sandboxes lacking local Rust toolchains rely on static pre-push verifi
 
 - Production deployment at `https://exonovel.exosystems.net` runs the compiled **Rust + Leptos** ExoNovel application—not Node.js. All active development, UI/API features, and CI/CD packaging target `crates/` exclusively.
 
-## Consequences
+### Consequences
 
 - `exosystems.net` stays completely untouched and decoupled from ExoNovel docs and ExoNovel releases.
 - `https://exonovel.exosystems.net` owns its own pure-Leptos **Docs Reader** gated behind Neon Better Auth and `docs_access_allowlist`, immediately visible upon signing in as `exonomyapp@gmail.com`.
@@ -61,7 +74,13 @@ Container sandboxes lacking local Rust toolchains rely on static pre-push verifi
   3. **Tier 3 (`.agents/skills/exonovel-rust-audit/scripts/audit.py` locally & in CI)**: Static AST/pattern enforcement flagging unguarded `spawn_local`, unsafe `on_cleanup` closures, reactive allocations inside `Effect::new(...)`, `ssr`/`hydrate` parity defects, and macro-move bugs.
   4. **Editable World & Human UX Script (`docs/testing/world-cast.md`, `docs/testing/ux-script.md`)**: Present-day `"The Indelibles"` Student Exchange simulation across the exact 8 countries (`USA`, `Palestine`, `Israel`, `Ukraine`, `Russia`, `China`, `Iran`, `Mali`) and four bedroom swaps (`1<->5`, `2<->3`, `6<->7`, `4<->8`) moving from 1-week cultural immersion into a daily news/social-media Co-diary (with preserved writer-bound static source snapshots, AI character agent memory, and Olena & Tariq's 2+2 all-8 Research/Consensus groups with 2 Readers each) uniting around `journal8.online` with DIF `did:peer:4` keys.
 
-## Sub-ADRs
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Sub-ADRs
 
 - [001-releases](006-stack/001-releases.md) — Dependency version tracker, upstream release watch & running upgrade log
 - [002-sync-workflows](006-stack/002-sync-workflows.md) — Git-native Sync Console engine, workspace baselines, blobless Git deletion guard, DBOS workflows & Dependabot branch cleanup

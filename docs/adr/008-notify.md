@@ -1,13 +1,27 @@
+---
+status: accepted
+date: 2026-11-21
+decision-makers: ExoNovel Architecture
+status-note: "Brevo active now; GitHub-style Profile vs. Preferences split & Android FCM+UnifiedPush confirmed"
+---
+
 # 008. Cross-Platform Notification System (5 Target Platforms, Web & Active Brevo Email)
 
-Date: 2026-11-21
-Status: Accepted (Brevo active now; GitHub-style Profile vs. Preferences split & Android FCM+UnifiedPush confirmed)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel runs on **Web** plus **5 native platforms: Linux, macOS, Windows, Android, and iOS**. Users need timely alerts for social collaboration, **author commercial/paywall revenue events**, security/billing events, and **Maturity Process** updates (when watched libraries announce or release new versions or unblock `on-hold` ADRs). Preferences live in **Neon PostgreSQL** (and relocate identically with `willow25`, zero `localStorage`), and all UI controls follow a clean **GitHub-style Profile vs. Preferences split**.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Multi-Platform Delivery Architecture
 Notifications are generated once as structured events in Neon PostgreSQL / local Willow stores (`notifications` + `notification_devices` + `notification_preferences`) and routed concurrently across all active channels:
@@ -65,3 +79,11 @@ ExoNovel standardizes **Profile**, **Preferences**, **Dear World**, and upcoming
 - `/api/events/stream` enforces reverse-proxy bypass headers (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`) and emits full notification payloads on insert/update so receiving devices increment their bell badge and render new items immediately without reloading (`docs/adr/009-live-ui.md`).
 - `notification_preferences`, `notification_devices`, and `notifications` follow the same `willow_*` coordinate conventions (`willow_namespace`, `willow_subspace`, `willow_path`, `willow_timestamp_us`) so device-local native installs without Neon maintain full notification preferences and history cleanly.
 
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

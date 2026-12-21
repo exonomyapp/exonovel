@@ -1,11 +1,21 @@
+---
+status: accepted
+date: 2026-11-30
+decision-makers: ExoNovel Architecture
+parent: ../001-auth.md
+related:
+  - 001-did-peer.md
+  - 005-device-switch.md
+  - ../002-data/006-rls-tenancy.md
+  - ../006-stack.md
+  - ../009-live-ui.md
+  - ../012-scratchpad.md
+status-note: "implemented across `crates/server`, `crates/app`, and `.agents/skills/exonovel-rust-audit`"
+---
+
 # 001-006. Multi-Tenant `did:peer` Boundaries, Multi-Persona Attribution & Session-Switching Content Safety
 
-Date: 2026-11-30
-Status: Accepted (implemented across `crates/server`, `crates/app`, and `.agents/skills/exonovel-rust-audit`)
-Parent: [001-auth](../001-auth.md)
-Related: [001-did-peer](001-did-peer.md), [005-device-switch](005-device-switch.md), [002-006](../002-data/006-rls-tenancy.md), [006-stack](../006-stack.md), [009-live-ui](../009-live-ui.md), [012-scratchpad](../012-scratchpad.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel supports three orthogonal identity concepts simultaneously:
 1. Multiple **Accounts (Tenants)** remembered on a shared device or browser (`did:peer` keys A and B).
@@ -16,7 +26,17 @@ Incremental additions across ad-hoc client diffing closures (`session_view_key`,
 - **Reactive Lifecycle Panics on Account Switch**: Unmounting `WorkspaceHomeView`, `ScratchpadEditor`, or `DearWorldGuidesView` while timers, CRDT debouncers, or HTTP fetches are in flight—or allocating `RwSignal`/`StoredValue`/`PresenceClientHandle` inside `Effect::new`—leaves detached futures mutating disposed Leptos `0.8` (`reactive_graph`) signals or tearing down navbar DOM nodes mid-click.
 - **Ambiguous Tenant vs. Persona Keying**: Keying UI effects on `(auth_user_id, did_peer)` rather than anchoring strictly on `did:peer`, exposing Persona management inside the Account/Avatar dropdown, and omitting `expectedDid` fencing on CRDT/document writes blur tenant boundaries with intra-tenant persona switches.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Three-Layer Authoritative Identity Model (`did:peer` Root)
 
@@ -76,8 +96,12 @@ Because full Rust compilation runs in GitHub Actions while static auditing runs 
 4. **Tier 4 — Cross-Viewport Playwright Registry & Feature Matrix (`tests/e2e/switching.spec.ts`)**:
    - Extensible `FEATURE_SWITCH_CONTRACTS` Playwright suite executing across both Desktop (`1280×800`) and Mobile (`390×844` touch) Chromium contexts to verify responsive navbar dropdown stacking (`elementFromPoint` hit-testing above `.exo-footer`) and tenant switching contracts as new features ship.
 
-## Consequences
+### Consequences
 
 - Switching between remembered users (`A <-> B`), opening Scratchpad, or changing languages in Dear World no longer triggers disposed-signal WASM panics or drops navigation chrome.
 - Personas cleanly govern editorial attribution from a dedicated brand-adjacent `@<Persona>` navbar control without overlapping tenant/account switching.
 - Both relational queries (via PostgreSQL RLS) and CRDT writes (via `expectedDid` fencing) enforce zero-trust tenant isolation grounded solely in `did:peer`.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

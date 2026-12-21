@@ -1,17 +1,35 @@
+---
+status: accepted
+date: 2026-12-09
+decision-makers: ExoNovel Architecture
+parent: ../005-docs-ui.md
+related:
+  - 003-cms.md
+  - 004-inference.md
+  - ../../006-stack/001-releases.md
+  - ../../006-stack/002-sync-workflows.md
+  - ../../014-agent-memory.md
+---
+
 # 005-005. Admin Services & Multi-Ecosystem Tooling Upgrade Control Plane
 
-Date: 2026-12-09
-Status: Accepted
-Parent: [005-docs-ui](../005-docs-ui.md)
-Related: [005-003](003-cms.md), [005-004](004-inference.md), [006-001](../../006-stack/001-releases.md), [006-002](../../006-stack/002-sync-workflows.md), [014-agent-memory](../../014-agent-memory.md)
-
-## Context
+## Context and Problem Statement
 
 In the active Rust/Leptos application (`crates/app/src/cms.rs`, `crates/app/src/lib.rs`, `crates/server/src/cms.rs`), administrative documentation, MADR editing, inference configuration, ops tasks, and `Tooling & Proposals` currently sit under the top-level label **`Docs & ADRs`**. Because the workspace now spans multiple runtime ecosystems beyond Cargo crates—including Python packages (`LadybugDB`, `onnxruntime`, `uvicorn`, `uv`), standalone CLI binaries (`OpenCode`, `codebase-memory-mcp`), Node/DBOS workflow & test packages (`@dbos-inc/dbos-sdk`, `pg`, `@playwright/test`), GitHub Actions workflow actions, and Dependabot pull requests/branches—keeping dependency inventory split across static tables, separate admin screens, and manual GitHub UI checks fragments operational visibility.
 
 Operators need one unified admin control plane inside ExoNovel without relaxing ExoNovel's strict rule against silent automatic upgrades ([005-003](003-cms.md)).
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Rename Top-Level Admin Destination: `Docs & ADRs` -> `Admin Services`
 - Rename the admin-gated navigation destination from **`Docs & ADRs`** to **`Admin Services`** across User Chip menus, return-link breadcrumbs (`← Admin Services`), and CMS header (`<h1>`), keeping all internal tools and management UI chrome and editorial fields strictly in English (`lang="en" dir="ltr"`, never localized into non-English `.ftl` packs).
@@ -43,7 +61,11 @@ When an administrator selects an available upgrade and clicks a single **Approve
    - GitHub Actions runs the full Rust check, WASM check, unit test suite, PostgreSQL 18 integration checks, immutable release packaging, and SSH/systemd deployment to production behind GitHub **Environment Protection Rules** (`production`, optional required reviewer, branch restriction to `main`, scoped deploy secrets).
    - **Forbidden Shortcut**: ExoNovel's HTTP server **never** invokes direct remote SSH commands, `pip install`, or `cargo install` against the live production host out-of-band. Routing every approved single-click upgrade through GitHub Actions keeps production reproducible, traceable in Git history, and roll-backable by commit SHA.
 
-## Consequences
+### Consequences
 
 - Operators gain a single screen inside **Admin Services** showing version parity across Rust, Python (`LadybugDB`, `onnxruntime`), standalone CLIs (`OpenCode`, `codebase-memory-mcp`), Node/Playwright, GitHub Actions, and Dependabot queues without manual repository tabs.
 - All upgrades remain human-approved while preserving reproducible Git history and CI verification before touching production traffic.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

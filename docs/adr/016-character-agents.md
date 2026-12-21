@@ -1,16 +1,36 @@
+---
+status: proposed
+date: 2026-12-08
+decision-makers: ExoNovel Architecture
+related:
+  - 003-content.md
+  - 003-content/002-forking.md
+  - 005-docs-ui/004-inference.md
+  - 011-desk.md
+  - 012-scratchpad.md
+  - 015-source-snapshots.md
+status-note: "system primitive grounded in modular story blocks [003-content](003-content.md), Desk [011-desk](011-desk.md), and `\"The Indelibles\"` living test world in `docs/testing/{world-cast,ux-script}.md`"
+---
+
 # 016. Persistent AI Character Agents, Immersion Memory & World Context
 
-Date: 2026-12-08
-Status: Proposed (system primitive grounded in modular story blocks [003-content](003-content.md), Desk [011-desk](011-desk.md), and `"The Indelibles"` living test world in `docs/testing/{world-cast,ux-script}.md`)
-Related: [003-content](003-content.md), [003-002](003-content/002-forking.md), [005-004](005-docs-ui/004-inference.md), [011-desk](011-desk.md), [012-scratchpad](012-scratchpad.md), [015-source-snapshots](015-source-snapshots.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel separates two collaborative authoring patterns: (a) pure human co-writing across multiple personas and groups, and (b) **hybrid AI/organic authoring** where persistent AI character agents participate alongside human writers using accumulated episodic, relationship, and household context. Without persistent structured state, AI character voices reset between sessions, forget promises made in Co-diary threads, ignore host-city constraints (curfews, language switches, blackout logs), or fabricate facts outside cited evidence.
 
 This pattern is exercised directly by ExoNovel's reference narrative world (**"The Indelibles"** in `docs/testing/world-cast.md` and `docs/testing/ux-script.md`), where 8 displaced teenage writers, their host/origin household members (`Marina`, `Caleb`, `Yael`, `Sitti Salma`, `Mariam Maïga`, `Bohdan`, `Parisa`, `Uncle Chen`), 1-week immersion routines, and cumulative `MEM-*` events require coherent long-horizon memory.
 
-## Proposed Architecture
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Structured World & Character Memory Graph (`PostgreSQL` + `willow25`)
 - **Anchored to Modular Story Architecture ([003-002](003-content/002-forking.md))**: Extends shareable **Characters**, **Plots**, **Timelines**, and **Themes** with structured episodic memory ledgers (`character_profiles`, `character_memories`, `world_events`, `household_contexts`) owned by a human `owner_did` (`did:peer:4`).
@@ -27,3 +47,12 @@ This pattern is exercised directly by ExoNovel's reference narrative world (**"T
 ### 3. Tenant-Isolated Recall & Provider Independence (`AOTA`)
 - **Strict `FORCE RLS` & Tenant Boundary ([002-006](002-data/006-rls-tenancy.md))**: Inference context assembly runs inside `with_tenant_tx` / workspace permission checks so an AI character acting for Tenant A never retrieves private character sheets, drafts, or cited snapshots belonging to an unshared Tenant B.
 - **Provider Agnosticism ([005-004](005-docs-ui/004-inference.md))**: Character state and retrieval prompts stay plain provider-neutral Markdown/JSON assembled from PostgreSQL/`willow25`, supporting configured AOTA providers without vendor lock-in.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

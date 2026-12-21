@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-21
+decision-makers: ExoNovel Architecture
 parent: ../006-stack.md
 related:
   - ../002-data/008-key-pool.md
@@ -12,14 +13,14 @@ related:
 
 ## Context and Problem Statement
 
-ExoNovel and its development toolchain depend on heterogeneous external services—managed and self-hosted PostgreSQL databases, inference APIs, transactional email, OAuth identity, repository access, and workspace onboarding—whose quotas and availability fluctuate independently. Separate single-value environment variables cannot swap keys mid-task upon `429`/`402`/`423` failures or onboard new provider accounts without manual edits.
+ExoNovel and its development orchestration depend on external services whose keys, endpoints, and quotas fluctuate independently: managed and self-hosted PostgreSQL (`neon`, `supabase`, `postgres_self_hosted`), inference providers (`opencode`, `nvidia_nim`, `openrouter`, `google_ai_studio`, `groq`, `cerebras`, `mistral`), transactional/auth email (`brevo`), OAuth identity (`google`), repository access (`github`), and control-plane onboarding (`hub`). Single static environment variables cannot rotate keys mid-task upon `429`/`402`/`423` failures or onboard new accounts cleanly.
 
 ## Decision Drivers
 
 * Every external credential and database peer must live in one encrypted, queryable registry with health, quota, cooldown, and audit tracking.
 * Rate-limited or exhausted inference keys must rotate mid-task without losing completed subagent progress.
 * Raw decrypted secrets must remain strictly server-side and never appear in client responses or Git.
-* Control-plane onboarding belongs exclusively to ExoFactory and the encrypted coordinator pool—never inside ExoNovel.
+* ExoNovel must consume the registry strictly as an application and never act as an onboarding hub.
 
 ## Considered Options
 
@@ -30,28 +31,35 @@ ExoNovel and its development toolchain depend on heterogeneous external services
 
 Chosen option: **Unified AES-256-GCM encrypted provider pool (`sync_console.provider_pool`) with automatic mid-task failover**, because it applies uniform health, cooldown, encryption, and recovery mechanics across databases, inference providers, email, OAuth, repository credentials, and control-plane tokens.
 
-### Architectural Rules
+### 1. Single Unified Registry (`sync_console.provider_pool`)
 
-1. **Single Unified Registry (`sync_console.provider_pool`)**:
-   * Stores `entry_id`, `service_kind` (`database`, `inference`, `email`, `oauth`, `repo`, `hub`), `provider`, `label`, `role_or_tier`, `priority`, `status` (`healthy`, `rate_limited`, `exhausted`, `offline`, `disabled`), masked preview (`****last4`), AES-256-GCM ciphertext (`enc:v1:...` wrapped with shared `EXO_POOL_KEY`) or environment reference (`env:...`), routing `metadata` JSONB (including `parityVerified` and `backfillComplete`), `usage_ratio`, `cooldown_until`, `quota_reset_at`, and `next_probe_at`.
-   * Audit events persist in `sync_console.provider_pool_events` separately from `sync_console.session_events`.
-   * Applications and ExoFactory read the canonical cross-application registry over an encrypted loopback SSH tunnel (`EXO_POOL_DB_URL`) using a least-privilege read-only role.
-2. **Automatic Rate-Limit Swap & Mid-Task Continuation**:
-   * `crates/server/src/cms.rs` and `scripts/memory/mem.py` acquire credentials dynamically from the pool before execution.
-   * On HTTP `429`, `402`, `423`, authentication failure, or rate-limit telemetry, callers report the outcome to `/internal/mem-dbos/pool/report`, transitioning the entry into `rate_limited` or `exhausted` with a cooldown window.
-   * Interrupted `mem.py opencode-run` subtasks flush SQLite outbox steps to DBOS, acquire the next healthy key, record a `pool-failover` checkpoint, and resume execution automatically.
-3. **Automated Onboarding & External Provider Boundaries**:
-   * Saving a database peer, inference key, or email credential in Sync Console validates connectivity and activates pool participation automatically.
-   * Because Google Cloud exposes no public REST API or CLI to mutate `Authorized redirect URIs` on user-facing Web OAuth 2.0 Client IDs, dynamic peer OAuth callbacks route through the single static gateway callback (`https://exonovel.exosystems.net/api/oauth/google/callback`).
-   * Transactional sender registration uses Brevo REST API (`POST /v3/senders`), and stored `BREVO_SMTP_KEY` provisions `email_provider` on onboarded Neon Auth branches via Neon API v2 (`PATCH .../auth/email_provider`).
+* Stores `entry_id`, `service_kind` (`database`, `inference`, `email`, `oauth`, `repo`, `hub`), `provider`, `label`, `role_or_tier`, `priority`, `status` (`healthy`, `rate_limited`, `exhausted`, `offline`, `disabled`), masked preview (`****last4`), AES-256-GCM ciphertext (`enc:v1:...` backed by shared `EXO_POOL_KEY`, with read-fallback to `DID_KEY_ENCRYPTION_SECRET`) or environment reference (`env:...`), routing `metadata` JSONB (including `parityVerified` and `backfillComplete`), `usage_ratio`, `cooldown_until`, `quota_reset_at`, and `next_probe_at`.
+* Audit events persist in `sync_console.provider_pool_events` separately from `sync_console.session_events`.
+* Coordinator (`pool_coordinator.mjs` on `127.0.0.1:3890`), ExoFactory, and ExoNovel read the canonical cross-application registry (`exosystems_pool.sync_console.provider_pool`) over encrypted loopback SSH tunnel `127.0.0.1:5439` (`EXO_POOL_DB_URL`, least-privilege read-only role `exo_pool_ro` with `scram-sha-256`).
+
+### 2. Automatic Rate-Limit Swap & Mid-Task Continuation
+
+* `crates/server/src/cms.rs` and `scripts/memory/mem.py` acquire credentials dynamically from the pool prior to execution.
+* On HTTP `429`, `402`, `423`, authentication failure, or provider rate-limit telemetry, callers report to `/internal/mem-dbos/pool/report`, transitioning the entry into `rate_limited` or `exhausted` with a cooldown window.
+* Interrupted `mem.py opencode-run` subtasks flush completed SQLite outbox steps to centralized DBOS (`sync_console.opencode_sessions` / `opencode_messages`), acquire the next healthy key for that provider (or fallback provider), record a `pool-failover` checkpoint, and resume execution automatically.
+
+### 3. Automated Onboarding & External Provider Boundaries
+
+* Adding a Neon API key, self-hosted PostgreSQL DSN, inference key, or Brevo credential in Sync Console validates connectivity, provisions database roles/replication/Auth SMTP/domains where supported, and activates pool participation automatically.
+* **Google OAuth Redirect URI Boundary**: Google Cloud exposes no public REST API or `gcloud` CLI command to mutate `Authorized redirect URIs` on user-facing Web Application OAuth 2.0 Client IDs (`gcloud iam oauth-clients` applies only to Workforce/Workload Identity Federation). Dynamic peer OAuth callbacks route through the single static gateway callback (`https://exonovel.exosystems.net/api/oauth/google/callback`, Better Auth `oAuthProxy` pattern) while retaining registered direct callbacks.
+* **Brevo Automation**: Transactional sender registration uses Brevo REST API (`POST /v3/senders` with `BREVO_API_KEY`), and stored `BREVO_SMTP_KEY` provisions `email_provider` on onboarded Neon Auth branches via Neon API v2 (`PATCH .../auth/email_provider`).
 
 ### Consequences
 
 * Good, because multi-account keys rotate automatically on rate limits without dropping long-running subtasks.
-* Good, because databases, inference models, and email share one consistent health, cooldown, and recovery engine.
-* Good, because raw secrets never appear in Git or browser payloads.
-* Bad, because adding or rotating `EXO_POOL_KEY` requires updating all participating runtime environments together to keep decryption aligned.
+* Good, because databases, inference models, email, and repo credentials share one consistent health, cooldown, and recovery engine.
+* Good, because raw secrets never leave server processes or appear in Git.
+* Bad, because rotating `EXO_POOL_KEY` requires coordinated updates across all participating runtime environments.
 
 ### Confirmation
 
-* Verified via pool decryption checks, least-privilege read-only role tests, and `POST /api/admin/pool/entries` onboarding validation.
+* Verified via pool decryption checks, least-privilege `exo_pool_ro` role tests, and `POST /api/admin/pool/entries` validation.
+
+## More Information
+
+* Live key inventory and secret propagation details reside in [docs/ops/pool-operations.md](../../ops/pool-operations.md).

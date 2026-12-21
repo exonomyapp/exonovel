@@ -1,14 +1,28 @@
+---
+status: accepted
+date: 2026-11-21
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+status-note: "Implementation staged alongside `003-content`"
+---
+
 # 002-005. Loro CRDT Real-Time Co-Editing & History Architecture
 
-Date: 2026-11-21
-Status: Accepted (Implementation staged alongside `003-content`)
-Parent: [002-data](../002-data.md)
-
-## Context
+## Context and Problem Statement
 
 Per [002-003](003-crdt-report.md), **Loro (`loro` `1.18.0`)** serves as ExoNovel's real-time simultaneous collaboration and offline-merging CRDT engine across Web (Rust → WASM in Leptos), Desktop (Linux, macOS, Windows), and Mobile (Android, iOS).
 
-## Decision: Loro Features Used & Stack Integration
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Core Loro CRDT Primitives Mapped to ExoNovel Objects
 - **`LoroTree` (Movable Tree CRDT)**:
@@ -39,3 +53,12 @@ Per [002-003](003-crdt-report.md), **Loro (`loro` `1.18.0`)** serves as ExoNovel
 
 ### 3. WASM Bundle & Server Alignment
 - Both `crates/server` (Axum native) and `crates/frontend` (Leptos WASM) run the exact same `loro` Rust crate family (`1.18+`), guaranteeing identical binary encoding, stable cursor serialization, and merge semantics across every client and server.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

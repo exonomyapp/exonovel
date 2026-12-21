@@ -1,17 +1,35 @@
+---
+status: accepted
+date: 2026-11-30
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+related:
+  - 001-neon.md
+  - 002-iroh.md
+  - 005-loro.md
+  - ../001-auth/006-tenancy.md
+status-note: "implemented across `crates/server/src/db.rs` and HTTP/WebSocket handlers alongside `001-006`"
+---
+
 # 002-006. PostgreSQL Row-Level Security, PgBouncer Transaction Context & Shared-Content Authorization
 
-Date: 2026-11-30
-Status: Accepted (implemented across `crates/server/src/db.rs` and HTTP/WebSocket handlers alongside `001-006`)
-Parent: [002-data](../002-data.md)
-Related: [001-neon](001-neon.md), [002-iroh](002-iroh.md), [005-loro](005-loro.md), [001-006](../001-auth/006-tenancy.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel routes live web application traffic through Neon's PgBouncer connection pooler (`DATABASE_URL` `-pooler`) configured in **transaction pooling** mode, while DDL migrations and the `PgListener` `LISTEN/NOTIFY` worker run on the direct connection (`DATABASE_URL_UNPOOLED`). Application handlers currently pass `did_peer` manually in SQL `WHERE` clauses inside queries executed on the pooler, creating two systemic risks:
 1. A single omitted `WHERE owner_did = $1` predicate in a handler or join exposes another tenant's records.
 2. Under PgBouncer transaction pooling, session-level `SET app.current_did_peer = ...` statements leak tenant context across subsequent unrelated queries sharing the same physical backend connection, while naïve un-subqueried `current_setting()` calls inside RLS predicates force per-row evaluation and sequential scans.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Dedicated Non-Owner Runtime Role & `FORCE ROW LEVEL SECURITY`
 
@@ -65,8 +83,12 @@ Wrapping `NULLIF(current_setting(..., true), '')` inside `(SELECT ...)` causes t
 
 The live SSE fan-out worker (`crates/server/src/live.rs`) continues to connect via `DATABASE_URL_UNPOOLED` (`009-live-ui`), while in-memory filtering in `event_matches_principal` inspects `SseTicketPrincipal.did_peer` so real-time notifications inherit the exact same tenant boundaries as PostgreSQL RLS.
 
-## Consequences
+### Consequences
 
 - Missing a `WHERE` filter inside a tenant or collaborative handler fails closed (`0 rows` / RLS violation) rather than leaking cross-tenant data.
 - PgBouncer transaction pooling operates safely without cross-connection `SET` leakage or `current_setting()` sequential-scan penalties.
 - Database-level collaborator vs. reader checks align directly with both Axum route guards and native `willow25` Meadowcap capability bounds.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

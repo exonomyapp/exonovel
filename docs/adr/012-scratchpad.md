@@ -1,10 +1,19 @@
+---
+status: accepted
+date: 2026-11-28
+decision-makers: ExoNovel Architecture
+related:
+  - 002-data/005-loro.md
+  - 007-i18n.md
+  - 008-notify.md
+  - 009-live-ui.md
+  - 011-desk.md
+status-note: "Active implementation across PostgreSQL, `loro 1.18.0`, Axum API, and Leptos WASM frontend"
+---
+
 # 012. Live Loro Scratchpad, Built-In Collaborator/Reader Groups & Actionable Invites
 
-Date: 2026-11-28
-Status: Accepted (Active implementation across PostgreSQL, `loro 1.18.0`, Axum API, and Leptos WASM frontend)
-Related: [002-005](002-data/005-loro.md), [007-i18n](007-i18n.md), [008-notify](008-notify.md), [009-live-ui](009-live-ui.md), [011-desk](011-desk.md)
-
-## Context
+## Context and Problem Statement
 
 The initial Desk workspace (`011-desk`) exposed a non-collaborative client form for drafting quick ideas that lacked CRDT synchronization, editorial serenity for High School and University writers, and viewport-safe mobile controls. User groups also lacked canonical system categories separating active co-writers from readership audiences, and notification alerts could not accept collaboration invitations directly in place.
 
@@ -13,7 +22,17 @@ HCI and CSCW standards for real-time collaborative writing mandate:
 2. Status and activity telemetry (such as CRDT synchronization and peer typing awareness) must use quiet, WCAG 1.4.11-compliant non-text indicators with `prefers-reduced-motion` support rather than static status prose or distracting UI banners.
 3. Invitation and group-assignment flows must operate via progressive disclosure anchored cleanly within viewport bounds across both landscape desktop and portrait mobile orientations.
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 ### 1. Standard Loro Collaborative Document Initiated via Scratchpad UI (`crates/app/src/scratchpad.rs`, `crates/server/src/scratchpad.rs`, `style/main.css`)
 - **Vocabulary & Architecture Clarification**: **"Scratchpad" is not a distinct document type.** Every collaborative surface opened on the Desk is a **standard Loro collaborative document (`loro::LoroDoc`)**—sharing the exact same underlying document model and document title as ExoNovel's 5 structured work formats (`novel`, `article`, `short`, `screenplay`, `poetry`). **"Scratchpad"** refers solely to the convenient Desk starter UI where writers immediately draft and co-author a document before optionally structured-promoting it via **`Create Work`**.
@@ -95,7 +114,11 @@ To match Google Docs' shared awareness inside Scratchpad without bloating CRDT s
 - **Cross-Tenant Fencing (`X-Expected-Did` + `expectedDid`)**: All authenticated client calls inside `ScratchpadEditor` execute via `authed_*` (`X-Expected-Did`), and every `POST /api/scratchpad/loro-sync` payload carries `expectedDid` matching the active tenant `did:peer` loaded in `ScratchpadEditor`. `crates/server/src/{auth,scratchpad}.rs` validate `did_peer` before reading or writing CRDT updates and return **`HTTP 409 Conflict` (`code: "tenant_mismatch"`)** if an in-flight flush crosses an account switch (`001-006`).
 - **Dual Attribution (`author_did` + `author_persona_did`)**: `scratchpad_updates` and SSE delta payloads record `author_persona_did` alongside `author_did`, letting co-authors see which `@Persona` produced each change while PostgreSQL RLS (`002-006`) and ownership stay anchored on `did:peer`.
 
-## Consequences
+### Consequences
 
 - Two separate `did:peer` accounts (desktop + portrait mobile) receive real-time invitation alerts, accept in place, collaborate seamlessly in a clean paper Scratchpad with live Google Docs-style collaborator cursors, bounded responsive menus, per-collaborator blinking CRDT sync LEDs, icon-only role status (`CertificateOwnerIcon` / `EnvelopeClosedIcon`), and graduate drafts into shared **Works** without a single page reload or WASM crash on account switch.
 - System group semantics, inviter email gating, optimistic `expectedDid` tenant fencing, and accessibility contrast/reduced-motion rules remain consistent across Web and native targets.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

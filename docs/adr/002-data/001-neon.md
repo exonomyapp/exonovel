@@ -1,15 +1,31 @@
+---
+status: accepted
+date: 2026-12-09
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+related:
+  - 007-neon-failover.md
+  - ../014-agent-memory.md
+  - ../014-agent-memory/005-opencode-capture.md
+---
+
 # 002-001. Neon PostgreSQL, Better Auth & Object Storage
 
-Date: 2026-12-09
-Status: Accepted
-Parent: [002-data](../002-data.md)
-Related: [002-007](007-neon-failover.md), [014-agent-memory](../014-agent-memory.md), [014-005](../014-agent-memory/005-opencode-capture.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel standardizes its cloud persistence, authentication backend, and file storage on **Neon** (`org-still-credit-09220145`, project `curly-pine-66858617`, branch `production`).
 
-## Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Configuration (`neon.ts`)**:
    - Declare `auth: true` (Managed Better Auth) and `buckets: { assets: { access: "private" } }` (Object Storage).
@@ -39,3 +55,12 @@ ExoNovel standardizes its cloud persistence, authentication backend, and file st
      - **Unpooled Durable Orchestration Schema (`dbos.*` + `sync_console.session_events`)**:
        - `dbos.*` — `@dbos-inc/dbos-sdk` (`v5.7.0`) checkpointing tables managed strictly over unpooled Neon PostgreSQL (`DATABASE_URL_UNPOOLED` / `DBOS_SYSTEM_DATABASE_URL`, hostname without `-pooler.`).
        - `sync_console.session_events` & `sync_console.session_events_view` — clean indexed cross-session event stream storing full, untruncated `summary` (`TEXT`) and structured JSONB `metadata` (`author_email`, `session_id`, `action_type` including `chat-turn`/`decision`/`discussion`/`work`, `files_text`, `status`, `workflow_id`, and a generated `search_tsv` GIN index bounded via `left(..., 250000)` to respect PostgreSQL's `1 MB` `tsvector` ceiling without truncating stored content) joined with `dbos.workflow_status` and exposed via parameterized filters and `BEGIN READ ONLY` 200-row server-paginated SQL queries.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

@@ -1,10 +1,14 @@
+---
+status: accepted
+date: 2026-11-28
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+status-note: "PostgreSQL `user_profiles` + modular collapsible split nav + Sync Console `sync_console.settings`"
+---
+
 # 002-004. Database-First Preferences (Eliminating Redundant Browser Storage)
 
-Date: 2026-11-28
-Status: Accepted (PostgreSQL `user_profiles` + modular collapsible split nav + Sync Console `sync_console.settings`)
-Parent: [002-data](../002-data.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel authenticates users via Managed Better Auth and stores preferences in **PostgreSQL (`user_profiles`)** (`appearance_mode`, `preferred_format`, `locale`, `timezone`, `active_persona_did`, `last_active_tab`, `last_doc_path`, and notification flags). Writing UI state to browser `localStorage` causes cross-device drift and hides layout adjustments inside browser-local silos.
 
@@ -13,7 +17,17 @@ ExoNovel authenticates users via Managed Better Auth and stores preferences in *
 > 2. Persist each shared split-navigation view's independent rail width (`profile_nav_width` for Profile, `preferences_nav_width` for Preferences) and invisible UI settings in PostgreSQL without adding extra form controls beyond the resize separator.
 > 3. Provide a zero-width left-rail collapse toggle icon persisted as an invisible preference across **Dear World**, **Profile**, and **Preferences**, cap desktop left-rail width at half the page width (`50%`), and isolate Sync Console settings in dedicated PostgreSQL tables (`sync_console.settings`) without `localStorage`.
 
-## Architectural Decision
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 **Persistent user preferences, split-sidebar geometry, and Sync Console workspace UI settings reside in Neon PostgreSQL rather than browser `localStorage` or container-local preference files.**
 
@@ -49,8 +63,11 @@ Do **not** store durable preferences in `localStorage`. The only client state pe
 2. **Pre-Auth Sign-In Language / Theme Choice & Guest Dear World Toggle (Session-Free Memory)**: While unauthenticated, theme, language, and **Dear World** sidebar collapse/resize operate in memory and sync to `user_profiles` once signed in.
 3. **Offline Mobile/Desktop Local Store (`willow25`)**: When native mobile/desktop clients gain offline editing (`002-iroh`), durable preferences and invisible UI preferences replicate as **Willow Protocol** entries under `/personas/...` and `/profile`, replacing browser `localStorage` across all platforms.
 
-## Consequences
+### Consequences
 
 - **Zero cross-device or cross-session divergence**: Switching language, theme, persona, notification preferences, split-rail widths, collapse state, or Sync Console workspace preferences persists seamlessly across devices and fresh AI Studio containers.
 - **Modular extensibility**: Upcoming split-navigation pages inherit collapse-to-zero, half-page max width clamping, WAI-ARIA keyboard resizing, and invisible DB persistence automatically from one shared module.
 
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

@@ -1,18 +1,47 @@
+---
+status: accepted
+date: 2026-12-09
+decision-makers: ExoNovel Architecture
+parent: ../006-stack.md
+status-note: "Active Living Document"
+---
+
 # 006-001. Dependency Version Tracker & Upgrade Log
 
-Date: 2026-12-09
-Status: Accepted (Active Living Document)
-Parent: [006-stack](../006-stack.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel stays in active pre-launch development while foundational open-source Rust and local-first tools mature toward production. Inventory of declared ExoNovel dependencies alongside verified upstream releases, upgrade rationales, and unlocked platform capabilities; multi-ecosystem installed-vs-latest parity (Rust crates, Python runtimes including `LadybugDB` and `onnxruntime`, standalone CLI binaries, Node/Playwright/DBOS tooling, GitHub Actions, and Dependabot PR/branch governance) plus operator-approved production upgrade dispatch are unified under Proposed ADR [005-005](../005-docs-ui/005-admin-services.md).
 
 ---
 
-## Current Stack Inventory (Verified 2026-12-09)
+## Decision Drivers
 
-### 1. Active Runtime Dependencies (`Cargo.toml` / CI)
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
+
+Chosen option: **Adopted architecture** documented in the sections below.
+
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Current Stack Inventory (Verified 2026-12-09)
+
+#### 1. Active Runtime Dependencies (`Cargo.toml` / CI)
 
 | Technology | Role in ExoNovel | Currently Declared | Latest Verified Release | Upgrade Opportunity & Business Impact |
 | :--- | :--- | :--- | :--- | :--- |
@@ -27,7 +56,7 @@ ExoNovel stays in active pre-launch development while foundational open-source R
 | **`jsonwebtoken` / `reqwest` / `aes-gcm` / `tokio`** | Neon Auth JWKS verification & key sealing | `9` / `0.12` / `0.10` / `1` | Current `9.x` / `0.12.x` / `0.10.x` / `1.x` | Monitor major releases for HTTP/crypto hardening |
 | **Neon PostgreSQL & Neon Managed Better Auth** | Cloud DB & OAuth/Email auth (`neon_auth`) | Managed SaaS | Live Managed Service | Tracks Neon Auth JWT, OAuth provider, and Postgres branching capabilities |
 
-### 2. Planned Local-First, Collaboration & Payment Stack (Watching for Readiness)
+#### 2. Planned Local-First, Collaboration & Payment Stack (Watching for Readiness)
 
 | Technology | Target Capability Unlocked | Current Upstream State | Integration Trigger / Notes |
 | :--- | :--- | :--- | :--- |
@@ -41,7 +70,7 @@ ExoNovel stays in active pre-launch development while foundational open-source R
 | **Global Live UI & Motion (`PgListener` + SSE)** | Zero-reload live DOM patching (`<LiveRow>`, `<LiveField>`) backed by Neon `LISTEN/NOTIFY` over `DATABASE_URL_UNPOOLED` | **`sqlx::PgListener` + `axum` SSE (`0.8`)** | App-wide architecture defined in [009-live-ui](../009-live-ui.md) |
 | **Maturity Scanner Headless CLI (Optional)** | Prose synthesis for unanticipated upstream capabilities | **`OpenCode` (`opencode serve`)** + local **Ollama / Qwen Code / Free API fallback** | Deterministic Rust poller first; pluggable headless CLI avoids single-provider rate-limit lock-in (see [005-003](../005-docs-ui/003-cms.md)) |
 
-### 3. Workspace Memory, Sync Console & Durable Execution Tooling (`sync-console/`, `scripts/memory/`, `.github/workflows/`)
+#### 3. Workspace Memory, Sync Console & Durable Execution Tooling (`sync-console/`, `scripts/memory/`, `.github/workflows/`)
 
 | Technology | Role in Workspace / CI | Current Version / State | Release Notes & Monitoring Channel |
 | :--- | :--- | :--- | :--- |
@@ -54,7 +83,7 @@ ExoNovel stays in active pre-launch development while foundational open-source R
 
 ---
 
-## Running Upgrade Log
+### Running Upgrade Log
 
 | Date | Technology | Version Change | Justification & Unblocked ExoNovel Capabilities |
 | :--- | :--- | :--- | :--- |

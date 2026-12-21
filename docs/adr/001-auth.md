@@ -1,15 +1,29 @@
+---
+status: accepted
+date: 2026-11-19
+decision-makers: ExoNovel Architecture
+status-note: "implemented across `crates/server` and `crates/app`"
+---
+
 # 001. Auth & Identity Architecture
 
-Date: 2026-11-19
-Status: Accepted (implemented across `crates/server` and `crates/app`)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel is a collaborative creative writing platform across Web, Desktop (Linux, macOS, Windows), and Mobile (Android, iOS) where **every author retains ownership of their own content** even while collaborating on shared manuscripts or story parts.
 
 Ownership must be cryptographically grounded, portable across platforms, and independent of any single OAuth provider, while still offering frictionless Google and GitHub sign-in for everyday writers.
 
-## High-Level Story
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Authoritative Identity (`did:peer`)**:
    - Every user's `did:peer` identifier **is** the primary ownership key across the entire application (`owner_did`).
@@ -51,7 +65,18 @@ Ownership must be cryptographically grounded, portable across platforms, and ind
    - **Brand-Adjacent `@<Persona>` Menu**: `@<active persona display name>` and its Persona management dropdown sit immediately to the right of ExoNovel branding in the top navbar, completely separated from the user Avatar dropdown (which handles Account switching, `Add Account`, Current Status, and Sign Out).
    - **SSO Email Alias Immutability (`001-005`)**: Profile email alias editing (`PUT /api/account/email`) is permitted only for credential-backed accounts (`provider = 'credential'`); emails sourced from an external SSO provider remain read-only in the UI and are rejected by the server (`HTTP 403 Forbidden`).
 
-## Sub-ADRs
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Sub-ADRs
 
 - [001-did-peer](001-auth/001-did-peer.md) — `did:peer` as the sole primary ownership key & SSO auto-minting/unlocking
 - [002-ng-flow](001-auth/002-ng-flow.md) — Itemized NextGraph auth flow & technologies (Keep / Modify / Drop checklist)

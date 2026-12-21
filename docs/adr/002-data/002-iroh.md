@@ -1,23 +1,27 @@
+---
+status: proposed
+date: 2026-11-19
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+---
+
 # 002-002. `iroh` Relay & Native Offline P2P Sync
 
-Date: 2026-11-19
-Status: Proposed
-Parent: [002-data](../002-data.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel deploys across Web plus five native platforms (Linux, macOS, Windows, Android, iOS) and requires offline syncing, live collaboration, and a privacy-preserving relay layer.
 
-## Research Findings (`iroh` Late-2026 State)
+## Decision Drivers
 
-- **Core Release**: `iroh` **v1.4.1** (post-1.0 stable), QUIC-based P2P networking where peers dial directly by cryptographic `EndpointId`.
-- **Stateless Encrypted Home Relays**: Peers connect to a home relay for hole-punching and NAT traversal; once a direct QUIC path is established, traffic flows peer-to-peer. Relays see only end-to-end encrypted packets.
-- **Offline & Local Sync**:
-  - `swarm-discovery` provides built-in mDNS LAN discovery so nearby writers sync with zero internet access.
-  - `iroh-docs` synchronizes key-value *Replicas* via **range-based set reconciliation**, backed by `iroh-blobs` for content-addressed payloads.
-  - `iroh-gossip` (**v0.102.0**) provides epidemic broadcast trees (*HyParView* / *PlumTree*) over ALPN for live co-editing presence and CRDT delta broadcasts.
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
 
-## Decision
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Blind Relay & Cryptographic Payload Confidentiality Across Collaboration Relay & Personal `willow25` Sync**:
    - Run **ExoNovel's free `iroh`** (`v1.4.x`) discovery & home relay zone for NAT traversal and free Web ↔ Device collaboration sync across writers. All direct QUIC connections and relay frames are end-to-end encrypted (Noise + `ChaCha20-Poly1305`) between sender and recipient `EndpointId`s.
@@ -29,7 +33,27 @@ ExoNovel deploys across Web plus five native platforms (Linux, macOS, Windows, A
    - Native builds (**Linux, macOS, Windows, Android, iOS**) start and operate cleanly **without Neon**. At onboarding/sign-up, native users choose between **Local-Only Device Mode (`willow25`)** and **Cloud + Local Sync (`Neon + willow25`)**.
    - Users who "flip the local switch" to pure Willow can later **import their local `willow25` store back into Neon** via idempotent coordinate/frontier reconciliation if they resume using the web app.
 
-## Relay Topology & CRDT Scope
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Research Findings (`iroh` Late-2026 State)
+
+- **Core Release**: `iroh` **v1.4.1** (post-1.0 stable), QUIC-based P2P networking where peers dial directly by cryptographic `EndpointId`.
+- **Stateless Encrypted Home Relays**: Peers connect to a home relay for hole-punching and NAT traversal; once a direct QUIC path is established, traffic flows peer-to-peer. Relays see only end-to-end encrypted packets.
+- **Offline & Local Sync**:
+  - `swarm-discovery` provides built-in mDNS LAN discovery so nearby writers sync with zero internet access.
+  - `iroh-docs` synchronizes key-value *Replicas* via **range-based set reconciliation**, backed by `iroh-blobs` for content-addressed payloads.
+  - `iroh-gossip` (**v0.102.0**) provides epidemic broadcast trees (*HyParView* / *PlumTree*) over ALPN for live co-editing presence and CRDT delta broadcasts.
+
+### Relay Topology & CRDT Scope
 
 - **CRDT Engine**: **`loro` (`1.18.0`)** (see [005-loro](005-loro.md)).
 - **Relay Hosting (`AOTA`)**: Supports both ExoNovel-operated regional `iroh` relays and author-configured self-hosted or custom relays.

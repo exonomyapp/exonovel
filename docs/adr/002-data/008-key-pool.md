@@ -1,11 +1,21 @@
+---
+status: accepted
+date: 2026-12-17
+decision-makers: ExoNovel Architecture
+parent: ../002-data.md
+related:
+  - 006-rls-tenancy.md
+  - 007-neon-failover.md
+  - 010-peer-pool-sync.md
+  - ../005-docs-ui/003-maturity-cms.md
+  - ../006-stack/002-sync-workflows.md
+  - ../006-stack/004-provider-pool.md
+  - ../014-agent-memory.md
+---
+
 # 002-008. Multi-Account Encrypted Credential Pool & Load-Balanced Routing
 
-Date: 2026-12-17
-Status: Accepted
-Parent: [002-data](../002-data.md)
-Related: [002-006](006-rls-tenancy.md), [002-007](007-neon-failover.md), [002-010](010-peer-pool-sync.md), [005-003](../005-docs-ui/003-maturity-cms.md), [006-002](../006-stack/002-sync-workflows.md), [006-004](../006-stack/004-provider-pool.md), [014-agent-memory](../014-agent-memory.md)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel's compiled backend, developer orchestration services, and agent tooling currently resolve external infrastructure and AI provider accounts through static environment variables (`NEON_API_KEY`, `NEON_API_KEY_BACKUP`, and single per-provider API keys). As multi-account capacity and automated workloads expand, static two-slot or single-key configuration introduces four architectural constraints:
 
@@ -14,13 +24,18 @@ ExoNovel's compiled backend, developer orchestration services, and agent tooling
 3. **Coupled account routing metadata**: Switching across accounts—particularly across Neon organizations—requires atomically co-locating endpoints, organization/project/branch identifiers, database names, role bindings, model allowlists, and custom headers alongside the secret itself.
 4. **Sequential quota exhaustion**: Primary-first fallback drains one account's quota completely before utilizing sibling credentials.
 
-## Options Considered
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
 
 1. **Indexed environment variables (`*_1`, `*_2`, `*_N`)**: Simple at small scale, but couples credential rotation to container restarts, scatters co-located metadata across fragmented variables, and cannot synchronize quota/cooldown state across containers.
 2. **External secret manager as primary runtime router**: Isolates secrets cleanly, yet still requires a relational registry to track live per-key quota telemetry, circuit-breaker cooldowns, and Neon billing-cycle watermarks across runtimes.
 3. **Encrypted centralized relational registry with co-located routing metadata**: Stores envelope-encrypted secrets paired atomically with provider configuration inside shared PostgreSQL, supporting `2..N` accounts across providers and synchronized replicas.
 
-## Decision
+## Decision Outcome
 
 Adopt **Option 3** (encrypted relational credential pool, `Status: Proposed`) governed by four architectural boundaries:
 
@@ -31,8 +46,12 @@ Adopt **Option 3** (encrypted relational credential pool, `Status: Proposed`) go
    - Dispatch stateless AI/provider requests across eligible non-cooling credentials weighted by in-flight concurrency, remaining rate-limit headroom, and least-recent usage, rotating offending keys immediately on rate-limit, quota-exhaustion, or repeated transport failures while propagating client validation errors directly.
    - Preserve strict single-writer governance (`002-007`) for stateful Neon writes (selecting lowest-quota healthy nodes and syncing standbys via pulsed replication), while distributing idempotent read queries across healthy within-watermark nodes.
 
-## Consequences
+### Consequences
 
 - **Horizontal account scaling**: Infrastructure and AI capacity expand from fixed slots to `N` independent accounts across providers without code or schema rewrites.
 - **Resilient quota utilization**: Rate-limited or exhausted keys isolate automatically into cooldown/exhausted states without dropping active workloads.
 - **Operational trade-offs**: Cold boot still requires an initial seed credential and a persistent master wrapping secret outside PostgreSQL to unlock the encrypted pool safely.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.

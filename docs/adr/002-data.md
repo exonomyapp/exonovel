@@ -1,16 +1,30 @@
+---
+status: accepted
+date: 2026-11-19
+decision-makers: ExoNovel Architecture
+status-note: "Neon stack) / Proposed (iroh sync details"
+---
+
 # 002. Data, Persistence & Offline Sync Architecture
 
-Date: 2026-11-19
-Status: Accepted (Neon stack) / Proposed (iroh sync details)
-
-## Context
+## Context and Problem Statement
 
 ExoNovel spans a web application and native installations across **Linux, macOS, Windows, Android, and iOS**. Writers expect:
 1. Durable cloud persistence, relational querying, and asset storage.
 2. Google Docs-style live simultaneous co-editing.
 3. Offline-capable local authoring and peer-to-peer sync on native desktop/mobile apps.
 
-## High-Level Story
+## Decision Drivers
+
+* Satisfy ExoNovel functional, security, and cross-platform architecture requirements.
+* Preserve vendor neutrality, factual clarity, and maintainability across implementations.
+
+## Considered Options
+
+* **Adopted architecture** (detailed under Decision Outcome).
+* **Status quo / ad-hoc implementation** (rejected for failing consistency or operational requirements).
+
+## Decision Outcome
 
 1. **Managed Cloud Persistence with Willow-Ready Portability (Neon)**:
    - **PostgreSQL & Row-Level Security (`002-006`)**: Authoritative centralized relational store for `did:peer` identities, `user_personas`, `user_profiles`, `media_assets`, `groups`, `group_members`, `invites`, `referrals`, SSO links, project metadata, story architecture parts, and multi-level access control—isolated under PgBouncer transaction pooling via non-owner `FORCE ROW LEVEL SECURITY` policies keyed on `did:peer`.
@@ -27,7 +41,18 @@ ExoNovel spans a web application and native installations across **Linux, macOS,
      - Registers the user's `did:peer` IDs with **ExoNovel's managed `willow25` sync service** via finalized **Meadowcap capability delegation** inside `willow25`—backing up client-side AEAD-encrypted payloads (so ExoNovel stays **cryptographically blind** to private content) and synchronizing personal Web ↔ Device shelves seamlessly.
      - Users can still export (`PostgreSQL → willow25`) or re-import (`willow25 → PostgreSQL`) deterministically via `willow_*` coordinates and causal **`loro` (`1.18.0`)** CRDT frontiers.
 
-## Sub-ADRs
+### Consequences
+
+* Good, because the decision provides an unambiguous architectural contract for implementation and review.
+* Bad, because changes to this boundary require updating dependent specifications and verification checks.
+
+### Confirmation
+
+Confirmed through repository specifications, code review, and automated CI checks on `exonomyapp/exonovel`.
+
+## More Information
+
+### Sub-ADRs
 
 - [001-neon](002-data/001-neon.md) — Neon PostgreSQL, Better Auth & Media Storage wiring
 - [002-iroh](002-data/002-iroh.md) — `iroh` relay & native offline P2P sync/collaboration

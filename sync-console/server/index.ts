@@ -1037,7 +1037,7 @@ async function startServer() {
   app.post('/api/admin/workspace/device-start', requireWorkspaceSession, async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const authorEmail =
-      typeof body.authorEmail === 'string'
+      typeof body.authorEmail === 'string' && body.authorEmail.trim()
         ? body.authorEmail.trim().toLowerCase()
         : getResolvedWorkspaceAuthorEmail();
     const accountLabel =
