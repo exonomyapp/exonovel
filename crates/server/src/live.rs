@@ -265,6 +265,26 @@ pub fn spawn_pg_listener(bus: LiveBus, db_router: Option<crate::db::DualNeonRout
                 continue;
             };
 
+            let allow_idle_listen = std::env::var("EXONOVEL_ALLOW_IDLE_PG_LISTEN")
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            if !allow_idle_listen && url.to_ascii_lowercase().contains(".neon.tech") {
+                // Keep serverless Neon computes eligible for scale-to-zero; in-process LiveBus
+                // continues broadcasting live patches without holding an idle LISTEN socket.
+                let switch_fut = async {
+                    if let Some(n) = &switch_notify {
+                        n.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = switch_fut => {}
+                    _ = bus.wait_listener_wake() => {}
+                }
+                continue;
+            }
+
             let mut idle_disconnected = false;
             match PgListener::connect(&url).await {
                 Ok(mut listener) => {

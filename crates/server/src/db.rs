@@ -1671,7 +1671,7 @@ impl DualNeonRouter {
             let guard = self.inner.state.read().await;
             if guard
                 .last_checked
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(900))
             {
                 return;
             }
@@ -1682,7 +1682,7 @@ impl DualNeonRouter {
             let guard = self.inner.state.read().await;
             if guard
                 .last_checked
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(900))
             {
                 return;
             }
@@ -1817,11 +1817,17 @@ impl DualNeonRouter {
                             b_pool.clone(),
                         )
                         .await;
-                    if !s_suspended
-                        && s_rt.status.is_eligible()
-                        && Self::probe_node_sql(&mut s_rt, s_suspended).await
-                    {
-                        sticky_kept = Some((s_rt, sticky_id.clone(), sticky_cfg.clone()));
+                    if !s_suspended && s_rt.status.is_eligible() {
+                        if force || !has_initialized {
+                            if Self::probe_node_sql(&mut s_rt, s_suspended).await {
+                                sticky_kept = Some((s_rt, sticky_id.clone(), sticky_cfg.clone()));
+                            }
+                        } else {
+                            // Control-plane metadata confirms the sticky writer is within budget;
+                            // skip synthetic SELECT 1 pings so idle Neon computes scale to zero.
+                            s_rt.status.reachable = true;
+                            sticky_kept = Some((s_rt, sticky_id.clone(), sticky_cfg.clone()));
+                        }
                     }
                 }
             }

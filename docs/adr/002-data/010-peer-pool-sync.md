@@ -52,11 +52,19 @@ Continuous logical replication (`wal_level = logical` with perpetually connected
 - Because each Neon Managed Auth branch isolates its own `neon_auth` schema, issuer URL, and signing keys after initial branch creation, rotating active database writers must not rotate the authentication issuer.
 - The canonical architecture keeps authentication issuance on one centralized Exosystems auth service (Better Auth `jwt()` plugin with key rotation/grace period backed by a shared signing secret) while all database peers and applications (`exonovel`, `exofactory`, and future products) verify JWTs **statelessly** against the cached public JWKS endpoint (`/.well-known/jwks.json`) with short-lived JWT cookie caching. This decouples user sessions from writer swaps across Neon projects and eliminates cross-database session lookups.
 
+### 6. Responsible Neon Resource Stewardship (Zero-Polling & Scale-to-Zero Policy)
+- Where a Neon plan permits changing `suspend_timeout_seconds`, configure `suspend_timeout_seconds: 60` via Neon API v2. On free-tier accounts where Neon rejects `suspend_timeout_seconds` changes (`HTTP 412: modifying the suspend interval is not permitted on this account`, verified on `frosty-smoke-40063762`), endpoints stay on the platform's fixed `300`-second (`5`-minute) auto-suspend timer.
+- Persistent `LISTEN` / `PgListener` connections MUST remain disabled on all `.neon.tech` endpoints in both **ExoNovel** (`crates/server/src/live.rs`) and Sync Console (`sync-console/server/neonDb.ts`) unless explicitly opted in (`EXONOVEL_ALLOW_IDLE_PG_LISTEN=1`). Live single-instance UI updates broadcast purely in memory via `LiveBus` at `0 CU`.
+- Routine health endpoints (`/api/health`), router cache refreshes (`DualNeonRouter::refresh(false)`, `refreshDualNeonCoordinator(false)`), and background recovery checks MUST NOT emit synthetic SQL wakeups (`SELECT 1`) against healthy or idle Neon computes.
+  - Passive router metadata cache TTL is `900` seconds (`15` minutes) in both `crates/server/src/db.rs` and `sync-console/server/neonDb.ts`, strictly exceeding the `300`-second auto-suspend window.
+  - When a sticky active writer is already initialized and within budget, scheduled/passive refreshes reuse control-plane Neon API v2 metadata (`0 CU`) without issuing `SELECT 1`; SQL connectivity is verified strictly on boot, forced diagnostics, explicit deep checks (`?db=1`), or after an actual query/connection error triggers invalidation.
+- Connection pools keep `min_connections = 0` and short idle eviction timeouts (`<= 30` seconds) so idle sockets release promptly and allow Neon computes to suspend.
+- Continuous replication streams, sub-15-minute SQL cron checks, and background quota loops issuing SQL queries against Neon are prohibited.
+
 ## Consequences
 
-- Zero continuous replication connections keep idle Neon peers sleeping at `0 CU` while still reacting to external peer writes within seconds.
+- Zero continuous replication connections, disabled idle `PgListener` sockets on `.neon.tech`, `900`-second passive router caches, and zero synthetic `SELECT 1` polling keep idle Neon peers sleeping at `0 CU` even under the fixed `300`-second free-tier auto-suspend window.
 - New Neon organizations, Supabase databases, and self-hosted PostgreSQL `18` servers (including **ExoBackup**) join the cluster dynamically via one automated onboarding workflow triggered when saving a peer row—requiring zero manual code wiring.
 - Least-consumed sticky routing with 4-hour metadata checks, 10% hysteresis, and data-parity gating distributes monthly quota evenly without flapping or promoting unbackfilled databases.
 - Exhausted or unreachable peers isolate cleanly without blocking ExoNovel operations and rejoin automatically upon quota reset or node recovery.
 - Centralized auth issuance paired with stateless JWKS verification preserves active user sessions across writer rotations and Exosystems applications.
-

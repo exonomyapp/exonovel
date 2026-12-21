@@ -1122,9 +1122,21 @@ export async function refreshDualNeonCoordinator(force = false): Promise<DualNeo
     let primaryMeta: EvaluatedNodeMeta;
 
     if (backupCfg.configured && pinOverride !== 'primary') {
-      // Evaluate and probe Backup directly; never call Primary API or SQL while Backup is healthy.
+      // Evaluate Backup metadata directly; skip synthetic SELECT 1 on non-forced refreshes
+      // when already verified healthy so idle Neon computes scale to zero.
       backupMeta = await evaluateNodeMetadata('backup');
-      const backupProbeOk = await probeNodeSql(backupMeta);
+      const skipSqlProbe =
+        !force &&
+        coordinatorCachedDiagnostics?.activeWriter === 'backup' &&
+        coordinatorCachedDiagnostics.backup.reachable &&
+        backupMeta.status.configured &&
+        backupMeta.status.withinBudget &&
+        !backupMeta.suspendedByApi;
+      if (skipSqlProbe) {
+        backupMeta.status.reachable = true;
+        backupMeta.status.eligible = true;
+      }
+      const backupProbeOk = skipSqlProbe ? true : await probeNodeSql(backupMeta);
       if (backupProbeOk && backupMeta.status.eligible) {
         const retiredPrimary = makeEmptyNodeStatus('primary', primaryCfg.configured);
         retiredPrimary.reachable = false;
@@ -1212,7 +1224,7 @@ export async function refreshDualNeonCoordinator(force = false): Promise<DualNeo
     };
 
     coordinatorCachedDiagnostics = diagnostics;
-    coordinatorCacheExpiresAtMs = Date.now() + 60_000;
+    coordinatorCacheExpiresAtMs = Date.now() + 900_000;
     return diagnostics;
   })();
 
