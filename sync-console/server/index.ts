@@ -150,7 +150,8 @@ const ALLOWED_BOOTSTRAP_ENV_KEYS = new Set<string>([
   'EXO_REBALANCE_HYSTERESIS',
   'DID_KEY_ENCRYPTION_SECRET',
   'GITHUB_PAT',
-  'EXONOVEL_HUB_TOKEN',
+  'EXOFACTORY_URL',
+  'EXOFACTORY_SERVICE_TOKEN',
   'EXONOVEL_SESSION_AUTHOR',
   'PRODUCTION_SITE_URL',
   'PUBLIC_SITE_URL',
@@ -272,7 +273,7 @@ async function applyWorkspaceBootstrapPayload(params: {
       sessionId: 'workspace-onboard',
       actionType: 'onboard',
       title: `Onboarded workspace (${cleanAuthor})`,
-      summary: `Workspace credentials applied from ExoNovel Hub (${appliedKeys.length} keys synced).`,
+      summary: `Workspace credentials applied from ExoFactory (${appliedKeys.length} keys synced).`,
       filesChanged: ['.env.local'],
       status: 'completed',
     }).catch(() => null);
@@ -1065,7 +1066,7 @@ async function startServer() {
           error:
             typeof data.error === 'string'
               ? data.error
-              : `ExoNovel Hub rejected device auth start (${upstream.status}).`,
+              : `ExoFactory rejected device auth start (${upstream.status}).`,
         });
         return;
       }
@@ -1074,7 +1075,7 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to reach ExoNovel Hub.',
+        error: err instanceof Error ? err.message : 'Unable to reach ExoFactory.',
       });
     }
   });
@@ -1133,7 +1134,7 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to poll ExoNovel Hub.',
+        error: err instanceof Error ? err.message : 'Unable to poll ExoFactory.',
       });
     }
   });
@@ -1142,14 +1143,14 @@ async function startServer() {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const hubToken =
       (typeof body.hubToken === 'string' ? body.hubToken.trim() : '') ||
-      (process.env.EXONOVEL_HUB_TOKEN || '').trim();
+      (process.env.EXOFACTORY_SERVICE_TOKEN || '').trim();
     const authorEmail =
       (typeof body.authorEmail === 'string' ? body.authorEmail.trim().toLowerCase() : '') ||
       getResolvedWorkspaceAuthorEmail();
     if (!hubToken) {
       res.status(400).json({
         ok: false,
-        error: 'Provide an ExoNovel Hub token or authorize interactively in your browser.',
+        error: 'Provide an ExoFactory service token or authorize interactively in your browser.',
       });
       return;
     }
@@ -1159,7 +1160,7 @@ async function startServer() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Exonovel-Hub-Token': hubToken,
+          'X-ExoFactory-Token': hubToken,
         },
         body: JSON.stringify({
           authorEmail,
@@ -1174,7 +1175,7 @@ async function startServer() {
       if (!upstream.ok || !data.env) {
         res.status(upstream.status || 502).json({
           ok: false,
-          error: data.error || `ExoNovel Hub bootstrap rejected (${upstream.status}).`,
+          error: data.error || `ExoFactory bootstrap rejected (${upstream.status}).`,
         });
         return;
       }
@@ -1187,7 +1188,7 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to reach ExoNovel Hub.',
+        error: err instanceof Error ? err.message : 'Unable to reach ExoFactory.',
       });
     }
   });

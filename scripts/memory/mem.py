@@ -386,10 +386,10 @@ def _run_onboard(args: argparse.Namespace) -> int:
 
     hub_url = (
         (args.hub_url or "").strip()
-        or os.environ.get("EXONOVEL_HUB_URL", "").strip()
-        or "https://exonovel.exosystems.net"
+        or os.environ.get("EXOFACTORY_URL", "").strip()
+        or "https://exofactory.exosystems.net"
     ).rstrip("/")
-    hub_token = (args.hub_token or "").strip() or os.environ.get("EXONOVEL_HUB_TOKEN", "").strip()
+    hub_token = (args.hub_token or "").strip() or os.environ.get("EXOFACTORY_SERVICE_TOKEN", "").strip()
 
     payload = None
     if hub_token:
@@ -408,7 +408,7 @@ def _run_onboard(args: argparse.Namespace) -> int:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "X-Exonovel-Hub-Token": hub_token,
+                "X-ExoFactory-Token": hub_token,
             },
         )
         try:
@@ -654,11 +654,11 @@ def main() -> int:
     p_ensure.add_argument("--offline", action="store_true")
     p_ensure.add_argument("--force", action="store_true")
 
-    p_onboard = sub.add_parser("onboard", help="Bootstrap a sibling workspace from https://exonovel.exosystems.net hub via device auth or EXONOVEL_HUB_TOKEN")
+    p_onboard = sub.add_parser("onboard", help="Bootstrap a sibling workspace from ExoFactory (https://exofactory.exosystems.net) via device auth or EXOFACTORY_SERVICE_TOKEN")
     p_onboard.add_argument("--author", default="", help="Sibling account email to register and attribute")
     p_onboard.add_argument("--label", default="", help="Optional friendly workspace label")
-    p_onboard.add_argument("--hub-url", default="", help="Hub URL (defaults to EXONOVEL_HUB_URL or https://exonovel.exosystems.net)")
-    p_onboard.add_argument("--hub-token", default="", help="Optional EXONOVEL_HUB_TOKEN for headless non-interactive bootstrap")
+    p_onboard.add_argument("--hub-url", default="", help="ExoFactory URL (defaults to EXOFACTORY_URL or https://exofactory.exosystems.net)")
+    p_onboard.add_argument("--hub-token", default="", help="Optional EXOFACTORY_SERVICE_TOKEN for headless non-interactive bootstrap")
 
     sub.add_parser("status", help="Show versions, free models, upstream commit, and live health")
 

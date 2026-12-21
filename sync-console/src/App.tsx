@@ -433,13 +433,13 @@ export default function App() {
     if (/exceeded the quota|quota.*exceeded|limit reached|over quota/i.test(trimmed)) {
       return {
         summary:
-          'ExoNovel Hub cannot start authorization right now because its active database has reached its usage limit.',
+          'ExoFactory cannot start authorization right now because its active database has reached its usage limit.',
         detail: trimmed,
       };
     }
     if (/error returned from database|pg_|relation .* does not exist|connection refused/i.test(trimmed)) {
       return {
-        summary: 'ExoNovel Hub could not reach its database while preparing authorization.',
+        summary: 'ExoFactory could not reach its database while preparing authorization.',
         detail: trimmed,
       };
     }
@@ -473,7 +473,7 @@ export default function App() {
         interval?: number;
       }>(res)) || {};
       if (!res.ok || !data.deviceCode || !data.userCode || !data.verificationUrl) {
-        throw new Error(data.error || 'Unable to start ExoNovel Hub device authorization.');
+        throw new Error(data.error || 'Unable to start ExoFactory device authorization.');
       }
       setDeviceChallenge({
         deviceCode: data.deviceCode,
@@ -565,14 +565,14 @@ export default function App() {
       });
       const data = (await tryReadJsonSafe<{ ok?: boolean; error?: string }>(res)) || {};
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'ExoNovel Hub onboarding failed.');
+        throw new Error(data.error || 'ExoFactory onboarding failed.');
       }
       setOnboardHubToken('');
       setShowHubTokenFallback(false);
       await loadAuthStatus();
       setRefreshTrigger((prev) => prev + 1);
     } catch (err) {
-      setOnboardError(err instanceof Error ? err.message : 'Unable to apply ExoNovel Hub credentials.');
+      setOnboardError(err instanceof Error ? err.message : 'Unable to apply ExoFactory credentials.');
     } finally {
       setOnboardBusy(false);
     }
@@ -959,11 +959,11 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
                     <h2 className="font-display text-sm sm:text-base font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                      Connect Sibling Workspace via ExoNovel Hub
+                      Connect Sibling Workspace via ExoFactory
                     </h2>
                     <p className="mt-0.5 text-xs text-[#57534E] dark:text-[#9CA3AF]">
                       Fetch encrypted pool keys, database routes, and shared GitHub credentials from{' '}
-                      <span className="font-mono">{authStatus.hubUrl || 'ExoNovel Hub'}</span> without manual secrets.
+                      <span className="font-mono">{authStatus.hubUrl || 'ExoFactory'}</span> without manual secrets.
                     </p>
                   </div>
 
@@ -983,7 +983,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>{onboardBusy ? 'Starting...' : 'Authorize Workspace via ExoNovel'}</span>
+                      <span>{onboardBusy ? 'Starting...' : 'Authorize via ExoFactory'}</span>
                     </button>
                     <button
                       type="button"
@@ -991,7 +991,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors whitespace-nowrap shrink-0"
                     >
                       <KeyRound className="w-3.5 h-3.5" />
-                      <span>Hub Token</span>
+                      <span>Service Token</span>
                     </button>
                   </div>
                 </div>
@@ -1014,7 +1014,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] whitespace-nowrap shrink-0"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Approve on ExoNovel</span>
+                      <span>Approve on ExoFactory</span>
                     </a>
                   </div>
                 )}
@@ -1025,8 +1025,8 @@ export default function App() {
                       type="password"
                       value={onboardHubToken}
                       onChange={(e) => setOnboardHubToken(e.target.value)}
-                      placeholder="Paste EXONOVEL_HUB_TOKEN"
-                      aria-label="EXONOVEL_HUB_TOKEN"
+                      placeholder="Paste EXOFACTORY_SERVICE_TOKEN"
+                      aria-label="EXOFACTORY_SERVICE_TOKEN"
                       className="flex-1 min-w-[240px] px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
                     />
                     <button

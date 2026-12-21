@@ -42,13 +42,11 @@ use crate::{
         OptionalPrimaryAuthUser,
     },
     cms::{
-        api_cms_approve_upgrade, api_cms_dependabot_action, api_cms_device_auth_approve,
-        api_cms_device_auth_exchange, api_cms_device_auth_start, api_cms_export_adr,
+        api_cms_approve_upgrade, api_cms_dependabot_action, api_cms_export_adr,
         api_cms_generate_proposal, api_cms_link_dependency, api_cms_list_adrs,
         api_cms_list_tasks, api_cms_refresh_models, api_cms_run_deterministic_scan,
-        api_cms_sibling_bootstrap, api_cms_toggle_task, api_cms_tooling_and_notes,
-        api_cms_update_note_status, api_cms_upsert_adr, api_cms_upsert_tool, ensure_cms_schema,
-        page_device_authorize, page_device_authorize_submit, seed_cms_from_disk,
+        api_cms_toggle_task, api_cms_tooling_and_notes, api_cms_update_note_status,
+        api_cms_upsert_adr, api_cms_upsert_tool, ensure_cms_schema, seed_cms_from_disk,
     },
     connected_apps::{
         api_drive_backup_archive, api_drive_create_folder, api_drive_file_action,
@@ -406,14 +404,6 @@ pub fn build_api_routes() -> Router<AppState> {
         .route("/api/cms/proposals/{id}", put(api_cms_update_note_status))
         .route("/api/cms/tasks", get(api_cms_list_tasks))
         .route("/api/cms/tasks/{task_key}/toggle", post(api_cms_toggle_task))
-        .route("/api/cms/sibling-bootstrap", post(api_cms_sibling_bootstrap))
-        .route("/api/cms/device-auth/start", post(api_cms_device_auth_start))
-        .route("/api/cms/device-auth/approve", post(api_cms_device_auth_approve))
-        .route("/api/cms/device-auth/exchange", post(api_cms_device_auth_exchange))
-        .route(
-            "/device-authorize",
-            get(page_device_authorize).post(page_device_authorize_submit),
-        )
         .route("/api/connected-apps", get(api_list_connected_apps))
         .route("/api/oauth/google/start", post(api_google_oauth_start))
         .route("/api/oauth/google/callback", get(api_google_oauth_callback))

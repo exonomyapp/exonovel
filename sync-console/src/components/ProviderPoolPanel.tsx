@@ -114,7 +114,7 @@ const SERVICE_KEY_PROVIDERS: Array<{ value: string; label: string; kind: PoolSer
   { value: 'brevo', label: 'Brevo SMTP', kind: 'email' },
   { value: 'google', label: 'Google OAuth', kind: 'oauth' },
   { value: 'github', label: 'GitHub PAT', kind: 'repo' },
-  { value: 'exohub', label: 'ExoNovel Hub Token', kind: 'hub' },
+  { value: 'exofactory', label: 'ExoFactory Service Token', kind: 'hub' },
 ];
 
 function formatTs(raw: string | null): string {
@@ -1399,7 +1399,7 @@ export function ProviderPoolPanel({
           headingLevel="h3"
           titleClassName="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2]"
           icon={<KeyRound className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-[#60A5FA] shrink-0" />}
-          explanation="Stores API keys and credentials for inference, email, OAuth, repository sync, or ExoNovel Hub onboarding. Values are either encrypted at rest with AES-256-GCM inside sync_console.provider_pool or stored as environment variable references, enabling lower-priority fallback rotation when an active key hits rate limits."
+          explanation="Stores API keys and credentials for inference, email, OAuth, repository sync, or ExoFactory workspace onboarding. Values are either encrypted at rest with AES-256-GCM inside sync_console.provider_pool or stored as environment variable references, enabling lower-priority fallback rotation when an active key hits rate limits."
           collapsed={Boolean(collapsedPanels['pool-register-key'])}
           helpOpen={Boolean(openHelpPanels['pool-register-key'])}
           onToggleCollapse={() => togglePanelCollapsed('pool-register-key')}

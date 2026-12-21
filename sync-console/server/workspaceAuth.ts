@@ -53,9 +53,8 @@ export function getResolvedWorkspaceAuthorEmail(): string {
 
 export function getWorkspaceHubUrl(): string {
   return (
-    process.env.PRODUCTION_SITE_URL?.trim() ||
-    process.env.PUBLIC_SITE_URL?.trim() ||
-    'https://exonovel.exosystems.net'
+    process.env.EXOFACTORY_URL?.trim() ||
+    'https://exofactory.exosystems.net'
   ).replace(/\/+$/, '');
 }
 

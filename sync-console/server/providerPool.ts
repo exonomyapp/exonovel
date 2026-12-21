@@ -447,17 +447,17 @@ function collectEnvSeeds(): EnvSeedDef[] {
     });
   }
 
-  if (process.env.EXONOVEL_HUB_TOKEN?.trim()) {
+  if (process.env.EXOFACTORY_SERVICE_TOKEN?.trim()) {
     seeds.push({
-      entryId: 'hub:exohub:bootstrap',
+      entryId: 'hub:exofactory:bootstrap',
       serviceKind: 'hub',
-      provider: 'exohub',
-      label: 'ExoNovel Sibling Onboarding Hub Token',
+      provider: 'exofactory',
+      label: 'ExoFactory Service Token',
       roleOrTier: 'bootstrap',
       priority: 10,
-      envVar: 'EXONOVEL_HUB_TOKEN',
-      endpointUrl: 'https://exonovel.exosystems.net/api/cms/sibling-bootstrap',
-      metadata: { envVar: 'EXONOVEL_HUB_TOKEN' },
+      envVar: 'EXOFACTORY_SERVICE_TOKEN',
+      endpointUrl: `${(process.env.EXOFACTORY_URL?.trim() || 'https://exofactory.exosystems.net').replace(/\/+$/, '')}/api/cms/sibling-bootstrap`,
+      metadata: { envVar: 'EXOFACTORY_SERVICE_TOKEN' },
     });
   }
 

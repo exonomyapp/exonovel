@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO_URL="${1:-https://github.com/exonomyapp/exonovel.git}"
 AUTHOR_EMAIL="${2:-${EXONOVEL_SESSION_AUTHOR:-}}"
-HUB_URL="${EXONOVEL_HUB_URL:-https://exonovel.exosystems.net}"
+HUB_URL="${EXOFACTORY_URL:-https://exofactory.exosystems.net}"
 TARGET_DIR="${EXONOVEL_WORKSPACE_DIR:-/app/applet}"
 
 mkdir -p "$TARGET_DIR"

@@ -411,7 +411,6 @@ jobs:
           DATABASE_URL_BACKUP_UNPOOLED: ${{ secrets.DATABASE_URL_BACKUP_UNPOOLED }}
           EXO_POOL_KEY: ${{ secrets.EXO_POOL_KEY }}
           EXO_POOL_DB_URL: ${{ secrets.EXO_POOL_DB_URL }}
-          EXONOVEL_HUB_TOKEN: ${{ secrets.EXONOVEL_HUB_TOKEN }}
           GITHUB_PAT: ${{ secrets.EXONOVEL_GITHUB_PAT }}
           BREVO_SMTP_KEY: ${{ secrets.BREVO_SMTP_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -425,7 +424,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,NEON_EU_03,NEON_EU_04,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXO_POOL_KEY,EXO_POOL_DB_URL,EXONOVEL_HUB_TOKEN,GITHUB_PAT,BREVO_SMTP_KEY,GEMINI_API_KEY,GOOGLE_OAUTH_CLIENT_SECRET,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,NEON_EU_03,NEON_EU_04,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXO_POOL_KEY,EXO_POOL_DB_URL,GITHUB_PAT,BREVO_SMTP_KEY,GEMINI_API_KEY,GOOGLE_OAUTH_CLIENT_SECRET,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -474,7 +473,7 @@ jobs:
             upsert_env_value "EXO_POOL_KEY" "${EXO_POOL_KEY:-}"
             upsert_env_value "EXO_POOL_DB_URL" "${EXO_POOL_DB_URL:-}"
             sudo sed -i '/^EXONOVEL_POOL_KEY=/d' /opt/exonovel/env || true
-            upsert_env_value "EXONOVEL_HUB_TOKEN" "${EXONOVEL_HUB_TOKEN:-}"
+            sudo sed -i '/^EXONOVEL_HUB_TOKEN=/d' /opt/exonovel/env || true
             upsert_env_value "GITHUB_PAT" "${GITHUB_PAT:-}"
             upsert_env_value "BREVO_SMTP_KEY" "${BREVO_SMTP_KEY:-}"
             upsert_env_value "GEMINI_API_KEY" "${GEMINI_API_KEY:-}"
