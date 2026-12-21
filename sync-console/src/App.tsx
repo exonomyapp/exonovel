@@ -94,6 +94,7 @@ export default function App() {
     memQueryResultText: null,
     collapsedPanels: {},
     openHelpPanels: {},
+    poolServiceFilter: 'all',
   });
   const syncTabRef = useRef<HTMLButtonElement | null>(null);
   const memoryTabRef = useRef<HTMLButtonElement | null>(null);
@@ -137,6 +138,7 @@ export default function App() {
               memQueryResultText?: string | null;
               collapsedPanels?: Record<string, boolean>;
               openHelpPanels?: Record<string, boolean>;
+              poolServiceFilter?: string;
             }>(res)
           : null
       )
@@ -220,6 +222,13 @@ export default function App() {
                 !Array.isArray(data.openHelpPanels)
                   ? data.openHelpPanels
                   : {},
+              poolServiceFilter:
+                typeof data.poolServiceFilter === 'string' &&
+                ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(
+                  data.poolServiceFilter
+                )
+                  ? data.poolServiceFilter
+                  : 'all',
             });
           }
           setUiPrefsLoaded(true);

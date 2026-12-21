@@ -1402,25 +1402,72 @@ async function startServer() {
       return;
     }
     try {
-      const entry = await upsertProviderPoolEntry({
+      const secretValue = typeof body.secretValue === 'string' ? body.secretValue.trim() : '';
+      const envVarName = typeof body.envVarName === 'string' ? body.envVarName.trim() : '';
+      const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+      const label = typeof body.label === 'string' ? body.label.trim() : '';
+      let resolvedOnboardingInput = secretValue;
+      if (!resolvedOnboardingInput && envVarName) {
+        resolvedOnboardingInput =
+          process.env[envVarName]?.trim() ||
+          process.env[envVarName.replace(/-/g, '_')]?.trim() ||
+          process.env[envVarName.replace(/_/g, '-')]?.trim() ||
+          '';
+      }
+      const shouldAutoOnboard =
+        rawKind === 'database' &&
+        (provider === 'neon' || provider === 'supabase' || provider === 'postgres_self_hosted') &&
+        Boolean(resolvedOnboardingInput) &&
+        Boolean(label) &&
+        body.skipAutoOnboard !== true;
+
+      let entry = await upsertProviderPoolEntry({
         entryId: typeof body.entryId === 'string' ? body.entryId : undefined,
         serviceKind: rawKind as PoolServiceKind,
-        provider: typeof body.provider === 'string' ? body.provider : '',
-        label: typeof body.label === 'string' ? body.label : '',
+        provider,
+        label,
         roleOrTier: typeof body.roleOrTier === 'string' ? body.roleOrTier : undefined,
         priority: typeof body.priority === 'number' ? body.priority : undefined,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-        secretValue: typeof body.secretValue === 'string' ? body.secretValue : undefined,
-        envVarName: typeof body.envVarName === 'string' ? body.envVarName : undefined,
+        secretValue: secretValue || undefined,
+        envVarName: envVarName || undefined,
         endpointUrl: typeof body.endpointUrl === 'string' ? body.endpointUrl : undefined,
         metadata:
           body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
             ? (body.metadata as Record<string, unknown>)
             : undefined,
       });
+
+      let onboarding: { ok: boolean; steps: string[]; error?: string } | null = null;
+      if (shouldAutoOnboard) {
+        try {
+          let activeWriterUnpooledUrl: string | null = null;
+          try {
+            activeWriterUnpooledUrl = await getSyncNeonUnpooledConnectionString();
+          } catch {
+            activeWriterUnpooledUrl = null;
+          }
+          const onboardResult = await provisionSelfHostedOrManagedPeer({
+            label,
+            provider: provider as 'neon' | 'supabase' | 'postgres_self_hosted',
+            dsnOrApiKey: resolvedOnboardingInput,
+            priority: typeof body.priority === 'number' ? body.priority : undefined,
+            activeWriterUnpooledUrl,
+          });
+          entry = onboardResult.entry;
+          onboarding = { ok: true, steps: onboardResult.steps };
+        } catch (onboardErr) {
+          onboarding = {
+            ok: false,
+            steps: [],
+            error: onboardErr instanceof Error ? onboardErr.message : 'Automated onboarding failed.',
+          };
+        }
+      }
+
       notifyWorkspaceChange('pool');
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ ok: true, entry });
+      res.json({ ok: true, entry, ...(onboarding ? { onboarding } : {}) });
     } catch (err) {
       res.status(400).json({
         ok: false,

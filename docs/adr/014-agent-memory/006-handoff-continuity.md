@@ -49,13 +49,13 @@ GitHub Actions Secrets on `exonomyapp/exonovel` are strictly write-only and exis
   - `EXONOVEL_HUB_TOKEN`: Service bootstrap token enabling headless workspace onboarding against `POST /api/cms/sibling-bootstrap`.
   - `EXONOVEL_GITHUB_PAT` (exported to runtime as `GITHUB_PAT`): Shared repository credential allowing any sibling workspace to push code and inspect CI on `exonomyapp/exonovel` without inviting every contributor account individually as a GitHub collaborator.
 - **Provider Management & Optional Runtime Services (delivered when active in pool)**:
-  - `NEON_API_KEY`, `NEON_API_KEY_BACKUP` *(legacy role-bound naming pending pool-neutral rename)*, `NEON_EU_03` *(maps to canonical pool node `neon-eu-03` / `wild-bird-15214951`)*: Neon management API keys used by the unified DB pool to inspect quota metadata, detect recovery, and provision PostgreSQL 18 peers without issuing SQL wakeups.
+  - `NEON_API_KEY`, `NEON_API_KEY_BACKUP` *(legacy role-bound naming pending pool-neutral rename)*, `NEON_EU_03` *(maps to canonical pool node `neon-eu-03` / `wild-bird-15214951`)*, `NEON_EU_04` *(maps to canonical pool node `neon-eu-04` / `proud-queen-68375779`)*: Neon management API keys used by the unified DB pool to inspect quota metadata, detect recovery, and provision PostgreSQL 18 peers without issuing SQL wakeups.
   - `BREVO_SMTP_KEY`: Transactional email relay credential used by ExoNovel and Neon Auth verification flows.
   - `GOOGLE_OAUTH_CLIENT_SECRET`: Google OAuth 2.0 web client secret for connected-app and administrator sign-in flows.
   - `GEMINI_API_KEY`: Optional server-side model API key injected when configured.
 - **Excluded from GitHub Actions & Sibling Exports**:
   - `ADMIN_PASSCODE`: Retired and removed on every deployment.
-  - `ALIBABA_PEM`, `EXOFACTORY_ROOT`: Infrastructure root credentials reserved strictly for host administration outside CI and sibling workspaces.
+  - `ALIBABA_PEM` *(legacy secret label for **ExoBackup** host administration)*, `EXOFACTORY_ROOT`: Infrastructure root credentials reserved strictly for host administration outside CI and sibling workspaces.
 
 ## Consequences
 

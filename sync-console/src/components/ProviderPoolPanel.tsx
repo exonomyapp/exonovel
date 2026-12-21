@@ -6,6 +6,7 @@ import {
   Clock,
   Cpu,
   Database,
+  HardDrive,
   KeyRound,
   Pause,
   Play,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  Timer,
   Trash2,
 } from 'lucide-react';
 import { readJsonSafe } from '../lib/safeJson';
@@ -180,7 +182,12 @@ export function ProviderPoolPanel({
   const [errorQuotaExceeded, setErrorQuotaExceeded] = useState<boolean>(false);
   const [showErrorDetail, setShowErrorDetail] = useState<boolean>(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
-  const [serviceFilter, setServiceFilter] = useState<'all' | PoolServiceKind>('all');
+  const [serviceFilter, setServiceFilter] = useState<'all' | PoolServiceKind>(() => {
+    const raw = indexedDocPrefs.poolServiceFilter;
+    return raw && ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(raw)
+      ? (raw as 'all' | PoolServiceKind)
+      : 'all';
+  });
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
   const [expandedEvents, setExpandedEvents] = useState<Record<number, boolean>>({});
   const [openPauseMenuId, setOpenPauseMenuId] = useState<string | null>(null);
@@ -221,7 +228,19 @@ export function ProviderPoolPanel({
     ) {
       setOpenHelpPanels(indexedDocPrefs.openHelpPanels);
     }
-  }, [uiPrefsLoaded, indexedDocPrefs.collapsedPanels, indexedDocPrefs.openHelpPanels]);
+    const rawFilter = indexedDocPrefs.poolServiceFilter;
+    if (
+      rawFilter &&
+      ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(rawFilter)
+    ) {
+      setServiceFilter(rawFilter as 'all' | PoolServiceKind);
+    }
+  }, [
+    uiPrefsLoaded,
+    indexedDocPrefs.collapsedPanels,
+    indexedDocPrefs.openHelpPanels,
+    indexedDocPrefs.poolServiceFilter,
+  ]);
 
   useEffect(() => {
     if (!openPauseMenuId) return;
@@ -581,11 +600,26 @@ export function ProviderPoolPanel({
         onUnauthorized();
         return;
       }
-      const data = await readJsonSafe<{ ok: boolean; error?: string }>(res);
+      const data = await readJsonSafe<{
+        ok: boolean;
+        error?: string;
+        onboarding?: { ok: boolean; steps: string[]; error?: string };
+      }>(res);
       if (!res.ok || !data.ok) {
         throw new Error(data.error || 'Unable to register service credential.');
       }
-      setBannerMsg(`Added ${svcProvider} key "${svcLabel.trim()}" to the credential pool.`);
+      if (data.onboarding?.steps?.length) {
+        setOnboardSteps(data.onboarding.steps);
+        setBannerMsg(
+          `Added ${svcProvider} "${svcLabel.trim()}" and ran automated peer onboarding.`
+        );
+      } else if (data.onboarding && !data.onboarding.ok && data.onboarding.error) {
+        setBannerMsg(
+          `Saved ${svcProvider} "${svcLabel.trim()}" (onboarding warning: ${data.onboarding.error}).`
+        );
+      } else {
+        setBannerMsg(`Added ${svcProvider} key "${svcLabel.trim()}" to the credential pool.`);
+      }
       setSvcLabel('');
       setSvcSecretVal('');
       await loadPool();
@@ -734,7 +768,10 @@ export function ProviderPoolPanel({
             <button
               key={f.id}
               type="button"
-              onClick={() => setServiceFilter(f.id)}
+              onClick={() => {
+                setServiceFilter(f.id);
+                onPatchIndexedDocPrefs({ poolServiceFilter: f.id });
+              }}
               className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
                 serviceFilter === f.id
                   ? 'border-[#1D4ED8] dark:border-[#60A5FA] bg-[#1D4ED8]/10 text-[#1D4ED8] dark:text-[#60A5FA]'
@@ -805,19 +842,88 @@ export function ProviderPoolPanel({
                         <span>failures {entry.failureCount}</span>
                         {(() => {
                           const meta = entry.metadata || {};
+                          const nowMs = Date.now();
+                          const nowDate = new Date(nowMs);
+                          const monthStartMs = Date.UTC(
+                            nowDate.getUTCFullYear(),
+                            nowDate.getUTCMonth(),
+                            1
+                          );
+                          const nextMonthStartMs = Date.UTC(
+                            nowDate.getUTCFullYear(),
+                            nowDate.getUTCMonth() + 1,
+                            1
+                          );
+                          const parsedCycleStart =
+                            typeof meta.consumptionPeriodStart === 'string'
+                              ? Date.parse(meta.consumptionPeriodStart)
+                              : NaN;
+                          const cycleStartMs =
+                            Number.isFinite(parsedCycleStart) && parsedCycleStart <= nowMs
+                              ? parsedCycleStart
+                              : monthStartMs;
+                          const elapsedDays = Math.max(1 / 24, (nowMs - cycleStartMs) / 86_400_000);
+                          const daysLeftInMonth = Math.max(
+                            0.1,
+                            (nextMonthStartMs - nowMs) / 86_400_000
+                          );
+                          const resetDateLabel = new Date(nextMonthStartMs)
+                            .toISOString()
+                            .slice(0, 10);
+
+                          const daysLeftColorClass = (daysRem: number): string => {
+                            if (daysRem <= 0) return 'text-red-700 dark:text-red-300 font-semibold';
+                            const ratio = Math.min(1, Math.max(0, daysRem / daysLeftInMonth));
+                            if (ratio >= 0.9) return 'text-blue-600 dark:text-blue-400';
+                            if (ratio >= 0.72) return 'text-sky-600 dark:text-sky-400';
+                            if (ratio >= 0.56) return 'text-teal-600 dark:text-teal-400';
+                            if (ratio >= 0.42) return 'text-amber-600 dark:text-amber-400';
+                            if (ratio >= 0.28) return 'text-orange-600 dark:text-orange-400';
+                            if (ratio >= 0.14) return 'text-orange-700 dark:text-orange-300';
+                            return 'text-red-600 dark:text-red-400';
+                          };
+
+                          const estimateDaysLeft = (used: number, cap: number): number | null => {
+                            if (!Number.isFinite(used) || !Number.isFinite(cap) || cap <= 0) {
+                              return null;
+                            }
+                            if (used >= cap) return 0;
+                            if (used <= 0) return Math.ceil(daysLeftInMonth);
+                            const ratePerDay = used / elapsedDays;
+                            if (ratePerDay <= 0) return Math.ceil(daysLeftInMonth);
+                            return Math.max(0, (cap - used) / ratePerDay);
+                          };
+
+                          const formatDaysLeft = (daysRem: number): string => {
+                            if (daysRem <= 0) return '0d';
+                            if (daysRem > 99) return '99+d';
+                            if (daysRem < 1) return `${Math.max(1, Math.round(daysRem * 24))}h`;
+                            return `${Math.round(daysRem)}d`;
+                          };
+
                           const computeUsed = Number(meta.computeUsedSec);
                           const computeQuota = Number(meta.computeQuotaSec);
-                          const hasComputeMeta = Number.isFinite(computeUsed) && Number.isFinite(computeQuota) && computeQuota > 0;
+                          const hasComputeMeta =
+                            Number.isFinite(computeUsed) &&
+                            Number.isFinite(computeQuota) &&
+                            computeQuota > 0;
                           const computePct = hasComputeMeta
                             ? (computeUsed / computeQuota) * 100
                             : entry.usageRatio !== null
                               ? entry.usageRatio * 100
                               : null;
+                          const computeDaysLeft = hasComputeMeta
+                            ? estimateDaysLeft(computeUsed, computeQuota)
+                            : computePct !== null
+                              ? estimateDaysLeft(computePct, 100)
+                              : null;
 
                           const transferBytes = Number(meta.dataTransferBytes);
                           const transferLimit = Number(meta.dataTransferLimitBytes);
-                          const hasTransferBytes = Number.isFinite(transferBytes) && transferBytes >= 0;
-                          const hasTransferLimit = Number.isFinite(transferLimit) && transferLimit > 0;
+                          const hasTransferBytes =
+                            Number.isFinite(transferBytes) && transferBytes >= 0;
+                          const hasTransferLimit =
+                            Number.isFinite(transferLimit) && transferLimit > 0;
                           const transferPct =
                             hasTransferBytes && hasTransferLimit
                               ? (transferBytes / transferLimit) * 100
@@ -827,6 +933,45 @@ export function ProviderPoolPanel({
                               ? `${(transferBytes / 1e9).toFixed(2)} GB (${transferPct.toFixed(0)}%)`
                               : `${(transferBytes / 1e9).toFixed(2)} GB`
                             : null;
+                          const transferDaysLeft =
+                            hasTransferBytes && hasTransferLimit
+                              ? estimateDaysLeft(transferBytes, transferLimit)
+                              : null;
+
+                          const activeTimeSec = Number(meta.activeTimeSec);
+                          const hasActiveTime =
+                            Number.isFinite(activeTimeSec) &&
+                            meta.activeTimeSec !== undefined &&
+                            meta.activeTimeSec !== null;
+                          const activeTimeText = hasActiveTime
+                            ? activeTimeSec >= 3600
+                              ? `${(activeTimeSec / 3600).toFixed(1)}h`
+                              : `${Math.round(activeTimeSec / 60)}m`
+                            : null;
+
+                          const logicalSizeBytes = Number(meta.logicalSizeBytes);
+                          const syntheticStorageBytes = Number(meta.syntheticStorageBytes);
+                          const writtenDataBytes = Number(meta.writtenDataBytes);
+                          const primarySizeBytes =
+                            Number.isFinite(logicalSizeBytes) && logicalSizeBytes > 0
+                              ? logicalSizeBytes
+                              : Number.isFinite(syntheticStorageBytes) && syntheticStorageBytes > 0
+                                ? syntheticStorageBytes
+                                : Number.isFinite(writtenDataBytes) &&
+                                    meta.writtenDataBytes !== undefined
+                                  ? writtenDataBytes
+                                  : NaN;
+                          const hasSize = Number.isFinite(primarySizeBytes) && primarySizeBytes >= 0;
+                          const sizeText = hasSize
+                            ? primarySizeBytes >= 1e9
+                              ? `${(primarySizeBytes / 1e9).toFixed(2)} GB`
+                              : `${(primarySizeBytes / 1e6).toFixed(0)} MB`
+                            : null;
+                          const storageCapBytes = 0.5 * 1024 * 1024 * 1024;
+                          const sizeDaysLeft =
+                            hasSize && entry.provider === 'neon' && primarySizeBytes > 0
+                              ? estimateDaysLeft(primarySizeBytes, storageCapBytes)
+                              : null;
 
                           const isExhausted = entry.status === 'exhausted';
                           const reasonHint = `${entry.metadata?.unavailableReason || ''} ${entry.lastError || ''}`.toLowerCase();
@@ -849,8 +994,8 @@ export function ProviderPoolPanel({
                                   className="inline-flex items-center gap-1"
                                   title={
                                     hasComputeMeta
-                                      ? `Compute: ${(computeUsed / 3600).toFixed(2)} / ${(computeQuota / 3600).toFixed(0)} CU-hrs`
-                                      : 'Compute usage'
+                                      ? `Compute: ${(computeUsed / 3600).toFixed(2)} / ${(computeQuota / 3600).toFixed(0)} CU-hrs (resets ${resetDateLabel} UTC)`
+                                      : `Compute usage (resets ${resetDateLabel} UTC)`
                                   }
                                 >
                                   <Cpu
@@ -870,12 +1015,20 @@ export function ProviderPoolPanel({
                                   >
                                     {computePct.toFixed(1)}%
                                   </span>
+                                  {computeDaysLeft !== null && (
+                                    <span
+                                      className={daysLeftColorClass(computeDaysLeft)}
+                                      title={`Est. ${computeDaysLeft.toFixed(1)} days remaining at current burn rate (resets ${resetDateLabel} UTC, ${daysLeftInMonth.toFixed(1)}d left in month)`}
+                                    >
+                                      {formatDaysLeft(computeDaysLeft)}
+                                    </span>
+                                  )}
                                 </span>
                               )}
                               {transferText && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title="Monthly network transfer"
+                                  title={`Monthly network transfer (resets ${resetDateLabel} UTC)`}
                                 >
                                   <ArrowUpDown
                                     className={`w-3.5 h-3.5 shrink-0 ${
@@ -894,6 +1047,46 @@ export function ProviderPoolPanel({
                                   >
                                     {transferText}
                                   </span>
+                                  {transferDaysLeft !== null && (
+                                    <span
+                                      className={daysLeftColorClass(transferDaysLeft)}
+                                      title={`Est. ${transferDaysLeft.toFixed(1)} days remaining at current burn rate (resets ${resetDateLabel} UTC, ${daysLeftInMonth.toFixed(1)}d left in month)`}
+                                    >
+                                      {formatDaysLeft(transferDaysLeft)}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                              {activeTimeText && (
+                                <span
+                                  className="inline-flex items-center gap-1"
+                                  title={`Active compute time this cycle: ${(activeTimeSec / 3600).toFixed(2)} hrs (resets ${resetDateLabel} UTC)`}
+                                >
+                                  <Timer
+                                    className="w-3.5 h-3.5 shrink-0 text-teal-600/70 dark:text-teal-400/70"
+                                    aria-hidden="true"
+                                  />
+                                  <span>{activeTimeText}</span>
+                                </span>
+                              )}
+                              {sizeText && (
+                                <span
+                                  className="inline-flex items-center gap-1"
+                                  title={`Database size (${Number.isFinite(logicalSizeBytes) && logicalSizeBytes > 0 ? 'logical' : Number.isFinite(syntheticStorageBytes) && syntheticStorageBytes > 0 ? 'synthetic' : 'written'})`}
+                                >
+                                  <HardDrive
+                                    className="w-3.5 h-3.5 shrink-0 text-emerald-600/70 dark:text-emerald-400/70"
+                                    aria-hidden="true"
+                                  />
+                                  <span>{sizeText}</span>
+                                  {sizeDaysLeft !== null && (
+                                    <span
+                                      className={daysLeftColorClass(sizeDaysLeft)}
+                                      title={`Est. ${sizeDaysLeft.toFixed(1)} days until 0.5 GB free-tier storage cap at current growth rate`}
+                                    >
+                                      {formatDaysLeft(sizeDaysLeft)}
+                                    </span>
+                                  )}
                                 </span>
                               )}
                             </>
@@ -1065,7 +1258,7 @@ export function ProviderPoolPanel({
                   className="w-full px-3 py-2 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
                 >
                   <option value="neon">Neon (API Key or DSN)</option>
-                  <option value="postgres_self_hosted">Self-Hosted PostgreSQL 18+ (Tencent / Alibaba)</option>
+                  <option value="postgres_self_hosted">Self-Hosted PostgreSQL 18+ (ExoBackup / Tencent)</option>
                   <option value="supabase">Managed PostgreSQL 18+ DSN</option>
                 </select>
               </div>

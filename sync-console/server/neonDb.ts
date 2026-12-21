@@ -87,6 +87,7 @@ export interface SyncConsoleUiPrefs {
   memQueryResultText: string | null;
   collapsedPanels: Record<string, boolean>;
   openHelpPanels: Record<string, boolean>;
+  poolServiceFilter: string;
 }
 
 export interface MemoryLessonRecord {
@@ -120,6 +121,7 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   memQueryResultText: null,
   collapsedPanels: {},
   openHelpPanels: {},
+  poolServiceFilter: 'all',
 };
 
 export type NeonNodeRole = 'primary' | 'backup';
@@ -1747,6 +1749,11 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
   ) {
     out.openHelpPanels = sanitizeBooleanPanelMap(input.openHelpPanels);
   }
+  if (typeof input.poolServiceFilter === 'string') {
+    const allowed = new Set(['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub']);
+    const cleanFilter = input.poolServiceFilter.trim().toLowerCase();
+    out.poolServiceFilter = allowed.has(cleanFilter) ? cleanFilter : 'all';
+  }
   return out;
 }
 
@@ -1824,6 +1831,11 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
       memQueryResultText: rawMemQueryResultText,
       collapsedPanels: sanitizeBooleanPanelMap(sj.collapsedPanels),
       openHelpPanels: sanitizeBooleanPanelMap(sj.openHelpPanels),
+      poolServiceFilter:
+        typeof sj.poolServiceFilter === 'string' &&
+        ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(sj.poolServiceFilter)
+          ? sj.poolServiceFilter
+          : 'all',
     };
   } catch (err) {
     console.error('Failed to read Sync Console UI prefs from Neon:', err);
@@ -1898,6 +1910,10 @@ export async function updateSyncConsoleUiPrefsInDb(
       patch.collapsedPanels !== undefined ? patch.collapsedPanels : current.collapsedPanels,
     openHelpPanels:
       patch.openHelpPanels !== undefined ? patch.openHelpPanels : current.openHelpPanels,
+    poolServiceFilter:
+      typeof patch.poolServiceFilter === 'string'
+        ? patch.poolServiceFilter
+        : current.poolServiceFilter,
   };
 
   const settingsPatchJson = JSON.stringify({
@@ -1921,6 +1937,7 @@ export async function updateSyncConsoleUiPrefsInDb(
     memQueryResultText: next.memQueryResultText,
     collapsedPanels: next.collapsedPanels,
     openHelpPanels: next.openHelpPanels,
+    poolServiceFilter: next.poolServiceFilter,
   });
 
   const pool = await getSyncNeonPool();
@@ -3254,6 +3271,7 @@ export async function probeNeonProjectMetadataOnly(
   usageRatio: number | null;
   quotaResetAt: string | null;
   reason: string;
+  metadata?: Record<string, unknown>;
 }> {
   const cleanKey = apiKey.trim();
   if (!cleanKey) {
@@ -3334,6 +3352,10 @@ export async function probeNeonProjectMetadataOnly(
         : null;
   const quotaExceededByNeon = cuRatio >= 1.0 || transferRatio >= 1.0;
   const withinBudget = !quotaExceededByNeon;
+  const activeTimeSec = Math.max(0, Number(project.active_time_seconds ?? 0) || 0);
+  const rawTransferBytes = Math.max(0, Number(project.data_transfer_bytes ?? 0) || 0);
+  const writtenDataBytes = Math.max(0, Number(project.written_data_bytes ?? 0) || 0);
+  const syntheticStorageBytes = Math.max(0, Number(project.synthetic_storage_size ?? 0) || 0);
   return {
     reachable: true,
     withinBudget,
@@ -3342,6 +3364,21 @@ export async function probeNeonProjectMetadataOnly(
     reason: quotaExceededByNeon
       ? `Quota limit reached (${cuRatio >= 1.0 ? `${(cuRatio * 100).toFixed(1)}% compute` : `${transferGb.toFixed(2)} / ${transferCap.toFixed(2)} GB transfer`})`
       : `Healthy (${(cuRatio * 100).toFixed(1)}% compute, ${transferGb.toFixed(2)} GB transfer)`,
+    metadata: {
+      computeUsedSec: Math.max(0, Math.round(computeSec)),
+      computeQuotaSec: Math.round(cuCap * 3600),
+      activeTimeSec: Math.round(activeTimeSec),
+      dataTransferBytes: Math.round(rawTransferBytes || transferBytes),
+      dataTransferLimitBytes: Math.round(transferCap * 1024 * 1024 * 1024),
+      writtenDataBytes: Math.round(writtenDataBytes),
+      syntheticStorageBytes: Math.round(syntheticStorageBytes),
+      consumptionPeriodStart:
+        typeof project.consumption_period_start === 'string'
+          ? project.consumption_period_start
+          : null,
+      consumptionPeriodEnd:
+        typeof project.consumption_period_end === 'string' ? project.consumption_period_end : null,
+    },
   };
 }
 

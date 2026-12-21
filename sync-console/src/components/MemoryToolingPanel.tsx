@@ -497,6 +497,7 @@ export interface IndexedDocPrefs {
   memQueryResultText?: string | null;
   collapsedPanels?: Record<string, boolean>;
   openHelpPanels?: Record<string, boolean>;
+  poolServiceFilter?: string;
 }
 
 interface MemoryToolingPanelProps {
