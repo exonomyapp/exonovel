@@ -207,44 +207,87 @@ interface EnvSeedDef {
 function collectEnvSeeds(): EnvSeedDef[] {
   const seeds: EnvSeedDef[] = [];
 
-  if (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP?.trim()) {
-    const backupProjectId =
-      process.env.NEON_PROJECT_ID_BACKUP?.trim() || 'frosty-smoke-40063762';
+  if (process.env.NEON_EU_03?.trim()) {
     seeds.push({
-      entryId: 'db:neon:backup',
+      entryId: 'db-neon-eu-03',
       serviceKind: 'database',
       provider: 'neon',
-      label: 'Backup Neon (Peer)',
-      roleOrTier: 'backup',
+      label: 'neon-eu-03',
+      roleOrTier: 'peer',
       priority: 10,
-      envVar: process.env.NEON_API_KEY_BACKUP?.trim()
-        ? 'NEON_API_KEY_BACKUP'
-        : 'DATABASE_URL_BACKUP',
-      endpointUrl: process.env.NEON_AUTH_BASE_URL_BACKUP?.trim() || null,
+      envVar: 'NEON_EU_03',
+      endpointUrl: 'https://console.neon.tech/app/projects/wild-bird-15214951',
       metadata: {
-        nodeRole: 'backup',
         managedType: 'neon',
-        projectId: backupProjectId,
+        projectId: 'wild-bird-15214951',
+        branchName: 'production',
+        databaseName: 'exonovel',
+      },
+    });
+  }
+
+  if (process.env.NEON_EU_04?.trim()) {
+    seeds.push({
+      entryId: 'db-neon-eu-04',
+      serviceKind: 'database',
+      provider: 'neon',
+      label: 'neon-eu-04',
+      roleOrTier: 'peer',
+      priority: 15,
+      envVar: 'NEON_EU_04',
+      endpointUrl: 'https://console.neon.tech/app/projects/proud-queen-68375779',
+      metadata: {
+        managedType: 'neon',
+        projectId: 'proud-queen-68375779',
+        branchName: 'production',
+        databaseName: 'exonovel',
       },
     });
   }
 
   if (process.env.NEON_API_KEY?.trim() || process.env.DATABASE_URL?.trim()) {
-    const primaryProjectId =
-      process.env.NEON_PROJECT_ID?.trim() || 'curly-pine-66858617';
+    const projectId = process.env.NEON_PROJECT_ID?.trim() || 'curly-pine-66858617';
     seeds.push({
-      entryId: 'db:neon:primary',
+      entryId: 'db-neon-eu-01',
       serviceKind: 'database',
       provider: 'neon',
-      label: 'Primary Neon (Peer)',
-      roleOrTier: 'primary',
-      priority: 20,
+      label: 'neon-eu-01',
+      roleOrTier: 'peer',
+      priority: 30,
       envVar: process.env.NEON_API_KEY?.trim() ? 'NEON_API_KEY' : 'DATABASE_URL',
-      endpointUrl: process.env.NEON_AUTH_BASE_URL?.trim() || null,
+      endpointUrl:
+        process.env.NEON_AUTH_BASE_URL?.trim() ||
+        `https://console.neon.tech/app/projects/${projectId}`,
       metadata: {
-        nodeRole: 'primary',
         managedType: 'neon',
-        projectId: primaryProjectId,
+        projectId,
+        branchName: process.env.NEON_BRANCH_NAME?.trim() || 'production',
+        databaseName: 'exonovel',
+      },
+    });
+  }
+
+  if (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP?.trim()) {
+    const projectId =
+      process.env.NEON_PROJECT_ID_BACKUP?.trim() || 'frosty-smoke-40063762';
+    seeds.push({
+      entryId: 'db-neon-eu-02',
+      serviceKind: 'database',
+      provider: 'neon',
+      label: 'neon-eu-02',
+      roleOrTier: 'peer',
+      priority: 40,
+      envVar: process.env.NEON_API_KEY_BACKUP?.trim()
+        ? 'NEON_API_KEY_BACKUP'
+        : 'DATABASE_URL_BACKUP',
+      endpointUrl:
+        process.env.NEON_AUTH_BASE_URL_BACKUP?.trim() ||
+        `https://console.neon.tech/app/projects/${projectId}`,
+      metadata: {
+        managedType: 'neon',
+        projectId,
+        branchName: process.env.NEON_BRANCH_NAME_BACKUP?.trim() || 'main',
+        databaseName: 'exonovel',
       },
     });
   }
@@ -421,11 +464,134 @@ function collectEnvSeeds(): EnvSeedDef[] {
   return seeds;
 }
 
+const LEGACY_NEON_POOL_MIGRATIONS: Array<{
+  legacyEntryId: string;
+  canonicalEntryId: string;
+  label: string;
+  projectId: string;
+  branchName: string;
+  priority: number;
+}> = [
+  {
+    legacyEntryId: 'db:neon:primary',
+    canonicalEntryId: 'db-neon-eu-01',
+    label: 'neon-eu-01',
+    projectId: 'curly-pine-66858617',
+    branchName: 'production',
+    priority: 30,
+  },
+  {
+    legacyEntryId: 'db:neon:backup',
+    canonicalEntryId: 'db-neon-eu-02',
+    label: 'neon-eu-02',
+    projectId: 'frosty-smoke-40063762',
+    branchName: 'main',
+    priority: 40,
+  },
+];
+
+async function migrateLegacyNeonPoolEntries(runner: QueryRunner): Promise<void> {
+  const legacyIds = LEGACY_NEON_POOL_MIGRATIONS.map((m) => m.legacyEntryId);
+  const legacyRes = await runner.query(
+    `SELECT * FROM sync_console.provider_pool WHERE entry_id = ANY($1::text[])`,
+    [legacyIds]
+  );
+  if (!legacyRes.rows || legacyRes.rows.length === 0) return;
+
+  for (const migration of LEGACY_NEON_POOL_MIGRATIONS) {
+    const legacyRow = legacyRes.rows.find(
+      (r) => String(r.entry_id || '') === migration.legacyEntryId
+    );
+    if (!legacyRow) continue;
+
+    const existingMeta =
+      legacyRow.metadata &&
+      typeof legacyRow.metadata === 'object' &&
+      !Array.isArray(legacyRow.metadata)
+        ? { ...(legacyRow.metadata as Record<string, unknown>) }
+        : {};
+    delete existingMeta.nodeRole;
+    delete existingMeta.defaultActive;
+    const mergedMeta = {
+      ...existingMeta,
+      managedType: 'neon',
+      projectId:
+        typeof existingMeta.projectId === 'string' && existingMeta.projectId.trim()
+          ? existingMeta.projectId.trim()
+          : migration.projectId,
+      branchName:
+        typeof existingMeta.branchName === 'string' && existingMeta.branchName.trim()
+          ? existingMeta.branchName.trim()
+          : migration.branchName,
+      databaseName:
+        typeof existingMeta.databaseName === 'string' && existingMeta.databaseName.trim()
+          ? existingMeta.databaseName.trim()
+          : 'exonovel',
+    };
+
+    const endpointUrl =
+      (typeof legacyRow.endpoint_url === 'string' && legacyRow.endpoint_url.trim()) ||
+      `https://console.neon.tech/app/projects/${mergedMeta.projectId}`;
+
+    await runner.query(
+      `INSERT INTO sync_console.provider_pool (
+         entry_id, service_kind, provider, label, role_or_tier, priority,
+         enabled, status, secret_ref, secret_preview, endpoint_url, metadata,
+         usage_ratio, quota_reset_at, cooldown_until, next_probe_at,
+         failure_count, last_error, last_used_at, last_success_at, last_checked_at
+       )
+       VALUES (
+         $1, 'database', 'neon', $2, 'peer', $3,
+         $4, $5, $6, $7, $8, $9::jsonb,
+         $10, $11, $12, $13,
+         $14, $15, $16, $17, $18
+       )
+       ON CONFLICT (entry_id) DO UPDATE SET
+         label = EXCLUDED.label,
+         role_or_tier = 'peer',
+         secret_ref = COALESCE(sync_console.provider_pool.secret_ref, EXCLUDED.secret_ref),
+         secret_preview = COALESCE(sync_console.provider_pool.secret_preview, EXCLUDED.secret_preview),
+         endpoint_url = COALESCE(sync_console.provider_pool.endpoint_url, EXCLUDED.endpoint_url),
+         metadata = EXCLUDED.metadata || sync_console.provider_pool.metadata,
+         usage_ratio = COALESCE(sync_console.provider_pool.usage_ratio, EXCLUDED.usage_ratio),
+         quota_reset_at = COALESCE(sync_console.provider_pool.quota_reset_at, EXCLUDED.quota_reset_at),
+         updated_at = NOW()`,
+      [
+        migration.canonicalEntryId,
+        migration.label,
+        migration.priority,
+        legacyRow.enabled !== false,
+        String(legacyRow.status || 'healthy'),
+        legacyRow.secret_ref ?? null,
+        legacyRow.secret_preview ?? null,
+        endpointUrl,
+        JSON.stringify(mergedMeta),
+        legacyRow.usage_ratio ?? null,
+        legacyRow.quota_reset_at ?? null,
+        legacyRow.cooldown_until ?? null,
+        legacyRow.next_probe_at ?? null,
+        Number(legacyRow.failure_count ?? 0),
+        legacyRow.last_error ?? null,
+        legacyRow.last_used_at ?? null,
+        legacyRow.last_success_at ?? null,
+        legacyRow.last_checked_at ?? null,
+      ]
+    );
+
+    await runner.query(
+      `DELETE FROM sync_console.provider_pool WHERE entry_id = $1`,
+      [migration.legacyEntryId]
+    );
+  }
+}
+
 export async function ensureSeededProviderPool(db?: QueryRunner | null): Promise<void> {
   const runner = db ?? (await getSyncNeonPool());
   if (!runner) return;
   await ensureProviderPoolSchema(runner);
   if (seedCompleted) return;
+
+  await migrateLegacyNeonPoolEntries(runner);
 
   const existingDbProjectsRes = await runner.query(
     `SELECT entry_id, metadata->>'projectId' AS project_id

@@ -506,26 +506,26 @@ export function selectDualNeonRouting(params: {
 
   let activeWriter: NeonNodeRole = params.backup.configured ? 'backup' : 'primary';
   let failedOver = false;
-  let reason = 'Backup Neon active as primary replacement';
+  let reason = 'neon-eu-02 active as writer';
 
   if (params.pinOverride === 'primary' && statusMap.primary.configured && statusMap.primary.reachable) {
     activeWriter = 'primary';
     failedOver = false;
-    reason = 'Pinned override selected (primary)';
+    reason = 'Pinned override selected (neon-eu-01)';
   } else if (isHealthy(params.backup)) {
     activeWriter = 'backup';
     failedOver = true;
-    reason = `Backup Neon active (${(params.backup.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+    reason = `neon-eu-02 active (${(params.backup.computeUsageRatio * 100).toFixed(1)}% compute used)`;
   } else if (params.backup.configured && params.backup.reachable) {
     activeWriter = 'backup';
     failedOver = true;
-    reason = 'Backup Neon active (reachable)';
+    reason = 'neon-eu-02 active (reachable)';
   } else if (isHealthy(params.primary) || (params.primary.configured && params.primary.reachable)) {
     activeWriter = 'primary';
     failedOver = false;
     reason = params.backup.configured
-      ? 'Fallback to reachable primary (backup unreachable)'
-      : `Primary Neon active (${(params.primary.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+      ? 'Fallback to reachable neon-eu-01 (neon-eu-02 unreachable)'
+      : `neon-eu-01 active (${(params.primary.computeUsageRatio * 100).toFixed(1)}% compute used)`;
   } else {
     activeWriter = params.backup.configured ? 'backup' : 'primary';
     failedOver = activeWriter === 'backup';
@@ -3473,12 +3473,19 @@ async function resolvePeerUnpooledBaseUrl(entryId: string): Promise<{
     };
   }
   const dec = decryptPoolSecret(row.secret_ref);
-  const fallbackSecret =
-    entryId === 'db:neon:backup'
-      ? (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() || process.env.DATABASE_URL_BACKUP?.trim() || null)
-      : entryId === 'db:neon:primary'
-        ? (process.env.NEON_API_KEY?.trim() || process.env.DATABASE_URL_UNPOOLED?.trim() || process.env.DATABASE_URL?.trim() || null)
-        : null;
+  const isEu02 = entryId === 'db-neon-eu-02' || entryId === 'db:neon:backup';
+  const isEu01 = entryId === 'db-neon-eu-01' || entryId === 'db:neon:primary';
+  const isEu03 = entryId === 'db-neon-eu-03';
+  const isEu04 = entryId === 'db-neon-eu-04';
+  const fallbackSecret = isEu02
+    ? (process.env.NEON_API_KEY_BACKUP?.trim() || process.env.DATABASE_URL_BACKUP_UNPOOLED?.trim() || process.env.DATABASE_URL_BACKUP?.trim() || null)
+    : isEu01
+      ? (process.env.NEON_API_KEY?.trim() || process.env.DATABASE_URL_UNPOOLED?.trim() || process.env.DATABASE_URL?.trim() || null)
+      : isEu03
+        ? (process.env.NEON_EU_03?.trim() || null)
+        : isEu04
+          ? (process.env.NEON_EU_04?.trim() || null)
+          : null;
   const effectiveSecret = dec.secret || fallbackSecret;
   if (!effectiveSecret) {
     return {
@@ -3523,11 +3530,15 @@ async function resolvePeerUnpooledBaseUrl(entryId: string): Promise<{
   // Neon API key -> inspect quota metadata FIRST without waking serverless compute
   const metaProjectId =
     (typeof row.metadata?.projectId === 'string' && row.metadata.projectId.trim()) ||
-    (entryId === 'db:neon:backup'
-      ? process.env.NEON_PROJECT_ID_BACKUP?.trim() || null
-      : entryId === 'db:neon:primary'
-        ? process.env.NEON_PROJECT_ID?.trim() || null
-        : null);
+    (isEu02
+      ? process.env.NEON_PROJECT_ID_BACKUP?.trim() || 'frosty-smoke-40063762'
+      : isEu01
+        ? process.env.NEON_PROJECT_ID?.trim() || 'curly-pine-66858617'
+        : isEu03
+          ? 'wild-bird-15214951'
+          : isEu04
+            ? 'proud-queen-68375779'
+            : null);
   const meta = await probeNeonProjectMetadataOnly(effectiveSecret, metaProjectId);
   if (!meta.reachable || !meta.withinBudget) {
     return {
@@ -3538,13 +3549,15 @@ async function resolvePeerUnpooledBaseUrl(entryId: string): Promise<{
       usageRatio: meta.usageRatio,
     };
   }
-  const roleHint: NeonNodeRole = entryId === 'db:neon:primary' ? 'primary' : 'backup';
+  const roleHint: NeonNodeRole = isEu01 ? 'primary' : 'backup';
   const branchHint =
-    typeof row.metadata?.branchId === 'string' && row.metadata.branchId.trim()
-      ? row.metadata.branchId.trim()
-      : roleHint === 'primary'
-        ? process.env.NEON_BRANCH_NAME?.trim() || 'production'
-        : process.env.NEON_BRANCH_NAME_BACKUP?.trim() || 'main';
+    (typeof row.metadata?.branchName === 'string' && row.metadata.branchName.trim()) ||
+    (typeof row.metadata?.branchId === 'string' && row.metadata.branchId.trim()) ||
+    (isEu01
+      ? process.env.NEON_BRANCH_NAME?.trim() || 'production'
+      : isEu02
+        ? process.env.NEON_BRANCH_NAME_BACKUP?.trim() || 'main'
+        : 'production');
   const resolved = await resolveConnectionUriForProject(
     {
       role: roleHint,
@@ -4205,7 +4218,7 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
     usageRatio: null as number | null,
     quotaResetAt: null as string | null,
     quarantined: false,
-    reason: 'Primary Neon API key not configured in environment.',
+    reason: 'neon-eu-01 API key not configured in environment.',
     databases: [] as Awaited<ReturnType<typeof applyNodeTwoWayReplSql>>,
   };
 
@@ -4232,7 +4245,7 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
         reason: resolved.exhaustedReason || 'Peer excluded and quarantined',
       });
       quarantinedPeers.push(peer.entryId);
-      if (peer.entryId === 'db:neon:primary') {
+      if (peer.entryId === 'db-neon-eu-01' || peer.entryId === 'db:neon:primary') {
         primaryResult.withinBudget = outcome !== 'exhausted';
         primaryResult.usageRatio = resolved.usageRatio;
         primaryResult.quotaResetAt = resolved.quotaResetAt;
@@ -4253,7 +4266,7 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
       label: peer.label,
       unpooledUrl: resolved.unpooledUrl,
     });
-    if (peer.entryId === 'db:neon:primary') {
+    if (peer.entryId === 'db-neon-eu-01' || peer.entryId === 'db:neon:primary') {
       primaryResult.metadataReachable = true;
       primaryResult.withinBudget = true;
       primaryResult.usageRatio = resolved.usageRatio;
@@ -4279,9 +4292,9 @@ export async function setupClusterTwoWayPulsedSync(): Promise<{
       databases,
     });
     node.databases = applied;
-    if (node.entryId === 'db:neon:backup') {
+    if (node.entryId === 'db-neon-eu-02' || node.entryId === 'db:neon:backup') {
       backupDbs = applied;
-    } else if (node.entryId === 'db:neon:primary') {
+    } else if (node.entryId === 'db-neon-eu-01' || node.entryId === 'db:neon:primary') {
       primaryResult.databases = applied;
     }
   }

@@ -1004,7 +1004,7 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to inspect Backup Neon Auth config.',
+        error: err instanceof Error ? err.message : 'Unable to inspect neon-eu-02 Auth config.',
       });
     }
   });
