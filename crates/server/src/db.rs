@@ -676,6 +676,30 @@ fn configured_pin_override() -> Option<NeonNodeRole> {
     }
 }
 
+fn configured_rebalance_interval() -> Duration {
+    let hours = non_empty_env("EXO_REBALANCE_INTERVAL_HOURS")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(4.0)
+        .max(0.25);
+    Duration::from_secs_f64(hours * 3600.0)
+}
+
+fn configured_rebalance_hysteresis() -> f64 {
+    non_empty_env("EXO_REBALANCE_HYSTERESIS")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.10)
+        .clamp(0.0, 0.50)
+}
+
+fn headroom_score(status: &NeonNodeTelemetry) -> f64 {
+    let used_ratio = status
+        .compute_usage_ratio
+        .max(status.data_transfer_usage_ratio);
+    (1.0 - used_ratio).clamp(0.0, 1.0)
+}
+
 fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
     match role {
         NeonNodeRole::Primary => {
@@ -740,6 +764,236 @@ fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
             }
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct PoolNeonPeer {
+    label: String,
+    priority: i32,
+    cfg: DualNeonNodeConfig,
+    parity_allowed: bool,
+}
+
+fn env_neon_peer_candidates() -> Vec<PoolNeonPeer> {
+    let mut peers = Vec::new();
+    let mut eu_vars: Vec<(String, String)> = std::env::vars()
+        .filter_map(|(k, v)| {
+            let trimmed = v.trim();
+            if k.starts_with("NEON_EU_") && !trimmed.is_empty() {
+                let label = k.replace('_', "-").to_ascii_lowercase();
+                Some((label, trimmed.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    eu_vars.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (label, secret) in eu_vars {
+        let is_dsn = secret.starts_with("postgres://") || secret.starts_with("postgresql://");
+        let explicit_pooled_url = is_dsn.then(|| secret.clone());
+        let explicit_unpooled_url = explicit_pooled_url
+            .as_deref()
+            .and_then(derive_unpooled_url);
+        let api_key = (!is_dsn).then_some(secret);
+        peers.push(PoolNeonPeer {
+            label,
+            priority: 20,
+            cfg: DualNeonNodeConfig {
+                role: NeonNodeRole::Backup,
+                configured: true,
+                api_key,
+                explicit_project_id: None,
+                branch_name: "production".to_string(),
+                database_name: "exonovel".to_string(),
+                role_name_override: None,
+                explicit_pooled_url,
+                explicit_unpooled_url,
+                explicit_auth_base_url: None,
+                explicit_auth_jwks_url: None,
+            },
+            parity_allowed: true,
+        });
+    }
+
+    let backup_cfg = load_node_config(NeonNodeRole::Backup);
+    if backup_cfg.configured {
+        peers.push(PoolNeonPeer {
+            label: "env-backup".to_string(),
+            priority: 50,
+            cfg: backup_cfg,
+            parity_allowed: true,
+        });
+    }
+    let primary_cfg = load_node_config(NeonNodeRole::Primary);
+    if primary_cfg.configured {
+        peers.push(PoolNeonPeer {
+            label: "env-primary".to_string(),
+            priority: 60,
+            cfg: DualNeonNodeConfig {
+                role: NeonNodeRole::Backup,
+                ..primary_cfg
+            },
+            parity_allowed: true,
+        });
+    }
+    peers
+}
+
+async fn load_pool_neon_peers_from_db(pool: &PgPool) -> Vec<PoolNeonPeer> {
+    let rows = sqlx::query(
+        r#"
+        SELECT label, priority, secret_ref, metadata
+        FROM sync_console.provider_pool
+        WHERE service_kind = 'database'
+          AND provider = 'neon'
+          AND enabled = TRUE
+        ORDER BY priority ASC, created_at ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for r in rows {
+        let label: String = r.try_get("label").unwrap_or_default();
+        let label_trimmed = label.trim().to_string();
+        if label_trimmed.is_empty() {
+            continue;
+        }
+        let priority: i32 = r.try_get("priority").unwrap_or(100);
+        let secret_ref: Option<String> = r.try_get("secret_ref").ok().flatten();
+        let metadata: serde_json::Value = r
+            .try_get::<Option<serde_json::Value>, _>("metadata")
+            .ok()
+            .flatten()
+            .unwrap_or(serde_json::Value::Null);
+
+        let project_id = metadata
+            .get("projectId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let branch_name = metadata
+            .get("branchName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("production")
+            .to_string();
+        let database_name = metadata
+            .get("databaseName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("exonovel")
+            .to_string();
+        let role_name_override = metadata
+            .get("roleName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let parity_verified = metadata.get("parityVerified").and_then(|v| v.as_bool());
+        let backfill_complete = metadata.get("backfillComplete").and_then(|v| v.as_bool());
+        let parity_allowed = parity_verified != Some(false) && backfill_complete != Some(false);
+
+        let Some(secret) = decrypt_pool_secret(secret_ref.as_deref()) else {
+            continue;
+        };
+        let is_dsn = secret.starts_with("postgres://") || secret.starts_with("postgresql://");
+        let explicit_pooled_url = is_dsn.then(|| secret.clone());
+        let explicit_unpooled_url = explicit_pooled_url
+            .as_deref()
+            .and_then(derive_unpooled_url);
+        let api_key = (!is_dsn).then_some(secret);
+
+        out.push(PoolNeonPeer {
+            label: label_trimmed,
+            priority,
+            cfg: DualNeonNodeConfig {
+                role: NeonNodeRole::Backup,
+                configured: true,
+                api_key,
+                explicit_project_id: project_id,
+                branch_name,
+                database_name,
+                role_name_override,
+                explicit_pooled_url,
+                explicit_unpooled_url,
+                explicit_auth_base_url: None,
+                explicit_auth_jwks_url: None,
+            },
+            parity_allowed,
+        });
+    }
+    out
+}
+
+async fn load_pool_neon_peers_from_dsn(dsn: &str) -> Vec<PoolNeonPeer> {
+    let Ok(pool) = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(4))
+        .connect(dsn)
+        .await
+    else {
+        return Vec::new();
+    };
+    let peers = load_pool_neon_peers_from_db(&pool).await;
+    pool.close().await;
+    peers
+}
+
+async fn discover_neon_peers(hint_pool: Option<&PgPool>) -> Vec<PoolNeonPeer> {
+    let mut peers = Vec::new();
+    // Canonical source of truth: ExoBackup exosystems_pool.sync_console.provider_pool
+    if let Some(exo_pool_url) = non_empty_env("EXO_POOL_DB_URL") {
+        peers = load_pool_neon_peers_from_dsn(&exo_pool_url).await;
+    }
+    // Fallback to active healthy pool database if ExoBackup URL is unset or unreachable.
+    if peers.is_empty() {
+        if let Some(hp) = hint_pool {
+            peers = load_pool_neon_peers_from_db(hp).await;
+        }
+    }
+    // Cold-start fallback when neither EXO_POOL_DB_URL nor an active pool handle exists yet.
+    if peers.is_empty() && hint_pool.is_none() {
+        for key in ["DATABASE_URL_BACKUP", "DATABASE_URL"] {
+            if let Some(dsn) = non_empty_env(key) {
+                let found = load_pool_neon_peers_from_dsn(&dsn).await;
+                if !found.is_empty() {
+                    peers = found;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Merge dynamically discovered env secrets that are not already represented by a pool row.
+    for env_peer in env_neon_peer_candidates() {
+        let already_present = peers.iter().any(|p| {
+            p.label.eq_ignore_ascii_case(&env_peer.label)
+                || (env_peer.cfg.api_key.is_some() && p.cfg.api_key == env_peer.cfg.api_key)
+                || (env_peer.cfg.explicit_pooled_url.is_some()
+                    && p.cfg.explicit_pooled_url == env_peer.cfg.explicit_pooled_url)
+        });
+        if !already_present {
+            peers.push(env_peer);
+        }
+    }
+    peers
+}
+
+async fn verify_sql_parity(pool: &PgPool) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT (to_regclass('public.user_profiles') IS NOT NULL AND to_regclass('public.works') IS NOT NULL AND to_regclass('public.adr_records') IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
 }
 
 fn derive_jwks_url_from_base(base_url: &str) -> String {
@@ -828,13 +1082,6 @@ async fn resolve_neon_project_json(
     }
 
     if !st.is_success() {
-        if cfg.role == NeonNodeRole::Primary {
-            let url = "https://console.neon.tech/api/v2/projects/curly-pine-66858617";
-            let (dst, djson) = neon_get_json(http, url, api_key).await?;
-            if dst.is_success() && djson.get("project").is_some() {
-                return Ok(djson["project"].clone());
-            }
-        }
         return Err(format!("Neon projects API HTTP {}", st.as_u16()));
     }
 
@@ -847,20 +1094,13 @@ async fn resolve_neon_project_json(
         .unwrap_or_else(|| "ExoNovel".to_string())
         .to_ascii_lowercase();
 
-    let picked = (if cfg.role == NeonNodeRole::Primary {
-        projects
-            .iter()
-            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("curly-pine-66858617"))
-    } else {
-        None
-    })
-    .or_else(|| {
-        projects.iter().find(|p| {
+    let picked = projects
+        .iter()
+        .find(|p| {
             p.get("name")
                 .and_then(|v| v.as_str())
                 .is_some_and(|n| n.trim().eq_ignore_ascii_case(&preferred))
         })
-    })
     .or_else(|| projects.first())
     .cloned()
     .ok_or_else(|| "No Neon projects found for API key".to_string())?;
@@ -1095,8 +1335,11 @@ impl DualNeonNodeRuntime {
 struct DualNeonState {
     primary: DualNeonNodeRuntime,
     backup: DualNeonNodeRuntime,
+    active_peer_id: Option<String>,
+    active_peer_cfg: Option<DualNeonNodeConfig>,
     decision: DualNeonRoutingDecision,
     last_checked: Option<Instant>,
+    last_rebalance_check: Option<Instant>,
     last_primary_meta_probe: Option<Instant>,
 }
 
@@ -1118,7 +1361,10 @@ impl DualNeonRouter {
     pub async fn connect_and_start() -> Option<Self> {
         let primary_cfg = load_node_config(NeonNodeRole::Primary);
         let backup_cfg = load_node_config(NeonNodeRole::Backup);
-        if !primary_cfg.configured && !backup_cfg.configured {
+        let pool_db_configured = non_empty_env("EXO_POOL_DB_URL").is_some();
+        let any_env_peer = !env_neon_peer_candidates().is_empty();
+        let backup_configured = backup_cfg.configured || pool_db_configured || any_env_peer;
+        if !primary_cfg.configured && !backup_configured {
             return None;
         }
 
@@ -1132,11 +1378,11 @@ impl DualNeonRouter {
         );
         let initial_backup = NeonNodeTelemetry::empty(
             NeonNodeRole::Backup,
-            backup_cfg.configured,
+            backup_configured,
             cu_cap,
             transfer_cap,
         );
-        let initial_writer = if backup_cfg.configured {
+        let initial_writer = if backup_configured {
             NeonNodeRole::Backup
         } else {
             NeonNodeRole::Primary
@@ -1167,12 +1413,15 @@ impl DualNeonRouter {
                     ),
                     backup: DualNeonNodeRuntime::new(
                         NeonNodeRole::Backup,
-                        backup_cfg.configured,
+                        backup_configured,
                         cu_cap,
                         transfer_cap,
                     ),
+                    active_peer_id: None,
+                    active_peer_cfg: None,
                     decision: initial_decision,
                     last_checked: None,
+                    last_rebalance_check: None,
                     last_primary_meta_probe: None,
                 }),
                 refresh_lock: Mutex::new(()),
@@ -1215,7 +1464,27 @@ impl DualNeonRouter {
         existing_auth_jwks_url: Option<String>,
         existing_pool: Option<PgPool>,
     ) -> (DualNeonNodeRuntime, bool, bool, bool) {
-        let cfg = load_node_config(role);
+        self.evaluate_node_metadata_for_cfg(
+            load_node_config(role),
+            existing_pooled_url,
+            existing_unpooled_url,
+            existing_auth_base_url,
+            existing_auth_jwks_url,
+            existing_pool,
+        )
+        .await
+    }
+
+    async fn evaluate_node_metadata_for_cfg(
+        &self,
+        cfg: DualNeonNodeConfig,
+        existing_pooled_url: Option<String>,
+        existing_unpooled_url: Option<String>,
+        existing_auth_base_url: Option<String>,
+        existing_auth_jwks_url: Option<String>,
+        existing_pool: Option<PgPool>,
+    ) -> (DualNeonNodeRuntime, bool, bool, bool) {
+        let role = cfg.role;
         let cu_cap = configured_cu_cap_hours();
         let transfer_cap = configured_transfer_cap_gb();
         let mut rt = DualNeonNodeRuntime::new(role, cfg.configured, cu_cap, transfer_cap);
@@ -1321,9 +1590,26 @@ impl DualNeonRouter {
                 .as_deref()
                 .is_some_and(is_api_quota_or_suspension_msg);
 
-        rt.status.within_budget = !quota_or_lock_err;
+        let over_quota = api_configured
+            && (rt.status.compute_usage_ratio >= 1.0 || rt.status.data_transfer_usage_ratio >= 1.0);
+        if over_quota && rt.status.last_error.is_none() {
+            rt.status.last_error = Some(if rt.status.data_transfer_usage_ratio >= 1.0 {
+                format!(
+                    "Data transfer quota exceeded ({:.2} / {:.1} GB)",
+                    rt.status.data_transfer_gb_used, rt.status.data_transfer_gb_cap
+                )
+            } else {
+                format!(
+                    "Compute quota exceeded ({:.2} / {:.1} CU-hrs)",
+                    rt.status.compute_hours_used, rt.status.compute_hours_cap
+                )
+            });
+        }
+
+        rt.status.within_budget = !quota_or_lock_err && !over_quota;
 
         let suspended_by_api = quota_or_lock_err
+            || over_quota
             || matches!(
                 endpoint_state.as_deref(),
                 Some("disabled" | "broken" | "suspended")
@@ -1419,6 +1705,7 @@ impl DualNeonRouter {
             b_auth_base,
             b_auth_jwks,
             b_pool,
+            prev_backup_source,
         ) = {
             let guard = self.inner.state.read().await;
             (
@@ -1436,60 +1723,264 @@ impl DualNeonRouter {
                 guard.backup.auth_base_url.clone(),
                 guard.backup.auth_jwks_url.clone(),
                 guard.backup.pooled_pool.clone(),
+                guard.active_peer_id.clone(),
+                guard.active_peer_cfg.clone(),
+                guard.last_rebalance_check,
             )
         };
 
         let read_strategy = configured_read_strategy();
         let pin_override = configured_pin_override();
-        let backup_cfg = load_node_config(NeonNodeRole::Backup);
         let primary_cfg = load_node_config(NeonNodeRole::Primary);
+        let rebalance_interval = configured_rebalance_interval();
+        let hysteresis = configured_rebalance_hysteresis();
 
-        let (next_primary, next_backup, b_meta_ok, routing_base_writer, next_primary_meta_probe) =
-            if backup_cfg.configured && !matches!(pin_override, Some(NeonNodeRole::Primary)) {
-                let (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended) = self
-                    .evaluate_node_metadata(
-                        NeonNodeRole::Backup,
-                        b_pooled,
-                        b_unpooled,
-                        b_auth_base,
-                        b_auth_jwks,
-                        b_pool,
-                    )
-                    .await;
-                let backup_ok = Self::probe_node_sql(&mut next_backup, b_suspended).await;
-                let (next_primary, meta_probe_ts) = if backup_ok && next_backup.status.is_eligible()
+        let rebalance_due = !has_initialized
+            || force
+            || prev_active_peer_cfg.is_none()
+            || prev_last_rebalance.map_or(true, |t| t.elapsed() >= rebalance_interval);
+
+        let (
+            next_primary,
+            next_backup,
+            next_active_peer_id,
+            next_active_peer_cfg,
+            next_rebalance_check,
+            routing_base_writer,
+            next_primary_meta_probe,
+            selection_reason,
+        ) = if matches!(pin_override, Some(NeonNodeRole::Primary)) {
+            let (
+                (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
+                (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended),
+            ) = tokio::join!(
+                self.evaluate_node_metadata(
+                    NeonNodeRole::Primary,
+                    p_pooled,
+                    p_unpooled,
+                    p_auth_base,
+                    p_auth_jwks,
+                    p_pool,
+                ),
+                self.evaluate_node_metadata(
+                    NeonNodeRole::Backup,
+                    b_pooled,
+                    b_unpooled,
+                    b_auth_base,
+                    b_auth_jwks,
+                    b_pool,
+                ),
+            );
+            let p_ok = if next_primary.status.configured && !p_suspended {
+                Self::probe_node_sql(&mut next_primary, p_suspended).await
+            } else {
+                false
+            };
+            if !p_ok && next_backup.status.configured && !b_suspended {
+                Self::probe_node_sql(&mut next_backup, b_suspended).await;
+            }
+            let base_writer = select_boot_base_writer(
+                has_initialized,
+                prev_writer,
+                &next_primary.status,
+                p_api_cfg,
+                p_meta_ok,
+                &next_backup.status,
+                b_meta_ok,
+            );
+            (
+                next_primary,
+                next_backup,
+                prev_active_peer_id.clone(),
+                prev_active_peer_cfg.clone(),
+                prev_last_rebalance,
+                base_writer,
+                Some(Instant::now()),
+                "pinned primary".to_string(),
+            )
+        } else {
+            // Fast sticky path: stay pinned to the healthy active writer between 4h rebalance windows.
+            let mut sticky_kept: Option<(DualNeonNodeRuntime, String, DualNeonNodeConfig)> = None;
+            if !rebalance_due {
+                if let (Some(ref sticky_id), Some(ref sticky_cfg)) =
+                    (&prev_active_peer_id, &prev_active_peer_cfg)
                 {
-                    if primary_cfg.configured
-                        && p_last_meta_probe
-                            .map_or(true, |t| t.elapsed() >= Duration::from_secs(1800))
+                    let (mut s_rt, _s_api, _s_meta, s_suspended) = self
+                        .evaluate_node_metadata_for_cfg(
+                            sticky_cfg.clone(),
+                            b_pooled.clone(),
+                            b_unpooled.clone(),
+                            b_auth_base.clone(),
+                            b_auth_jwks.clone(),
+                            b_pool.clone(),
+                        )
+                        .await;
+                    if !s_suspended
+                        && s_rt.status.is_eligible()
+                        && Self::probe_node_sql(&mut s_rt, s_suspended).await
                     {
-                        // Metadata-only check via Neon REST API (zero SQL wake) every 30 min to detect quota recovery.
-                        let (p_rt, _, _, _) = self
-                            .evaluate_node_metadata(
-                                NeonNodeRole::Primary,
-                                p_pooled,
-                                p_unpooled,
-                                p_auth_base,
-                                p_auth_jwks,
-                                p_pool,
+                        sticky_kept = Some((s_rt, sticky_id.clone(), sticky_cfg.clone()));
+                    }
+                }
+            }
+
+            let (chosen_backup, chosen_id, chosen_cfg, next_reb_ts, sel_reason) =
+                if let Some((s_rt, s_id, s_cfg)) = sticky_kept {
+                    (
+                        s_rt,
+                        Some(s_id),
+                        Some(s_cfg),
+                        prev_last_rebalance,
+                        "sticky writer healthy".to_string(),
+                    )
+                } else {
+                    // Full dynamic discovery + least-consumed selection + parity gate.
+                    let all_peers = discover_neon_peers(b_pool.as_ref()).await;
+                    let mut eligible: Vec<(PoolNeonPeer, DualNeonNodeRuntime, bool, f64)> =
+                        Vec::new();
+                    let mut fallback_diag: Option<(PoolNeonPeer, DualNeonNodeRuntime)> = None;
+
+                    for peer in all_peers {
+                        if !peer.parity_allowed {
+                            eprintln!(
+                                "[DualNeon] Skipping peer {} from writer promotion: data parity/backfill not complete",
+                                peer.label
+                            );
+                            continue;
+                        }
+                        let reuse_cache =
+                            prev_active_peer_id.as_deref() == Some(peer.label.as_str());
+                        let (rt, _api_cfg, _meta_ok, suspended) = self
+                            .evaluate_node_metadata_for_cfg(
+                                peer.cfg.clone(),
+                                if reuse_cache { b_pooled.clone() } else { None },
+                                if reuse_cache { b_unpooled.clone() } else { None },
+                                if reuse_cache { b_auth_base.clone() } else { None },
+                                if reuse_cache { b_auth_jwks.clone() } else { None },
+                                if reuse_cache { b_pool.clone() } else { None },
                             )
                             .await;
-                        (p_rt, Some(Instant::now()))
-                    } else if primary_cfg.configured {
-                        (prev_primary, p_last_meta_probe)
+                        let score = headroom_score(&rt.status);
+                        if fallback_diag.is_none() {
+                            fallback_diag = Some((peer.clone(), rt.clone()));
+                        }
+                        if !suspended
+                            && rt.status.is_eligible()
+                            && (rt.pooled_url.is_some() || rt.unpooled_url.is_some())
+                        {
+                            eligible.push((peer, rt, suspended, score));
+                        }
+                    }
+
+                    // Rank highest headroom (least consumed) first, tie-break by priority then label.
+                    eligible.sort_by(|a, b| {
+                        b.3.total_cmp(&a.3)
+                            .then_with(|| a.0.priority.cmp(&b.0.priority))
+                            .then_with(|| a.0.label.cmp(&b.0.label))
+                    });
+
+                    // Scheduled rebalance hysteresis: retain current healthy writer unless another
+                    // peer beats its remaining headroom by at least EXO_REBALANCE_HYSTERESIS (default 10%).
+                    let is_scheduled_rebalance = has_initialized && !force;
+                    let mut retained_by_hysteresis = false;
+                    if is_scheduled_rebalance {
+                        if let Some(ref cur_id) = prev_active_peer_id {
+                            if let Some(cur_idx) =
+                                eligible.iter().position(|(p, _, _, _)| &p.label == cur_id)
+                            {
+                                if cur_idx > 0 && eligible[0].3 < eligible[cur_idx].3 + hysteresis {
+                                    let current = eligible.remove(cur_idx);
+                                    eligible.insert(0, current);
+                                    retained_by_hysteresis = true;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut promoted: Option<(PoolNeonPeer, DualNeonNodeRuntime, f64)> = None;
+                    for (peer, mut rt, suspended, score) in eligible {
+                        if !Self::probe_node_sql(&mut rt, suspended).await {
+                            continue;
+                        }
+                        let parity_ok = match rt.pooled_pool.as_ref() {
+                            Some(pool) => verify_sql_parity(pool).await,
+                            None => false,
+                        };
+                        if !parity_ok {
+                            eprintln!(
+                                "[DualNeon] Skipping peer {}: required schema tables missing (data parity gate)",
+                                peer.label
+                            );
+                            continue;
+                        }
+                        promoted = Some((peer, rt, score));
+                        break;
+                    }
+
+                    if let Some((peer, rt, score)) = promoted {
+                        let reason = if retained_by_hysteresis {
+                            format!(
+                                "hysteresis retained {} ({:.1}% headroom, delta < {:.0}%)",
+                                peer.label,
+                                score * 100.0,
+                                hysteresis * 100.0
+                            )
+                        } else if !has_initialized {
+                            format!(
+                                "initial least-consumed {} ({:.1}% headroom)",
+                                peer.label,
+                                score * 100.0
+                            )
+                        } else if is_scheduled_rebalance {
+                            format!(
+                                "least-consumed rebalance {} ({:.1}% headroom)",
+                                peer.label,
+                                score * 100.0
+                            )
+                        } else {
+                            format!(
+                                "failover least-consumed {} ({:.1}% headroom)",
+                                peer.label,
+                                score * 100.0
+                            )
+                        };
+                        (
+                            rt,
+                            Some(peer.label),
+                            Some(peer.cfg),
+                            Some(Instant::now()),
+                            reason,
+                        )
+                    } else if let Some((peer, rt)) = fallback_diag {
+                        (
+                            rt,
+                            Some(peer.label),
+                            Some(peer.cfg),
+                            Some(Instant::now()),
+                            "no healthy parity-verified peer available".to_string(),
+                        )
                     } else {
                         (
                             DualNeonNodeRuntime::new(
-                                NeonNodeRole::Primary,
+                                NeonNodeRole::Backup,
                                 false,
                                 configured_cu_cap_hours(),
                                 configured_transfer_cap_gb(),
                             ),
-                            p_last_meta_probe,
+                            None,
+                            None,
+                            Some(Instant::now()),
+                            "no Neon peers discovered".to_string(),
                         )
                     }
-                } else {
-                    let (mut p_rt, _p_api_cfg, _p_meta_ok, p_suspended) = self
+                };
+
+            let (next_primary, meta_probe_ts) = if chosen_backup.status.is_eligible() {
+                if primary_cfg.configured
+                    && p_last_meta_probe
+                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(1800))
+                {
+                    let (p_rt, _, _, _) = self
                         .evaluate_node_metadata(
                             NeonNodeRole::Primary,
                             p_pooled,
@@ -1499,68 +1990,66 @@ impl DualNeonRouter {
                             p_pool,
                         )
                         .await;
-                    if p_rt.status.configured && !p_suspended {
-                        Self::probe_node_sql(&mut p_rt, p_suspended).await;
-                    }
                     (p_rt, Some(Instant::now()))
-                };
-                (
-                    next_primary,
-                    next_backup,
-                    b_meta_ok,
-                    NeonNodeRole::Backup,
-                    meta_probe_ts,
-                )
+                } else if primary_cfg.configured {
+                    (prev_primary, p_last_meta_probe)
+                } else {
+                    (
+                        DualNeonNodeRuntime::new(
+                            NeonNodeRole::Primary,
+                            false,
+                            configured_cu_cap_hours(),
+                            configured_transfer_cap_gb(),
+                        ),
+                        p_last_meta_probe,
+                    )
+                }
             } else {
-                let (
-                    (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
-                    (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended),
-                ) = tokio::join!(
-                    self.evaluate_node_metadata(
+                let (mut p_rt, _p_api_cfg, _p_meta_ok, p_suspended) = self
+                    .evaluate_node_metadata(
                         NeonNodeRole::Primary,
                         p_pooled,
                         p_unpooled,
                         p_auth_base,
                         p_auth_jwks,
                         p_pool,
-                    ),
-                    self.evaluate_node_metadata(
-                        NeonNodeRole::Backup,
-                        b_pooled,
-                        b_unpooled,
-                        b_auth_base,
-                        b_auth_jwks,
-                        b_pool,
-                    ),
-                );
-                let p_ok = if next_primary.status.configured && !p_suspended {
-                    Self::probe_node_sql(&mut next_primary, p_suspended).await
-                } else {
-                    false
-                };
-                if !p_ok && next_backup.status.configured && !b_suspended {
-                    Self::probe_node_sql(&mut next_backup, b_suspended).await;
+                    )
+                    .await;
+                if p_rt.status.configured && !p_suspended {
+                    if Self::probe_node_sql(&mut p_rt, p_suspended).await {
+                        let parity_ok = match p_rt.pooled_pool.as_ref() {
+                            Some(pool) => verify_sql_parity(pool).await,
+                            None => false,
+                        };
+                        if !parity_ok {
+                            p_rt.status.reachable = false;
+                        }
+                    }
                 }
-                let base_writer = select_boot_base_writer(
-                    has_initialized,
-                    prev_writer,
-                    &next_primary.status,
-                    p_api_cfg,
-                    p_meta_ok,
-                    &next_backup.status,
-                    b_meta_ok,
-                );
-                (
-                    next_primary,
-                    next_backup,
-                    b_meta_ok,
-                    base_writer,
-                    Some(Instant::now()),
-                )
+                (p_rt, Some(Instant::now()))
             };
 
-        let _ = b_meta_ok;
-        let decision = select_dual_neon_routing(
+            let base_writer = if chosen_backup.status.is_eligible() {
+                NeonNodeRole::Backup
+            } else if next_primary.status.is_eligible() {
+                NeonNodeRole::Primary
+            } else {
+                NeonNodeRole::Backup
+            };
+
+            (
+                next_primary,
+                chosen_backup,
+                chosen_id,
+                chosen_cfg,
+                next_reb_ts,
+                base_writer,
+                meta_probe_ts,
+                sel_reason,
+            )
+        };
+
+        let mut decision = select_dual_neon_routing(
             &next_primary.status,
             &next_backup.status,
             routing_base_writer,
@@ -1568,36 +2057,52 @@ impl DualNeonRouter {
             read_strategy,
             pin_override,
         );
+        if !selection_reason.is_empty() {
+            decision.reason = format!("{} | {}", selection_reason, decision.reason);
+        }
 
         let writer_switched = prev_writer != decision.active_writer;
         let next_writer = decision.active_writer;
         let reason_copy = decision.reason.clone();
         let backup_unpooled_for_guard = next_backup.unpooled_url.clone();
 
+        let next_peer_log = next_active_peer_id
+            .as_deref()
+            .unwrap_or("backup")
+            .to_string();
+        let source_switched = prev_active_peer_id != next_active_peer_id;
+
         {
             let mut guard = self.inner.state.write().await;
             guard.primary = next_primary;
             guard.backup = next_backup;
+            guard.active_peer_id = next_active_peer_id;
+            guard.active_peer_cfg = next_active_peer_cfg;
+            guard.last_rebalance_check = next_rebalance_check;
             guard.decision = decision;
             guard.last_checked = Some(Instant::now());
             guard.last_primary_meta_probe = next_primary_meta_probe;
         }
 
-        if writer_switched || (!has_initialized && next_writer == NeonNodeRole::Backup) {
+        if writer_switched
+            || source_switched
+            || (!has_initialized && next_writer == NeonNodeRole::Backup)
+        {
             eprintln!(
-                "[DualNeon] {} {}: {}",
+                "[DualNeon] {} {} ({}): {}",
                 if writer_switched {
                     format!(
                         "Switching active database writer {} ->",
                         prev_writer.as_str()
                     )
                 } else {
-                    "Initialized active database writer".to_string()
+                    "Active database writer".to_string()
                 },
                 next_writer.as_str(),
+                next_peer_log,
                 reason_copy
             );
-            if writer_switched {
+            if writer_switched || source_switched {
                 self.inner.writer_switch_notify.notify_waiters();
             }
             if next_writer == NeonNodeRole::Backup {
@@ -6092,6 +6597,7 @@ pub struct PoolSecretCandidate {
 
 fn pool_wrapping_key_bytes() -> [u8; 32] {
     let explicit = [
+        "EXO_POOL_KEY",
         "EXONOVEL_POOL_KEY",
         "DID_KEY_ENCRYPTION_SECRET",
         "ADMIN_SESSION_SECRET",

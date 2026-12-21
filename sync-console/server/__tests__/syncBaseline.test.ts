@@ -3256,16 +3256,25 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
     }
   });
 
-  it('encrypts secrets with EXONOVEL_POOL_KEY, supports repo/hub kinds, and triggers database recovery rearm callback', async () => {
+  it('encrypts secrets with EXO_POOL_KEY (and EXONOVEL_POOL_KEY fallback), supports repo/hub kinds, and triggers database recovery rearm callback', async () => {
     const providerPool = await import('../providerPool.ts');
     const typedNeonDb = await import('../neonDb.ts');
+    const prevExoPoolKey = process.env.EXO_POOL_KEY;
     const prevPoolKey = process.env.EXONOVEL_POOL_KEY;
     const prevDidKey = process.env.DID_KEY_ENCRYPTION_SECRET;
 
     try {
+      process.env.EXO_POOL_KEY = 'shared-cluster-exo-pool-key-primary';
       process.env.EXONOVEL_POOL_KEY = 'shared-cluster-pool-key-alpha';
       delete process.env.DID_KEY_ENCRYPTION_SECRET;
 
+      const primaryWrapped = providerPool.encryptPoolSecret('exo-secret-1111');
+      assert.ok(primaryWrapped.startsWith('enc:v1:'));
+      assert.equal(providerPool.decryptPoolSecret(primaryWrapped).secret, 'exo-secret-1111');
+
+      delete process.env.EXO_POOL_KEY;
+      // Verify legacy EXONOVEL_POOL_KEY cannot decrypt EXO_POOL_KEY ciphertext, while working as fallback.
+      assert.equal(providerPool.decryptPoolSecret(primaryWrapped).secret, null);
       const wrapped = providerPool.encryptPoolSecret('hub-secret-9999');
       assert.ok(wrapped.startsWith('enc:v1:'));
       const unwrapped = providerPool.decryptPoolSecret(wrapped);
@@ -3397,6 +3406,8 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
     } finally {
       typedNeonDb.__resetSyncBaselineTestState();
       providerPool.resetProviderPoolCache();
+      if (prevExoPoolKey === undefined) delete process.env.EXO_POOL_KEY;
+      else process.env.EXO_POOL_KEY = prevExoPoolKey;
       if (prevPoolKey === undefined) delete process.env.EXONOVEL_POOL_KEY;
       else process.env.EXONOVEL_POOL_KEY = prevPoolKey;
       if (prevDidKey === undefined) delete process.env.DID_KEY_ENCRYPTION_SECRET;

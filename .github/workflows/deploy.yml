@@ -406,8 +406,11 @@ jobs:
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_API_KEY_BACKUP: ${{ secrets.NEON_API_KEY_BACKUP }}
           NEON_EU_03: ${{ secrets.NEON_EU_03 }}
+          NEON_EU_04: ${{ secrets.NEON_EU_04 }}
           DATABASE_URL_BACKUP: ${{ secrets.DATABASE_URL_BACKUP }}
           DATABASE_URL_BACKUP_UNPOOLED: ${{ secrets.DATABASE_URL_BACKUP_UNPOOLED }}
+          EXO_POOL_KEY: ${{ secrets.EXO_POOL_KEY }}
+          EXO_POOL_DB_URL: ${{ secrets.EXO_POOL_DB_URL }}
           EXONOVEL_POOL_KEY: ${{ secrets.EXONOVEL_POOL_KEY }}
           EXONOVEL_HUB_TOKEN: ${{ secrets.EXONOVEL_HUB_TOKEN }}
           GITHUB_PAT: ${{ secrets.EXONOVEL_GITHUB_PAT }}
@@ -423,7 +426,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,NEON_EU_03,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXONOVEL_POOL_KEY,EXONOVEL_HUB_TOKEN,GITHUB_PAT,BREVO_SMTP_KEY,GEMINI_API_KEY,GOOGLE_OAUTH_CLIENT_SECRET,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
+          envs: DATABASE_URL,DATABASE_URL_UNPOOLED,NEON_API_KEY,NEON_API_KEY_BACKUP,NEON_EU_03,NEON_EU_04,DATABASE_URL_BACKUP,DATABASE_URL_BACKUP_UNPOOLED,EXO_POOL_KEY,EXO_POOL_DB_URL,EXONOVEL_POOL_KEY,EXONOVEL_HUB_TOKEN,GITHUB_PAT,BREVO_SMTP_KEY,GEMINI_API_KEY,GOOGLE_OAUTH_CLIENT_SECRET,EXONOVEL_GIT_SHA,UPGRADE_ECOSYSTEM,UPGRADE_TOOL_KEY,UPGRADE_TARGET_VERSION,REQUESTED_BY_DID
           script: |
             set -euo pipefail
             sudo mkdir -p /opt/exonovel
@@ -466,8 +469,11 @@ jobs:
             upsert_env_value "NEON_API_KEY" "${NEON_API_KEY:-}"
             upsert_env_value "NEON_API_KEY_BACKUP" "${NEON_API_KEY_BACKUP:-}"
             upsert_env_value "NEON_EU_03" "${NEON_EU_03:-}"
+            upsert_env_value "NEON_EU_04" "${NEON_EU_04:-}"
             upsert_env_value "DATABASE_URL_BACKUP" "${DATABASE_URL_BACKUP:-}"
             upsert_env_value "DATABASE_URL_BACKUP_UNPOOLED" "${DATABASE_URL_BACKUP_UNPOOLED:-}"
+            upsert_env_value "EXO_POOL_KEY" "${EXO_POOL_KEY:-}"
+            upsert_env_value "EXO_POOL_DB_URL" "${EXO_POOL_DB_URL:-}"
             upsert_env_value "EXONOVEL_POOL_KEY" "${EXONOVEL_POOL_KEY:-}"
             upsert_env_value "EXONOVEL_HUB_TOKEN" "${EXONOVEL_HUB_TOKEN:-}"
             upsert_env_value "GITHUB_PAT" "${GITHUB_PAT:-}"
@@ -478,8 +484,10 @@ jobs:
             upsert_env_value "EXONOVEL_GIT_SHA" "${EXONOVEL_GIT_SHA:-}"
             upsert_env_value "EXONOVEL_BUILD_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             sudo sed -i '/^NEON_FAILOVER_WATERMARK=/d' /opt/exonovel/env || true
-            upsert_env_value "EXONOVEL_ACTIVE_DB_NODE" "backup"
+            upsert_env_value "EXONOVEL_ACTIVE_DB_NODE" "auto"
             upsert_env_value "EXONOVEL_DB_READ_STRATEGY" "writer-first"
+            ensure_env_default "EXO_REBALANCE_INTERVAL_HOURS" "4"
+            ensure_env_default "EXO_REBALANCE_HYSTERESIS" "0.10"
             ensure_env_default "NEON_SYNC_PULSE_HOURS" "6"
             ensure_env_default "BREVO_SENDER_NOTES_EMAIL" "notes@exosystems.net"
             ensure_env_default "BREVO_SENDER_NOTES_NAME" "Notes from ExoNovel"

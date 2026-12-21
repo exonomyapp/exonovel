@@ -4312,7 +4312,8 @@ fn normalize_user_code(raw: &str) -> String {
 }
 
 fn device_csrf_secret() -> String {
-    first_env("EXONOVEL_POOL_KEY")
+    first_env("EXO_POOL_KEY")
+        .or_else(|| first_env("EXONOVEL_POOL_KEY"))
         .or_else(|| first_env("DID_KEY_ENCRYPTION_SECRET"))
         .or_else(|| first_env("ADMIN_SESSION_SECRET"))
         .unwrap_or_else(|| "exonovel-device-csrf-fallback".to_string())
@@ -4393,6 +4394,10 @@ async fn collect_sibling_bootstrap_bundle(
 
     let mut env_map = serde_json::Map::new();
     for var_name in [
+        "EXO_POOL_KEY",
+        "EXO_POOL_DB_URL",
+        "EXO_REBALANCE_INTERVAL_HOURS",
+        "EXO_REBALANCE_HYSTERESIS",
         "EXONOVEL_POOL_KEY",
         "DID_KEY_ENCRYPTION_SECRET",
         "ADMIN_EMAIL",
@@ -4406,7 +4411,6 @@ async fn collect_sibling_bootstrap_bundle(
         "DATABASE_MIGRATION_URL",
         "NEON_API_KEY",
         "NEON_API_KEY_BACKUP",
-        "NEON_EU_03",
         "NEON_PROJECT_ID",
         "NEON_PROJECT_ID_BACKUP",
         "NEON_BRANCH_NAME",
@@ -4448,6 +4452,12 @@ async fn collect_sibling_bootstrap_bundle(
             env_map.insert(var_name.to_string(), serde_json::Value::String(val));
         }
     }
+    for (k, v) in std::env::vars() {
+        let trimmed = v.trim();
+        if k.starts_with("NEON_EU_") && !trimmed.is_empty() && !env_map.contains_key(&k) {
+            env_map.insert(k, serde_json::Value::String(trimmed.to_string()));
+        }
+    }
     env_map.insert(
         "EXONOVEL_SESSION_AUTHOR".to_string(),
         serde_json::Value::String(author_email.to_string()),
@@ -4459,31 +4469,41 @@ async fn collect_sibling_bootstrap_bundle(
     pooled.extend(list_provider_pool_secrets(pool, "hub", None).await);
     pooled.extend(list_provider_pool_secrets(pool, "database", None).await);
     for entry in pooled {
-        let key_opt = match (entry.service_kind.as_str(), entry.provider.as_str()) {
-            ("repo", "github") => Some("GITHUB_PAT"),
-            ("hub", "exohub") => Some("EXONOVEL_HUB_TOKEN"),
+        let key_opt: Option<String> = match (entry.service_kind.as_str(), entry.provider.as_str()) {
+            ("repo", "github") => Some("GITHUB_PAT".to_string()),
+            ("hub", "exohub") => Some("EXONOVEL_HUB_TOKEN".to_string()),
+            ("database", "neon") if !entry.secret.starts_with("postgres") => {
+                let norm = entry.label.trim().to_ascii_lowercase();
+                if norm == "neon-eu-01" {
+                    Some("NEON_API_KEY".to_string())
+                } else if norm == "neon-eu-02" {
+                    Some("NEON_API_KEY_BACKUP".to_string())
+                } else if norm.starts_with("neon-eu-") {
+                    Some(norm.replace('-', "_").to_ascii_uppercase())
+                } else {
+                    None
+                }
+            }
             ("database", _)
                 if entry.secret.starts_with("postgres")
-                    && entry.label.to_ascii_lowercase().contains("backup") =>
+                    && (entry.label.eq_ignore_ascii_case("neon-eu-02")
+                        || entry.label.to_ascii_lowercase().contains("backup")) =>
             {
-                Some("DATABASE_URL_BACKUP")
+                Some("DATABASE_URL_BACKUP".to_string())
             }
-            ("inference", "opencode") => Some("OPENCODE_API_KEY"),
-            ("inference", "nvidia_nim") => Some("NVIDIA_NIM_API_KEY"),
-            ("inference", "openrouter") => Some("OPENROUTER_API_KEY"),
-            ("inference", "google_ai_studio") => Some("GEMINI_API_KEY"),
-            ("inference", "groq") => Some("GROQ_API_KEY"),
-            ("inference", "cerebras") => Some("CEREBRAS_API_KEY"),
-            ("inference", "mistral") => Some("MISTRAL_API_KEY"),
-            ("email", "brevo") => Some("BREVO_SMTP_KEY"),
+            ("inference", "opencode") => Some("OPENCODE_API_KEY".to_string()),
+            ("inference", "nvidia_nim") => Some("NVIDIA_NIM_API_KEY".to_string()),
+            ("inference", "openrouter") => Some("OPENROUTER_API_KEY".to_string()),
+            ("inference", "google_ai_studio") => Some("GEMINI_API_KEY".to_string()),
+            ("inference", "groq") => Some("GROQ_API_KEY".to_string()),
+            ("inference", "cerebras") => Some("CEREBRAS_API_KEY".to_string()),
+            ("inference", "mistral") => Some("MISTRAL_API_KEY".to_string()),
+            ("email", "brevo") => Some("BREVO_SMTP_KEY".to_string()),
             _ => None,
         };
         if let Some(env_key) = key_opt {
-            if !env_map.contains_key(env_key) {
-                env_map.insert(
-                    env_key.to_string(),
-                    serde_json::Value::String(entry.secret),
-                );
+            if !env_map.contains_key(&env_key) {
+                env_map.insert(env_key, serde_json::Value::String(entry.secret));
             }
         }
     }

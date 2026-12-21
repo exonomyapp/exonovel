@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   Activity,
+  AlertOctagon,
+  AlertTriangle,
   ArrowUpDown,
+  CheckCircle2,
   ChevronDown,
   Clock,
   Cpu,
@@ -9,6 +12,7 @@ import {
   HardDrive,
   KeyRound,
   Pause,
+  PauseCircle,
   Play,
   Plus,
   RefreshCw,
@@ -16,6 +20,7 @@ import {
   Server,
   Timer,
   Trash2,
+  WifiOff,
 } from 'lucide-react';
 import { readJsonSafe } from '../lib/safeJson';
 import { CollapsibleSectionCard, type IndexedDocPrefs } from './MemoryToolingPanel';
@@ -123,6 +128,61 @@ function formatTs(raw: string | null): string {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+function statusLabelText(status: PoolEntryStatus): string {
+  switch (status) {
+    case 'healthy':
+      return 'Healthy';
+    case 'rate_limited':
+      return 'Rate limited';
+    case 'exhausted':
+      return 'Exhausted';
+    case 'offline':
+      return 'Offline';
+    default:
+      return 'Disabled';
+  }
+}
+
+function renderStatusIcon(status: PoolEntryStatus) {
+  switch (status) {
+    case 'healthy':
+      return (
+        <CheckCircle2
+          className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+          aria-label="Healthy"
+        />
+      );
+    case 'rate_limited':
+      return (
+        <AlertTriangle
+          className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400"
+          aria-label="Rate limited"
+        />
+      );
+    case 'exhausted':
+      return (
+        <AlertOctagon
+          className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400"
+          aria-label="Exhausted"
+        />
+      );
+    case 'offline':
+      return (
+        <WifiOff
+          className="w-4 h-4 shrink-0 text-red-600 dark:text-red-400"
+          aria-label="Offline"
+        />
+      );
+    default:
+      return (
+        <PauseCircle
+          className="w-4 h-4 shrink-0 text-[#57534E] dark:text-[#9CA3AF]"
+          aria-label="Disabled"
+        />
+      );
+  }
 }
 
 function statusTextClass(status: PoolEntryStatus): string {
@@ -815,31 +875,29 @@ export function ProviderPoolPanel({
                     aria-expanded={expanded}
                     onClick={() => toggleEntryExpanded(entry.entryId)}
                     onKeyDown={(e) => handleRowKeyDown(e, () => toggleEntryExpanded(entry.entryId))}
-                    className="p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
+                    className="px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
                   >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                        <span className="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2] break-words">
-                          {entry.label}
-                        </span>
-                        <span className="text-xs font-mono text-[#57534E] dark:text-[#9CA3AF]">
-                          {entry.serviceKind} · {entry.provider}
-                          {entry.roleOrTier ? ` · ${entry.roleOrTier}` : ''}
-                        </span>
-                        <span className={`text-xs font-mono font-semibold uppercase ${statusTextClass(entry.status)}`}>
-                          {entry.status}
-                        </span>
-                        {pauseScope && paused && (
-                          <span className="text-[11px] font-mono text-[#57534E] dark:text-[#9CA3AF]">
-                            ({pauseScope})
-                          </span>
-                        )}
-                      </div>
+                    <div className="min-w-0 flex-1 flex items-center gap-3 overflow-x-auto whitespace-nowrap">
+                      <span
+                        className="inline-flex items-center shrink-0"
+                        title={
+                          pauseScope && paused
+                            ? `${statusLabelText(entry.status)} (${pauseScope})`
+                            : statusLabelText(entry.status)
+                        }
+                      >
+                        {renderStatusIcon(entry.status)}
+                      </span>
+                      <span className="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0">
+                        {entry.label}
+                      </span>
+                      <span className="text-xs font-mono text-[#57534E] dark:text-[#9CA3AF] shrink-0">
+                        {entry.serviceKind} · {entry.provider}
+                        {entry.roleOrTier ? ` · ${entry.roleOrTier}` : ''}
+                      </span>
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
-                        <span>priority {entry.priority}</span>
-                        <span>secret {entry.secretPreview || (entry.secretSource === 'none' ? 'keyless' : 'configured')}</span>
-                        <span>failures {entry.failureCount}</span>
+                      <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF] shrink-0 ml-auto">
+                        {entry.failureCount > 0 && <span>failures {entry.failureCount}</span>}
                         {(() => {
                           const meta = entry.metadata || {};
                           const nowMs = Date.now();
@@ -867,9 +925,6 @@ export function ProviderPoolPanel({
                             0.1,
                             (nextMonthStartMs - nowMs) / 86_400_000
                           );
-                          const resetDateLabel = new Date(nextMonthStartMs)
-                            .toISOString()
-                            .slice(0, 10);
 
                           const daysLeftColorClass = (daysRem: number): string => {
                             if (daysRem <= 0) return 'text-red-700 dark:text-red-300 font-semibold';
@@ -994,8 +1049,8 @@ export function ProviderPoolPanel({
                                   className="inline-flex items-center gap-1"
                                   title={
                                     hasComputeMeta
-                                      ? `Compute: ${(computeUsed / 3600).toFixed(2)} / ${(computeQuota / 3600).toFixed(0)} CU-hrs (resets ${resetDateLabel} UTC)`
-                                      : `Compute usage (resets ${resetDateLabel} UTC)`
+                                      ? `Compute: ${(computeUsed / 3600).toFixed(2)} / ${(computeQuota / 3600).toFixed(0)} CU-hrs`
+                                      : 'Compute usage'
                                   }
                                 >
                                   <Cpu
@@ -1018,7 +1073,7 @@ export function ProviderPoolPanel({
                                   {computeDaysLeft !== null && (
                                     <span
                                       className={daysLeftColorClass(computeDaysLeft)}
-                                      title={`Est. ${computeDaysLeft.toFixed(1)} days remaining at current burn rate (resets ${resetDateLabel} UTC, ${daysLeftInMonth.toFixed(1)}d left in month)`}
+                                      title={`Est. ${computeDaysLeft.toFixed(1)} days remaining (${daysLeftInMonth.toFixed(1)}d left in month)`}
                                     >
                                       {formatDaysLeft(computeDaysLeft)}
                                     </span>
@@ -1028,7 +1083,7 @@ export function ProviderPoolPanel({
                               {transferText && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title={`Monthly network transfer (resets ${resetDateLabel} UTC)`}
+                                  title="Monthly network transfer"
                                 >
                                   <ArrowUpDown
                                     className={`w-3.5 h-3.5 shrink-0 ${
@@ -1050,7 +1105,7 @@ export function ProviderPoolPanel({
                                   {transferDaysLeft !== null && (
                                     <span
                                       className={daysLeftColorClass(transferDaysLeft)}
-                                      title={`Est. ${transferDaysLeft.toFixed(1)} days remaining at current burn rate (resets ${resetDateLabel} UTC, ${daysLeftInMonth.toFixed(1)}d left in month)`}
+                                      title={`Est. ${transferDaysLeft.toFixed(1)} days remaining (${daysLeftInMonth.toFixed(1)}d left in month)`}
                                     >
                                       {formatDaysLeft(transferDaysLeft)}
                                     </span>
@@ -1060,7 +1115,7 @@ export function ProviderPoolPanel({
                               {activeTimeText && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title={`Active compute time this cycle: ${(activeTimeSec / 3600).toFixed(2)} hrs (resets ${resetDateLabel} UTC)`}
+                                  title={`Active compute time: ${(activeTimeSec / 3600).toFixed(2)} hrs`}
                                 >
                                   <Timer
                                     className="w-3.5 h-3.5 shrink-0 text-teal-600/70 dark:text-teal-400/70"
@@ -1093,7 +1148,6 @@ export function ProviderPoolPanel({
                           );
                         })()}
                         {entry.cooldownUntil && <span>cooldown until {formatTs(entry.cooldownUntil)}</span>}
-                        {entry.quotaResetAt && <span>resets {formatTs(entry.quotaResetAt)}</span>}
                         <span className="inline-flex items-center gap-1" title="Last used">
                           <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600/65 dark:text-amber-400/65" aria-hidden="true" />
                           <span>{formatTs(entry.lastUsedAt)}</span>
@@ -1199,7 +1253,19 @@ export function ProviderPoolPanel({
                     <div className="px-4 pb-4 pt-3 border-t border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4]/50 dark:bg-[#111317]/40 text-xs font-mono space-y-2 text-[#57534E] dark:text-[#9CA3AF]">
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                         <div>entryId: {entry.entryId}</div>
+                        <div>
+                          status:{' '}
+                          <span className={`font-semibold uppercase ${statusTextClass(entry.status)}`}>
+                            {entry.status}
+                          </span>
+                          {pauseScope && paused ? ` (${pauseScope})` : ''}
+                        </div>
+                        <div>priority: {entry.priority}</div>
+                        <div>
+                          secret: {entry.secretPreview || (entry.secretSource === 'none' ? 'keyless' : 'configured')}
+                        </div>
                         <div>source: {entry.secretSource}</div>
+                        <div>failures: {entry.failureCount}</div>
                         <div>lastSuccessAt: {formatTs(entry.lastSuccessAt)}</div>
                         <div>lastCheckedAt: {formatTs(entry.lastCheckedAt)}</div>
                         <div>nextProbeAt: {formatTs(entry.nextProbeAt)}</div>

@@ -62,7 +62,8 @@ npm run dev        # tsx server.ts (dev server with Vite middleware on port 3000
 Environment variable names used by Sync Console (set via server secrets / `.env`, never committed):
 - `GITHUB_PAT` — GitHub personal access token with repo push/PR access to the target repository
 - `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BASE_BRANCH`, `PRODUCTION_SITE_URL` — Optional repository and site overrides (owner/repo auto-detected from `.git/config` when unset)
-- `EXONOVEL_POOL_KEY` — Shared AES-256-GCM wrapping key for decrypting `sync_console.provider_pool` credentials across workspaces and production
+- `EXO_POOL_KEY` — Shared AES-256-GCM wrapping key across **Exosystems** apps and workspaces for decrypting `sync_console.provider_pool` credentials (falls back to legacy `EXONOVEL_POOL_KEY`)
+- `EXO_POOL_DB_URL` — Optional PostgreSQL URI targeting **ExoBackup** `exosystems_pool` as the canonical cross-app provider registry
 - `EXONOVEL_HUB_TOKEN` — Optional headless service credential for automated workspace onboarding via `/api/cms/sibling-bootstrap`
 - `DATABASE_URL_BACKUP` / `NEON_API_KEY_BACKUP` / `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credentials for `sync_console.*` persistence
 

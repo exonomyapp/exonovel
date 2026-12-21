@@ -144,6 +144,10 @@ function reloadWorkspaceEnv(): void {
 reloadWorkspaceEnv();
 
 const ALLOWED_BOOTSTRAP_ENV_KEYS = new Set<string>([
+  'EXO_POOL_KEY',
+  'EXO_POOL_DB_URL',
+  'EXO_REBALANCE_INTERVAL_HOURS',
+  'EXO_REBALANCE_HYSTERESIS',
   'EXONOVEL_POOL_KEY',
   'DID_KEY_ENCRYPTION_SECRET',
   'GITHUB_PAT',

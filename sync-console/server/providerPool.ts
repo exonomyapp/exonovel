@@ -65,13 +65,15 @@ export function resetProviderPoolCache(): void {
 
 function hasExplicitPoolWrappingKey(): boolean {
   return Boolean(
-    process.env.EXONOVEL_POOL_KEY?.trim() ||
+    process.env.EXO_POOL_KEY?.trim() ||
+      process.env.EXONOVEL_POOL_KEY?.trim() ||
       process.env.DID_KEY_ENCRYPTION_SECRET?.trim()
   );
 }
 
 function getPoolWrappingKey(): Buffer {
   const explicit =
+    process.env.EXO_POOL_KEY?.trim() ||
     process.env.EXONOVEL_POOL_KEY?.trim() ||
     process.env.DID_KEY_ENCRYPTION_SECRET?.trim() ||
     process.env.ADMIN_SESSION_SECRET?.trim() ||
@@ -1498,6 +1500,7 @@ export async function provisionSelfHostedOrManagedPeer(params: {
   }
 
   let localPoolTableReady = false;
+  let parityVerified = false;
   for (const dbName of dbNames) {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(dbName)) continue;
     let targetUrl = unpooledUrl;
@@ -1531,6 +1534,10 @@ export async function provisionSelfHostedOrManagedPeer(params: {
       `);
       if (dbName === 'exonovel') {
         localPoolTableReady = true;
+        const parityRes = await dbPool.query<{ ready: boolean }>(
+          `SELECT (to_regclass('public.user_profiles') IS NOT NULL AND to_regclass('public.works') IS NOT NULL AND to_regclass('public.adr_records') IS NOT NULL) AS ready`
+        );
+        parityVerified = Boolean(parityRes.rows[0]?.ready);
       }
       if (params.activeWriterUnpooledUrl) {
         let targetPeerDsn = params.activeWriterUnpooledUrl;
@@ -1570,6 +1577,8 @@ export async function provisionSelfHostedOrManagedPeer(params: {
     pgVersionNum,
     walLevel,
     databases: dbNames,
+    parityVerified,
+    backfillComplete: parityVerified,
   };
   try {
     entry = await upsertProviderPoolEntry({
