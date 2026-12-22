@@ -33,6 +33,7 @@ import {
   updateSyncConsoleUiPrefs,
 } from './githubSync.ts';
 import {
+  getActiveNeonProjectId,
   getDualNeonDiagnostics,
   getNeonPostgresVersion,
   getPeerReplRuntimeStatus,
@@ -1385,6 +1386,7 @@ async function startServer() {
         entries,
         events,
         peerRepl: getPeerReplRuntimeStatus(),
+        activeWriterProjectId: getActiveNeonProjectId(),
       });
     } catch (err) {
       const info = classifyPoolDbError(err);

@@ -1385,6 +1385,15 @@ function getOrCreateNodePool(role: NeonNodeRole, pooled: boolean): Pool | null {
   return pool;
 }
 
+export function getActiveNeonProjectId(): string | null {
+  return (
+    nodeBundles[currentActiveWriter].lastStatus?.projectId?.trim() ||
+    process.env.NEON_PROJECT_ID_BACKUP?.trim() ||
+    process.env.NEON_PROJECT_ID?.trim() ||
+    null
+  );
+}
+
 const routedLastUsedCache = new Map<string, number>();
 
 function touchRoutedNodeLastUsed(role: NeonNodeRole, pool: Pool): void {

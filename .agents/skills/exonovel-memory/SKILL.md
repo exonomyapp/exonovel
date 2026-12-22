@@ -121,6 +121,13 @@ When Sync Console (port 3000) is running, CLI sessions recover compacted context
   python3 scripts/memory/mem.py tool-upgrades --scan
   ```
 
+### 7. Mandatory Pre-Finish Gate (`verify_session_logged.py`)
+Before completing any task or pushing changes, run the pre-finish check so turns are never left unrecorded in DBOS:
+```bash
+python3 scripts/memory/verify_session_logged.py --author <session-account-email> --minutes 30
+```
+If it exits non-zero, record the missing `mem.py session-record` checkpoint (and any lessons via `mem.py record-lesson`) before sending the final reply.
+
 ## Boundaries
 
 - All binaries, Python virtualenvs, `.lbug` databases, `julia-1-onnx` ONNX weights, runtime bridge tokens (`dbos-bridge.json`), and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.

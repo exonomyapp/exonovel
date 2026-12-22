@@ -86,6 +86,7 @@ interface PoolResponse {
   entries: ProviderPoolEntryPublic[];
   events: ProviderPoolEventItem[];
   peerRepl: PeerReplRuntimeStatus;
+  activeWriterProjectId?: string | null;
 }
 
 interface ProviderPoolPanelProps {
@@ -502,6 +503,7 @@ export function ProviderPoolPanel({
   const [entries, setEntries] = useState<ProviderPoolEntryPublic[]>([]);
   const [events, setEvents] = useState<ProviderPoolEventItem[]>([]);
   const [peerRepl, setPeerRepl] = useState<PeerReplRuntimeStatus | null>(null);
+  const [activeWriterProjectId, setActiveWriterProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -690,6 +692,9 @@ export function ProviderPoolPanel({
       }
       setEntries(data.entries || []);
       setEvents(data.events || []);
+      if (typeof data.activeWriterProjectId === 'string' || data.activeWriterProjectId === null) {
+        setActiveWriterProjectId(data.activeWriterProjectId);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load provider pool.');
     } finally {
@@ -1286,12 +1291,35 @@ export function ProviderPoolPanel({
                     className="px-4 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
                   >
                     <div className="min-w-0 flex-1 flex items-center gap-2 overflow-x-auto whitespace-nowrap">
-                      <span
-                        className="inline-flex items-center shrink-0"
-                        title={categoryLabelText(entry.serviceKind)}
-                      >
-                        {renderCategoryIcon(entry.serviceKind)}
-                      </span>
+                      {(() => {
+                        const rowProjectId =
+                          typeof entry.metadata?.projectId === 'string'
+                            ? entry.metadata.projectId.trim()
+                            : '';
+                        const isActiveSelected =
+                          entry.serviceKind === 'database' &&
+                          Boolean(activeWriterProjectId) &&
+                          rowProjectId === activeWriterProjectId;
+                        if (isActiveSelected) {
+                          return (
+                            <span
+                              className="inline-flex items-center justify-center w-5 h-5 rounded bg-[#1D4ED8] dark:bg-[#2563EB] shrink-0"
+                              title="Selected active database for reads and writes (still sleeps automatically when idle)"
+                              aria-label="Selected active database"
+                            >
+                              <Database className="w-3.5 h-3.5 text-white" aria-hidden="true" />
+                            </span>
+                          );
+                        }
+                        return (
+                          <span
+                            className="inline-flex items-center shrink-0"
+                            title={categoryLabelText(entry.serviceKind)}
+                          >
+                            {renderCategoryIcon(entry.serviceKind)}
+                          </span>
+                        );
+                      })()}
                       <span
                         className="inline-flex items-center shrink-0"
                         title={
