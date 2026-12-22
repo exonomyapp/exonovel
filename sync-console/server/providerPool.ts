@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Pool, type QueryResult } from 'pg';
+import { Client as SshClient } from 'ssh2';
 import { getSyncNeonPool } from './neonDb.ts';
 
 export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth' | 'repo' | 'hub';
@@ -2181,28 +2182,258 @@ function parseProcMeminfo(raw: string): { ramUsedMb: number; ramTotalMb: number 
   return { ramUsedMb: usedMb, ramTotalMb: totalMb };
 }
 
+async function execSshCommand(params: {
+  host: string;
+  username: string;
+  privateKey: string;
+  command: string;
+  timeoutMs?: number;
+}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const conn = new SshClient();
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        conn.end();
+        reject(new Error('SSH stats request timed out.'));
+      }
+    }, params.timeoutMs ?? 12_000);
+
+    const finish = (err: Error | null, output?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conn.end();
+      if (err) reject(err);
+      else resolve(output ?? '');
+    };
+
+    conn.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    conn.on('ready', () => {
+      conn.exec(params.command, (err, stream) => {
+        if (err) {
+          finish(err);
+          return;
+        }
+        let stdout = '';
+        let stderr = '';
+        stream.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+        });
+        stream.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString('utf8');
+        });
+        stream.on('close', (code: number | null) => {
+          if (code && code !== 0 && !stdout.trim()) {
+            finish(new Error(stderr.trim() || `Remote command exited ${code}`));
+          } else {
+            finish(null, stdout);
+          }
+        });
+      });
+    });
+    conn.connect({
+      host: params.host,
+      port: 22,
+      username: params.username,
+      privateKey: params.privateKey,
+      readyTimeout: params.timeoutMs ?? 12_000,
+    });
+  });
+}
+
+function normalizePemKey(raw: string): string {
+  const unescaped = raw.trim().replace(/^['"]|['"]$/g, '').replace(/\\n/g, '\n');
+  if (unescaped.includes('\n')) return unescaped;
+  const match = unescaped.match(/^(-----BEGIN [A-Z0-9 ]+-----)([\s\S]+?)(-----END [A-Z0-9 ]+-----)$/);
+  if (!match) return unescaped;
+  const [, header, bodyRaw, footer] = match;
+  const body = bodyRaw.replace(/\s+/g, '');
+  const lines = body.match(/.{1,64}/g) || [body];
+  return `${header}\n${lines.join('\n')}\n${footer}\n`;
+}
+
+function parseSshHostFromEndpoint(endpointUrl: string | null): string | null {
+  if (!endpointUrl) return null;
+  try {
+    const parsed = new URL(endpointUrl);
+    return parsed.hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+async function collectSelfHostedStatsViaSsh(host: string, pemRaw: string): Promise<HostStatsSnapshot> {
+  const dbSqlB64 = Buffer.from(
+    `SELECT datname || '|' || pg_database_size(datname)::bigint FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname;`,
+    'utf8'
+  ).toString('base64');
+  const slotSqlB64 = Buffer.from(
+    `SELECT slot_name || '|' || slot_type || '|' || active::text || '|' || COALESCE(database, '') || '|' || COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint FROM pg_replication_slots ORDER BY slot_name;`,
+    'utf8'
+  ).toString('base64');
+  const srvSqlB64 = Buffer.from(
+    `SELECT (SELECT count(*)::int FROM pg_stat_activity) || '|' || current_setting('max_connections')::int || '|' || EXTRACT(EPOCH FROM (NOW() - pg_postmaster_start_time()))::bigint;`,
+    'utf8'
+  ).toString('base64');
+
+  const cmd = [
+    `echo "===MEM==="`,
+    `free -m | awk '/^Mem:/ {print $2"|"$3}'`,
+    `echo "===DISK==="`,
+    `df -BG / | awk 'NR==2 {gsub(/G/,"",$2); gsub(/G/,"",$3); gsub(/%/,"",$5); print $2"|"$3"|"$5}'`,
+    `echo "===DBS==="`,
+    `echo "${dbSqlB64}" | base64 -d | su - postgres -c "psql -At" 2>/dev/null || true`,
+    `echo "===SLOTS==="`,
+    `echo "${slotSqlB64}" | base64 -d | su - postgres -c "psql -At" 2>/dev/null || true`,
+    `echo "===SRV==="`,
+    `echo "${srvSqlB64}" | base64 -d | su - postgres -c "psql -At" 2>/dev/null || true`,
+  ].join('\n');
+
+  const out = await execSshCommand({
+    host,
+    username: 'root',
+    privateKey: normalizePemKey(pemRaw),
+    command: cmd,
+    timeoutMs: 12_000,
+  });
+
+  const sections: Record<string, string[]> = {};
+  let current = '';
+  for (const rawLine of out.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = line.match(/^===([A-Z]+)===$/);
+    if (m) {
+      current = m[1];
+      sections[current] = [];
+      continue;
+    }
+    if (current && line) {
+      sections[current].push(line);
+    }
+  }
+
+  let ramTotalMb: number | undefined;
+  let ramUsedMb: number | undefined;
+  const memLine = sections.MEM?.[0];
+  if (memLine) {
+    const [t, u] = memLine.split('|').map(Number);
+    if (Number.isFinite(t) && t > 0 && Number.isFinite(u) && u >= 0) {
+      ramTotalMb = t;
+      ramUsedMb = u;
+    }
+  }
+
+  let diskTotalGb: number | undefined;
+  let diskUsedGb: number | undefined;
+  let diskPct: number | undefined;
+  const diskLine = sections.DISK?.[0];
+  if (diskLine) {
+    const [t, u, p] = diskLine.split('|').map(Number);
+    if (Number.isFinite(t) && t > 0 && Number.isFinite(u) && u >= 0) {
+      diskTotalGb = t;
+      diskUsedGb = u;
+      if (Number.isFinite(p)) diskPct = p;
+    }
+  }
+
+  const databases: HostDatabaseSizeStat[] = (sections.DBS || [])
+    .map((line) => {
+      const [name, b] = line.split('|');
+      return name ? { name, bytes: Number(b) || 0 } : null;
+    })
+    .filter((d): d is HostDatabaseSizeStat => Boolean(d));
+
+  const replicationSlots: HostReplicationSlotStat[] = (sections.SLOTS || [])
+    .map((line) => {
+      const [name, type, activeStr, database, lag] = line.split('|');
+      return name
+        ? {
+            name,
+            type: type || 'logical',
+            active: activeStr === 't' || activeStr === 'true',
+            database: database || null,
+            lagBytes: Number(lag) || 0,
+          }
+        : null;
+    })
+    .filter((s): s is HostReplicationSlotStat => Boolean(s));
+
+  let connections: number | undefined;
+  let maxConnections: number | undefined;
+  let uptimeSec: number | undefined;
+  const srvLine = sections.SRV?.[0];
+  if (srvLine) {
+    const [c, mc, up] = srvLine.split('|').map(Number);
+    if (Number.isFinite(c)) connections = c;
+    if (Number.isFinite(mc)) maxConnections = mc;
+    if (Number.isFinite(up)) uptimeSec = up;
+  }
+
+  return {
+    collectedAt: new Date().toISOString(),
+    source: 'ssh',
+    ramUsedMb,
+    ramTotalMb,
+    diskUsedGb,
+    diskTotalGb,
+    diskPct,
+    connections,
+    maxConnections,
+    uptimeSec,
+    databases,
+    replicationSlots,
+  };
+}
+
 async function refreshExoBackupHostStats(
   db: Pool,
   updated: string[],
   errors: Array<{ entryId: string; error: string }>
 ): Promise<void> {
   const res = await db.query(
-    `SELECT entry_id, secret_ref, metadata FROM sync_console.provider_pool
+    `SELECT entry_id, secret_ref, endpoint_url, metadata FROM sync_console.provider_pool
      WHERE service_kind = 'database' AND provider IN ('postgresql', 'postgres_self_hosted') AND enabled = TRUE
      ORDER BY priority ASC, entry_id ASC`
   );
+  const alibabaPem = process.env.ALIBABA_PEM?.trim() || '';
+
   for (const row of res.rows) {
     const entryId = String(row.entry_id || '');
-    const dec = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
-    const dsn = dec.secret?.trim() || '';
-    if (!dsn || (!dsn.startsWith('postgres://') && !dsn.startsWith('postgresql://'))) {
-      // Self-hosted peer uses local/agent reporting rather than an embedded DSN
-      continue;
-    }
     const meta: Record<string, unknown> =
       row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
         ? { ...(row.metadata as Record<string, unknown>) }
         : {};
+    const dec = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
+    const dsn = dec.secret?.trim() || '';
+    const host = parseSshHostFromEndpoint(
+      typeof row.endpoint_url === 'string' ? row.endpoint_url : null
+    );
+
+    if ((!dsn || (!dsn.startsWith('postgres://') && !dsn.startsWith('postgresql://'))) && host && alibabaPem) {
+      try {
+        const hostStats = await collectSelfHostedStatsViaSsh(host, alibabaPem);
+        meta.hostStats = hostStats;
+        await db.query(
+          `UPDATE sync_console.provider_pool
+           SET metadata = $2::jsonb, last_checked_at = NOW(), updated_at = NOW()
+           WHERE entry_id = $1`,
+          [entryId, JSON.stringify(meta)]
+        );
+        updated.push(entryId);
+      } catch (err) {
+        errors.push({
+          entryId,
+          error: err instanceof Error ? err.message : 'Unable to fetch ExoBackup host stats via SSH.',
+        });
+      }
+      continue;
+    }
+
+    if (!dsn || (!dsn.startsWith('postgres://') && !dsn.startsWith('postgresql://'))) {
+      continue;
+    }
     const prevHostStats: Partial<HostStatsSnapshot> =
       meta.hostStats && typeof meta.hostStats === 'object' && !Array.isArray(meta.hostStats)
         ? (meta.hostStats as Partial<HostStatsSnapshot>)

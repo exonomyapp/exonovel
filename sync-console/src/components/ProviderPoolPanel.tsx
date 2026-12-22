@@ -98,8 +98,7 @@ interface ProviderPoolPanelProps {
   onPatchIndexedDocPrefs: (patch: Partial<IndexedDocPrefs>) => void;
 }
 
-const SERVICE_FILTERS: Array<{ id: 'all' | PoolServiceKind; label: string }> = [
-  { id: 'all', label: 'All Resources' },
+const SERVICE_FILTERS: Array<{ id: PoolServiceKind; label: string }> = [
   { id: 'database', label: 'Databases' },
   { id: 'inference', label: 'Inference' },
   { id: 'email', label: 'Email' },
@@ -511,11 +510,11 @@ export function ProviderPoolPanel({
   const [errorQuotaExceeded, setErrorQuotaExceeded] = useState<boolean>(false);
   const [showErrorDetail, setShowErrorDetail] = useState<boolean>(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
-  const [serviceFilter, setServiceFilter] = useState<'all' | PoolServiceKind>(() => {
+  const [serviceFilter, setServiceFilter] = useState<PoolServiceKind>(() => {
     const raw = indexedDocPrefs.poolServiceFilter;
-    return raw && ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(raw)
-      ? (raw as 'all' | PoolServiceKind)
-      : 'all';
+    return raw && ['database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(raw)
+      ? (raw as PoolServiceKind)
+      : 'database';
   });
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
   const [expandedEvents, setExpandedEvents] = useState<Record<number, boolean>>({});
@@ -560,9 +559,9 @@ export function ProviderPoolPanel({
     const rawFilter = indexedDocPrefs.poolServiceFilter;
     if (
       rawFilter &&
-      ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(rawFilter)
+      ['database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(rawFilter)
     ) {
-      setServiceFilter(rawFilter as 'all' | PoolServiceKind);
+      setServiceFilter(rawFilter as PoolServiceKind);
     }
   }, [
     uiPrefsLoaded,
@@ -660,7 +659,7 @@ export function ProviderPoolPanel({
     setErrorQuotaExceeded(false);
     setShowErrorDetail(false);
     try {
-      const qs = serviceFilter !== 'all' ? `?serviceKind=${encodeURIComponent(serviceFilter)}` : '';
+      const qs = `?serviceKind=${encodeURIComponent(serviceFilter)}`;
       const res = await fetch(`/api/admin/pool${qs}`, {
         credentials: 'include',
         headers: await authHeaders(false),
@@ -734,10 +733,11 @@ export function ProviderPoolPanel({
         setError(data.error || `Unable to refresh peer stats (HTTP ${res.status}).`);
         return;
       }
-      const errCount = data.errors?.length || 0;
-      setBannerMsg(
-        `Refreshed metadata for ${data.updated?.length || 0} Neon peer(s)${errCount > 0 ? ` (${errCount} error(s))` : ''}.`
-      );
+      if (data.errors?.length) {
+        setError(
+          data.errors.map((e) => `${e.entryId}: ${e.error}`).join(' · ')
+        );
+      }
       await loadPool();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to refresh peer stats.');
@@ -1133,22 +1133,11 @@ export function ProviderPoolPanel({
             type="button"
             onClick={() => void handleRefreshStats()}
             disabled={loading || busyAction !== null}
-            title="Fetch fresh usage, allowance, and awake/sleeping status for all enabled Neon databases (and any direct PostgreSQL host metrics) right now without waking sleeping Neon databases. Also runs automatically on the Stats cadence."
+            title="Fetch live usage and awake/sleeping status from Neon's management API (a separate control service that does not wake sleeping Postgres databases), collect ExoBackup host stats over SSH, and reload this list. Also runs automatically on the Stats cadence."
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'stats' ? 'animate-spin' : ''}`} />
-            <span>{busyAction === 'stats' ? 'Refreshing...' : 'Refresh Stats'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void loadPool()}
-            disabled={loading || busyAction !== null}
-            title="Reload this table from the active database to show the latest saved status and history. Does not contact providers or wake sleeping databases."
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'stats' || loading ? 'animate-spin' : ''}`} />
+            <span>{busyAction === 'stats' || loading ? 'Refreshing...' : 'Refresh'}</span>
           </button>
 
           <button
@@ -1313,6 +1302,43 @@ export function ProviderPoolPanel({
                       >
                         {renderStatusIcon(entry.status)}
                       </span>
+                      {entry.serviceKind === 'database' && (
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] px-1 py-0.5 text-[11px] font-mono tabular-nums shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                          title="Selection priority (lower number is picked first; click - to prefer this database or + to lower its priority)"
+                        >
+                          <button
+                            type="button"
+                            disabled={busyAction !== null || entry.priority <= 1}
+                            onClick={() =>
+                              void handlePriorityUpdate(entry.entryId, {
+                                priority: Math.max(1, entry.priority - 5),
+                              })
+                            }
+                            className="px-0.5 hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] disabled:opacity-40"
+                            aria-label={`Increase preference for ${entry.label}`}
+                          >
+                            -
+                          </button>
+                          <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                            P{entry.priority}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busyAction !== null || entry.priority >= 999}
+                            onClick={() =>
+                              void handlePriorityUpdate(entry.entryId, {
+                                priority: Math.min(999, entry.priority + 5),
+                              })
+                            }
+                            className="px-0.5 hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] disabled:opacity-40"
+                            aria-label={`Decrease preference for ${entry.label}`}
+                          >
+                            +
+                          </button>
+                        </span>
+                      )}
                       <span className="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0">
                         {entry.label}
                       </span>
@@ -1323,22 +1349,33 @@ export function ProviderPoolPanel({
                           typeof entry.metadata?.neonEndpointState === 'string'
                             ? entry.metadata.neonEndpointState.trim().toLowerCase()
                             : '';
-                        if (!rawState) return null;
-                        const isAwake = rawState === 'active';
+                        const isSelfHosted =
+                          entry.provider === 'postgresql' || entry.provider === 'postgres_self_hosted';
+                        const isAwake = isSelfHosted
+                          ? entry.status === 'healthy'
+                          : rawState === 'active';
+                        const lastUsedLabel = entry.lastUsedAt
+                          ? formatTs(entry.lastUsedAt)
+                          : 'none recorded yet';
+                        const tooltip = isSelfHosted
+                          ? `Always-on server. Last routed query: ${lastUsedLabel}.`
+                          : isAwake
+                            ? `Awake right now. Last routed query: ${lastUsedLabel}. Neon puts this database to sleep after ~5 minutes without traffic. Routed query time updates at most once every 5 minutes.`
+                            : `Asleep (idle) right now. Last routed query: ${lastUsedLabel}. Checking usage from Neon's management API does not wake it up; it wakes automatically when a real query arrives.`;
                         return (
                           <span
-                            className={`text-[11px] font-medium shrink-0 ${
-                              isAwake
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-[#57534E] dark:text-[#9CA3AF]'
-                            }`}
-                            title={
-                              isAwake
-                                ? 'This database is currently awake and ready for queries. Neon puts it back to sleep automatically after a few minutes without traffic to save monthly allowance.'
-                                : 'This database is currently asleep to save monthly compute allowance. Checking stats in this panel does not wake it up — it wakes automatically when a real query arrives.'
-                            }
+                            className="inline-flex items-center shrink-0"
+                            title={tooltip}
+                            aria-label={isAwake ? 'Awake' : 'Asleep'}
                           >
-                            {isAwake ? 'awake' : 'sleeping'}
+                            <Clock
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isAwake
+                                  ? 'text-sky-600 dark:text-sky-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                              aria-hidden="true"
+                            />
                           </span>
                         );
                       })()}
@@ -1548,7 +1585,7 @@ export function ProviderPoolPanel({
                                   className="inline-flex items-center gap-1"
                                   title={
                                     hasComputeMeta
-                                      ? `Monthly compute allowance: ${(computeUsed / 3600).toFixed(2)} of ${(computeQuota / 3600).toFixed(0)} CU-hours used (${computePct.toFixed(1)}%).${computeDaysLeft !== null ? ` At this cycle's pace, about ${computeDaysLeft.toFixed(1)} days remain (${daysLeftInMonth.toFixed(1)} days left in this calendar month).` : ''}`
+                                      ? `Monthly compute allowance: ${(computeUsed / 3600).toFixed(2)} of ${(computeQuota / 3600).toFixed(0)} CU-hours used (${computePct.toFixed(2)}%).${hasActiveTime ? ` Awake time this cycle: ${(activeTimeSec / 3600).toFixed(1)}h` : ''}${avgCu !== null ? ` at ${avgCu.toFixed(2)}x average server size (0.25x uses one quarter of a 1x server per hour).` : hasActiveTime ? '.' : ''}${computeDaysLeft !== null ? ` At this cycle's pace, about ${computeDaysLeft.toFixed(1)} days remain (${daysLeftInMonth.toFixed(1)} days left in this calendar month).` : ''}`
                                       : 'Monthly compute allowance used'
                                   }
                                 >
@@ -1570,10 +1607,7 @@ export function ProviderPoolPanel({
                                     {computePct.toFixed(1)}%
                                   </span>
                                   {computeDaysLeft !== null && (
-                                    <span
-                                      className={daysLeftColorClass(computeDaysLeft)}
-                                      title={`At the current pace, compute allowance lasts about ${computeDaysLeft.toFixed(1)} more days (${daysLeftInMonth.toFixed(1)} days left this month).`}
-                                    >
+                                    <span className={daysLeftColorClass(computeDaysLeft)}>
                                       {formatDaysLeft(computeDaysLeft)}
                                     </span>
                                   )}
@@ -1584,7 +1618,7 @@ export function ProviderPoolPanel({
                                   className="inline-flex items-center gap-1"
                                   title={
                                     hasTransferLimit
-                                      ? `Monthly data sent out: ${(transferBytes / 1e9).toFixed(2)} GB of ${(transferLimit / 1e9).toFixed(0)} GB used (${transferPct?.toFixed(0)}%).${transferDaysLeft !== null ? ` At this cycle's pace, about ${transferDaysLeft.toFixed(1)} days remain (${daysLeftInMonth.toFixed(1)} days left in this calendar month).` : ''}`
+                                      ? `Monthly data sent out: ${(transferBytes / 1e9).toFixed(2)} of ${(transferLimit / 1e9).toFixed(0)} GB used (${transferPct?.toFixed(1)}%).${transferDaysLeft !== null ? ` At this cycle's pace, about ${transferDaysLeft.toFixed(1)} days remain (${daysLeftInMonth.toFixed(1)} days left in this calendar month).` : ''}`
                                       : `Monthly data sent out: ${(transferBytes / 1e9).toFixed(2)} GB used.`
                                   }
                                 >
@@ -1603,30 +1637,12 @@ export function ProviderPoolPanel({
                                         : undefined
                                     }
                                   >
-                                    {transferText}
+                                    {transferPct !== null ? `${transferPct.toFixed(0)}%` : `${(transferBytes / 1e9).toFixed(2)} GB`}
                                   </span>
                                   {transferDaysLeft !== null && (
-                                    <span
-                                      className={daysLeftColorClass(transferDaysLeft)}
-                                      title={`At the current pace, monthly data transfer allowance lasts about ${transferDaysLeft.toFixed(1)} more days (${daysLeftInMonth.toFixed(1)} days left this month).`}
-                                    >
+                                    <span className={daysLeftColorClass(transferDaysLeft)}>
                                       {formatDaysLeft(transferDaysLeft)}
                                     </span>
-                                  )}
-                                </span>
-                              )}
-                              {activeTimeText && (
-                                <span
-                                  className="inline-flex items-center gap-1"
-                                  title={`Awake time this cycle: ${(activeTimeSec / 3600).toFixed(1)} hours.${avgCu !== null && hasComputeMeta ? ` Average server size: ${avgCu.toFixed(2)}x — this multiplier sets how fast allowance burns while awake (for example, 0.25x uses one quarter as much per hour as a standard 1x server). So ${(activeTimeSec / 3600).toFixed(1)}h at ${avgCu.toFixed(2)}x used ${(computeUsed / 3600).toFixed(2)} of ${(computeQuota / 3600).toFixed(0)} CU-hours.` : ''}`}
-                                >
-                                  <Timer
-                                    className="w-3.5 h-3.5 shrink-0 text-teal-600/70 dark:text-teal-400/70"
-                                    aria-hidden="true"
-                                  />
-                                  <span>{activeTimeText}</span>
-                                  {avgCu !== null && (
-                                    <span className="opacity-70">{avgCu.toFixed(2)}x</span>
                                   )}
                                 </span>
                               )}
@@ -1635,25 +1651,21 @@ export function ProviderPoolPanel({
                                   className="inline-flex items-center gap-1"
                                   title={
                                     storageDaysLeft !== null && storageSlopeMbPerDay !== null
-                                      ? `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). Measured growth: +${storageSlopeMbPerDay.toFixed(2)} MB/day across ${storageHistoryRaw.length} saved size readings (tiny numbers saved during stats refreshes, not backups). Leaves about ${storageDaysLeft.toFixed(1)} days before hitting the 512 MB limit.`
+                                      ? `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). Measured growth: +${storageSlopeMbPerDay.toFixed(2)} MB/day across ${storageHistoryRaw.length} saved size readings (tiny numbers saved during stats refreshes, not backups). Leaves about ${storageDaysLeft.toFixed(1)} days before reaching the 512 MB limit.`
                                       : storageSlopeMbPerDay !== null
-                                        ? `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). No net growth measured across ${storageHistoryRaw.length} saved size readings since ${formatTs(String(storageHistoryRaw[0].ts))}. A reading is just a tiny saved size number recorded during stats refreshes (not a backup).`
-                                        : `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). Growth forecast waits for at least two saved size readings taken more than an hour apart. A reading is just a tiny saved size number recorded automatically during stats refreshes (not a backup).`
+                                        ? `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). No net growth measured across ${storageHistoryRaw.length} saved size readings since ${formatTs(String(storageHistoryRaw[0].ts))}. A reading is just a tiny saved size number recorded during refreshes (not a backup).`
+                                        : `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). Growth forecast activates after two saved size readings taken more than an hour apart. A reading is just a tiny saved size number recorded during refreshes (not a backup).`
                                   }
                                 >
                                   <HardDrive
                                     className="w-3.5 h-3.5 shrink-0 text-emerald-600/70 dark:text-emerald-400/70"
                                     aria-hidden="true"
                                   />
-                                  <span>
-                                    {storageUsedMb.toFixed(0)} / {storageCapMb} MB
-                                  </span>
-                                  {storageDaysLeft !== null ? (
+                                  <span>{storagePctFull}%</span>
+                                  {storageDaysLeft !== null && (
                                     <span className={daysLeftColorClass(storageDaysLeft)}>
                                       {formatDaysLeft(storageDaysLeft)}
                                     </span>
-                                  ) : (
-                                    <span className="opacity-75">({storagePctFull}%)</span>
                                   )}
                                 </span>
                               )}
@@ -1746,55 +1758,13 @@ export function ProviderPoolPanel({
                             </>
                           );
                         })()}
-                        {entry.serviceKind === 'database' && (
-                          <span
-                            className="inline-flex items-center gap-1 rounded border border-[#E5E0D5] dark:border-[#262B36] px-1.5 py-0.5 text-[11px]"
-                            onClick={(e) => e.stopPropagation()}
-                            title="Selection priority (lower number is picked first; click - to prefer this database or + to lower its priority)"
-                          >
-                            <button
-                              type="button"
-                              disabled={busyAction !== null || entry.priority <= 1}
-                              onClick={() =>
-                                void handlePriorityUpdate(entry.entryId, {
-                                  priority: Math.max(1, entry.priority - 5),
-                                })
-                              }
-                              className="px-1 hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] disabled:opacity-40"
-                              aria-label={`Increase preference for ${entry.label}`}
-                            >
-                              -
-                            </button>
-                            <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
-                              P{entry.priority}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={busyAction !== null || entry.priority >= 999}
-                              onClick={() =>
-                                void handlePriorityUpdate(entry.entryId, {
-                                  priority: Math.min(999, entry.priority + 5),
-                                })
-                              }
-                              className="px-1 hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] disabled:opacity-40"
-                              aria-label={`Decrease preference for ${entry.label}`}
-                            >
-                              +
-                            </button>
-                          </span>
-                        )}
                         {entry.cooldownUntil && <span>cooldown until {formatTs(entry.cooldownUntil)}</span>}
-                        {(entry.serviceKind === 'database' || entry.lastUsedAt) && (
+                        {entry.serviceKind !== 'database' && entry.lastUsedAt && (
                           <span
-                            className="inline-flex items-center gap-1"
-                            title={
-                              entry.lastUsedAt
-                                ? `Last query routed to this database: ${formatTs(entry.lastUsedAt)}. Updates automatically when app reads or writes use this database (at most once every 5 minutes). Useful for spotting sleeping or idle databases that are still receiving traffic.`
-                                : 'No routed app queries recorded yet. Updates automatically when app reads or writes use this database (at most once every 5 minutes), so you can tell whether a sleeping database is truly unused.'
-                            }
+                            className="inline-flex items-center shrink-0"
+                            title={`Last used: ${formatTs(entry.lastUsedAt)}`}
                           >
                             <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600/65 dark:text-amber-400/65" aria-hidden="true" />
-                            <span>{entry.lastUsedAt ? formatTs(entry.lastUsedAt) : 'never'}</span>
                           </span>
                         )}
                       </div>

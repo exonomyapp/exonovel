@@ -22,6 +22,7 @@
     "@neon/env": "^2.1.7",
     "@tailwindcss/vite": "^4.3.3",
     "@types/pg": "^8.23.1",
+    "@types/ssh2": "^1.15.6",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
@@ -38,6 +39,7 @@
     "react-markdown": "^10.1.0",
     "rehype-slug": "^6.0.0",
     "remark-gfm": "^4.0.1",
+    "ssh2": "^2.0.0",
     "vite": "^8.3.0"
   },
   "devDependencies": {
