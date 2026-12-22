@@ -1455,9 +1455,9 @@ export function MemoryToolingPanel({
         }
         let toolLoadError: string | null = null;
         if (toolsRes.ok) {
-          const toolsPayload = await tryReadJsonSafe<ToolMonitorStatusPayload & { error?: string }>(
-            toolsRes
-          );
+          const toolsPayload = await tryReadJsonSafe<
+            ToolMonitorStatusPayload & { error?: string; hint?: string }
+          >(toolsRes);
           if (toolsPayload?.ok) {
             setToolUpgrades(Array.isArray(toolsPayload.tools) ? toolsPayload.tools : []);
             setToolProposals(
@@ -1465,17 +1465,33 @@ export function MemoryToolingPanel({
             );
             setToolLastScanAt(toolsPayload.lastScanAt || null);
           } else if (toolsPayload?.error) {
-            toolLoadError = toolsPayload.error;
+            toolLoadError = toolsPayload.hint
+              ? `${toolsPayload.error} ${toolsPayload.hint}`
+              : toolsPayload.error;
           }
         } else {
-          const errPayload = await tryReadJsonSafe<{ error?: string }>(toolsRes);
-          toolLoadError =
-            errPayload?.error || `Monitored tools request failed (HTTP ${toolsRes.status}).`;
+          const errPayload = await tryReadJsonSafe<{ error?: string; hint?: string }>(toolsRes);
+          const rawErr = errPayload?.error || '';
+          if (rawErr.toLowerCase().includes('blocked network')) {
+            toolLoadError =
+              'Monitored tool upgrades could not be loaded because the active database blocked this workspace\'s network access. Check network access rules or switch to an accessible peer in Provider & DB Pool.';
+          } else if (errPayload?.error) {
+            toolLoadError = errPayload.hint
+              ? `${errPayload.error} ${errPayload.hint}`
+              : errPayload.error;
+          } else {
+            toolLoadError = `Unable to load monitored tool upgrades right now (HTTP ${toolsRes.status}).`;
+          }
         }
         setError(toolLoadError);
       } catch (err) {
         if (!mountedRef.current) return;
-        setError(err instanceof Error ? err.message : 'Unable to load memory telemetry.');
+        const raw = err instanceof Error ? err.message : '';
+        setError(
+          raw && !raw.toLowerCase().includes('blocked network')
+            ? raw
+            : 'Unable to load memory telemetry because the active database connection is unavailable.'
+        );
       }
     },
     [authFetch, indexedDocPrefs.memSelectedCrate]

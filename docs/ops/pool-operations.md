@@ -13,10 +13,9 @@ Live operational reference for the cross-application database pool, runtime serv
 
 ## Current Database Peer Status
 
-- **Healthy / active**: `db-neon-eu-03` (`wild-bird-15214951`), encrypted API key stored in `exosystems_pool.sync_console.provider_pool`.
+- **Healthy / active**: `db-neon-eu-03` (`wild-bird-15214951`) and `db-neon-eu-04` (`proud-queen-68375779`, PostgreSQL 18, `aws-eu-central-1`, `enable_logical_replication = true`, databases `exonovel`, `exoflow`, `exofactory`, `neondb`), both stored as encrypted `enc:v1:` rows under `EXO_POOL_KEY` across `exosystems_pool`, `neon-eu-03`, and `neon-eu-04` so no extra AI Studio secret is required to display or route to either peer. `neon-eu-04` carries publication `exo_replication_rev` (`puballtables = true`), three burst-mode wake-relay subscriptions (`exofactory_from_exobackup_sub`, `exoflow_from_exobackup_sub`, `exonovel_from_exobackup_sub`, paired with ExoBackup slots `eb_exofactory_to_eu04`, `eb_exoflow_to_eu04`, `eb_exonovel_to_eu04`), and 81 armed `exo_emit_repl_wake` triggers. `neon-eu-03` carries one publication and 40 armed `exo_emit_repl_wake` triggers.
 - **Exhausted / quarantined**: `db-neon-eu-02` (`frosty-smoke-40063762`) — monthly transfer quota reached; remains registered for automatic recovery at billing-cycle reset. Free-tier plan rejects `suspend_timeout_seconds` changes (`HTTP 412`) and uses the fixed `300s` auto-suspend interval.
 - **Offline / quarantined**: `db-neon-eu-01` (`curly-pine-66858617`) — compute/quota depleted; remains registered for automatic recovery at billing-cycle reset.
-- **Pending credential (hidden from active list until key supplied)**: `db-neon-eu-04` (`proud-queen-68375779`) — registered with `secret_ref = 'env:NEON_EU_04'`; no stored Neon API key is currently present on coordinator, gateway, or application hosts, and `ensureSeededProviderPool()` skips seeding it when `NEON_EU_04` is empty.
 
 ## GitHub Actions Secret Inventory & Distribution Boundary
 

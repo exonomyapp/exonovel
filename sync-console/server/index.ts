@@ -1317,7 +1317,7 @@ async function startServer() {
     }
   });
 
-  function classifyPoolDbError(err: unknown): {
+  function classifyPoolDbError(err: unknown, subject = 'pool records'): {
     status: number;
     errorCode: 'DATABASE_QUOTA_EXCEEDED' | 'DATABASE_NETWORK_BLOCKED' | 'DATABASE_UNAVAILABLE';
     error: string;
@@ -1337,11 +1337,10 @@ async function startServer() {
       return {
         status: 503,
         errorCode: 'DATABASE_QUOTA_EXCEEDED',
-        error:
-          'The currently active database has paused connections because it reached its hosting plan usage limit.',
+        error: `Unable to load ${subject}: the currently active database paused connections after reaching its hosting plan usage limit.`,
         detail: raw,
         hint:
-          'Existing data remains safe. Onboard a healthy PostgreSQL 18+ peer below to resume immediately, wait for the monthly quota reset, or upgrade the hosting plan.',
+          'Existing data remains safe. Switch to or onboard a healthy PostgreSQL 18+ peer in Provider & DB Pool, wait for the monthly quota reset, or upgrade the hosting plan.',
         quotaExceeded: true,
       };
     }
@@ -1349,18 +1348,18 @@ async function startServer() {
       return {
         status: 503,
         errorCode: 'DATABASE_NETWORK_BLOCKED',
-        error: 'The currently active database blocked this connection based on network access rules.',
+        error: `Unable to load ${subject}: the currently active database blocked this workspace's connection based on network access rules.`,
         detail: raw,
-        hint: 'Check the database provider IP allowlist or onboard an accessible peer below.',
+        hint: 'Check the active database network access rules or switch to an accessible peer in Provider & DB Pool.',
         quotaExceeded: false,
       };
     }
     return {
       status: 503,
       errorCode: 'DATABASE_UNAVAILABLE',
-      error: 'Unable to reach the currently active database to load pool records.',
+      error: `Unable to reach the currently active database to load ${subject}.`,
       detail: raw,
-      hint: 'Verify database connectivity or onboard a healthy PostgreSQL 18+ peer below.',
+      hint: 'Verify database connectivity or switch to a healthy PostgreSQL 18+ peer in Provider & DB Pool.',
       quotaExceeded: false,
     };
   }
@@ -2021,9 +2020,10 @@ ORDER BY time_updated_ms DESC;`,
       res.setHeader('Cache-Control', 'no-store');
       res.json(status);
     } catch (err) {
-      res.status(500).json({
+      const info = classifyPoolDbError(err, 'monitored tool upgrades');
+      res.status(info.status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to load tool upgrade status.',
+        ...info,
       });
     }
   });
@@ -2042,9 +2042,10 @@ ORDER BY time_updated_ms DESC;`,
         workflowId: scanResult.workflowId,
       });
     } catch (err) {
-      res.status(500).json({
+      const info = classifyPoolDbError(err, 'tool release scan results');
+      res.status(info.status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Unable to scan tool releases and news.',
+        ...info,
       });
     }
   });
