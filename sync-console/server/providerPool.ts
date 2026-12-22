@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Pool, QueryResult } from 'pg';
+import { Pool, type QueryResult } from 'pg';
 import { getSyncNeonPool } from './neonDb.ts';
 
 export type PoolServiceKind = 'database' | 'inference' | 'email' | 'oauth' | 'repo' | 'hub';
@@ -2134,8 +2134,199 @@ export async function refreshAllNeonPoolStats(): Promise<{
     }
   }
 
+  await refreshExoBackupHostStats(db, updated, errors);
+
   resetProviderPoolCache();
   return { checked: res.rows.length, updated, errors };
+}
+
+export interface HostDatabaseSizeStat {
+  name: string;
+  bytes: number;
+}
+
+export interface HostReplicationSlotStat {
+  name: string;
+  type: string;
+  active: boolean;
+  database: string | null;
+  lagBytes: number;
+}
+
+export interface HostStatsSnapshot {
+  collectedAt: string;
+  source: 'pg' | 'ssh' | 'agent';
+  ramUsedMb?: number;
+  ramTotalMb?: number;
+  diskUsedGb?: number;
+  diskTotalGb?: number;
+  diskPct?: number;
+  connections?: number;
+  maxConnections?: number;
+  uptimeSec?: number;
+  databases?: HostDatabaseSizeStat[];
+  replicationSlots?: HostReplicationSlotStat[];
+}
+
+function parseProcMeminfo(raw: string): { ramUsedMb: number; ramTotalMb: number } | null {
+  const getKb = (key: string): number | null => {
+    const m = raw.match(new RegExp(`^${key}:\\s+(\\d+)\\s+kB`, 'm'));
+    return m ? Number(m[1]) : null;
+  };
+  const totalKb = getKb('MemTotal');
+  const availKb = getKb('MemAvailable');
+  if (totalKb === null || totalKb <= 0 || availKb === null) return null;
+  const totalMb = Math.round(totalKb / 1024);
+  const usedMb = Math.max(0, Math.round((totalKb - availKb) / 1024));
+  return { ramUsedMb: usedMb, ramTotalMb: totalMb };
+}
+
+async function refreshExoBackupHostStats(
+  db: Pool,
+  updated: string[],
+  errors: Array<{ entryId: string; error: string }>
+): Promise<void> {
+  const res = await db.query(
+    `SELECT entry_id, secret_ref, metadata FROM sync_console.provider_pool
+     WHERE service_kind = 'database' AND provider IN ('postgresql', 'postgres_self_hosted') AND enabled = TRUE
+     ORDER BY priority ASC, entry_id ASC`
+  );
+  for (const row of res.rows) {
+    const entryId = String(row.entry_id || '');
+    const dec = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
+    const dsn = dec.secret?.trim() || '';
+    if (!dsn || (!dsn.startsWith('postgres://') && !dsn.startsWith('postgresql://'))) {
+      // Self-hosted peer uses local/agent reporting rather than an embedded DSN
+      continue;
+    }
+    const meta: Record<string, unknown> =
+      row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? { ...(row.metadata as Record<string, unknown>) }
+        : {};
+    const prevHostStats: Partial<HostStatsSnapshot> =
+      meta.hostStats && typeof meta.hostStats === 'object' && !Array.isArray(meta.hostStats)
+        ? (meta.hostStats as Partial<HostStatsSnapshot>)
+        : {};
+
+    const pgPool = new Pool({
+      connectionString: dsn,
+      max: 1,
+      connectionTimeoutMillis: 8_000,
+      idleTimeoutMillis: 2_000,
+      ssl: dsn.includes('sslmode=disable') ? false : { rejectUnauthorized: false },
+    });
+    try {
+      const [dbSizesRes, slotsRes, srvRes] = await Promise.all([
+        pgPool.query(
+          `SELECT datname, pg_database_size(datname)::bigint AS bytes
+           FROM pg_database
+           WHERE NOT datistemplate AND datname <> 'postgres'
+           ORDER BY datname`
+        ),
+        pgPool
+          .query(
+            `SELECT slot_name, slot_type, active, database,
+                    COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint AS lag_bytes
+             FROM pg_replication_slots
+             ORDER BY slot_name`
+          )
+          .catch(() => ({ rows: [] as Record<string, unknown>[] })),
+        pgPool.query(
+          `SELECT (SELECT count(*)::int FROM pg_stat_activity) AS connections,
+                  current_setting('max_connections')::int AS max_connections,
+                  EXTRACT(EPOCH FROM (NOW() - pg_postmaster_start_time()))::bigint AS uptime_sec`
+        ),
+      ]);
+      let memParsed: { ramUsedMb: number; ramTotalMb: number } | null = null;
+      try {
+        const memRes = await pgPool.query(`SELECT pg_read_file('/proc/meminfo', 0, 1024) AS txt`);
+        const txt = typeof memRes.rows[0]?.txt === 'string' ? memRes.rows[0].txt : '';
+        memParsed = parseProcMeminfo(txt);
+      } catch {
+        memParsed = null;
+      }
+
+      const databases: HostDatabaseSizeStat[] = dbSizesRes.rows.map((r) => ({
+        name: String(r.datname),
+        bytes: Number(r.bytes) || 0,
+      }));
+      const replicationSlots: HostReplicationSlotStat[] = slotsRes.rows.map((r) => ({
+        name: String(r.slot_name),
+        type: String(r.slot_type || 'logical'),
+        active: Boolean(r.active),
+        database: typeof r.database === 'string' ? r.database : null,
+        lagBytes: Number(r.lag_bytes) || 0,
+      }));
+      const srv = srvRes.rows[0] || {};
+      const hostStats: HostStatsSnapshot = {
+        collectedAt: new Date().toISOString(),
+        source: 'pg',
+        ...(memParsed ?? {
+          ...(typeof prevHostStats.ramUsedMb === 'number' ? { ramUsedMb: prevHostStats.ramUsedMb } : {}),
+          ...(typeof prevHostStats.ramTotalMb === 'number' ? { ramTotalMb: prevHostStats.ramTotalMb } : {}),
+        }),
+        ...(typeof prevHostStats.diskUsedGb === 'number' ? { diskUsedGb: prevHostStats.diskUsedGb } : {}),
+        ...(typeof prevHostStats.diskTotalGb === 'number' ? { diskTotalGb: prevHostStats.diskTotalGb } : {}),
+        ...(typeof prevHostStats.diskPct === 'number' ? { diskPct: prevHostStats.diskPct } : {}),
+        connections: Number.isFinite(Number(srv.connections)) ? Number(srv.connections) : undefined,
+        maxConnections: Number.isFinite(Number(srv.max_connections))
+          ? Number(srv.max_connections)
+          : undefined,
+        uptimeSec: Number.isFinite(Number(srv.uptime_sec)) ? Number(srv.uptime_sec) : undefined,
+        databases,
+        replicationSlots,
+      };
+      meta.hostStats = hostStats;
+      await db.query(
+        `UPDATE sync_console.provider_pool
+         SET metadata = $2::jsonb, last_checked_at = NOW(), updated_at = NOW()
+         WHERE entry_id = $1`,
+        [entryId, JSON.stringify(meta)]
+      );
+      updated.push(entryId);
+    } catch (err) {
+      errors.push({
+        entryId,
+        error: err instanceof Error ? err.message : 'Unable to fetch PostgreSQL host stats.',
+      });
+    } finally {
+      await pgPool.end().catch(() => {});
+    }
+  }
+}
+
+export async function clearPoolEntryStorageHistory(
+  entryId: string
+): Promise<ProviderPoolEntryPublic | null> {
+  const db = await getSyncNeonPool();
+  if (!db) throw new Error('Active database unavailable.');
+  await ensureProviderPoolSchema(db);
+  const existingRes = await db.query(
+    `SELECT * FROM sync_console.provider_pool WHERE entry_id = $1`,
+    [entryId]
+  );
+  const existing = existingRes.rows[0];
+  if (!existing) return null;
+  const meta: Record<string, unknown> =
+    existing.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
+      ? { ...(existing.metadata as Record<string, unknown>) }
+      : {};
+  delete meta.storageHistory;
+  meta.storageBaselineResetAt = new Date().toISOString();
+  const res = await db.query(
+    `UPDATE sync_console.provider_pool
+     SET metadata = $2::jsonb, updated_at = NOW()
+     WHERE entry_id = $1
+     RETURNING *`,
+    [entryId, JSON.stringify(meta)]
+  );
+  resetProviderPoolCache();
+  await db.query(
+    `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, to_status, detail)
+     VALUES ($1, 'storage_history_cleared', $2, $3)`,
+    [entryId, String(existing.status || 'healthy'), 'Saved storage size readings cleared by operator']
+  );
+  return res.rows[0] ? rowToPublic(res.rows[0]) : null;
 }
 
 export interface RepoDomainInfo {

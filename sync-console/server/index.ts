@@ -57,6 +57,7 @@ import {
 } from './neonDb.ts';
 import {
   acquirePoolCredential,
+  clearPoolEntryStorageHistory,
   ensureRepoDomainSchema,
   listProviderPoolEntries,
   listProviderPoolEvents,
@@ -1600,6 +1601,32 @@ async function startServer() {
       res.status(info.status).json({ ok: false, ...info });
     }
   });
+
+  app.post(
+    '/api/admin/pool/entries/:entryId/clear-storage-history',
+    requireWorkspaceSession,
+    async (req, res) => {
+      const entryId =
+        typeof req.params?.entryId === 'string' ? decodeURIComponent(req.params.entryId) : '';
+      if (!entryId.trim()) {
+        res.status(400).json({ ok: false, error: 'Valid entryId is required.' });
+        return;
+      }
+      try {
+        const entry = await clearPoolEntryStorageHistory(entryId);
+        if (!entry) {
+          res.status(404).json({ ok: false, error: 'Pool entry not found.' });
+          return;
+        }
+        notifyWorkspaceChange('pool');
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: true, entry });
+      } catch (err) {
+        const info = classifyPoolDbError(err, 'storage growth readings');
+        res.status(info.status).json({ ok: false, ...info });
+      }
+    }
+  );
 
   app.patch('/api/admin/pool/:entryId/priority', requireWorkspaceSession, async (req, res) => {
     const entryId =

@@ -784,6 +784,40 @@ export function ProviderPoolPanel({
     }
   };
 
+  const handleClearStorageHistory = async (entryId: string) => {
+    setBusyAction(`clear-hist:${entryId}`);
+    setError(null);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(
+        `/api/admin/pool/entries/${encodeURIComponent(entryId)}/clear-storage-history`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: await authHeaders(true),
+          body: JSON.stringify({}),
+        }
+      );
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        setError(data.error || `Unable to clear saved storage readings (HTTP ${res.status}).`);
+        return;
+      }
+      setBannerMsg(
+        'Cleared saved storage size readings. The next stats refresh will start a fresh growth baseline.'
+      );
+      await loadPool();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to clear saved storage readings.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleProbeRecoveries = async () => {
     setBusyAction('probe');
     setError(null);
@@ -1073,7 +1107,10 @@ export function ProviderPoolPanel({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#57534E] dark:text-[#9CA3AF] mr-1">
+          <label
+            className="inline-flex items-center gap-1.5 text-[11px] text-[#57534E] dark:text-[#9CA3AF] mr-1"
+            title="How often usage, allowance, and awake/sleeping status refresh automatically without waking sleeping databases. Choose Manual to refresh only when you click Refresh Stats."
+          >
             <span>Stats cadence</span>
             <select
               value={statsRefreshMinutes}
@@ -1096,7 +1133,7 @@ export function ProviderPoolPanel({
             type="button"
             onClick={() => void handleRefreshStats()}
             disabled={loading || busyAction !== null}
-            title="Refresh metadata-only consumption stats for all enabled Neon peers (zero DB wakeup)"
+            title="Fetch fresh usage, allowance, and awake/sleeping status for all enabled Neon databases (and any direct PostgreSQL host metrics) right now without waking sleeping Neon databases. Also runs automatically on the Stats cadence."
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'stats' ? 'animate-spin' : ''}`} />
@@ -1107,6 +1144,7 @@ export function ProviderPoolPanel({
             type="button"
             onClick={() => void loadPool()}
             disabled={loading || busyAction !== null}
+            title="Reload this table from the active database to show the latest saved status and history. Does not contact providers or wake sleeping databases."
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1117,6 +1155,7 @@ export function ProviderPoolPanel({
             type="button"
             onClick={() => void handleProbeRecoveries()}
             disabled={busyAction !== null}
+            title="Test paused, rate-limited, or offline members right now to see if they have recovered. Runs automatically once a cooldown ends, so click only when you want to check early."
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -1127,6 +1166,7 @@ export function ProviderPoolPanel({
             type="button"
             onClick={() => void handlePulseSync()}
             disabled={busyAction !== null}
+            title="Push and pull recent changes across active database peers right now. Sync normally runs automatically whenever data changes, so click only if a peer appears behind."
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1D4ED8] text-white hover:bg-[#1E40AF] transition-colors disabled:opacity-50"
           >
             <Activity className="w-3.5 h-3.5" />
@@ -1254,7 +1294,7 @@ export function ProviderPoolPanel({
                     aria-expanded={expanded}
                     onClick={() => toggleEntryExpanded(entry.entryId)}
                     onKeyDown={(e) => handleRowKeyDown(e, () => toggleEntryExpanded(entry.entryId))}
-                    className="px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
+                    className="px-4 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-[#FAF8F4]/70 dark:hover:bg-[#111317]/50 focus:outline-none focus-visible:bg-[#FAF8F4] dark:focus-visible:bg-[#111317]/70"
                   >
                     <div className="min-w-0 flex-1 flex items-center gap-2 overflow-x-auto whitespace-nowrap">
                       <span
@@ -1277,9 +1317,42 @@ export function ProviderPoolPanel({
                         {entry.label}
                       </span>
                       {renderBrandIcon(entry.provider)}
+                      {(() => {
+                        if (entry.serviceKind !== 'database') return null;
+                        const rawState =
+                          typeof entry.metadata?.neonEndpointState === 'string'
+                            ? entry.metadata.neonEndpointState.trim().toLowerCase()
+                            : '';
+                        if (!rawState) return null;
+                        const isAwake = rawState === 'active';
+                        return (
+                          <span
+                            className={`text-[11px] font-medium shrink-0 ${
+                              isAwake
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-[#57534E] dark:text-[#9CA3AF]'
+                            }`}
+                            title={
+                              isAwake
+                                ? 'This database is currently awake and ready for queries. Neon puts it back to sleep automatically after a few minutes without traffic to save monthly allowance.'
+                                : 'This database is currently asleep to save monthly compute allowance. Checking stats in this panel does not wake it up — it wakes automatically when a real query arrives.'
+                            }
+                          >
+                            {isAwake ? 'awake' : 'sleeping'}
+                          </span>
+                        );
+                      })()}
 
                       <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF] shrink-0 ml-auto">
-                        {entry.failureCount > 0 && <span>failures {entry.failureCount}</span>}
+                        {entry.failureCount > 0 && (
+                          <span
+                            className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400"
+                            title={`${entry.failureCount} recent connection error${entry.failureCount === 1 ? '' : 's'}. Expand this row to read the latest error message.`}
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{entry.failureCount}</span>
+                          </span>
+                        )}
                         {(() => {
                           const meta = entry.metadata || {};
                           const nowMs = Date.now();
@@ -1404,27 +1477,54 @@ export function ProviderPoolPanel({
                               ? `${(primarySizeBytes / 1e9).toFixed(2)} GB`
                               : `${(primarySizeBytes / 1e6).toFixed(0)} MB`
                             : null;
-                          const storageCapBytes = 0.5 * 1024 * 1024 * 1024;
+                          const storageCapBytes = 512 * 1024 * 1024;
+                          const storageCapMb = 512;
+                          const storageUsedMb = hasSize ? primarySizeBytes / (1024 * 1024) : null;
+                          const storagePctFull =
+                            storageUsedMb !== null
+                              ? Math.min(999, Math.round((storageUsedMb / storageCapMb) * 100))
+                              : null;
                           const storageHistoryRaw = Array.isArray(meta.storageHistory)
                             ? (meta.storageHistory as Array<{ ts?: unknown; bytes?: unknown }>).filter(
                                 (pt) => typeof pt?.ts === 'string' && Number.isFinite(Number(pt?.bytes))
                               )
                             : [];
-                          const storageDaysLeft = (() => {
+                          const storageSlopeMbPerDay = (() => {
                             if (entry.provider !== 'neon' || storageHistoryRaw.length < 2) return null;
                             const first = storageHistoryRaw[0];
                             const last = storageHistoryRaw[storageHistoryRaw.length - 1];
                             const dtDays =
                               (Date.parse(String(last.ts)) - Date.parse(String(first.ts))) / 86_400_000;
                             if (!Number.isFinite(dtDays) || dtDays < 0.05) return null;
-                            const deltaBytes = Number(last.bytes) - Number(first.bytes);
-                            if (deltaBytes <= 0) return null;
-                            const remaining = Math.max(0, storageCapBytes - Number(last.bytes));
-                            return remaining / (deltaBytes / dtDays);
+                            const deltaMb = (Number(last.bytes) - Number(first.bytes)) / (1024 * 1024);
+                            return deltaMb / dtDays;
+                          })();
+                          const storageDaysLeft = (() => {
+                            if (storageSlopeMbPerDay === null || storageSlopeMbPerDay <= 0) return null;
+                            const last = storageHistoryRaw[storageHistoryRaw.length - 1];
+                            const remainingMb = Math.max(0, storageCapMb - Number(last.bytes) / (1024 * 1024));
+                            return remainingMb / storageSlopeMbPerDay;
                           })();
                           const avgCu =
                             hasActiveTime && activeTimeSec > 0 && hasComputeMeta && computeUsed > 0
                               ? computeUsed / activeTimeSec
+                              : null;
+
+                          const hostStats =
+                            (entry.provider === 'postgresql' || entry.provider === 'postgres_self_hosted') &&
+                            meta.hostStats &&
+                            typeof meta.hostStats === 'object' &&
+                            !Array.isArray(meta.hostStats)
+                              ? (meta.hostStats as {
+                                  collectedAt?: string;
+                                  ramUsedMb?: number;
+                                  ramTotalMb?: number;
+                                  diskUsedGb?: number;
+                                  diskTotalGb?: number;
+                                  diskPct?: number;
+                                  databases?: Array<{ name?: string; bytes?: number }>;
+                                  replicationSlots?: Array<{ name?: string; active?: boolean; lagBytes?: number }>;
+                                })
                               : null;
 
                           const isExhausted = entry.status === 'exhausted';
@@ -1448,8 +1548,8 @@ export function ProviderPoolPanel({
                                   className="inline-flex items-center gap-1"
                                   title={
                                     hasComputeMeta
-                                      ? `Compute: ${(computeUsed / 3600).toFixed(2)} / ${(computeQuota / 3600).toFixed(0)} CU-hrs`
-                                      : 'Compute usage'
+                                      ? `Monthly compute allowance: ${(computeUsed / 3600).toFixed(2)} of ${(computeQuota / 3600).toFixed(0)} CU-hours used (${computePct.toFixed(1)}%).${computeDaysLeft !== null ? ` At this cycle's pace, about ${computeDaysLeft.toFixed(1)} days remain (${daysLeftInMonth.toFixed(1)} days left in this calendar month).` : ''}`
+                                      : 'Monthly compute allowance used'
                                   }
                                 >
                                   <Cpu
@@ -1472,7 +1572,7 @@ export function ProviderPoolPanel({
                                   {computeDaysLeft !== null && (
                                     <span
                                       className={daysLeftColorClass(computeDaysLeft)}
-                                      title={`Est. ${computeDaysLeft.toFixed(1)} days remaining (${daysLeftInMonth.toFixed(1)}d left in month)`}
+                                      title={`At the current pace, compute allowance lasts about ${computeDaysLeft.toFixed(1)} more days (${daysLeftInMonth.toFixed(1)} days left this month).`}
                                     >
                                       {formatDaysLeft(computeDaysLeft)}
                                     </span>
@@ -1482,7 +1582,11 @@ export function ProviderPoolPanel({
                               {transferText && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title="Monthly network transfer"
+                                  title={
+                                    hasTransferLimit
+                                      ? `Monthly data sent out: ${(transferBytes / 1e9).toFixed(2)} GB of ${(transferLimit / 1e9).toFixed(0)} GB used (${transferPct?.toFixed(0)}%).${transferDaysLeft !== null ? ` At this cycle's pace, about ${transferDaysLeft.toFixed(1)} days remain (${daysLeftInMonth.toFixed(1)} days left in this calendar month).` : ''}`
+                                      : `Monthly data sent out: ${(transferBytes / 1e9).toFixed(2)} GB used.`
+                                  }
                                 >
                                   <ArrowUpDown
                                     className={`w-3.5 h-3.5 shrink-0 ${
@@ -1504,7 +1608,7 @@ export function ProviderPoolPanel({
                                   {transferDaysLeft !== null && (
                                     <span
                                       className={daysLeftColorClass(transferDaysLeft)}
-                                      title={`Est. ${transferDaysLeft.toFixed(1)} days remaining (${daysLeftInMonth.toFixed(1)}d left in month)`}
+                                      title={`At the current pace, monthly data transfer allowance lasts about ${transferDaysLeft.toFixed(1)} more days (${daysLeftInMonth.toFixed(1)} days left this month).`}
                                     >
                                       {formatDaysLeft(transferDaysLeft)}
                                     </span>
@@ -1514,7 +1618,7 @@ export function ProviderPoolPanel({
                               {activeTimeText && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title={`Active wall-clock time: ${(activeTimeSec / 3600).toFixed(2)} hrs${avgCu !== null ? ` · avg size ${avgCu.toFixed(2)} CU (compute ÷ active)` : ''}`}
+                                  title={`Awake time this cycle: ${(activeTimeSec / 3600).toFixed(1)} hours.${avgCu !== null && hasComputeMeta ? ` Average server size: ${avgCu.toFixed(2)}x — this multiplier sets how fast allowance burns while awake (for example, 0.25x uses one quarter as much per hour as a standard 1x server). So ${(activeTimeSec / 3600).toFixed(1)}h at ${avgCu.toFixed(2)}x used ${(computeUsed / 3600).toFixed(2)} of ${(computeQuota / 3600).toFixed(0)} CU-hours.` : ''}`}
                                 >
                                   <Timer
                                     className="w-3.5 h-3.5 shrink-0 text-teal-600/70 dark:text-teal-400/70"
@@ -1522,39 +1626,123 @@ export function ProviderPoolPanel({
                                   />
                                   <span>{activeTimeText}</span>
                                   {avgCu !== null && (
-                                    <span className="opacity-70">{avgCu.toFixed(2)}CU</span>
+                                    <span className="opacity-70">{avgCu.toFixed(2)}x</span>
                                   )}
                                 </span>
                               )}
-                              {sizeText && (
+                              {entry.provider === 'neon' && storageUsedMb !== null && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title={`Database size (${Number.isFinite(logicalSizeBytes) && logicalSizeBytes > 0 ? 'logical' : Number.isFinite(syntheticStorageBytes) && syntheticStorageBytes > 0 ? 'synthetic' : 'written'})`}
+                                  title={
+                                    storageDaysLeft !== null && storageSlopeMbPerDay !== null
+                                      ? `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). Measured growth: +${storageSlopeMbPerDay.toFixed(2)} MB/day across ${storageHistoryRaw.length} saved size readings (tiny numbers saved during stats refreshes, not backups). Leaves about ${storageDaysLeft.toFixed(1)} days before hitting the 512 MB limit.`
+                                      : storageSlopeMbPerDay !== null
+                                        ? `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). No net growth measured across ${storageHistoryRaw.length} saved size readings since ${formatTs(String(storageHistoryRaw[0].ts))}. A reading is just a tiny saved size number recorded during stats refreshes (not a backup).`
+                                        : `Storage used: ${storageUsedMb.toFixed(0)} of ${storageCapMb} MB (${storagePctFull}% full). Growth forecast waits for at least two saved size readings taken more than an hour apart. A reading is just a tiny saved size number recorded automatically during stats refreshes (not a backup).`
+                                  }
+                                >
+                                  <HardDrive
+                                    className="w-3.5 h-3.5 shrink-0 text-emerald-600/70 dark:text-emerald-400/70"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    {storageUsedMb.toFixed(0)} / {storageCapMb} MB
+                                  </span>
+                                  {storageDaysLeft !== null ? (
+                                    <span className={daysLeftColorClass(storageDaysLeft)}>
+                                      {formatDaysLeft(storageDaysLeft)}
+                                    </span>
+                                  ) : (
+                                    <span className="opacity-75">({storagePctFull}%)</span>
+                                  )}
+                                </span>
+                              )}
+                              {entry.provider !== 'neon' && sizeText && !hostStats && (
+                                <span
+                                  className="inline-flex items-center gap-1"
+                                  title="Current database storage size"
                                 >
                                   <HardDrive
                                     className="w-3.5 h-3.5 shrink-0 text-emerald-600/70 dark:text-emerald-400/70"
                                     aria-hidden="true"
                                   />
                                   <span>{sizeText}</span>
-                                  {entry.provider === 'neon' && (
-                                    storageDaysLeft !== null ? (
-                                      <span
-                                        className={daysLeftColorClass(storageDaysLeft)}
-                                        title={`Est. ${storageDaysLeft.toFixed(1)} days until 0.5 GB free-tier cap based on organic growth history`}
-                                      >
-                                        {formatDaysLeft(storageDaysLeft)}
-                                      </span>
-                                    ) : (
-                                      <span
-                                        className="text-emerald-700/80 dark:text-emerald-400/80"
-                                        title="Baseline storage only — organic growth forecast activates after ≥2 spaced snapshots show growth"
-                                      >
-                                        stable
-                                      </span>
-                                    )
-                                  )}
                                 </span>
                               )}
+                              {(entry.provider === 'postgresql' || entry.provider === 'postgres_self_hosted') &&
+                                (hostStats ? (
+                                  <>
+                                    {typeof hostStats.ramUsedMb === 'number' &&
+                                      typeof hostStats.ramTotalMb === 'number' &&
+                                      hostStats.ramTotalMb > 0 && (
+                                        <span
+                                          className="inline-flex items-center gap-1"
+                                          title={`Server memory in use: ${hostStats.ramUsedMb} of ${hostStats.ramTotalMb} MB (${Math.round((hostStats.ramUsedMb / hostStats.ramTotalMb) * 100)}%).`}
+                                        >
+                                          <Cpu className="w-3.5 h-3.5 shrink-0 text-sky-600/70 dark:text-sky-400/70" aria-hidden="true" />
+                                          <span>
+                                            {(hostStats.ramUsedMb / 1024).toFixed(1)} / {(hostStats.ramTotalMb / 1024).toFixed(1)} GB RAM
+                                          </span>
+                                        </span>
+                                      )}
+                                    {typeof hostStats.diskUsedGb === 'number' &&
+                                      typeof hostStats.diskTotalGb === 'number' &&
+                                      hostStats.diskTotalGb > 0 && (
+                                        <span
+                                          className="inline-flex items-center gap-1"
+                                          title={`Server disk space in use: ${hostStats.diskUsedGb.toFixed(1)} of ${hostStats.diskTotalGb.toFixed(0)} GB (${hostStats.diskPct ?? Math.round((hostStats.diskUsedGb / hostStats.diskTotalGb) * 100)}%).`}
+                                        >
+                                          <HardDrive className="w-3.5 h-3.5 shrink-0 text-emerald-600/70 dark:text-emerald-400/70" aria-hidden="true" />
+                                          <span>
+                                            {hostStats.diskUsedGb.toFixed(1)} / {hostStats.diskTotalGb.toFixed(0)} GB
+                                          </span>
+                                        </span>
+                                      )}
+                                    {Array.isArray(hostStats.databases) && hostStats.databases.length > 0 && (() => {
+                                      const totalMb =
+                                        hostStats.databases.reduce((sum, d) => sum + (Number(d.bytes) || 0), 0) /
+                                        (1024 * 1024);
+                                      const breakdown = hostStats.databases
+                                        .map((d) => `${d.name}: ${((Number(d.bytes) || 0) / (1024 * 1024)).toFixed(1)} MB`)
+                                        .join('\n');
+                                      return (
+                                        <span
+                                          className="inline-flex items-center gap-1"
+                                          title={`Databases on this server:\n${breakdown}`}
+                                        >
+                                          <Database className="w-3.5 h-3.5 shrink-0 text-teal-600/70 dark:text-teal-400/70" aria-hidden="true" />
+                                          <span>
+                                            {hostStats.databases.length} DBs · {totalMb.toFixed(0)} MB
+                                          </span>
+                                        </span>
+                                      );
+                                    })()}
+                                    {Array.isArray(hostStats.replicationSlots) && hostStats.replicationSlots.length > 0 && (() => {
+                                      const activeSlots = hostStats.replicationSlots.filter((s) => s.active).length;
+                                      const slotList = hostStats.replicationSlots
+                                        .map((s) => `${s.name}: ${s.active ? 'active' : 'waiting'}`)
+                                        .join('\n');
+                                      return (
+                                        <span
+                                          className="inline-flex items-center gap-1"
+                                          title={`Replication sync slots:\n${slotList}`}
+                                        >
+                                          <ArrowUpDown className="w-3.5 h-3.5 shrink-0 text-violet-600/70 dark:text-violet-400/70" aria-hidden="true" />
+                                          <span>
+                                            {activeSlots}/{hostStats.replicationSlots.length} slots
+                                          </span>
+                                        </span>
+                                      );
+                                    })()}
+                                  </>
+                                ) : (
+                                  <span
+                                    className="text-[11px] opacity-70"
+                                    title="RAM, disk, database sizes, and sync slot readings appear here once this server reports host metrics or exposes a direct PostgreSQL connection string."
+                                  >
+                                    Host stats pending
+                                  </span>
+                                ))}
                             </>
                           );
                         })()}
@@ -1562,7 +1750,7 @@ export function ProviderPoolPanel({
                           <span
                             className="inline-flex items-center gap-1 rounded border border-[#E5E0D5] dark:border-[#262B36] px-1.5 py-0.5 text-[11px]"
                             onClick={(e) => e.stopPropagation()}
-                            title="Selection priority (lower = preferred)"
+                            title="Selection priority (lower number is picked first; click - to prefer this database or + to lower its priority)"
                           >
                             <button
                               type="button"
@@ -1596,10 +1784,17 @@ export function ProviderPoolPanel({
                           </span>
                         )}
                         {entry.cooldownUntil && <span>cooldown until {formatTs(entry.cooldownUntil)}</span>}
-                        {entry.lastUsedAt && (
-                          <span className="inline-flex items-center gap-1" title="Last active routing use">
+                        {(entry.serviceKind === 'database' || entry.lastUsedAt) && (
+                          <span
+                            className="inline-flex items-center gap-1"
+                            title={
+                              entry.lastUsedAt
+                                ? `Last query routed to this database: ${formatTs(entry.lastUsedAt)}. Updates automatically when app reads or writes use this database (at most once every 5 minutes). Useful for spotting sleeping or idle databases that are still receiving traffic.`
+                                : 'No routed app queries recorded yet. Updates automatically when app reads or writes use this database (at most once every 5 minutes), so you can tell whether a sleeping database is truly unused.'
+                            }
+                          >
                             <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600/65 dark:text-amber-400/65" aria-hidden="true" />
-                            <span>{formatTs(entry.lastUsedAt)}</span>
+                            <span>{entry.lastUsedAt ? formatTs(entry.lastUsedAt) : 'never'}</span>
                           </span>
                         )}
                       </div>
@@ -1778,10 +1973,34 @@ export function ProviderPoolPanel({
                               <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
                                 Storage Growth &amp; Month-End Projection (512 MB cap)
                               </span>
-                              <span>
-                                Now {last.mb.toFixed(1)} MB · Projected EOM {projEndMb.toFixed(1)} MB ({slopeMbPerDay > 0 ? `+${slopeMbPerDay.toFixed(2)} MB/day` : 'stable'})
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>
+                                  Now {last.mb.toFixed(1)} MB · Projected EOM {projEndMb.toFixed(1)} MB (
+                                  {pts.length < 2 || dtDays < 0.05
+                                    ? 'collecting readings'
+                                    : slopeMbPerDay > 0
+                                      ? `+${slopeMbPerDay.toFixed(2)} MB/day`
+                                      : 'no growth measured'}
+                                  )
+                                </span>
+                                {pts.length > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => void handleClearStorageHistory(entry.entryId)}
+                                    title="Clear saved size readings so the next stats refresh starts a fresh growth baseline (does not delete any database data or backups)"
+                                    className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-[#262B36] text-[10px] hover:bg-[#FAF8F4] dark:hover:bg-[#1E232D] disabled:opacity-50"
+                                  >
+                                    {busyAction === `clear-hist:${entry.entryId}`
+                                      ? 'Clearing...'
+                                      : 'Clear readings'}
+                                  </button>
+                                )}
+                              </div>
                             </div>
+                            <p className="text-[11px] font-sans text-[#57534E] dark:text-[#9CA3AF]">
+                              Readings are tiny saved size numbers recorded automatically when stats refresh (not backups). At least two readings more than an hour apart are needed before projecting month-end growth.
+                            </p>
                             <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-24 overflow-visible" role="img" aria-label="Storage growth and month-end forecast">
                               <line x1={28} y1={capY} x2={W - 16} y2={capY} stroke="#DC2626" strokeDasharray="4 3" strokeWidth={1} />
                               <text x={30} y={Math.max(10, capY - 3)} fill="#DC2626" fontSize={9}>512 MB cap</text>

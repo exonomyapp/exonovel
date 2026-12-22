@@ -1385,6 +1385,28 @@ function getOrCreateNodePool(role: NeonNodeRole, pooled: boolean): Pool | null {
   return pool;
 }
 
+const routedLastUsedCache = new Map<string, number>();
+
+function touchRoutedNodeLastUsed(role: NeonNodeRole, pool: Pool): void {
+  const projectId = nodeBundles[role].lastStatus?.projectId?.trim();
+  if (!projectId) return;
+  const now = Date.now();
+  const prev = routedLastUsedCache.get(projectId) ?? 0;
+  if (now - prev < 5 * 60 * 1000) return;
+  routedLastUsedCache.set(projectId, now);
+  void pool
+    .query(
+      `UPDATE sync_console.provider_pool
+       SET last_used_at = NOW(), updated_at = NOW()
+       WHERE metadata->>'projectId' = $1`,
+      [projectId]
+    )
+    .catch(() => {
+      // Non-fatal telemetry touch; retry sooner next time if table not ready
+      routedLastUsedCache.delete(projectId);
+    });
+}
+
 export async function getSyncNeonPool(): Promise<Pool | null> {
   if (testPoolOverride) {
     return testPoolOverride;
@@ -1402,6 +1424,7 @@ export async function getSyncNeonPool(): Promise<Pool | null> {
     const pool = getOrCreateNodePool(currentActiveWriter, true);
     if (pool) {
       cachedPool = pool;
+      touchRoutedNodeLastUsed(currentActiveWriter, pool);
       return pool;
     }
   }
@@ -1453,7 +1476,12 @@ export async function getSyncNeonReadPool(): Promise<Pool | null> {
   const idx = readRobinCounter % candidates.length;
   readRobinCounter = (readRobinCounter + 1) % 1_000_000;
   const pickedRole = candidates[idx] || diag.activeWriter;
-  return getOrCreateNodePool(pickedRole, true) || getSyncNeonPool();
+  const pool = getOrCreateNodePool(pickedRole, true);
+  if (pool) {
+    touchRoutedNodeLastUsed(pickedRole, pool);
+    return pool;
+  }
+  return getSyncNeonPool();
 }
 
 export async function getSyncNeonUnpooledPool(): Promise<Pool | null> {

@@ -202,7 +202,7 @@ export function MarkdownViewer({
               );
             }
             return (
-              <p className="my-2.5 max-w-[78ch] text-sm text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed">
+              <p className="my-2.5 text-sm text-[#1C1917] dark:text-[#ECEEF2] leading-relaxed">
                 {children}
               </p>
             );
@@ -243,12 +243,12 @@ export function MarkdownViewer({
             return <DocImage src={resolvedSrc} alt={alt} authFetch={authFetch} />;
           },
           ul: ({ children }) => (
-            <ul className="my-2.5 max-w-[78ch] pl-5 list-disc space-y-1.5 text-sm text-[#1C1917] dark:text-[#ECEEF2] marker:text-[#57534E] dark:marker:text-[#9CA3AF]">
+            <ul className="my-2.5 pl-5 list-disc space-y-1.5 text-sm text-[#1C1917] dark:text-[#ECEEF2] marker:text-[#57534E] dark:marker:text-[#9CA3AF]">
               {children}
             </ul>
           ),
           ol: ({ children }) => (
-            <ol className="my-2.5 max-w-[78ch] pl-5 list-decimal space-y-1.5 text-sm text-[#1C1917] dark:text-[#ECEEF2] marker:text-[#57534E] dark:marker:text-[#9CA3AF]">
+            <ol className="my-2.5 pl-5 list-decimal space-y-1.5 text-sm text-[#1C1917] dark:text-[#ECEEF2] marker:text-[#57534E] dark:marker:text-[#9CA3AF]">
               {children}
             </ol>
           ),
@@ -266,7 +266,7 @@ export function MarkdownViewer({
             );
           },
           blockquote: ({ children }) => (
-            <blockquote className="my-3 max-w-[78ch] px-4 py-2.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs text-[#57534E] dark:text-[#9CA3AF] space-y-1">
+            <blockquote className="my-3 px-4 py-2.5 rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-xs text-[#57534E] dark:text-[#9CA3AF] space-y-1">
               {children}
             </blockquote>
           ),
