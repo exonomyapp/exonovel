@@ -704,6 +704,86 @@ export function ProviderPoolPanel({
     }
   }, [visible, refreshTrigger, loadPool]);
 
+  const statsRefreshMinutes =
+    typeof indexedDocPrefs.poolStatsRefreshMinutes === 'number' &&
+    [0, 15, 30, 60, 360].includes(indexedDocPrefs.poolStatsRefreshMinutes)
+      ? indexedDocPrefs.poolStatsRefreshMinutes
+      : 60;
+
+  const handleRefreshStats = useCallback(async () => {
+    setBusyAction('stats');
+    setError(null);
+    setBannerMsg(null);
+    try {
+      const res = await fetch('/api/admin/pool/refresh-stats', {
+        method: 'POST',
+        credentials: 'include',
+        headers: await authHeaders(true),
+      });
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe<{
+        ok?: boolean;
+        updated?: string[];
+        errors?: Array<{ entryId: string; error: string }>;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.ok) {
+        setError(data.error || `Unable to refresh peer stats (HTTP ${res.status}).`);
+        return;
+      }
+      const errCount = data.errors?.length || 0;
+      setBannerMsg(
+        `Refreshed metadata for ${data.updated?.length || 0} Neon peer(s)${errCount > 0 ? ` (${errCount} error(s))` : ''}.`
+      );
+      await loadPool();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to refresh peer stats.');
+    } finally {
+      setBusyAction(null);
+    }
+  }, [authHeaders, loadPool, onUnauthorized]);
+
+  useEffect(() => {
+    if (!visible || statsRefreshMinutes <= 0) return;
+    const id = window.setInterval(() => {
+      void handleRefreshStats();
+    }, statsRefreshMinutes * 60 * 1000);
+    return () => window.clearInterval(id);
+  }, [visible, statsRefreshMinutes, handleRefreshStats]);
+
+  const handlePriorityUpdate = async (
+    entryId: string,
+    patch: { priority?: number; priorityAutoTune?: boolean }
+  ) => {
+    setBusyAction(`pri:${entryId}`);
+    setError(null);
+    try {
+      const res = await fetch(`/api/admin/pool/${encodeURIComponent(entryId)}/priority`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: await authHeaders(true),
+        body: JSON.stringify(patch),
+      });
+      if (res.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe<{ ok?: boolean; error?: string }>(res);
+      if (!res.ok || !data.ok) {
+        setError(data.error || `Unable to update priority (HTTP ${res.status}).`);
+        return;
+      }
+      await loadPool();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update priority.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleProbeRecoveries = async () => {
     setBusyAction('probe');
     setError(null);
@@ -993,6 +1073,36 @@ export function ProviderPoolPanel({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#57534E] dark:text-[#9CA3AF] mr-1">
+            <span>Stats cadence</span>
+            <select
+              value={statsRefreshMinutes}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                onPatchIndexedDocPrefs({ poolStatsRefreshMinutes: v });
+              }}
+              aria-label="Stats refresh cadence"
+              className="px-2 py-1.5 text-xs rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2]"
+            >
+              <option value={15}>15m</option>
+              <option value={30}>30m</option>
+              <option value={60}>60m</option>
+              <option value={360}>6h</option>
+              <option value={0}>Manual</option>
+            </select>
+          </label>
+
+          <button
+            type="button"
+            onClick={() => void handleRefreshStats()}
+            disabled={loading || busyAction !== null}
+            title="Refresh metadata-only consumption stats for all enabled Neon peers (zero DB wakeup)"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FAF8F4] dark:bg-[#111317] text-[#1C1917] dark:text-[#ECEEF2] hover:bg-[#F3F0EA] dark:hover:bg-[#1E232D] transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'stats' ? 'animate-spin' : ''}`} />
+            <span>{busyAction === 'stats' ? 'Refreshing...' : 'Refresh Stats'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => void loadPool()}
@@ -1295,9 +1405,26 @@ export function ProviderPoolPanel({
                               : `${(primarySizeBytes / 1e6).toFixed(0)} MB`
                             : null;
                           const storageCapBytes = 0.5 * 1024 * 1024 * 1024;
-                          const sizeDaysLeft =
-                            hasSize && entry.provider === 'neon' && primarySizeBytes > 0
-                              ? estimateDaysLeft(primarySizeBytes, storageCapBytes)
+                          const storageHistoryRaw = Array.isArray(meta.storageHistory)
+                            ? (meta.storageHistory as Array<{ ts?: unknown; bytes?: unknown }>).filter(
+                                (pt) => typeof pt?.ts === 'string' && Number.isFinite(Number(pt?.bytes))
+                              )
+                            : [];
+                          const storageDaysLeft = (() => {
+                            if (entry.provider !== 'neon' || storageHistoryRaw.length < 2) return null;
+                            const first = storageHistoryRaw[0];
+                            const last = storageHistoryRaw[storageHistoryRaw.length - 1];
+                            const dtDays =
+                              (Date.parse(String(last.ts)) - Date.parse(String(first.ts))) / 86_400_000;
+                            if (!Number.isFinite(dtDays) || dtDays < 0.05) return null;
+                            const deltaBytes = Number(last.bytes) - Number(first.bytes);
+                            if (deltaBytes <= 0) return null;
+                            const remaining = Math.max(0, storageCapBytes - Number(last.bytes));
+                            return remaining / (deltaBytes / dtDays);
+                          })();
+                          const avgCu =
+                            hasActiveTime && activeTimeSec > 0 && hasComputeMeta && computeUsed > 0
+                              ? computeUsed / activeTimeSec
                               : null;
 
                           const isExhausted = entry.status === 'exhausted';
@@ -1387,13 +1514,16 @@ export function ProviderPoolPanel({
                               {activeTimeText && (
                                 <span
                                   className="inline-flex items-center gap-1"
-                                  title={`Active compute time: ${(activeTimeSec / 3600).toFixed(2)} hrs`}
+                                  title={`Active wall-clock time: ${(activeTimeSec / 3600).toFixed(2)} hrs${avgCu !== null ? ` · avg size ${avgCu.toFixed(2)} CU (compute ÷ active)` : ''}`}
                                 >
                                   <Timer
                                     className="w-3.5 h-3.5 shrink-0 text-teal-600/70 dark:text-teal-400/70"
                                     aria-hidden="true"
                                   />
                                   <span>{activeTimeText}</span>
+                                  {avgCu !== null && (
+                                    <span className="opacity-70">{avgCu.toFixed(2)}CU</span>
+                                  )}
                                 </span>
                               )}
                               {sizeText && (
@@ -1406,24 +1536,72 @@ export function ProviderPoolPanel({
                                     aria-hidden="true"
                                   />
                                   <span>{sizeText}</span>
-                                  {sizeDaysLeft !== null && (
-                                    <span
-                                      className={daysLeftColorClass(sizeDaysLeft)}
-                                      title={`Est. ${sizeDaysLeft.toFixed(1)} days until 0.5 GB free-tier storage cap at current growth rate`}
-                                    >
-                                      {formatDaysLeft(sizeDaysLeft)}
-                                    </span>
+                                  {entry.provider === 'neon' && (
+                                    storageDaysLeft !== null ? (
+                                      <span
+                                        className={daysLeftColorClass(storageDaysLeft)}
+                                        title={`Est. ${storageDaysLeft.toFixed(1)} days until 0.5 GB free-tier cap based on organic growth history`}
+                                      >
+                                        {formatDaysLeft(storageDaysLeft)}
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className="text-emerald-700/80 dark:text-emerald-400/80"
+                                        title="Baseline storage only — organic growth forecast activates after ≥2 spaced snapshots show growth"
+                                      >
+                                        stable
+                                      </span>
+                                    )
                                   )}
                                 </span>
                               )}
                             </>
                           );
                         })()}
+                        {entry.serviceKind === 'database' && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded border border-[#E5E0D5] dark:border-[#262B36] px-1.5 py-0.5 text-[11px]"
+                            onClick={(e) => e.stopPropagation()}
+                            title="Selection priority (lower = preferred)"
+                          >
+                            <button
+                              type="button"
+                              disabled={busyAction !== null || entry.priority <= 1}
+                              onClick={() =>
+                                void handlePriorityUpdate(entry.entryId, {
+                                  priority: Math.max(1, entry.priority - 5),
+                                })
+                              }
+                              className="px-1 hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] disabled:opacity-40"
+                              aria-label={`Increase preference for ${entry.label}`}
+                            >
+                              -
+                            </button>
+                            <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                              P{entry.priority}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busyAction !== null || entry.priority >= 999}
+                              onClick={() =>
+                                void handlePriorityUpdate(entry.entryId, {
+                                  priority: Math.min(999, entry.priority + 5),
+                                })
+                              }
+                              className="px-1 hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] disabled:opacity-40"
+                              aria-label={`Decrease preference for ${entry.label}`}
+                            >
+                              +
+                            </button>
+                          </span>
+                        )}
                         {entry.cooldownUntil && <span>cooldown until {formatTs(entry.cooldownUntil)}</span>}
-                        <span className="inline-flex items-center gap-1" title="Last used">
-                          <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600/65 dark:text-amber-400/65" aria-hidden="true" />
-                          <span>{formatTs(entry.lastUsedAt)}</span>
-                        </span>
+                        {entry.lastUsedAt && (
+                          <span className="inline-flex items-center gap-1" title="Last active routing use">
+                            <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600/65 dark:text-amber-400/65" aria-hidden="true" />
+                            <span>{formatTs(entry.lastUsedAt)}</span>
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -1532,7 +1710,15 @@ export function ProviderPoolPanel({
                           </span>
                           {pauseScope && paused ? ` (${pauseScope})` : ''}
                         </div>
-                        <div>priority: {entry.priority}</div>
+                        <div>
+                          priority: {entry.priority}{' '}
+                          {typeof entry.metadata?.basePriority === 'number'
+                            ? `(base ${entry.metadata.basePriority})`
+                            : ''}
+                          {typeof entry.metadata?.priorityAdjustedReason === 'string'
+                            ? ` · ${entry.metadata.priorityAdjustedReason}`
+                            : ''}
+                        </div>
                         <div>
                           secret: {entry.secretPreview || (entry.secretSource === 'none' ? 'keyless' : 'configured')}
                         </div>
@@ -1543,6 +1729,85 @@ export function ProviderPoolPanel({
                         <div>nextProbeAt: {formatTs(entry.nextProbeAt)}</div>
                         <div>updatedAt: {formatTs(entry.updatedAt)}</div>
                       </div>
+                      {entry.serviceKind === 'database' && (
+                        <div className="flex flex-wrap items-center gap-3 pt-1">
+                          <label className="inline-flex items-center gap-1.5 text-[11px]">
+                            <input
+                              type="checkbox"
+                              checked={entry.metadata?.priorityAutoTune !== false}
+                              onChange={(e) =>
+                                void handlePriorityUpdate(entry.entryId, {
+                                  priorityAutoTune: e.target.checked,
+                                })
+                              }
+                            />
+                            <span>Auto-tune priority when forecast risks month-end exhaustion</span>
+                          </label>
+                        </div>
+                      )}
+                      {entry.provider === 'neon' && (() => {
+                        const capMb = 512;
+                        const nowMs = Date.now();
+                        const dNow = new Date(nowMs);
+                        const monthStartMs = Date.UTC(dNow.getUTCFullYear(), dNow.getUTCMonth(), 1);
+                        const monthEndMs = Date.UTC(dNow.getUTCFullYear(), dNow.getUTCMonth() + 1, 1);
+                        const rawPts = Array.isArray(entry.metadata?.storageHistory)
+                          ? (entry.metadata.storageHistory as Array<{ ts?: unknown; bytes?: unknown }>)
+                              .filter((pt) => typeof pt?.ts === 'string' && Number.isFinite(Number(pt?.bytes)))
+                              .map((pt) => ({ ms: Date.parse(String(pt.ts)), mb: Number(pt.bytes) / (1024 * 1024) }))
+                          : [];
+                        const curBytes = Number(entry.metadata?.logicalSizeBytes) || Number(entry.metadata?.syntheticStorageBytes) || 0;
+                        const pts = rawPts.length > 0 ? rawPts : curBytes > 0 ? [{ ms: nowMs, mb: curBytes / (1024 * 1024) }] : [];
+                        if (pts.length === 0) return null;
+                        const first = pts[0];
+                        const last = pts[pts.length - 1];
+                        const dtDays = (last.ms - first.ms) / 86_400_000;
+                        const slopeMbPerDay = pts.length >= 2 && dtDays >= 0.05 ? Math.max(0, (last.mb - first.mb) / dtDays) : 0;
+                        const daysToEnd = Math.max(0, (monthEndMs - last.ms) / 86_400_000);
+                        const projEndMb = last.mb + slopeMbPerDay * daysToEnd;
+                        const maxMb = Math.max(capMb * 1.1, projEndMb * 1.1, last.mb * 1.2);
+                        const W = 420;
+                        const H = 96;
+                        const toX = (ms: number) => 28 + Math.max(0, Math.min(1, (ms - monthStartMs) / Math.max(1, monthEndMs - monthStartMs))) * (W - 44);
+                        const toY = (mb: number) => H - 18 - Math.max(0, Math.min(1, mb / maxMb)) * (H - 30);
+                        const capY = toY(capMb);
+                        const actualPath = pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${toX(p.ms).toFixed(1)},${toY(p.mb).toFixed(1)}`).join(' ');
+                        return (
+                          <div className="p-2.5 rounded-md border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <span className="font-semibold text-[#1C1917] dark:text-[#ECEEF2]">
+                                Storage Growth &amp; Month-End Projection (512 MB cap)
+                              </span>
+                              <span>
+                                Now {last.mb.toFixed(1)} MB · Projected EOM {projEndMb.toFixed(1)} MB ({slopeMbPerDay > 0 ? `+${slopeMbPerDay.toFixed(2)} MB/day` : 'stable'})
+                              </span>
+                            </div>
+                            <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-24 overflow-visible" role="img" aria-label="Storage growth and month-end forecast">
+                              <line x1={28} y1={capY} x2={W - 16} y2={capY} stroke="#DC2626" strokeDasharray="4 3" strokeWidth={1} />
+                              <text x={30} y={Math.max(10, capY - 3)} fill="#DC2626" fontSize={9}>512 MB cap</text>
+                              {pts.length >= 2 && <path d={actualPath} fill="none" stroke="#10B981" strokeWidth={2} />}
+                              <circle cx={toX(last.ms)} cy={toY(last.mb)} r={3.5} fill="#10B981" />
+                              <line
+                                x1={toX(last.ms)}
+                                y1={toY(last.mb)}
+                                x2={toX(monthEndMs)}
+                                y2={toY(Math.min(maxMb, projEndMb))}
+                                stroke={projEndMb > capMb ? '#DC2626' : '#3B82F6'}
+                                strokeDasharray="3 3"
+                                strokeWidth={1.5}
+                              />
+                              <circle
+                                cx={toX(monthEndMs)}
+                                cy={toY(Math.min(maxMb, projEndMb))}
+                                r={3}
+                                fill={projEndMb > capMb ? '#DC2626' : '#3B82F6'}
+                              />
+                              <text x={28} y={H - 4} fill="currentColor" fontSize={9}>Day 1</text>
+                              <text x={W - 56} y={H - 4} fill="currentColor" fontSize={9}>Month-end</text>
+                            </svg>
+                          </div>
+                        );
+                      })()}
                       {entry.endpointUrl && (
                         <div className="break-all">endpointUrl: {entry.endpointUrl}</div>
                       )}

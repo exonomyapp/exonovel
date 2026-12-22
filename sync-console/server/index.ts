@@ -57,15 +57,18 @@ import {
 } from './neonDb.ts';
 import {
   acquirePoolCredential,
+  ensureRepoDomainSchema,
   listProviderPoolEntries,
   listProviderPoolEvents,
   listRegisteredSiblings,
   pauseProviderPoolEntry,
   provisionSelfHostedOrManagedPeer,
+  refreshAllNeonPoolStats,
   removeProviderPoolEntry,
   reportPoolEntryOutcome,
   resetProviderPoolCache,
   resumeProviderPoolEntry,
+  updatePoolEntryPriority,
   upsertProviderPoolEntry,
   upsertRegisteredSibling,
   type PoolServiceKind,
@@ -1583,6 +1586,55 @@ async function startServer() {
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to resume pool entry.',
       });
+    }
+  });
+
+  app.post('/api/admin/pool/refresh-stats', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const result = await refreshAllNeonPoolStats();
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const info = classifyPoolDbError(err, 'database peer stats');
+      res.status(info.status).json({ ok: false, ...info });
+    }
+  });
+
+  app.patch('/api/admin/pool/:entryId/priority', requireWorkspaceSession, async (req, res) => {
+    const entryId =
+      typeof req.params?.entryId === 'string' ? decodeURIComponent(req.params.entryId) : '';
+    if (!entryId.trim()) {
+      res.status(400).json({ ok: false, error: 'Valid entryId is required.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const priority = typeof body.priority === 'number' ? body.priority : undefined;
+    const priorityAutoTune =
+      typeof body.priorityAutoTune === 'boolean' ? body.priorityAutoTune : undefined;
+    try {
+      const entry = await updatePoolEntryPriority({ entryId, priority, priorityAutoTune });
+      if (!entry) {
+        res.status(404).json({ ok: false, error: 'Pool entry not found.' });
+        return;
+      }
+      notifyWorkspaceChange('pool');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, entry });
+    } catch (err) {
+      const info = classifyPoolDbError(err, 'pool entry priority');
+      res.status(info.status).json({ ok: false, ...info });
+    }
+  });
+
+  app.get('/api/admin/repo-domain', requireWorkspaceSession, async (_req, res) => {
+    try {
+      const domain = await ensureRepoDomainSchema();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, domain });
+    } catch (err) {
+      const info = classifyPoolDbError(err, 'repository domain metadata');
+      res.status(info.status).json({ ok: false, ...info });
     }
   });
 

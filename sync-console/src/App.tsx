@@ -95,6 +95,7 @@ export default function App() {
     collapsedPanels: {},
     openHelpPanels: {},
     poolServiceFilter: 'all',
+    poolStatsRefreshMinutes: 60,
   });
   const syncTabRef = useRef<HTMLButtonElement | null>(null);
   const memoryTabRef = useRef<HTMLButtonElement | null>(null);
@@ -139,6 +140,7 @@ export default function App() {
               collapsedPanels?: Record<string, boolean>;
               openHelpPanels?: Record<string, boolean>;
               poolServiceFilter?: string;
+              poolStatsRefreshMinutes?: number;
             }>(res)
           : null
       )
@@ -231,6 +233,11 @@ export default function App() {
                 )
                   ? data.poolServiceFilter
                   : 'all',
+              poolStatsRefreshMinutes:
+                typeof data.poolStatsRefreshMinutes === 'number' &&
+                [0, 15, 30, 60, 360].includes(data.poolStatsRefreshMinutes)
+                  ? data.poolStatsRefreshMinutes
+                  : 60,
             });
           }
           setUiPrefsLoaded(true);
@@ -1098,7 +1105,7 @@ export default function App() {
                   }`}
                 >
                   <GitBranch className="w-3.5 h-3.5 shrink-0" />
-                  <span>Inspect differences against...</span>
+                  <span>Code</span>
                 </button>
 
                 <button
@@ -1118,7 +1125,7 @@ export default function App() {
                   }`}
                 >
                   <Database className="w-3.5 h-3.5 shrink-0" />
-                  <span>Memory Tooling</span>
+                  <span>Memory</span>
                 </button>
 
                 <button
@@ -1138,7 +1145,7 @@ export default function App() {
                   }`}
                 >
                   <Server className="w-3.5 h-3.5 shrink-0" />
-                  <span>Provider &amp; DB Pool</span>
+                  <span>Providers</span>
                 </button>
               </div>
             </nav>
@@ -1165,6 +1172,7 @@ export default function App() {
               hidden={activeTab !== 'memory'}
             >
               <MemoryToolingPanel
+                section="memory"
                 visible={activeTab === 'memory'}
                 darkMode={darkMode}
                 refreshTrigger={refreshTrigger}
@@ -1173,6 +1181,7 @@ export default function App() {
                 uiPrefsLoaded={uiPrefsLoaded}
                 indexedDocPrefs={indexedDocPrefs}
                 onPatchIndexedDocPrefs={patchIndexedDocPrefs}
+                onOpenProvidersTab={() => selectTopTab('pool')}
               />
             </div>
 
@@ -1181,9 +1190,21 @@ export default function App() {
               role="tabpanel"
               aria-labelledby="tab-pool"
               hidden={activeTab !== 'pool'}
+              className="space-y-4"
             >
               <ProviderPoolPanel
                 visible={activeTab === 'pool'}
+                refreshTrigger={refreshTrigger}
+                getToken={getToken}
+                onUnauthorized={handleUnauthorized}
+                uiPrefsLoaded={uiPrefsLoaded}
+                indexedDocPrefs={indexedDocPrefs}
+                onPatchIndexedDocPrefs={patchIndexedDocPrefs}
+              />
+              <MemoryToolingPanel
+                section="providers"
+                visible={activeTab === 'pool'}
+                darkMode={darkMode}
                 refreshTrigger={refreshTrigger}
                 getToken={getToken}
                 onUnauthorized={handleUnauthorized}

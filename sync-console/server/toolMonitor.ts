@@ -1146,22 +1146,47 @@ export async function getToolUpgradeMonitorStatus(): Promise<ToolMonitorStatusPa
     listToolUpgradeProposalsFromDb(),
   ]);
 
+  const stateSpecs = readMemoryStateSpecs();
+  const [cbmLive, opencodeLive] = await Promise.all([
+    readBinaryVersionAndMtime(
+      ['/usr/local/bin/codebase-memory-mcp', path.join(MEM_ROOT, 'bin', 'codebase-memory-mcp')],
+      'codebase-memory-mcp',
+      stateSpecs.codebaseMemoryVersion
+    ).catch(() => ({ version: null, mtimeIso: null })),
+    readBinaryVersionAndMtime(
+      ['/usr/local/bin/opencode', path.join(MEM_ROOT, 'bin', 'opencode')],
+      'opencode',
+      stateSpecs.opencodeVersion
+    ).catch(() => ({ version: null, mtimeIso: null })),
+  ]);
+  const ladybugLive = readInstalledVenvPackageInfo(path.join(MEM_ROOT, 'ladybug-venv'), 'ladybug');
+  const excalidrawLive = readExcalidrawInstalledInfoFromFiles();
+
   const localInstalledByTool: Record<string, string | null> = {
-    dbos: normalizeVersionRaw(getDbosSdkVersion()) || readNodePackageInfo(['@dbos-inc', 'dbos-sdk']).version,
+    dbos:
+      normalizeVersionRaw(getDbosSdkVersion()) ||
+      readNodePackageInfo(['@dbos-inc', 'dbos-sdk']).version,
     pg: readNodePackageInfo(['pg']).version,
+    'codebase-memory-mcp': normalizeVersionRaw(cbmLive.version),
+    opencode: normalizeVersionRaw(opencodeLive.version),
+    ladybugdb: normalizeVersionRaw(ladybugLive.version),
+    'excalidraw-rs': excalidrawLive.commit,
   };
 
   const tools = rawTools.map((tool) => {
     const liveInstalled = localInstalledByTool[tool.toolKey];
-    if (!liveInstalled || liveInstalled === tool.installedVersion) {
+    if (!liveInstalled) return tool;
+    const expectedUpgradeAvail =
+      tool.toolKey === 'excalidraw-rs'
+        ? Boolean(tool.latestVersion) && tool.latestVersion !== liveInstalled
+        : Boolean(tool.latestVersion) && compareSemver(tool.latestVersion, liveInstalled) > 0;
+    if (liveInstalled === tool.installedVersion && expectedUpgradeAvail === tool.upgradeAvailable) {
       return tool;
     }
-    const upgradeAvailable =
-      Boolean(tool.latestVersion) && compareSemver(tool.latestVersion, liveInstalled) > 0;
     const nextTool: ToolUpgradeRecord = {
       ...tool,
       installedVersion: liveInstalled,
-      upgradeAvailable,
+      upgradeAvailable: expectedUpgradeAvail,
     };
     void upsertToolUpgradeSnapshotInDb(nextTool).catch(() => {});
     return nextTool;
@@ -1182,12 +1207,22 @@ export async function getToolUpgradeMonitorStatus(): Promise<ToolMonitorStatusPa
       p.status === 'open' &&
       Boolean(liveInstalled) &&
       Boolean(p.toVersion) &&
-      compareSemver(liveInstalled, p.toVersion) >= 0;
+      (p.toolKey === 'excalidraw-rs'
+        ? liveInstalled === p.toVersion
+        : compareSemver(liveInstalled, p.toVersion) >= 0);
     if (superseded) {
       void updateToolUpgradeProposalStatusInDb(p.proposalId, 'accepted').catch(() => {});
       return {
         ...p,
         status: 'accepted' as const,
+        adrPath: resolvedAdr,
+      };
+    }
+    // Keep any remaining open proposal's displayed baseline aligned to live installed version
+    if (p.status === 'open' && liveInstalled && p.fromVersion !== liveInstalled) {
+      return {
+        ...p,
+        fromVersion: liveInstalled,
         adrPath: resolvedAdr,
       };
     }

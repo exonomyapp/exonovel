@@ -88,6 +88,7 @@ export interface SyncConsoleUiPrefs {
   collapsedPanels: Record<string, boolean>;
   openHelpPanels: Record<string, boolean>;
   poolServiceFilter: string;
+  poolStatsRefreshMinutes: number;
 }
 
 export interface MemoryLessonRecord {
@@ -122,6 +123,7 @@ const DEFAULT_UI_PREFS: SyncConsoleUiPrefs = {
   collapsedPanels: {},
   openHelpPanels: {},
   poolServiceFilter: 'all',
+  poolStatsRefreshMinutes: 60,
 };
 
 export type NeonNodeRole = 'primary' | 'backup';
@@ -1766,6 +1768,12 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
     const cleanFilter = input.poolServiceFilter.trim().toLowerCase();
     out.poolServiceFilter = allowed.has(cleanFilter) ? cleanFilter : 'all';
   }
+  if (typeof input.poolStatsRefreshMinutes === 'number' && Number.isFinite(input.poolStatsRefreshMinutes)) {
+    const allowedMinutes = new Set([0, 15, 30, 60, 360]);
+    out.poolStatsRefreshMinutes = allowedMinutes.has(input.poolStatsRefreshMinutes)
+      ? input.poolStatsRefreshMinutes
+      : 60;
+  }
   return out;
 }
 
@@ -1848,6 +1856,11 @@ export async function getSyncConsoleUiPrefsFromDb(): Promise<SyncConsoleUiPrefs>
         ['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub'].includes(sj.poolServiceFilter)
           ? sj.poolServiceFilter
           : 'all',
+      poolStatsRefreshMinutes:
+        typeof sj.poolStatsRefreshMinutes === 'number' &&
+        [0, 15, 30, 60, 360].includes(sj.poolStatsRefreshMinutes)
+          ? sj.poolStatsRefreshMinutes
+          : 60,
     };
   } catch (err) {
     console.error('Failed to read Sync Console UI prefs from Neon:', err);
@@ -1926,6 +1939,10 @@ export async function updateSyncConsoleUiPrefsInDb(
       typeof patch.poolServiceFilter === 'string'
         ? patch.poolServiceFilter
         : current.poolServiceFilter,
+    poolStatsRefreshMinutes:
+      typeof patch.poolStatsRefreshMinutes === 'number'
+        ? patch.poolStatsRefreshMinutes
+        : current.poolStatsRefreshMinutes,
   };
 
   const settingsPatchJson = JSON.stringify({
@@ -1950,6 +1967,7 @@ export async function updateSyncConsoleUiPrefsInDb(
     collapsedPanels: next.collapsedPanels,
     openHelpPanels: next.openHelpPanels,
     poolServiceFilter: next.poolServiceFilter,
+    poolStatsRefreshMinutes: next.poolStatsRefreshMinutes,
   });
 
   const pool = await getSyncNeonPool();

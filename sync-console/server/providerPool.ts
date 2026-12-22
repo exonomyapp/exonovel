@@ -1819,3 +1819,402 @@ export async function listRegisteredSiblings(): Promise<RegisteredSiblingAccount
       : {},
   }));
 }
+
+export interface StorageHistoryPoint {
+  ts: string;
+  bytes: number;
+}
+
+const lastUsedTouchCache = new Map<string, number>();
+
+export async function touchPoolEntryLastUsed(entryId: string): Promise<void> {
+  const id = entryId.trim();
+  if (!id) return;
+  const now = Date.now();
+  const prev = lastUsedTouchCache.get(id) ?? 0;
+  if (now - prev < 5 * 60 * 1000) return;
+  lastUsedTouchCache.set(id, now);
+  try {
+    const db = await getSyncNeonPool();
+    if (!db) return;
+    await db.query(
+      `UPDATE sync_console.provider_pool SET last_used_at = NOW(), updated_at = NOW() WHERE entry_id = $1`,
+      [id]
+    );
+  } catch {
+    // Non-fatal telemetry touch
+  }
+}
+
+export async function updatePoolEntryPriority(params: {
+  entryId: string;
+  priority?: number;
+  priorityAutoTune?: boolean;
+}): Promise<ProviderPoolEntryPublic | null> {
+  const db = await getSyncNeonPool();
+  if (!db) throw new Error('Active database unavailable.');
+  await ensureProviderPoolSchema(db);
+  const existingRes = await db.query(
+    `SELECT * FROM sync_console.provider_pool WHERE entry_id = $1`,
+    [params.entryId]
+  );
+  const existing = existingRes.rows[0];
+  if (!existing) return null;
+  const meta: Record<string, unknown> =
+    existing.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
+      ? { ...(existing.metadata as Record<string, unknown>) }
+      : {};
+  const nextPriority =
+    typeof params.priority === 'number' && Number.isFinite(params.priority)
+      ? Math.max(1, Math.min(999, Math.round(params.priority)))
+      : Number(existing.priority ?? 50);
+  if (typeof params.priority === 'number' && Number.isFinite(params.priority)) {
+    meta.basePriority = nextPriority;
+    meta.priorityAdjustedReason = 'manual override';
+  }
+  if (typeof params.priorityAutoTune === 'boolean') {
+    meta.priorityAutoTune = params.priorityAutoTune;
+  }
+  const res = await db.query(
+    `UPDATE sync_console.provider_pool
+     SET priority = $2, metadata = $3::jsonb, updated_at = NOW()
+     WHERE entry_id = $1
+     RETURNING *`,
+    [params.entryId, nextPriority, JSON.stringify(meta)]
+  );
+  resetProviderPoolCache();
+  await db.query(
+    `INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, to_status, detail)
+     VALUES ($1, 'priority_updated', $2, $3)`,
+    [
+      params.entryId,
+      String(existing.status || 'healthy'),
+      `Priority set to ${nextPriority}${typeof params.priorityAutoTune === 'boolean' ? ` (auto-tune ${params.priorityAutoTune ? 'on' : 'off'})` : ''}`,
+    ]
+  );
+  return res.rows[0] ? rowToPublic(res.rows[0]) : null;
+}
+
+function daysUntilEndOfMonth(nowMs: number): number {
+  const d = new Date(nowMs);
+  const monthEndMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+  return Math.max(0.05, (monthEndMs - nowMs) / 86_400_000);
+}
+
+function projectStorageDaysLeftFromHistory(
+  history: StorageHistoryPoint[],
+  capBytes: number
+): number | null {
+  if (history.length < 2) return null;
+  const first = history[0];
+  const last = history[history.length - 1];
+  const dtDays = (Date.parse(last.ts) - Date.parse(first.ts)) / 86_400_000;
+  if (!Number.isFinite(dtDays) || dtDays < 0.05) return null;
+  const deltaBytes = last.bytes - first.bytes;
+  if (deltaBytes <= 0) return null;
+  const bytesPerDay = deltaBytes / dtDays;
+  if (bytesPerDay <= 0) return null;
+  const remaining = Math.max(0, capBytes - last.bytes);
+  return remaining / bytesPerDay;
+}
+
+/**
+ * Metadata-only Neon API v2 refresh for ALL enabled Neon pool peers (zero DB wakeup),
+ * maintaining timestamped storageHistory snapshots and automated priority tuning.
+ */
+export async function refreshAllNeonPoolStats(): Promise<{
+  checked: number;
+  updated: string[];
+  errors: Array<{ entryId: string; error: string }>;
+}> {
+  const db = await getSyncNeonPool();
+  if (!db) throw new Error('Active database unavailable.');
+  await ensureProviderPoolSchema(db);
+  const res = await db.query(
+    `SELECT * FROM sync_console.provider_pool
+     WHERE service_kind = 'database' AND provider = 'neon' AND enabled = TRUE
+     ORDER BY priority ASC, entry_id ASC`
+  );
+
+  const updated: string[] = [];
+  const errors: Array<{ entryId: string; error: string }> = [];
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const monthLeftDays = daysUntilEndOfMonth(nowMs);
+  const STORAGE_CAP_BYTES = 0.5 * 1024 * 1024 * 1024;
+
+  for (const row of res.rows) {
+    const entryId = String(row.entry_id || '');
+    const meta: Record<string, unknown> =
+      row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? { ...(row.metadata as Record<string, unknown>) }
+        : {};
+    const projectId = typeof meta.projectId === 'string' ? meta.projectId.trim() : '';
+    const dec = decryptPoolSecret(typeof row.secret_ref === 'string' ? row.secret_ref : null);
+    const keyMatch = dec.secret?.match(/(napi_[A-Za-z0-9_-]+)/);
+    const apiKey = keyMatch?.[1] || dec.secret || '';
+    if (!projectId || !apiKey) continue;
+
+    try {
+      const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
+      const projRes = await fetch(`https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}`, {
+        headers,
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!projRes.ok) {
+        errors.push({ entryId, error: `Neon API HTTP ${projRes.status}` });
+        continue;
+      }
+      const projJson = (await projRes.json()) as { project?: Record<string, unknown> };
+      const p = projJson.project || {};
+
+      const computeUsedSec = Number(p.compute_time_seconds);
+      const activeTimeSec = Number(p.active_time_seconds);
+      const dataTransferBytes = Number(p.data_transfer_bytes);
+      const writtenDataBytes = Number(p.written_data_bytes);
+      const syntheticStorageBytes = Number(p.synthetic_storage_size);
+      const computeQuotaSec =
+        Number.isFinite(Number(meta.computeQuotaSec)) && Number(meta.computeQuotaSec) > 0
+          ? Number(meta.computeQuotaSec)
+          : 360_000;
+      const dataTransferLimitBytes =
+        Number.isFinite(Number(meta.dataTransferLimitBytes)) && Number(meta.dataTransferLimitBytes) > 0
+          ? Number(meta.dataTransferLimitBytes)
+          : 5 * 1024 * 1024 * 1024;
+
+      if (Number.isFinite(computeUsedSec)) meta.computeUsedSec = computeUsedSec;
+      meta.computeQuotaSec = computeQuotaSec;
+      if (Number.isFinite(activeTimeSec)) meta.activeTimeSec = activeTimeSec;
+      if (Number.isFinite(dataTransferBytes)) meta.dataTransferBytes = dataTransferBytes;
+      meta.dataTransferLimitBytes = dataTransferLimitBytes;
+      if (Number.isFinite(writtenDataBytes)) meta.writtenDataBytes = writtenDataBytes;
+      if (Number.isFinite(syntheticStorageBytes)) meta.syntheticStorageBytes = syntheticStorageBytes;
+      if (typeof p.consumption_period_start === 'string') {
+        meta.consumptionPeriodStart = p.consumption_period_start;
+      }
+      if (typeof p.consumption_period_end === 'string') {
+        meta.consumptionPeriodEnd = p.consumption_period_end;
+      }
+      if (typeof p.region_id === 'string') meta.regionId = p.region_id;
+
+      // Branch logical size (metadata-only REST call; zero compute wakeup)
+      let logicalBytes: number | null =
+        Number.isFinite(Number(meta.logicalSizeBytes)) && Number(meta.logicalSizeBytes) > 0
+          ? Number(meta.logicalSizeBytes)
+          : null;
+      const branchesRes = await fetch(
+        `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/branches`,
+        { headers, signal: AbortSignal.timeout(10_000) }
+      ).catch(() => null);
+      if (branchesRes?.ok) {
+        const bJson = (await branchesRes.json()) as {
+          branches?: Array<Record<string, unknown>>;
+        };
+        const branches = bJson.branches || [];
+        const primary =
+          branches.find((b) => b.primary === true) ||
+          branches.find((b) => b.default === true) ||
+          branches[0];
+        if (primary) {
+          if (typeof primary.id === 'string') meta.branchId = primary.id;
+          if (typeof primary.name === 'string') meta.branchName = primary.name;
+          if (Number.isFinite(Number(primary.logical_size))) {
+            logicalBytes = Number(primary.logical_size);
+            meta.logicalSizeBytes = logicalBytes;
+          }
+        }
+      }
+
+      // Maintain timestamped organic storage history inside metadata (last 90 points)
+      const curHistory: StorageHistoryPoint[] = Array.isArray(meta.storageHistory)
+        ? (meta.storageHistory as unknown[])
+            .filter(
+              (pt): pt is StorageHistoryPoint =>
+                Boolean(pt) &&
+                typeof (pt as StorageHistoryPoint).ts === 'string' &&
+                Number.isFinite((pt as StorageHistoryPoint).bytes)
+            )
+            .slice(-89)
+        : [];
+      const sizeNow =
+        logicalBytes ??
+        (Number.isFinite(syntheticStorageBytes) && syntheticStorageBytes > 0
+          ? syntheticStorageBytes
+          : null);
+      if (sizeNow !== null && sizeNow > 0) {
+        const lastPt = curHistory[curHistory.length - 1];
+        const minGapMs = 60 * 60 * 1000;
+        if (!lastPt || nowMs - Date.parse(lastPt.ts) >= minGapMs || lastPt.bytes !== sizeNow) {
+          curHistory.push({ ts: nowIso, bytes: sizeNow });
+        }
+        meta.storageHistory = curHistory;
+      }
+
+      // Check endpoint state (metadata-only)
+      const epsRes = await fetch(
+        `https://console.neon.tech/api/v2/projects/${encodeURIComponent(projectId)}/endpoints`,
+        { headers, signal: AbortSignal.timeout(10_000) }
+      ).catch(() => null);
+      if (epsRes?.ok) {
+        const eJson = (await epsRes.json()) as { endpoints?: Array<Record<string, unknown>> };
+        const ep = (eJson.endpoints || []).find((e) => e.type === 'read_write') || eJson.endpoints?.[0];
+        if (ep) {
+          if (typeof ep.current_state === 'string') meta.neonEndpointState = ep.current_state;
+          if (typeof ep.id === 'string') meta.neonEndpointId = ep.id;
+          if (typeof ep.disabled === 'boolean') meta.neonEndpointDisabled = ep.disabled;
+          if (typeof ep.last_active === 'string') meta.neonEndpointLastActive = ep.last_active;
+          meta.neonEndpointCheckedAt = nowIso;
+        }
+      }
+
+      // Automated priority tuning based on end-of-month survival forecast
+      const currentPriority = Number(row.priority ?? 50);
+      const basePriority =
+        Number.isFinite(Number(meta.basePriority)) && Number(meta.basePriority) > 0
+          ? Number(meta.basePriority)
+          : currentPriority;
+      meta.basePriority = basePriority;
+      const autoTune = meta.priorityAutoTune !== false;
+      meta.priorityAutoTune = autoTune;
+
+      let nextPriority = currentPriority;
+      if (autoTune && String(row.status) === 'healthy') {
+        const startMs =
+          typeof meta.consumptionPeriodStart === 'string'
+            ? Date.parse(meta.consumptionPeriodStart)
+            : NaN;
+        const elapsedDays = Number.isFinite(startMs)
+          ? Math.max(0.25, (nowMs - startMs) / 86_400_000)
+          : null;
+        const computeDaysLeft =
+          elapsedDays && Number.isFinite(computeUsedSec) && computeUsedSec > 0
+            ? Math.max(0, computeQuotaSec - computeUsedSec) / (computeUsedSec / elapsedDays)
+            : null;
+        const transferDaysLeft =
+          elapsedDays && Number.isFinite(dataTransferBytes) && dataTransferBytes > 0
+            ? Math.max(0, dataTransferLimitBytes - dataTransferBytes) /
+              (dataTransferBytes / elapsedDays)
+            : null;
+        const storageDaysLeft = projectStorageDaysLeftFromHistory(curHistory, STORAGE_CAP_BYTES);
+
+        const atRiskMetrics: string[] = [];
+        if (computeDaysLeft !== null && computeDaysLeft < monthLeftDays) atRiskMetrics.push('compute');
+        if (transferDaysLeft !== null && transferDaysLeft < monthLeftDays) atRiskMetrics.push('transfer');
+        if (storageDaysLeft !== null && storageDaysLeft < monthLeftDays) atRiskMetrics.push('storage');
+
+        if (atRiskMetrics.length > 0) {
+          nextPriority = Math.min(890, currentPriority + 10);
+          meta.priorityAdjustedReason = `auto +10 (${atRiskMetrics.join(', ')} forecast < month-end)`;
+        } else if (currentPriority > basePriority) {
+          nextPriority = Math.max(basePriority, currentPriority - 5);
+          meta.priorityAdjustedReason = `auto -5 (recovered >= month-end)`;
+        }
+      }
+
+      const usageRatio =
+        Number.isFinite(computeUsedSec) && computeQuotaSec > 0
+          ? Math.max(0, Math.min(1, computeUsedSec / computeQuotaSec))
+          : null;
+      await db.query(
+        `UPDATE sync_console.provider_pool
+         SET metadata = $2::jsonb,
+             usage_ratio = COALESCE($3, usage_ratio),
+             priority = $4,
+             last_checked_at = NOW(),
+             updated_at = NOW()
+         WHERE entry_id = $1`,
+        [entryId, JSON.stringify(meta), usageRatio, nextPriority]
+      );
+      updated.push(entryId);
+    } catch (err) {
+      errors.push({
+        entryId,
+        error: err instanceof Error ? err.message : 'Unable to fetch Neon metadata.',
+      });
+    }
+  }
+
+  resetProviderPoolCache();
+  return { checked: res.rows.length, updated, errors };
+}
+
+export interface RepoDomainInfo {
+  repoId: string;
+  repoSlug: string;
+  repoUrl: string;
+  createdAt: string;
+  createdBy: string | null;
+}
+
+/**
+ * Ensures sync_console.repo_domains and additive repo_id FK columns exist on repo-scoped tables
+ * without disrupting existing rows or queries (ADR 018 Section 4).
+ */
+export async function ensureRepoDomainSchema(): Promise<RepoDomainInfo | null> {
+  const db = await getSyncNeonPool();
+  if (!db) return null;
+  await db.query(`CREATE SCHEMA IF NOT EXISTS sync_console`);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS sync_console.repo_domains (
+      repo_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      repo_slug TEXT UNIQUE NOT NULL,
+      repo_url TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_by TEXT
+    );
+  `);
+  const slug = process.env.SYNC_CONSOLE_SETTINGS_SCOPE?.trim() || 'exonomyapp/exonovel';
+  const repoUrl = `https://github.com/${slug}`;
+  const seeded = await db.query(
+    `INSERT INTO sync_console.repo_domains (repo_slug, repo_url, created_by)
+     VALUES ($1, $2, 'system')
+     ON CONFLICT (repo_slug) DO UPDATE SET repo_url = EXCLUDED.repo_url
+     RETURNING repo_id, repo_slug, repo_url, created_at, created_by`,
+    [slug, repoUrl]
+  );
+  const r = seeded.rows[0];
+  if (!r) return null;
+  const repoId = String(r.repo_id);
+
+  // Additive repo_id column + index on existing repo-scoped tables (global tables stay untouched)
+  const scopedTables = [
+    'baselines',
+    'file_leases',
+    'session_events',
+    'memory_op_events',
+    'lessons',
+    'opencode_sessions',
+  ];
+  for (const tbl of scopedTables) {
+    try {
+      const exists = await db.query(
+        `SELECT 1 FROM information_schema.tables WHERE table_schema = 'sync_console' AND table_name = $1`,
+        [tbl]
+      );
+      if (exists.rowCount && exists.rowCount > 0) {
+        await db.query(
+          `ALTER TABLE sync_console.${tbl} ADD COLUMN IF NOT EXISTS repo_id UUID REFERENCES sync_console.repo_domains(repo_id) ON DELETE CASCADE`
+        );
+        await db.query(
+          `UPDATE sync_console.${tbl} SET repo_id = $1::uuid WHERE repo_id IS NULL`,
+          [repoId]
+        );
+        await db.query(
+          `CREATE INDEX IF NOT EXISTS ${tbl}_repo_id_idx ON sync_console.${tbl} (repo_id)`
+        );
+      }
+    } catch {
+      // Non-fatal if a table is owned by a different role or not yet created
+    }
+  }
+
+  return {
+    repoId,
+    repoSlug: String(r.repo_slug),
+    repoUrl: String(r.repo_url),
+    createdAt:
+      r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+    createdBy: r.created_by ? String(r.created_by) : null,
+  };
+}
+

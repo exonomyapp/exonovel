@@ -498,6 +498,7 @@ export interface IndexedDocPrefs {
   collapsedPanels?: Record<string, boolean>;
   openHelpPanels?: Record<string, boolean>;
   poolServiceFilter?: string;
+  poolStatsRefreshMinutes?: number;
 }
 
 interface MemoryToolingPanelProps {
@@ -509,6 +510,8 @@ interface MemoryToolingPanelProps {
   uiPrefsLoaded: boolean;
   indexedDocPrefs: IndexedDocPrefs;
   onPatchIndexedDocPrefs: (patch: Partial<IndexedDocPrefs>) => void;
+  section?: 'memory' | 'providers';
+  onOpenProvidersTab?: () => void;
 }
 
 function formatClock(ts?: string | null, opts?: { seconds?: boolean }): string {
@@ -893,6 +896,8 @@ export function MemoryToolingPanel({
   uiPrefsLoaded,
   indexedDocPrefs,
   onPatchIndexedDocPrefs,
+  section = 'memory',
+  onOpenProvidersTab,
 }: MemoryToolingPanelProps) {
   const [subTab, setSubTab] = useState<MemorySubTab>(indexedDocPrefs.memSubTab || 'activity');
   const [blockWindows, setBlockWindows] = useState<SyncConsoleTimeWindowsMap>(() =>
@@ -1152,22 +1157,26 @@ export function MemoryToolingPanel({
   );
 
   const jumpToToolUpgrades = useCallback(() => {
-    selectSubTab('activity');
     setCollapsedPanels((prev) => {
       if (!prev['toolUpgrades']) return prev;
       const next = { ...prev, toolUpgrades: false };
       onPatchIndexedDocPrefs({ collapsedPanels: next });
       return next;
     });
+    if (section === 'memory' && onOpenProvidersTab) {
+      onOpenProvidersTab();
+    } else {
+      selectSubTab('activity');
+    }
     window.requestAnimationFrame(() => {
       window.setTimeout(() => {
         document.getElementById('panel-tool-upgrades')?.scrollIntoView({
           behavior: 'smooth',
           block: 'start',
         });
-      }, 60);
+      }, 90);
     });
-  }, [onPatchIndexedDocPrefs, selectSubTab]);
+  }, [onOpenProvidersTab, onPatchIndexedDocPrefs, section, selectSubTab]);
 
   const mountedRef = useRef(true);
   const memoryWasActiveRef = useRef(false);
@@ -2818,13 +2827,18 @@ export function MemoryToolingPanel({
         </div>
       )}
 
-      {/* Summary Band */}
-      {(() => {
+      {/* Summary Band (Memory tab only) */}
+      {section === 'memory' && (() => {
         const tv = status?.toolVersions || activity?.toolVersions;
+        const toolVer = (key: string): string | null => {
+          const hit = toolUpgrades.find((t) => t.toolKey === key);
+          return hit?.installedVersion ? `v${hit.installedVersion.replace(/^v/i, '')}` : null;
+        };
         const docsBrand = tv?.docsGraph.brand || 'LadybugDB';
-        const docsVer = tv?.docsGraph.version || null;
+        const docsVer = toolVer('ladybugdb') || tv?.docsGraph.version || null;
         const symBrand = tv?.symbolGraph.brand || 'codebase-memory-mcp';
         const symVer =
+          toolVer('codebase-memory-mcp') ||
           tv?.symbolGraph.version ||
           (status?.codebaseMemoryVersion
             ? status.codebaseMemoryVersion.replace(/^codebase-memory-mcp\s*/i, 'v')
@@ -2832,11 +2846,11 @@ export function MemoryToolingPanel({
         const decBrand = tv?.decisionClassifier.brand || 'SupersonicLabs/Julia-1-ONNX';
         const decVer = tv?.decisionClassifier.version ? `ONNX Runtime ${tv.decisionClassifier.version}` : null;
         const cliBrand = tv?.codingCli.brand || 'OpenCode';
-        const cliVer = tv?.codingCli.version || status?.opencodeVersion || null;
+        const cliVer = toolVer('opencode') || tv?.codingCli.version || status?.opencodeVersion || null;
         const dbBrand = tv?.lessonsDb.brand || 'Neon PostgreSQL';
-        const dbVer = tv?.lessonsDb.version || null;
+        const dbVer = toolVer('pg') || tv?.lessonsDb.version || null;
         const dbosBrand = tv?.dbosSdk?.brand || '@dbos-inc/dbos-sdk';
-        const dbosVer = tv?.dbosSdk?.version || sessionRuntime?.dbosSdkVersion || null;
+        const dbosVer = toolVer('dbos') || tv?.dbosSdk?.version || sessionRuntime?.dbosSdkVersion || null;
         return (
           <CollapsibleSectionCard
             id="panel-top-summary"
@@ -3081,10 +3095,11 @@ export function MemoryToolingPanel({
         );
       })()}
 
-      {/* Secondary Sub-Tabs */}
+      {/* Secondary Sub-Tabs (Memory tab only) */}
       <div
         role="tablist"
         aria-label="Memory tooling sections"
+        hidden={section !== 'memory'}
         className="flex items-center gap-1 overflow-x-auto border-b border-[#E5E0D5] dark:border-[#262B36]"
       >
         {subTabs.map((t, idx) => {
@@ -3120,14 +3135,15 @@ export function MemoryToolingPanel({
         })}
       </div>
 
-      {/* Sub-Tab 1: Activity & Services */}
+      {/* Sub-Tab 1: Activity & Services (Memory hosts Panels 1-4; Providers hosts Panels 5-7) */}
       <div
-        id="mem-subpanel-activity"
-        role="tabpanel"
-        aria-labelledby="mem-subtab-activity"
-        hidden={subTab !== 'activity'}
+        id={section === 'providers' ? 'providers-operator-panels' : 'mem-subpanel-activity'}
+        role={section === 'providers' ? undefined : 'tabpanel'}
+        aria-labelledby={section === 'providers' ? undefined : 'mem-subtab-activity'}
+        hidden={section === 'memory' && subTab !== 'activity'}
         className="space-y-4"
       >
+        <div hidden={section !== 'memory'} className="space-y-4">
         {/* Panel 1: Active Knowledge, Symbol & Decision Services */}
         <CollapsibleSectionCard
           id="panel-active-engines"
@@ -3792,7 +3808,11 @@ export function MemoryToolingPanel({
               })}
             </div>
           </CollapsibleSectionCard>
+        </div>
+        </div>
 
+        {/* Operator panels: rendered inside Providers tab (ADR 018) */}
+        <div hidden={section !== 'providers'} className="space-y-4">
           {/* Panel 5: Decision & Live Query Bench */}
           <CollapsibleSectionCard
             id="panel-query-bench"
@@ -4076,7 +4096,6 @@ export function MemoryToolingPanel({
               </form>
             </div>
           </CollapsibleSectionCard>
-        </div>
 
         {/* Panel 6: Index & Decision Operations History */}
         <CollapsibleSectionCard
@@ -4542,6 +4561,7 @@ export function MemoryToolingPanel({
             })()}
           </div>
         </CollapsibleSectionCard>
+        </div>
       </div>
 
       {/* Sub-Tab 2: Architecture Map */}
@@ -4549,7 +4569,7 @@ export function MemoryToolingPanel({
         id="mem-subpanel-architecture"
         role="tabpanel"
         aria-labelledby="mem-subtab-architecture"
-        hidden={subTab !== 'architecture'}
+        hidden={section !== 'memory' || subTab !== 'architecture'}
         className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-stretch"
       >
         <CollapsibleSectionCard
@@ -4999,7 +5019,7 @@ export function MemoryToolingPanel({
         id="mem-subpanel-docs"
         role="tabpanel"
         aria-labelledby="mem-subtab-docs"
-        hidden={subTab !== 'docs'}
+        hidden={section !== 'memory' || subTab !== 'docs'}
         className="space-y-3"
       >
         {(() => {
@@ -5435,7 +5455,7 @@ export function MemoryToolingPanel({
         id="mem-subpanel-lessons"
         role="tabpanel"
         aria-labelledby="mem-subtab-lessons"
-        hidden={subTab !== 'lessons'}
+        hidden={section !== 'memory' || subTab !== 'lessons'}
         className="space-y-4"
       >
         <CollapsibleSectionCard
@@ -5556,7 +5576,7 @@ export function MemoryToolingPanel({
         id="mem-subpanel-sessions"
         role="tabpanel"
         aria-labelledby="mem-subtab-sessions"
-        hidden={subTab !== 'sessions'}
+        hidden={section !== 'memory' || subTab !== 'sessions'}
         className="space-y-4"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:items-stretch">

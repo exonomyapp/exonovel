@@ -37,3 +37,11 @@ GitHub Actions Secrets on `exonomyapp/exonovel` are strictly write-only and conf
   - `ALIBABA_PEM`, `EXOFACTORY_ROOT`: Root SSH keys reserved strictly for host administration outside CI and sibling workspaces.
 - **Retired Secrets (removed from deployments and CI)**:
   - `EXONOVEL_POOL_KEY`, `EXONOVEL_HUB_TOKEN`, `ADMIN_PASSCODE`.
+
+## AI Studio Secrets Audit & Popup Prevention
+
+- **Already backed in GitHub Actions Secrets (`exonomyapp/exonovel`, 15 secrets)**: `GITHUB_PAT` (`EXONOVEL_GITHUB_PAT`), `NEON_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `BREVO_SMTP_KEY` (`BREVO_SMTP_LOGIN` is a non-secret sender username stored in `email:brevo:smtp-main` metadata; `GOOGLE_OAUTH_CLIENT_ID` is a public client ID stored in `oauth:google:main` metadata).
+- **Already encrypted inside `sync_console.provider_pool`**: `NEON_EURASIANSONLINE_KEY` (`db-neon-eu-04`), `BREVO_API_KEY` (`email:brevo:api-main`), `NEON_EU_03` (`db-neon-eu-03`).
+- **Not stored in `exonomyapp/exonovel` GitHub Actions Secrets (by security boundary)**: `ALIBABA_PEM` and `EXOFACTORY_ROOT` (root host-administration SSH keys kept strictly outside repo CI) and `EXOSYSTEMSNET_PAT` (belongs on the `exosystemsnet` account / ExoFactory rather than `exonomyapp/exonovel`). `GEMINI_API_KEY` is currently unset in AI Studio and unused unless server-side Gemini features are enabled.
+- **Preventing `EXO_POOL_KEY` popups**: Runtime keys delivered by ExoFactory (including `EXO_POOL_KEY`) remain commented in `.env.example` so AI Studio does not prompt owners to re-enter them manually when launching workspaces.
+
