@@ -12,7 +12,7 @@ Query **codebase-memory-mcp** (code AST/call graph) and **LadybugDB** (crates, A
 
 Every `mem.py` command automatically checks (`bootstrap_memory.py --if-changed`) whether upstream `adamosophy/Excalidraw-rs` `scripts/factory` (via `If-None-Match` ETag) or local ExoNovel source/docs/memory scripts have changed:
 - If unchanged -> exits immediately with zero redundant work (cleaning up any stale active flags).
-- If changed -> starts `:3177` (`docs-graph`), refreshes `L/M/S/D` tiers, rebuilds `codebase-memory-mcp` source symbol indexes ahead of classifier weights, downloads large Hugging Face weight assets via resumable `4 × 4 MB` concurrent HTTP `Range` batches, and brings `:3178` (`decision-model`) online cleanly.
+- If changed -> starts `:3177` (`docs-graph`), refreshes `L/M/S/D` tiers, rebuilds `codebase-memory-mcp` source symbol indexes, configures remote decision classifier routing (`014-010`), and cleans any legacy local classifier caches cleanly.
 
 Manual status / force sync:
 ```bash
@@ -55,16 +55,16 @@ python3 scripts/memory/mem.py ensure
   python3 scripts/memory/mem.py mcp-call <tool_name> '{"arg": "value"}'
   ```
 
-### 3. System-1 Decision Classifier (`D: local/julia-1-onnx` on `:3178`) & OpenCode Free Models (`v2.4.4+`)
-- Slot **`D`** maps strictly to **`local/julia-1-onnx`** (`SupersonicLabs/Julia-1-ONNX`, 144.3M CPU ONNX classifier on `127.0.0.1:3178`) for sub-100ms triage, routing, and boolean checks:
+### 3. Remote System-1 Decision Classifier (`D: SupersonicLabs/Julia-1-ONNX`) & OpenCode Free Models (`v2.4.4+`)
+- Slot **`D`** routes strictly to the self-hosted **`SupersonicLabs/Julia-1-ONNX`** (`144.3M` CPU ONNX classifier) served remotely at `${EXOFACTORY_URL}/api/decision/{eval,health,activity}` with `EXOFACTORY_INFERENCE_TOKEN` (`014-010`):
   ```bash
   python3 scripts/memory/mem.py decide "Should CI run?" --state "Changed sync-console/ only" --options Yes No
   ```
-- List live-verified zero-cost OpenCode models (`L`, `M`, `S` generative tiers + `D: local/julia-1-onnx`, auto-repaired if any upstream slot becomes unavailable):
+- List live-verified zero-cost OpenCode models (`L`, `M`, `S` generative tiers + remote `D` classifier tier, auto-repaired if any upstream slot becomes unavailable):
   ```bash
   python3 scripts/memory/mem.py opencode-models
   ```
-- Run a focused task on a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`). Automatically executes `--standalone --auto`, propagates `OPENCODE_CONFIG_DIR` (`/root/.config/opencode/AGENTS.md` + `opencode.jsonc` linking all 3 MCP servers + `exonovel-opencode-sync` step-flush plugin), passes `EXONOVEL_SESSION_AUTHOR` when `--author` is supplied, records pre-launch `in_progress` and post-run DBOS checkpoints, lets tasks finish naturally by default (`--timeout 0`), tags `--category` (e.g. `search`, `audit`, `summarize`, `triage`), and flushes SQLite outbox rows immediately on every step completion into shared Neon:
+- Run a focused task on a verified Free OpenCode model (`--tier L|M|S` or explicit `--model`; `D` is for `mem.py decide`). Automatically executes `--standalone --auto`, propagates `OPENCODE_CONFIG_DIR` (`/root/.config/opencode/AGENTS.md` + `opencode.jsonc` linking `ladybug-memory` and `codebase-memory` + `exonovel-opencode-sync` step-flush plugin), passes `EXONOVEL_SESSION_AUTHOR` when `--author` is supplied, records pre-launch `in_progress` and post-run DBOS checkpoints, lets tasks finish naturally by default (`--timeout 0`), tags `--category` (e.g. `search`, `audit`, `summarize`, `triage`), and flushes SQLite outbox rows immediately on every step completion into shared Neon:
   ```bash
   python3 scripts/memory/mem.py opencode-run --tier S --category audit --author <session-account-email> "Query ladybug-memory and codebase-memory first, then summarize crate dependencies"
   python3 scripts/memory/mem.py opencode-run --tier M --format json --author <session-account-email> -f path/to/file.rs "Audit feature flags"
@@ -130,7 +130,7 @@ If it exits non-zero, record the missing `mem.py session-record` checkpoint (and
 
 ## Boundaries
 
-- All binaries, Python virtualenvs, `.lbug` databases, `julia-1-onnx` ONNX weights, runtime bridge tokens (`dbos-bridge.json`), and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.
-- Never install Archon or Excalidraw `factory/` runners inside ExoNovel; only `codebase-memory-mcp`, `LadybugDB` (`:3177`), `decision-model` (`:3178`), `OpenCode` (Free tier), and `@dbos-inc/dbos-sdk` (loopback bridge) run inside container tooling.
+- All binaries, Python `ladybug-venv`, `.lbug` databases, runtime bridge tokens (`dbos-bridge.json`), and OpenCode config (`/root/.config/opencode`) stay under `/root/.exonovel-memory/` (never inside `/app/applet`), while `docs/memory-lessons.json`, `docs/memory-upstream.json`, and `scripts/memory/` persist in Git.
+- Never download ONNX weights, create `decision-venv`, or install Archon/Excalidraw `factory/` runners inside ExoNovel; only `codebase-memory-mcp`, `LadybugDB` (`:3177`), `OpenCode` (Free tier), and `@dbos-inc/dbos-sdk` (loopback bridge) run inside container tooling, while `Julia-1-ONNX` runs remotely on persistent worker infrastructure (`014-010`).
 
 

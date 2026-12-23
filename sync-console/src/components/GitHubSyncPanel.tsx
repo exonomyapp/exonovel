@@ -1728,7 +1728,7 @@ export function GitHubSyncPanel({
                           />{' '}
                           ·{' '}
                           <OperationalBrandLabel
-                            label={`D:${tiers.D ? 'local-classifier' : '—'}`}
+                            label={`D:${tiers.D ? 'remote-classifier' : '—'}`}
                             brand={decBrand}
                             version={decVer}
                           />

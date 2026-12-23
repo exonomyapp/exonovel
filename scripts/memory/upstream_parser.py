@@ -17,7 +17,6 @@ WATCHED_FILES = (
     "scripts/factory/rehydrate.sh",
     "scripts/factory/ladybug_memory_mcp.py",
     "scripts/factory/sync_ladybug_memory.py",
-    "scripts/factory/decision_mcp.py",
     "scripts/factory/opencode.jsonc",
     "scripts/factory/archon-config.yaml",
 )
@@ -152,19 +151,6 @@ def resolve_release_sha256(sums_url: str, asset_suffix: str, timeout: float = 10
             if re.fullmatch(r"[0-9a-f]{64}", cand):
                 return cand
     return ""
-
-
-def resolve_julia_hf_meta(repo: str = "SupersonicLabs/Julia-1-ONNX", timeout: float = 8.0) -> dict[str, str]:
-    """Fetch current HuggingFace repo sha & lastModified for Julia-1-ONNX."""
-    url = f"https://huggingface.co/api/models/{repo}"
-    req = urllib.request.Request(url, headers={"User-Agent": "ExoNovel-Memory-Sync"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return {
-            "repo": repo,
-            "sha": str(data.get("sha") or ""),
-            "lastModified": str(data.get("lastModified") or ""),
-        }
 
 
 def parse_memory_specs_from_rehydrate(
@@ -313,35 +299,6 @@ def parse_memory_specs_from_rehydrate(
     if not pip_specs:
         pip_specs = ["ladybug", "mcp", "starlette", "uvicorn"]
 
-    decision_pip_specs: list[str] = []
-    for line in rehydrate_text.splitlines():
-        if "pip install" in line and ("onnxruntime" in line or "tokenizers" in line):
-            cleaned_line = re.sub(r">/dev/null.*|\|\|\s*true.*$", "", line)
-            tokens = cleaned_line.split()
-            skip_next = False
-            for tok in tokens:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if tok in ("--python", "-r", "-c", "--index-url"):
-                    skip_next = True
-                    continue
-                if tok.startswith("-") or tok in ("pip", "uv", "install"):
-                    continue
-                tok = expand_vars(tok.strip("\"'"))
-                if re.match(r"^[A-Za-z0-9_.-]+([=<>!~]=?.+)?$", tok):
-                    decision_pip_specs.append(tok)
-
-    if not decision_pip_specs:
-        decision_pip_specs = ["onnxruntime", "tokenizers", "numpy", "mcp", "starlette", "uvicorn"]
-
-    julia_repo = "SupersonicLabs/Julia-1-ONNX"
-    julia_sha = ""
-    try:
-        julia_sha = resolve_julia_hf_meta(julia_repo).get("sha", "")
-    except Exception:
-        julia_sha = ""
-
     return {
         "codebase_memory_version": cbm_ver or "v0.12.1",
         "codebase_memory_tar_url": cbm_tar_url
@@ -354,11 +311,6 @@ def parse_memory_specs_from_rehydrate(
         "opencode_tar_url": opencode_tar_url,
         "uv_installer_url": uv_url,
         "ladybug_pip_specs": pip_specs,
-        "decision_pip_specs": decision_pip_specs,
-        "julia_model_id": "local/julia-1-onnx",
-        "julia_model_repo": julia_repo,
-        "julia_model_sha": julia_sha,
-        "julia_model_files": ["tokenizer.json", "tokenizer_config.json", "model.onnx", "model.onnx.data"],
     }
 
 
@@ -462,30 +414,8 @@ def validate_sync_script_interface(text: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def validate_decision_server_script(text: str) -> tuple[bool, str]:
-    try:
-        tree = ast.parse(text, filename="decision_mcp.py")
-    except SyntaxError as exc:
-        return False, f"SyntaxError line {exc.lineno}: {exc.msg}"
-    if _has_relative_imports(tree):
-        return False, "Relative imports are unsupported in standalone runtime scripts"
-    defs = _top_level_defs(tree)
-    missing_defs = [
-        fn for fn in ("build_starlette_app", "main", "run_decisions") if fn not in defs
-    ]
-    if missing_defs:
-        return False, f"Missing required entrypoint(s): {', '.join(missing_defs)}"
-    if not _calls_attribute(tree, "uvicorn", "run"):
-        return False, "Missing uvicorn.run(...) ASGI launch call"
-    strings = _collect_string_literals(tree)
-    missing_routes = [r for r in ("/health", "/decide", "/mcp") if r not in strings]
-    if missing_routes:
-        return False, f"Missing required HTTP/MCP route(s): {', '.join(missing_routes)}"
-    return True, "ok"
-
-
 def parse_model_tiers_from_archon_yaml(yaml_text: str) -> dict[str, str]:
-    """Extract Excalidraw-rs L, M, S OpenCode free model tiers and keep D strictly on local/julia-1-onnx."""
+    """Extract Excalidraw-rs L, M, S OpenCode free model tiers and keep D on remote/julia-1-onnx."""
 
     def extract_tier(section: str, fallback: str) -> str:
         m = re.search(
@@ -504,7 +434,7 @@ def parse_model_tiers_from_archon_yaml(yaml_text: str) -> dict[str, str]:
         "L": large,
         "M": medium,
         "S": small,
-        "D": "local/julia-1-onnx",
+        "D": "remote/julia-1-onnx",
     }
 
 

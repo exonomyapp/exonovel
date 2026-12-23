@@ -29,9 +29,46 @@ STATE_FILE = MEM_ROOT / "runtime" / "state.json"
 DBOS_BRIDGE_FILE = MEM_ROOT / "runtime" / "dbos-bridge.json"
 LADYBUG_HOST = os.environ.get("LADYBUG_HOST", "127.0.0.1")
 LADYBUG_PORT = int(os.environ.get("LADYBUG_PORT", "3177"))
-DECISION_PORT = int(os.environ.get("DECISION_PORT", "3178"))
 LADYBUG_BASE = f"http://{LADYBUG_HOST}:{LADYBUG_PORT}"
-DECISION_BASE = f"http://{LADYBUG_HOST}:{DECISION_PORT}"
+DEFAULT_EXOFACTORY_URL = "https://exofactory.exosystems.net"
+
+
+def _read_workspace_env_var(key: str) -> str:
+    direct = os.environ.get(key, "").strip()
+    if direct:
+        return direct
+    for env_name in (".env.local", ".env"):
+        env_path = APPLET_ROOT / env_name
+        if not env_path.is_file():
+            continue
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == key:
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def _decision_gateway_base_url() -> str:
+    raw = _read_workspace_env_var("EXOFACTORY_URL") or DEFAULT_EXOFACTORY_URL
+    return raw.rstrip("/")
+
+
+def _decision_gateway_headers(include_json: bool = False) -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if include_json:
+        headers["Content-Type"] = "application/json"
+    tok = _read_workspace_env_var("EXOFACTORY_INFERENCE_TOKEN")
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
 
 
 def _sync_if_stale(reason: str = "cli") -> None:
@@ -621,11 +658,35 @@ def _status() -> None:
     except Exception as exc:
         out["ladybug"] = {"healthy": False, "error": str(exc)}
 
+    decision_hub = _decision_gateway_base_url()
     try:
-        with urllib.request.urlopen(f"{DECISION_BASE}/health", timeout=2.0) as r:
+        dec_req = urllib.request.Request(
+            f"{decision_hub}/api/decision/health",
+            method="GET",
+            headers=_decision_gateway_headers(include_json=False),
+        )
+        with urllib.request.urlopen(dec_req, timeout=4.0) as r:
             out["decision_model"] = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        out["decision_model"] = {
+            "ok": False,
+            "ready": False,
+            "model": "remote/julia-1-onnx",
+            "endpoint": decision_hub,
+            "error": (
+                "ExoFactory inference token required or rejected (EXOFACTORY_INFERENCE_TOKEN)"
+                if exc.code in (401, 403)
+                else f"HTTP {exc.code}"
+            ),
+        }
     except Exception as exc:
-        out["decision_model"] = {"ok": False, "ready": False, "model": "local/julia-1-onnx", "error": str(exc)}
+        out["decision_model"] = {
+            "ok": False,
+            "ready": False,
+            "model": "remote/julia-1-onnx",
+            "endpoint": decision_hub,
+            "error": str(exc),
+        }
 
     if STATE_FILE.is_file():
         try:
@@ -702,7 +763,7 @@ def main() -> int:
 
     sub.add_parser("opencode-models", help="List live-verified Free OpenCode models and L/M/S/D tiers")
 
-    p_dec = sub.add_parser("decide", help="Evaluate a local System-1 decision using D: local/julia-1-onnx")
+    p_dec = sub.add_parser("decide", help="Evaluate a remote System-1 decision using D: remote/julia-1-onnx via ExoFactory")
     p_dec.add_argument("question", help="Decision question")
     p_dec.add_argument("--state", default="", help="Context, log, diff, or state text")
     p_dec.add_argument("--options", nargs="+", required=True, help="2 to 20 candidate options")
@@ -1014,8 +1075,16 @@ def main() -> int:
         )
     elif args.cmd == "decide":
         started = time.monotonic()
+        decision_hub = _decision_gateway_base_url()
+        token = _read_workspace_env_var("EXOFACTORY_INFERENCE_TOKEN")
+        if not token:
+            err_msg = "EXOFACTORY_INFERENCE_TOKEN is required in .env.local or environment for remote decision inference."
+            duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+            _record_op_event("decision-model", "decide", args.question, "error", duration_ms, err_msg)
+            print(json.dumps({"ok": False, "error": err_msg}, indent=2), file=sys.stderr)
+            return 1
         req = urllib.request.Request(
-            f"{DECISION_BASE}/decide",
+            f"{decision_hub}/api/decision/eval",
             method="POST",
             data=json.dumps(
                 {
@@ -1025,12 +1094,18 @@ def main() -> int:
                     "type": args.type,
                 }
             ).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_decision_gateway_headers(include_json=True),
         )
         try:
             with urllib.request.urlopen(req, timeout=15.0) as r:
                 body = r.read().decode("utf-8")
             print(body)
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+            _record_op_event("decision-model", "decide", args.question, "error", duration_ms, f"HTTP {exc.code}: {err_body}")
+            print(err_body or json.dumps({"ok": False, "error": f"HTTP {exc.code}"}), file=sys.stderr)
+            return 1
         except Exception as exc:
             duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
             _record_op_event("decision-model", "decide", args.question, "error", duration_ms, str(exc))
@@ -1072,9 +1147,8 @@ def main() -> int:
             effective_prompt = (
                 "[ExoNovel Subagent Rules]\n"
                 "1. Query MCP tools FIRST before scanning raw workspace files: "
-                "use `ladybug-memory` (`search_docs`, `crate_impact`, `list_lessons`), "
-                "`codebase-memory` (`search_graph`, `trace_call_path`, `query_graph`), "
-                "and `decision-model` (`decide`).\n"
+                "use `ladybug-memory` (`search_docs`, `crate_impact`, `list_lessons`) "
+                "and `codebase-memory` (`search_graph`, `trace_call_path`, `query_graph`).\n"
                 "2. Never run `rustc` or `cargo` locally inside `/app/applet`.\n"
                 "3. " + write_clause + "\n"
                 "4. Cite exact file paths, symbol names, line numbers, and evidence-only facts (no speculative words).\n"

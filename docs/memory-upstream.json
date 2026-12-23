@@ -12,7 +12,6 @@
       "scripts/factory/rehydrate.sh",
       "scripts/factory/ladybug_memory_mcp.py",
       "scripts/factory/sync_ladybug_memory.py",
-      "scripts/factory/decision_mcp.py",
       "scripts/factory/opencode.jsonc",
       "scripts/factory/archon-config.yaml"
     ],
@@ -27,7 +26,6 @@
     "scripts/factory/rehydrate.sh": "f869099d2e59235c8a2a45198405c4b67e923da1",
     "scripts/factory/ladybug_memory_mcp.py": "3e435d17ad658bd4d3107fe5485f941355f6299b",
     "scripts/factory/sync_ladybug_memory.py": "f40b5cb1582aa4ae91fd01166e7ea7a73d7a324e",
-    "scripts/factory/decision_mcp.py": "559f0a9e8246b8c446aafc162093913afce6dc36",
     "scripts/factory/opencode.jsonc": "a9c3896d2a5e9de9d286b7888b53f495a84b1972",
     "scripts/factory/archon-config.yaml": "703dd8b0bca520544faf2ba787d9faed3d6e5a53"
   },
@@ -45,30 +43,13 @@
       "mcp",
       "starlette",
       "uvicorn"
-    ],
-    "decision_pip_specs": [
-      "onnxruntime",
-      "tokenizers",
-      "numpy",
-      "mcp",
-      "starlette",
-      "uvicorn"
-    ],
-    "julia_model_id": "local/julia-1-onnx",
-    "julia_model_repo": "SupersonicLabs/Julia-1-ONNX",
-    "julia_model_sha": "82a2fadf8fccfccdc5fd4e1009ba8f1a265eb7a8",
-    "julia_model_files": [
-      "tokenizer.json",
-      "tokenizer_config.json",
-      "model.onnx",
-      "model.onnx.data"
     ]
   },
   "model_tiers": {
     "L": "opencode/hy4-flash-free",
     "M": "opencode/deepseek-v4.1-flash-free",
     "S": "opencode/nemotron-3.5-lightning-free",
-    "D": "local/julia-1-onnx"
+    "D": "remote/julia-1-onnx"
   },
   "extra_schema_ddl": []
 }

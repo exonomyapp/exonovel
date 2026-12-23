@@ -27,13 +27,14 @@ GitHub Actions Secrets on `exonomyapp/exonovel` are strictly write-only and conf
   - `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `DATABASE_URL_BACKUP`, `DATABASE_URL_BACKUP_UNPOOLED`: Pooled and direct PostgreSQL 18 connection strings for DBOS checkpoints, `file_leases`, `session_events`, `sync_console.settings`, and `sync_console.provider_pool`.
   - `EXO_POOL_KEY`: Shared 64-character encryption key for `enc:v1:` provider pool rows.
   - `EXONOVEL_GITHUB_PAT` (exported to runtime as `GITHUB_PAT`): Shared repository credential enabling sibling pushes and CI inspection on `exonomyapp/exonovel`.
+  - `EXOFACTORY_INFERENCE_TOKEN`: Scoped bearer token delivered to authorized sibling workspaces strictly for remote Decision Classifier endpoints (`/api/decision/health`, `/api/decision/activity`, `/api/decision/eval`) backed by `exosystems-decision.service` (`127.0.0.1:3178` on the coordinator/model worker host behind the gateway SSH tunnel).
   - `NEON_API_KEY`, `NEON_API_KEY_BACKUP`, `NEON_EU_03`, `NEON_EU_04`: Neon management API keys for metadata-only quota checks and peer provisioning.
   - `BREVO_SMTP_KEY`, `BREVO_API_KEY`: Transactional/auth email relay credentials.
   - `GOOGLE_OAUTH_CLIENT_SECRET`: Google OAuth 2.0 web client secret for connected-app sign-in.
   - `GEMINI_API_KEY`: Optional server-side model API key when configured.
 - **Control-Plane / Host-Only (never sent to sibling workspaces)**:
   - `EXO_POOL_DB_URL`: Server-local loopback URI over `exosystems-pool-tunnel.service` (`127.0.0.1:5439`).
-  - `EXOFACTORY_SERVICE_TOKEN`, `FACTORY_REMOTE_TOKEN`, `POOL_COORDINATOR_TOKEN`: Gateway/coordinator service tokens stored strictly on host env files.
+  - `EXOFACTORY_SERVICE_TOKEN`, `FACTORY_REMOTE_TOKEN`, `POOL_COORDINATOR_TOKEN`, `DECISION_UPSTREAM_URL`: Gateway/coordinator service tokens and upstream tunnel endpoint stored strictly on host env files.
   - `ALIBABA_PEM`, `EXOFACTORY_ROOT`: Root SSH keys reserved strictly for host administration outside CI and sibling workspaces.
 - **Retired Secrets (removed from deployments and CI)**:
   - `EXONOVEL_POOL_KEY`, `EXONOVEL_HUB_TOKEN`, `ADMIN_PASSCODE`.

@@ -24,12 +24,11 @@ const RUNTIME_DIR = path.join(MEM_ROOT, 'runtime');
 const STATE_FILE = path.join(RUNTIME_DIR, 'state.json');
 const PROGRESS_FILE = path.join(RUNTIME_DIR, 'progress.json');
 const BOOTSTRAP_LOG = path.join(MEM_ROOT, 'logs', 'bootstrap.log');
-const DECISION_MODEL_DIR = path.join(MEM_ROOT, 'decision-model', 'julia-1-onnx');
 const CBM_CACHE_DIR = '/root/.cache/codebase-memory-mcp';
 const CBM_ACTIVITY_DB = path.join(CBM_CACHE_DIR, 'activity.db');
 const LADYBUG_PORT = Number(process.env.LADYBUG_PORT || 3177);
-const DECISION_PORT = Number(process.env.DECISION_PORT || 3178);
 const LADYBUG_HOST = process.env.LADYBUG_HOST || '127.0.0.1';
+const DEFAULT_EXOFACTORY_URL = 'https://exofactory.exosystems.net';
 let cachedActivePoolLabel: { projectId: string; label: string | null } | null = null;
 
 const WATCHED_SUBDIRS = [
@@ -69,11 +68,14 @@ export interface DecisionModelState {
   ok: boolean;
   ready: boolean;
   filesPresent?: boolean;
+  authRequired?: boolean;
   model: string;
   upstream?: string;
   params?: string;
   license?: string;
   backend?: string;
+  onnxruntimeVersion?: string | null;
+  endpoint?: string;
   warmMs?: number | null;
   error?: string | null;
 }
@@ -716,26 +718,81 @@ export async function triggerMemoryRefresh(reason = 'workspace-update'): Promise
   }
 }
 
-async function fetchDecisionHealth(): Promise<DecisionModelState | null> {
-  try {
-    const res = await fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/health`, {
-      signal: AbortSignal.timeout(1500),
-    });
-    if (res.ok) {
-      return (await res.json()) as DecisionModelState;
-    }
-  } catch {
-    // Unavailable
+export function getDecisionGatewayBaseUrl(): string {
+  const raw = (process.env.EXOFACTORY_URL || DEFAULT_EXOFACTORY_URL).trim();
+  return (raw || DEFAULT_EXOFACTORY_URL).replace(/\/+$/, '');
+}
+
+export function getDecisionInferenceToken(): string {
+  return (process.env.EXOFACTORY_INFERENCE_TOKEN || '').trim();
+}
+
+function buildDecisionGatewayHeaders(includeJsonContentType = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
   }
-  return {
+  const token = getDecisionInferenceToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function formatGatewayHostLabel(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host || baseUrl;
+  } catch {
+    return baseUrl;
+  }
+}
+
+export async function fetchDecisionHealth(): Promise<DecisionModelState> {
+  const baseUrl = getDecisionGatewayBaseUrl();
+  const baseFallback: DecisionModelState = {
     ok: false,
     ready: false,
-    model: 'local/julia-1-onnx',
+    model: 'remote/julia-1-onnx',
     upstream: 'SupersonicLabs/Julia-1-ONNX',
     params: '144.3M',
     license: 'Apache-2.0',
     backend: 'onnxruntime-cpu',
+    endpoint: baseUrl,
   };
+  try {
+    const res = await fetch(`${baseUrl}/api/decision/health`, {
+      headers: buildDecisionGatewayHeaders(false),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ...baseFallback,
+        authRequired: true,
+        error: getDecisionInferenceToken()
+          ? 'ExoFactory inference token rejected'
+          : 'ExoFactory inference token required',
+      };
+    }
+    if (res.ok) {
+      const payload = (await res.json()) as Partial<DecisionModelState>;
+      return {
+        ...baseFallback,
+        ...payload,
+        endpoint: baseUrl,
+      };
+    }
+    return {
+      ...baseFallback,
+      error: `Gateway returned HTTP ${res.status}`,
+    };
+  } catch (err) {
+    return {
+      ...baseFallback,
+      error: err instanceof Error ? err.message : 'Remote decision gateway unreachable',
+    };
+  }
 }
 
 function readInstalledVenvPackageVersion(venvDir: string, packageName: string): string | null {
@@ -824,7 +881,6 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
   }
 
   const ladybugPkgVersion = readInstalledVenvPackageVersion(path.join(MEM_ROOT, 'ladybug-venv'), 'ladybug');
-  const onnxRuntimeVersion = readInstalledVenvPackageVersion(path.join(MEM_ROOT, 'decision-venv'), 'onnxruntime');
   const pgPkgVersion = (() => {
     try {
       const pkgPath = path.join(ROOT_DIR, 'node_modules', 'pg', 'package.json');
@@ -843,6 +899,7 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
     ? `v${pgServerInfo.serverVersion.trim().split(/\s+/)[0]}`
     : null;
 
+  const remoteOrtVersion = normalizeSemverLabel(decisionHealth?.onnxruntimeVersion || null);
   const toolVersions: MemoryToolVersions = {
     docsGraph: {
       brand: 'LadybugDB',
@@ -856,8 +913,8 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
     },
     decisionClassifier: {
       brand: decisionHealth?.upstream || 'SupersonicLabs/Julia-1-ONNX',
-      version: normalizeSemverLabel(onnxRuntimeVersion),
-      detail: `${decisionHealth?.params || '144.3M'} ONNX Runtime${onnxRuntimeVersion ? ` v${onnxRuntimeVersion}` : ''}`,
+      version: remoteOrtVersion,
+      detail: `${decisionHealth?.params || '144.3M'} remote classifier · Model Worker via ExoFactory Gateway`,
     },
     codingCli: {
       brand: 'OpenCode',
@@ -1655,6 +1712,9 @@ export async function getMemoryActivityPayload(
       : 'all';
   const sinceIso = resolveTimeWindowSinceIso(normalizedWindow);
 
+  const decisionGatewayBase = getDecisionGatewayBaseUrl();
+  const decisionGatewayHost = formatGatewayHostLabel(decisionGatewayBase);
+
   const [lbAct, cbmEvents, decAct, decisionState, astStats, graphPayload, bridgeStatus] =
     await Promise.all([
       fetch(`http://${LADYBUG_HOST}:${LADYBUG_PORT}/activity`, {
@@ -1671,8 +1731,9 @@ export async function getMemoryActivityPayload(
         )
         .catch(() => ({ ok: false, activeOp: null, events: [] as McpActivityEvent[] })),
       readCodebaseMemoryActivity(sinceIso),
-      fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/activity`, {
-        signal: AbortSignal.timeout(1800),
+      fetch(`${decisionGatewayBase}/api/decision/activity`, {
+        headers: buildDecisionGatewayHeaders(false),
+        signal: AbortSignal.timeout(3500),
       })
         .then(async (r) =>
           r.ok
@@ -1798,31 +1859,24 @@ export async function getMemoryActivityPayload(
       brandName: tv.decisionClassifier.brand,
       brandVersion: tv.decisionClassifier.version,
       hoverTooltip: decisionTooltip,
-      status: decReady ? 'connected' : decAct.ok ? 'warming' : 'starting',
+      status: decReady
+        ? 'connected'
+        : decAct.ok || decisionState?.authRequired
+          ? 'warming'
+          : 'starting',
       stateLabel: decAct.activeOp
         ? `Running ${decAct.activeOp.op} (${decAct.activeOp.target})`
         : decReady
-          ? `Classifier ready on :${DECISION_PORT}`
-          : bridgeStatus.progress?.active &&
-              bridgeStatus.progress?.phase === 'decision-weights'
-            ? 'Downloading classifier weights'
-            : decisionState?.filesPresent ||
-                ['model.onnx', 'model.onnx.data', 'tokenizer.json'].every((file) => {
-                  try {
-                    const full = path.join(DECISION_MODEL_DIR, file);
-                    return fs.existsSync(full) && fs.statSync(full).size > 0;
-                  } catch {
-                    return false;
-                  }
-                })
-              ? decAct.ok
-                ? `Warming classifier session on :${DECISION_PORT}`
-                : `Weights cached · classifier offline (:${DECISION_PORT})`
-              : 'Classifier weights not downloaded',
-      role: 'Local non-generative System-1 classifier evaluating yes/no checks, candidate choices, and rubric scores on CPU at sub-100ms latency.',
-      transport: `Streamable HTTP (/mcp/), SSE (/sse) & REST (/decide) on 127.0.0.1:${DECISION_PORT}`,
-      scopeLabel: 'Classifier Runtime Profile',
-      scopeValue: `${decisionState?.params || '144.3M'} local classifier · CPU inference${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
+          ? `Remote classifier ready (${decisionGatewayHost})`
+          : decisionState?.authRequired
+            ? 'Awaiting ExoFactory inference token'
+            : decAct.ok
+              ? `Warming remote classifier (${decisionGatewayHost})`
+              : `Remote classifier standby (${decisionState?.error || decisionGatewayHost})`,
+      role: 'Remote non-generative System-1 classifier evaluating yes/no checks, candidate choices, and rubric scores on CPU via persistent Model Worker infrastructure.',
+      transport: `HTTPS (/api/decision/*) via ExoFactory Gateway (${decisionGatewayHost})`,
+      scopeLabel: 'Remote Classifier Endpoint',
+      scopeValue: `${decisionState?.params || '144.3M'} remote classifier · Model Worker via ExoFactory TLS${decisionState?.warmMs ? ` (warmed in ${decisionState.warmMs}ms)` : ''}`,
       activeOp: decAct.activeOp,
       lastEvent: decWindowEvents[0] ?? (normalizedWindow === 'all' ? decAct.events[0] ?? null : null),
       recentEvents: decWindowEvents,
@@ -1895,18 +1949,38 @@ export async function evaluateDecisionModel(body: {
     throw new Error('Decision evaluation requires 2 to 20 non-empty options.');
   }
 
-  const res = await fetch(`http://${LADYBUG_HOST}:${DECISION_PORT}/decide`, {
+  const token = getDecisionInferenceToken();
+  if (!token) {
+    throw new Error(
+      'Remote decision classifier requires EXOFACTORY_INFERENCE_TOKEN in .env.local.'
+    );
+  }
+
+  const baseUrl = getDecisionGatewayBaseUrl();
+  const res = await fetch(`${baseUrl}/api/decision/eval`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildDecisionGatewayHeaders(true),
     body: JSON.stringify({ state, question, options, type }),
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(15_000),
   });
-  const payload = (await res.json()) as Record<string, unknown>;
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = (await res.json()) as Record<string, unknown>;
+  } catch {
+    payload = {};
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      typeof payload.error === 'string'
+        ? payload.error
+        : 'Remote decision classifier rejected EXOFACTORY_INFERENCE_TOKEN.'
+    );
+  }
   if (!res.ok) {
     throw new Error(
       typeof payload.error === 'string'
         ? payload.error
-        : `Decision server returned HTTP ${res.status}`
+        : `Decision gateway returned HTTP ${res.status}`
     );
   }
   return payload;

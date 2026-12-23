@@ -3474,6 +3474,123 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
       else process.env.EXONOVEL_SESSION_AUTHOR = prevAuthor;
     }
   });
+
+  it('routes Decision Classifier health and eval calls strictly through ExoFactory HTTPS gateway with Bearer auth and zero local fallback', async () => {
+    const memoryBridge = await import('../memoryBridge.js');
+    const prevUrl = process.env.EXOFACTORY_URL;
+    const prevToken = process.env.EXOFACTORY_INFERENCE_TOKEN;
+    const calls: Array<{ url: string; method: string; auth: string | null }> = [];
+
+    try {
+      delete process.env.EXOFACTORY_URL;
+      assert.equal(memoryBridge.getDecisionGatewayBaseUrl(), 'https://exofactory.exosystems.net');
+
+      process.env.EXOFACTORY_URL = 'https://gateway.exosystems.test///';
+      assert.equal(memoryBridge.getDecisionGatewayBaseUrl(), 'https://gateway.exosystems.test');
+
+      delete process.env.EXOFACTORY_INFERENCE_TOKEN;
+      await assert.rejects(
+        () =>
+          memoryBridge.evaluateDecisionModel({
+            question: 'Ship remote gateway?',
+            options: ['No', 'Yes'],
+            type: 'choice',
+          }),
+        /EXOFACTORY_INFERENCE_TOKEN/
+      );
+
+      process.env.EXOFACTORY_INFERENCE_TOKEN = 'inf-token-secret-xyz';
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url,
+          method: (init?.method || 'GET').toUpperCase(),
+          auth: headers.get('authorization'),
+        });
+        assert.equal(url.includes('127.0.0.1:3178'), false, 'Must never fall back to local :3178');
+        if (url.endsWith('/api/decision/health')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              ready: true,
+              filesPresent: true,
+              model: 'remote/julia-1-onnx',
+              onnxruntimeVersion: '1.32.0',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('/api/decision/eval')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              answer: 'Yes',
+              probabilities: [0.12, 0.88],
+              durationMs: 145,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      const health = await memoryBridge.fetchDecisionHealth();
+      assert.equal(health.ok, true);
+      assert.equal(health.ready, true);
+      assert.equal(health.onnxruntimeVersion, '1.32.0');
+      assert.equal(health.endpoint, 'https://gateway.exosystems.test');
+
+      const evalResult = await memoryBridge.evaluateDecisionModel({
+        question: 'Ship remote gateway?',
+        options: ['No', 'Yes'],
+        type: 'choice',
+      });
+      assert.equal(evalResult.ok, true);
+      assert.equal(evalResult.answer, 'Yes');
+
+      assert.deepEqual(calls, [
+        {
+          url: 'https://gateway.exosystems.test/api/decision/health',
+          method: 'GET',
+          auth: 'Bearer inf-token-secret-xyz',
+        },
+        {
+          url: 'https://gateway.exosystems.test/api/decision/eval',
+          method: 'POST',
+          auth: 'Bearer inf-token-secret-xyz',
+        },
+      ]);
+
+      // Verify 401/403 triggers authRequired cleanly without local fallback
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: 'Unauthorized inference token' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+
+      const rejectedHealth = await memoryBridge.fetchDecisionHealth();
+      assert.equal(rejectedHealth.ok, false);
+      assert.equal(rejectedHealth.authRequired, true);
+      assert.equal(rejectedHealth.error, 'ExoFactory inference token rejected');
+
+      await assert.rejects(
+        () =>
+          memoryBridge.evaluateDecisionModel({
+            question: 'Ship remote gateway?',
+            options: ['No', 'Yes'],
+            type: 'choice',
+          }),
+        /Unauthorized inference token/
+      );
+    } finally {
+      if (prevUrl === undefined) delete process.env.EXOFACTORY_URL;
+      else process.env.EXOFACTORY_URL = prevUrl;
+      if (prevToken === undefined) delete process.env.EXOFACTORY_INFERENCE_TOKEN;
+      else process.env.EXOFACTORY_INFERENCE_TOKEN = prevToken;
+    }
+  });
 });
 
 process.on('exit', () => {

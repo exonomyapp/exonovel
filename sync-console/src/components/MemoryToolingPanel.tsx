@@ -2960,7 +2960,7 @@ export function MemoryToolingPanel({
                   />{' '}
                   ·{' '}
                   <OperationalBrandLabel
-                    label={`D:${tiers.D ? 'local-classifier' : '—'}`}
+                    label={`D:${tiers.D ? 'remote-classifier' : '—'}`}
                     brand={decBrand}
                     version={decVer}
                   />
@@ -3182,7 +3182,7 @@ export function MemoryToolingPanel({
               />
             </div>
           }
-          explanation="Tracks live agent engagement and runtime readiness across the docs graph, source symbol indexer, and local decision classifier. Comparing last operation timestamps and execution durations distinguishes agents actively querying structural memory from stalled tooling that forces agents back to slow trial-and-error file scans."
+          explanation="Tracks live agent engagement and runtime readiness across the docs graph, source symbol indexer, and remote decision classifier. Comparing last operation timestamps and execution durations distinguishes agents actively querying structural memory from stalled tooling that forces agents back to slow trial-and-error file scans."
           collapsed={Boolean(collapsedPanels['engines'])}
           helpOpen={Boolean(openHelpPanels['engines'])}
           onToggleCollapse={() => togglePanelCollapsed('engines')}
@@ -3851,7 +3851,7 @@ export function MemoryToolingPanel({
                 <span>All tracked lookups</span>
               </div>
             }
-            explanation="Quantifies memory retrieval effectiveness for autonomous turns and lets developers reproduce exact agent lookups. High hit rates and low lookup latency confirm agents locate symbols and rules on first attempt instead of wasting context tokens on repeated grep searches; the interactive harnesses test local classifier calibration and verify the exact query results returned to agents."
+            explanation="Quantifies memory retrieval effectiveness for autonomous turns and lets developers reproduce exact agent lookups. High hit rates and low lookup latency confirm agents locate symbols and rules on first attempt instead of wasting context tokens on repeated grep searches; the interactive harnesses test remote classifier calibration and verify the exact query results returned to agents."
             collapsed={Boolean(collapsedPanels['queryBench'])}
             helpOpen={Boolean(openHelpPanels['queryBench'])}
             onToggleCollapse={() => togglePanelCollapsed('queryBench')}
@@ -3903,7 +3903,7 @@ export function MemoryToolingPanel({
                   </span>
                   <span className="font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF]">
                     <OperationalBrandLabel
-                      label="local-classifier"
+                      label="remote-classifier"
                       brand={
                         (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
                           .brand || 'SupersonicLabs/Julia-1-ONNX'
@@ -3982,7 +3982,7 @@ export function MemoryToolingPanel({
                       </span>
                       <span className="font-mono tabular-nums text-[#57534E] dark:text-[#9CA3AF]">
                         <OperationalBrandLabel
-                          label="local-classifier"
+                          label="remote-classifier"
                           brand={
                             (status?.toolVersions || activity?.toolVersions)?.decisionClassifier
                               .brand || 'SupersonicLabs/Julia-1-ONNX'

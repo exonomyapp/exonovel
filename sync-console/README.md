@@ -27,9 +27,9 @@ sync-console/
     githubMonitor.ts                    Zero-cost ETag GitHub branch poller & live site probes powering SSE `/api/admin/github/events` (including `event: memory`)
     sessionDbos.ts                      Durable `@dbos-inc/dbos-sdk` workflows backed by unpooled PostgreSQL (`session_events`, `git_sync_runs`, `tool_upgrade_watch`, `merge_conflicts`, `getSessionContextSnapshot`, paginated `executeReadOnlySessionSql`) with discrete per-account author attribution
     toolMonitor.ts                      Multi-ecosystem release & news scanner (`npm`, `PyPI`, `GitHub`) monitoring `dbos`, `ladybugdb`, `codebase-memory-mcp`, `opencode`, `pg`, and `excalidraw-rs` with auto-proposed upgrade workflows
-    memoryBridge.ts                     Event-triggered (`fs.watch` + GitHub/startup) orchestrator reading live tool versions and coordinating the Docs Graph (`:3177`), Decision Classifier (`:3178`), Source Symbol Graph, assistant `L/M/S` Free tiers, and Shared DB lesson sync
+    memoryBridge.ts                     Event-triggered (`fs.watch` + GitHub/startup) orchestrator reading live tool versions and coordinating the Docs Graph (`:3177`), Remote Decision Classifier (`/api/decision/*` via ExoFactory), Source Symbol Graph, assistant `L/M/S` Free tiers, and Shared DB lesson sync
     neonDb.ts                           Isolated PostgreSQL persistence (`sync_console.settings`, workspace-scoped `sync_console.baselines`, `sync_console.workspace_heads`, `sync_console.tool_upgrades`, `sync_console.tool_upgrade_proposals`, and `sync_console.memory_lessons`)
-    __tests__/syncBaseline.test.ts      Regression suite for workspace-scoped baseline convergence, blobless Git deletion history checks, git merge-file, DBOS chat/session events, SQL pagination, and toolMonitor proposals
+    __tests__/syncBaseline.test.ts      Regression suite for workspace-scoped baseline convergence, blobless Git deletion history checks, git merge-file, DBOS chat/session events, SQL pagination, remote Decision Classifier gateway, and toolMonitor proposals
 ```
 
 ---
@@ -64,6 +64,6 @@ Environment variable names used by Sync Console (set via server secrets / `.env`
 - `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BASE_BRANCH`, `PRODUCTION_SITE_URL` — Optional repository and site overrides (owner/repo auto-detected from `.git/config` when unset)
 - `EXO_POOL_KEY` — Shared AES-256-GCM wrapping key across **Exosystems** apps and workspaces for decrypting `sync_console.provider_pool` credentials
 - `EXO_POOL_DB_URL` — Optional PostgreSQL URI targeting **ExoBackup** `exosystems_pool` as the canonical cross-app provider registry
-- `EXOFACTORY_URL` / `EXOFACTORY_SERVICE_TOKEN` — Optional **ExoFactory** control-plane URL (default `https://exofactory.exosystems.net`) and headless service token for automated workspace onboarding
+- `EXOFACTORY_URL` / `EXOFACTORY_SERVICE_TOKEN` / `EXOFACTORY_INFERENCE_TOKEN` — Optional **ExoFactory** control-plane URL (default `https://exofactory.exosystems.net`), headless service token for automated workspace onboarding, and scoped Bearer token for remote Decision Classifier calls (`/api/decision/*`)
 - `DATABASE_URL_BACKUP` / `NEON_API_KEY_BACKUP` / `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credentials for `sync_console.*` persistence
 
