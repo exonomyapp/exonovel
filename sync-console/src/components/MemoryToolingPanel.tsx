@@ -970,25 +970,22 @@ export function MemoryToolingPanel({
   const [openHelpPanels, setOpenHelpPanels] = useState<Record<string, boolean>>(
     indexedDocPrefs.openHelpPanels || {}
   );
+  const [showDbosErrorDetail, setShowDbosErrorDetail] = useState(false);
   const togglePanelCollapsed = useCallback(
     (panelId: string) => {
-      setCollapsedPanels((prev) => {
-        const next = { ...prev, [panelId]: !prev[panelId] };
-        onPatchIndexedDocPrefs({ collapsedPanels: next });
-        return next;
-      });
+      const nextVal = !collapsedPanels[panelId];
+      setCollapsedPanels((prev) => ({ ...prev, [panelId]: nextVal }));
+      onPatchIndexedDocPrefs({ collapsedPanels: { [panelId]: nextVal } });
     },
-    [onPatchIndexedDocPrefs]
+    [collapsedPanels, onPatchIndexedDocPrefs]
   );
   const togglePanelHelp = useCallback(
     (panelId: string) => {
-      setOpenHelpPanels((prev) => {
-        const next = { ...prev, [panelId]: !prev[panelId] };
-        onPatchIndexedDocPrefs({ openHelpPanels: next });
-        return next;
-      });
+      const nextVal = !openHelpPanels[panelId];
+      setOpenHelpPanels((prev) => ({ ...prev, [panelId]: nextVal }));
+      onPatchIndexedDocPrefs({ openHelpPanels: { [panelId]: nextVal } });
     },
-    [onPatchIndexedDocPrefs]
+    [openHelpPanels, onPatchIndexedDocPrefs]
   );
 
   const selectSubTab = useCallback(
@@ -2847,8 +2844,8 @@ export function MemoryToolingPanel({
         const decVer = tv?.decisionClassifier.version ? `ONNX Runtime ${tv.decisionClassifier.version}` : null;
         const cliBrand = tv?.codingCli.brand || 'OpenCode';
         const cliVer = toolVer('opencode') || tv?.codingCli.version || status?.opencodeVersion || null;
-        const dbBrand = tv?.lessonsDb.brand || 'Neon PostgreSQL';
-        const dbVer = toolVer('pg') || tv?.lessonsDb.version || null;
+        const dbBrand = tv?.lessonsDb.brand || 'Shared PostgreSQL';
+        const dbVer = tv?.lessonsDb.version || null;
         const dbosBrand = tv?.dbosSdk?.brand || '@dbos-inc/dbos-sdk';
         const dbosVer = toolVer('dbos') || tv?.dbosSdk?.version || sessionRuntime?.dbosSdkVersion || null;
         return (
@@ -3047,14 +3044,35 @@ export function MemoryToolingPanel({
                       </span>
                     )}
                   </span>
-                  {sessionRuntime?.lastError && (
-                    <>
-                      <span>·</span>
-                      <span className="text-red-700 dark:text-red-400">
-                        {sessionRuntime.lastError}
-                      </span>
-                    </>
-                  )}
+                  {sessionRuntime?.lastError && (() => {
+                    const rawErr = sessionRuntime.lastError;
+                    const lower = rawErr.toLowerCase();
+                    const friendly =
+                      lower.includes('not configured') || lower.includes('not connected')
+                        ? 'Shared database disconnected (local standby)'
+                        : lower.includes('quota') || lower.includes('limit')
+                          ? 'Active database paused — usage limit reached'
+                          : 'Workflow runtime temporarily unavailable';
+                    return (
+                      <>
+                        <span>·</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowDbosErrorDetail((prev) => !prev)}
+                          aria-expanded={showDbosErrorDetail}
+                          title="Click to show underlying runtime detail"
+                          className="text-amber-700 dark:text-amber-400 hover:underline focus:outline-none focus-visible:underline"
+                        >
+                          {friendly}
+                        </button>
+                        {showDbosErrorDetail && (
+                          <div className="w-full mt-1 p-2 rounded bg-[#FAF8F4] dark:bg-[#111317] border border-[#E5E0D5] dark:border-[#262B36] font-mono text-[11px] text-[#57534E] dark:text-[#9CA3AF] whitespace-pre-wrap break-words">
+                            {rawErr}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 

@@ -595,24 +595,20 @@ export function ProviderPoolPanel({
 
   const togglePanelCollapsed = useCallback(
     (panelId: string) => {
-      setCollapsedPanels((prev) => {
-        const next = { ...prev, [panelId]: !prev[panelId] };
-        onPatchIndexedDocPrefs({ collapsedPanels: next });
-        return next;
-      });
+      const nextVal = !collapsedPanels[panelId];
+      setCollapsedPanels((prev) => ({ ...prev, [panelId]: nextVal }));
+      onPatchIndexedDocPrefs({ collapsedPanels: { [panelId]: nextVal } });
     },
-    [onPatchIndexedDocPrefs]
+    [collapsedPanels, onPatchIndexedDocPrefs]
   );
 
   const togglePanelHelp = useCallback(
     (panelId: string) => {
-      setOpenHelpPanels((prev) => {
-        const next = { ...prev, [panelId]: !prev[panelId] };
-        onPatchIndexedDocPrefs({ openHelpPanels: next });
-        return next;
-      });
+      const nextVal = !openHelpPanels[panelId];
+      setOpenHelpPanels((prev) => ({ ...prev, [panelId]: nextVal }));
+      onPatchIndexedDocPrefs({ openHelpPanels: { [panelId]: nextVal } });
     },
-    [onPatchIndexedDocPrefs]
+    [openHelpPanels, onPatchIndexedDocPrefs]
   );
 
   const toggleEntryExpanded = useCallback((entryId: string) => {
@@ -1093,28 +1089,13 @@ export function ProviderPoolPanel({
     <div className="space-y-6">
       {/* Top summary card with actions anchored bottom-right */}
       <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-4">
-        <div className="space-y-1">
-          <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2] min-w-0">
             Unified Database &amp; Service Credential Pool
           </h2>
-          <p className="text-xs text-[#57534E] dark:text-[#9CA3AF] font-mono tabular-nums">
-            {entries.length} total · {healthyCount} healthy · {pausedOrOfflineCount} paused/offline · {dbCount} database peers
-            {peerRepl ? (
-              <>
-                {' · '}
-                {peerRepl.listenerActive ? 'exo_repl_wake listener active' : 'listener standby'}
-                {' · '}
-                {peerRepl.syncCount} sync pulses
-                {peerRepl.lastSyncAt ? ` · last pulse ${formatTs(peerRepl.lastSyncAt)}` : ''}
-              </>
-            ) : null}
-          </p>
-        </div>
-
-        <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
           <label
-            className="inline-flex items-center gap-1.5 text-[11px] text-[#57534E] dark:text-[#9CA3AF] mr-1"
-            title="How often usage, allowance, and awake/sleeping status refresh automatically without waking sleeping databases. Choose Manual to refresh only when you click Refresh Stats."
+            className="inline-flex items-center justify-between sm:justify-end gap-1.5 text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0"
+            title="How often usage, allowance, and awake/sleeping status refresh automatically without waking sleeping databases. Choose Manual to refresh only when you click Refresh."
           >
             <span>Stats cadence</span>
             <select
@@ -1133,6 +1114,9 @@ export function ProviderPoolPanel({
               <option value={0}>Manual</option>
             </select>
           </label>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
 
           <button
             type="button"

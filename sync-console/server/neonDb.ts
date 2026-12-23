@@ -1969,9 +1969,13 @@ export async function updateSyncConsoleUiPrefsInDb(
         ? (patch.memQueryResultText ?? null)
         : current.memQueryResultText,
     collapsedPanels:
-      patch.collapsedPanels !== undefined ? patch.collapsedPanels : current.collapsedPanels,
+      patch.collapsedPanels !== undefined
+        ? { ...(current.collapsedPanels || {}), ...patch.collapsedPanels }
+        : current.collapsedPanels,
     openHelpPanels:
-      patch.openHelpPanels !== undefined ? patch.openHelpPanels : current.openHelpPanels,
+      patch.openHelpPanels !== undefined
+        ? { ...(current.openHelpPanels || {}), ...patch.openHelpPanels }
+        : current.openHelpPanels,
     poolServiceFilter:
       typeof patch.poolServiceFilter === 'string'
         ? patch.poolServiceFilter

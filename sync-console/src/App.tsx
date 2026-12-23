@@ -259,6 +259,14 @@ export default function App() {
         patch.memTimeWindows && prev.memTimeWindows
           ? { ...prev.memTimeWindows, ...patch.memTimeWindows }
           : (patch.memTimeWindows ?? prev.memTimeWindows),
+      collapsedPanels:
+        patch.collapsedPanels && prev.collapsedPanels
+          ? { ...prev.collapsedPanels, ...patch.collapsedPanels }
+          : (patch.collapsedPanels ?? prev.collapsedPanels),
+      openHelpPanels:
+        patch.openHelpPanels && prev.openHelpPanels
+          ? { ...prev.openHelpPanels, ...patch.openHelpPanels }
+          : (patch.openHelpPanels ?? prev.openHelpPanels),
     }));
     void fetch('/api/workspace/ui-prefs', {
       method: 'PATCH',
@@ -952,7 +960,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 w-full px-3 sm:px-6 py-4 sm:py-5">
+      <main className="flex-1 w-full px-3 sm:px-6 pt-[11px] pb-4 sm:pt-3.5 sm:pb-5">
         {!authStatus ? (
           <div className="py-16 text-sm text-[#57534E] dark:text-[#9CA3AF]">
             Loading workspace session...

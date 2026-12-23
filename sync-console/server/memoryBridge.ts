@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   buildMemoryOpEventKey,
+  getActiveNeonProjectId,
   getNeonPostgresVersion,
   listMemoryOpEventsFromDb,
   syncMemoryLessonsWithDb,
@@ -860,13 +861,21 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
       version: normalizeSemverLabel(opencodeVersion, 'opencode'),
       detail: 'Free-tier coding assistant runner',
     },
-    lessonsDb: {
-      brand: 'Neon PostgreSQL',
-      version: pgServerVersionShort || pgPkgVersion,
-      detail: pgPkgVersion
-        ? `sync_console.memory_lessons · pg driver ${pgPkgVersion}`
-        : 'sync_console.memory_lessons',
-    },
+    lessonsDb: (() => {
+      const activeProj = getActiveNeonProjectId();
+      const brandLabel = activeProj
+        ? `PostgreSQL · ${activeProj}`
+        : pgServerVersionShort
+          ? 'Shared PostgreSQL'
+          : 'Shared PostgreSQL (disconnected)';
+      return {
+        brand: brandLabel,
+        version: pgServerVersionShort,
+        detail: pgPkgVersion
+          ? `sync_console.memory_lessons · pg driver ${pgPkgVersion}`
+          : 'sync_console.memory_lessons',
+      };
+    })(),
     dbosSdk: {
       brand: 'DBOS SDK',
       version: normalizeSemverLabel(getDbosSdkVersion()),

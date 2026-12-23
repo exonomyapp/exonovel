@@ -733,7 +733,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
     let dbosWorkflowTableReady = false;
 
     if (!unpooledUrl) {
-      lastDbosInitError = 'PostgreSQL connection string for workflow runtime is not configured.';
+      lastDbosInitError = 'Shared database not configured — workflow runtime is on standby.';
       return {
         dbosInitialized: DBOS.isInitialized(),
         dbosSdkVersion: getDbosSdkVersion(),
