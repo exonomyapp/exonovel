@@ -3017,8 +3017,11 @@ export function MemoryToolingPanel({
                     ({sessionRuntime?.dbosInitialized ? 'initialized' : 'standby'})
                   </span>
                   <span>·</span>
-                  <span>
-                    Shared History:{' '}
+                  <span
+                    title={`Cross-account activity stream stored on ${dbBrand}${dbVer ? ` (${dbVer})` : ''} in sync_console.session_events and joined with dbos.workflow_status`}
+                    className="cursor-help underline decoration-dotted decoration-[#A8A29E]/70 dark:decoration-[#6B7280]/70 underline-offset-2"
+                  >
+                    Session Log:{' '}
                     <span className="text-[#1C1917] dark:text-[#ECEEF2]">
                       {sessionRuntime?.schemaReady && sessionRuntime?.dbosInitialized
                         ? 'Ready · Auto-Backup Active'
@@ -3049,9 +3052,9 @@ export function MemoryToolingPanel({
                     const lower = rawErr.toLowerCase();
                     const friendly =
                       lower.includes('not configured') || lower.includes('not connected')
-                        ? 'Shared database disconnected (local standby)'
+                        ? 'Active DB disconnected (local standby)'
                         : lower.includes('quota') || lower.includes('limit')
-                          ? 'Active database paused — usage limit reached'
+                          ? 'Active DB paused — usage limit reached'
                           : 'Workflow runtime temporarily unavailable';
                     return (
                       <>

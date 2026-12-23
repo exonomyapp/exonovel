@@ -1299,7 +1299,26 @@ def _ensure_decision_venv(
         changed = True
         fresh_install = True
 
-    if fresh_install or (allow_unapproved and state.get("decision_pip_specs") != pip_specs):
+    deps_missing = False
+    if not fresh_install:
+        chk = subprocess.run(
+            [
+                str(venv_py),
+                "-c",
+                "import onnxruntime, tokenizers, numpy, mcp, starlette, uvicorn",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        deps_missing = chk.returncode != 0
+
+    if (
+        fresh_install
+        or deps_missing
+        or (allow_unapproved and state.get("decision_pip_specs") != pip_specs)
+    ):
         cmd = [str(uv_bin), "pip", "install", "--python", str(venv_py)]
         if allow_unapproved:
             cmd.append("--upgrade")

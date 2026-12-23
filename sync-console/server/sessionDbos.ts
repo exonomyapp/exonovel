@@ -295,6 +295,15 @@ function resetSessionRuntimeCachesForFailover(): void {
   dbosInitPromise = null;
 }
 
+export async function reinitDbosSessionRuntimeAfterEnvChange(): Promise<SessionEventsRuntimeStatus> {
+  resetSessionRuntimeCachesForFailover();
+  lastDbosInitError = null;
+  if (DBOS.isInitialized()) {
+    await DBOS.shutdown({ workflowCompletionTimeoutMS: 2000 }).catch(() => {});
+  }
+  return initDbosSessionRuntime();
+}
+
 onDualNeonWriterFailover((nextRole, prevRole, reason) => {
   console.warn(
     `[DBOS] Writer switched ${prevRole} -> ${nextRole} (${reason}); resetting session DBOS caches.`
@@ -733,7 +742,7 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
     let dbosWorkflowTableReady = false;
 
     if (!unpooledUrl) {
-      lastDbosInitError = 'Shared database not configured — workflow runtime is on standby.';
+      lastDbosInitError = 'Active database not configured — workflow runtime is on standby.';
       return {
         dbosInitialized: DBOS.isInitialized(),
         dbosSdkVersion: getDbosSdkVersion(),
@@ -830,6 +839,15 @@ export async function getSessionEventsRuntimeStatus(): Promise<SessionEventsRunt
     }));
     schemaReady = schema.schemaReady;
     dbosWorkflowTableReady = schema.dbosWorkflowTableReady;
+  }
+
+  if (
+    diag.unpooledConfigured &&
+    (schemaReady || DBOS.isInitialized()) &&
+    lastDbosInitError &&
+    /not configured/i.test(lastDbosInitError)
+  ) {
+    lastDbosInitError = null;
   }
 
   return {

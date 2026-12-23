@@ -118,6 +118,7 @@ import {
   listAvailableSessionFilterOptions,
   listSessionEvents,
   recordSessionEvent,
+  reinitDbosSessionRuntimeAfterEnvChange,
   releaseFileLease,
   resolveDefaultAuthorEmail,
   SESSION_SQL_PRESETS,
@@ -267,13 +268,24 @@ async function applyWorkspaceBootstrapPayload(params: {
     setResolvedAuthorEmail(cleanAuthor);
   }
   await resetSyncNeonAfterEnvChange();
+  await reinitDbosSessionRuntimeAfterEnvChange().catch(() => null);
   await hydrateSyncBaselinesFromDb().catch(() => 0);
   void startPeerReplListener();
   if (cleanAuthor) {
+    const siblingMeta: Record<string, unknown> = {
+      hubUrl: getWorkspaceHubUrl(),
+    };
+    if (updates.EXOFACTORY_AUTH_CODE) {
+      siblingMeta.exofactoryAuthCode = updates.EXOFACTORY_AUTH_CODE;
+    }
+    if (updates.EXOFACTORY_AUTHORIZED_AT) {
+      siblingMeta.exofactoryAuthorizedAt = updates.EXOFACTORY_AUTHORIZED_AT;
+    }
     await upsertRegisteredSibling({
       authorEmail: cleanAuthor,
       accountLabel: params.accountLabel,
       clientHost: process.env.APP_URL || undefined,
+      metadata: siblingMeta,
     }).catch(() => null);
     await recordSessionEvent({
       authorEmail: cleanAuthor,

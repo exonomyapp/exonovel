@@ -24,6 +24,7 @@ const RUNTIME_DIR = path.join(MEM_ROOT, 'runtime');
 const STATE_FILE = path.join(RUNTIME_DIR, 'state.json');
 const PROGRESS_FILE = path.join(RUNTIME_DIR, 'progress.json');
 const BOOTSTRAP_LOG = path.join(MEM_ROOT, 'logs', 'bootstrap.log');
+const DECISION_MODEL_DIR = path.join(MEM_ROOT, 'decision-model', 'julia-1-onnx');
 const CBM_CACHE_DIR = '/root/.cache/codebase-memory-mcp';
 const CBM_ACTIVITY_DB = path.join(CBM_CACHE_DIR, 'activity.db');
 const LADYBUG_PORT = Number(process.env.LADYBUG_PORT || 3177);
@@ -1802,9 +1803,22 @@ export async function getMemoryActivityPayload(
         ? `Running ${decAct.activeOp.op} (${decAct.activeOp.target})`
         : decReady
           ? `Classifier ready on :${DECISION_PORT}`
-          : decisionState?.filesPresent
-            ? `Warming classifier session on :${DECISION_PORT}`
-            : 'Downloading classifier weights',
+          : bridgeStatus.progress?.active &&
+              bridgeStatus.progress?.phase === 'decision-weights'
+            ? 'Downloading classifier weights'
+            : decisionState?.filesPresent ||
+                ['model.onnx', 'model.onnx.data', 'tokenizer.json'].every((file) => {
+                  try {
+                    const full = path.join(DECISION_MODEL_DIR, file);
+                    return fs.existsSync(full) && fs.statSync(full).size > 0;
+                  } catch {
+                    return false;
+                  }
+                })
+              ? decAct.ok
+                ? `Warming classifier session on :${DECISION_PORT}`
+                : `Weights cached · classifier offline (:${DECISION_PORT})`
+              : 'Classifier weights not downloaded',
       role: 'Local non-generative System-1 classifier evaluating yes/no checks, candidate choices, and rubric scores on CPU at sub-100ms latency.',
       transport: `Streamable HTTP (/mcp/), SSE (/sse) & REST (/decide) on 127.0.0.1:${DECISION_PORT}`,
       scopeLabel: 'Classifier Runtime Profile',
