@@ -56,7 +56,7 @@ python3 scripts/memory/mem.py ensure
   ```
 
 ### 3. Remote System-1 Decision Classifier (`D: SupersonicLabs/Julia-1-ONNX`) & OpenCode Free Models (`v2.4.4+`)
-- Slot **`D`** routes strictly to the self-hosted **`SupersonicLabs/Julia-1-ONNX`** (`144.3M` CPU ONNX classifier) served remotely at `${EXOFACTORY_URL}/api/decision/{eval,health,activity}` with `EXOFACTORY_INFERENCE_TOKEN` (`014-010`):
+- Slot **`D`** routes strictly to the self-hosted **`SupersonicLabs/Julia-1-ONNX`** (`144.3M` CPU ONNX classifier) served remotely at `${EXOFACTORY_URL}/api/decision/{eval,health,activity}` with `EXOFACT_ADMIN` (`014-010`):
   ```bash
   python3 scripts/memory/mem.py decide "Should CI run?" --state "Changed sync-console/ only" --options Yes No
   ```

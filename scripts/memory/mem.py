@@ -65,7 +65,7 @@ def _decision_gateway_headers(include_json: bool = False) -> dict[str, str]:
     headers = {"Accept": "application/json"}
     if include_json:
         headers["Content-Type"] = "application/json"
-    tok = _read_workspace_env_var("EXOFACTORY_INFERENCE_TOKEN")
+    tok = _read_workspace_env_var("EXOFACT_ADMIN")
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     return headers
@@ -674,7 +674,7 @@ def _status() -> None:
             "model": "remote/julia-1-onnx",
             "endpoint": decision_hub,
             "error": (
-                "ExoFactory inference token required or rejected (EXOFACTORY_INFERENCE_TOKEN)"
+                "EXOFACT_ADMIN token required or rejected"
                 if exc.code in (401, 403)
                 else f"HTTP {exc.code}"
             ),
@@ -1076,9 +1076,9 @@ def main() -> int:
     elif args.cmd == "decide":
         started = time.monotonic()
         decision_hub = _decision_gateway_base_url()
-        token = _read_workspace_env_var("EXOFACTORY_INFERENCE_TOKEN")
+        token = _read_workspace_env_var("EXOFACT_ADMIN")
         if not token:
-            err_msg = "EXOFACTORY_INFERENCE_TOKEN is required in .env.local or environment for remote decision inference."
+            err_msg = "EXOFACT_ADMIN is required in .env.local or environment for remote decision inference."
             duration_ms = max(1, int(round((time.monotonic() - started) * 1000)))
             _record_op_event("decision-model", "decide", args.question, "error", duration_ms, err_msg)
             print(json.dumps({"ok": False, "error": err_msg}, indent=2), file=sys.stderr)

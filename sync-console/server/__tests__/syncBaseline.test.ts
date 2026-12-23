@@ -3478,7 +3478,7 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
   it('routes Decision Classifier health and eval calls strictly through ExoFactory HTTPS gateway with Bearer auth and zero local fallback', async () => {
     const memoryBridge = await import('../memoryBridge.js');
     const prevUrl = process.env.EXOFACTORY_URL;
-    const prevToken = process.env.EXOFACTORY_INFERENCE_TOKEN;
+    const prevToken = process.env.EXOFACT_ADMIN;
     const calls: Array<{ url: string; method: string; auth: string | null }> = [];
 
     try {
@@ -3488,7 +3488,7 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
       process.env.EXOFACTORY_URL = 'https://gateway.exosystems.test///';
       assert.equal(memoryBridge.getDecisionGatewayBaseUrl(), 'https://gateway.exosystems.test');
 
-      delete process.env.EXOFACTORY_INFERENCE_TOKEN;
+      delete process.env.EXOFACT_ADMIN;
       await assert.rejects(
         () =>
           memoryBridge.evaluateDecisionModel({
@@ -3496,10 +3496,10 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
             options: ['No', 'Yes'],
             type: 'choice',
           }),
-        /EXOFACTORY_INFERENCE_TOKEN/
+        /EXOFACT_ADMIN/
       );
 
-      process.env.EXOFACTORY_INFERENCE_TOKEN = 'inf-token-secret-xyz';
+      process.env.EXOFACT_ADMIN = 'exofact-admin-secret-xyz';
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url =
           typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -3554,12 +3554,12 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
         {
           url: 'https://gateway.exosystems.test/api/decision/health',
           method: 'GET',
-          auth: 'Bearer inf-token-secret-xyz',
+          auth: 'Bearer exofact-admin-secret-xyz',
         },
         {
           url: 'https://gateway.exosystems.test/api/decision/eval',
           method: 'POST',
-          auth: 'Bearer inf-token-secret-xyz',
+          auth: 'Bearer exofact-admin-secret-xyz',
         },
       ]);
 
@@ -3573,7 +3573,7 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
       const rejectedHealth = await memoryBridge.fetchDecisionHealth();
       assert.equal(rejectedHealth.ok, false);
       assert.equal(rejectedHealth.authRequired, true);
-      assert.equal(rejectedHealth.error, 'ExoFactory inference token rejected');
+      assert.equal(rejectedHealth.error, 'EXOFACT_ADMIN token rejected');
 
       await assert.rejects(
         () =>
@@ -3587,8 +3587,8 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
     } finally {
       if (prevUrl === undefined) delete process.env.EXOFACTORY_URL;
       else process.env.EXOFACTORY_URL = prevUrl;
-      if (prevToken === undefined) delete process.env.EXOFACTORY_INFERENCE_TOKEN;
-      else process.env.EXOFACTORY_INFERENCE_TOKEN = prevToken;
+      if (prevToken === undefined) delete process.env.EXOFACT_ADMIN;
+      else process.env.EXOFACT_ADMIN = prevToken;
     }
   });
 

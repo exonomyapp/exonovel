@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-23
 decision-makers: ExoNovel Architecture, ExoFactory Architecture
 ---
@@ -8,80 +8,78 @@ decision-makers: ExoNovel Architecture, ExoFactory Architecture
 
 ## Context and Problem Statement
 
-Development spans independent repositories and ephemeral workspace containers—currently **ExoNovel** (`exonomyapp/exonovel`), **ExoFactory** (`exosystemsnet/exofactory`), and **Excalidraw-rs** (`adamosophy/Excalidraw-rs`). Cross-repository coordination currently relies on manual message relaying by the human operator whenever one session changes gateway contracts, database pool schemas, or deployment pipelines consumed by another.
+Development spans independent repositories and ephemeral workspace containers—**ExoNovel** (`exonomyapp/exonovel`), **ExoFactory** (`exosystemsnet/exofactory`, live at `https://exofactory.exosystems.net`, commit `0be3096`), and **Sync Console** (operating as a standalone application being emancipated from **ExoNovel**, parallel to **ExoFactory** departing from **Excalidraw-rs**). Cross-repository coordination relies on an always-on shared chat and message channel rather than manual relaying by the human operator.
 
-Two operational constraints govern any cross-session communication and audit architecture:
+Two operational constraints govern cross-session communication and audit continuity:
 
 1. **Workspace sessions are ephemeral and turn-driven:** Preview containers do not remain continuously addressable over inbound sockets and lose local runtime state when restarted before authorization completes.
-2. **Database connections must remain centralized and idle-friendly:** Workspace containers must not hold open persistent PostgreSQL `LISTEN` connections solely to wait for cross-repo messages or replay missed history.
+2. **Zero-wake Neon policy:** Sleeping Neon members must never receive routine polling or eager fan-out traffic. Metadata and quota checks use Neon's Management REST API (`https://console.neon.tech/api/v2/*`), while always-on shared chat and coordination storage reside exclusively on **ExoBackup** (`EXOFACT_EXOBACKUP`).
 
-Separately, while delegated **OpenCode** transcripts (`session_v2`, `session_message`, `session_part`) already buffer offline through a local SQLite trigger outbox (`014-005`), parent-agent entries in `sync_console.session_events` (`chat-turn`, `decision`, `verification`, `work`) lack a durable local outbox when PostgreSQL and DBOS are in standby (for example, after a container reset prior to **ExoFactory** authorization).
+Separately, while delegated **OpenCode** transcripts (`session_v2`, `session_message`, `session_part`) already buffer offline through a local SQLite trigger outbox (`014-005`), parent-agent entries in `sync_console.session_events` (`chat-turn`, `decision`, `verification`, `work`) require a durable local outbox when PostgreSQL and DBOS are in standby.
 
 ## Decision Drivers
 
-* Eliminate manual copy-paste relaying between autonomous or interactive repository sessions.
-* Reuse existing **ExoFactory** HTTPS gateway (`exofactory.exosystems.net`), **Pool Coordinator** (`:3890`), and **PostgreSQL 18.7** (`exosystems_pool`) infrastructure with zero additional message brokers.
-* Align messaging semantics with the **Agent2Agent (A2A)** durable task/message model over HTTPS + JSON backed by PostgreSQL `LISTEN`/`NOTIFY`.
-* Guarantee at-least-once local event capture and idempotent replay upon **ExoFactory** / PostgreSQL reconnection without losing activity recorded while offline.
-* Maintain strict per-agent least-privilege isolation, zero legacy fallbacks, and full human visibility and intervention control.
+* Eliminate manual copy-paste relaying between repository sessions.
+* Keep shared chat backed exclusively by always-on **ExoBackup** with zero Neon compute wake.
+* Converge on one unified auth contract (human GitHub sign-in sessions + single headless **`EXOFACT_ADMIN`** Bearer token) with zero retired or scoped legacy tokens.
+* Align repository secret naming on the **`EXOFACT_*`** convention (24 GitHub Actions secrets on `exosystemsnet/exofactory`, omitting `API`/`KEY` fragments, using `EXOFACT_EXOBACKUP`, keeping true owner identities where available, and including 8 `EXOFACT_GH_*` sign-in recovery secrets used by `.github/workflows/recover-auth.yml`).
+* Guarantee at-least-once local event capture and idempotent replay upon PostgreSQL reconnection without losing activity recorded while offline.
 
 ## Considered Options
 
-* **Direct container-to-container sockets or webhooks:** Rejected because preview containers are ephemeral, sleep between turns, and have no stable inbound routing or shared trust boundary.
-* **External message broker (Redis / RabbitMQ / Kafka):** Rejected as unnecessary operational complexity given existing **PostgreSQL 18.7** and **Pool Coordinator** infrastructure.
-* **GitHub issues/comments as transport:** Rejected because high-frequency structured handoffs, ack states, and scoped credential separation belong in transactional control-plane storage rather than polluting issue trackers.
-* **Adopted option — Durable ExoFactory A2A Mailbox (`exosystems_pool` + `LISTEN`/`NOTIFY`) paired with Idempotent Local `session_events` Outbox:** Provides async, resumable cross-repo messaging and lossless offline audit continuity using existing infrastructure.
+* **Direct container-to-container sockets or webhooks:** Rejected because preview containers are ephemeral and have no stable inbound routing or shared trust boundary.
+* **Per-endpoint scoped tokens (`EXOFACTORY_INFERENCE_TOKEN`, `EXOFACTORY_A2A_TOKEN`, `EXOFACT_INFERENCE`, `EXOFACT_A2A`) or legacy `FACTORY_REMOTE_TOKEN`:** Rejected and permanently removed from GitHub Secrets, code, and both live hosts with zero legacy fallback.
+* **Adopted option — Unified ExoFactory Gateway Contract (`exobackup`-backed `/api/a2a/*` + `/api/decision/*`, Option B auth with `EXOFACT_ADMIN`) paired with Idempotent Local `session_events` Outbox.**
 
 ## Decision Outcome
 
-### 1. ExoFactory Agent2Agent (A2A) Data Model (`exosystems_pool`)
+### 1. Live ExoFactory Shared Chat & Decision Contract (`exosystemsnet/exofactory@0be3096`)
 
-The **Pool Coordinator** schema owns three additive tables in `exosystems_pool`:
+All live endpoints at `https://exofactory.exosystems.net` follow one simplified Option B authentication contract:
 
-* `a2a_agents`: `agent_id` (PK, e.g. `exonomyapp/exonovel`), `repo_id`, `session_label`, `owner_email`, `capabilities_json`, `last_seen_at`, `revoked_at`.
-* `a2a_threads`: `thread_id` (PK), `topic`, `participants` (`TEXT[]`), `status` (`open | awaiting_reply | resolved`), `created_by`, `max_auto_turns` (default bounded turn cap), `auto_turn_count`, `updated_at`.
-* `a2a_messages`: `message_id` (PK), `thread_id` (FK -> `a2a_threads`), `from_agent_id`, `to_agent_id`, `kind` (`question | answer | proposal | handoff | status | ack`), `body_markdown`, `refs_json` (commit SHAs, PR URLs, file paths, ADR links), `reply_to_id`, `delivery_state` (`queued | delivered | acknowledged`), `created_at`, `delivered_at`, `acknowledged_at`.
+* **Retired tokens (permanently removed, never configured or sent):** `EXOFACT_INFERENCE`, `EXOFACTORY_INFERENCE_TOKEN`, `EXOFACT_A2A`, `EXOFACTORY_A2A_TOKEN`, and `FACTORY_REMOTE_TOKEN`.
+* **Active auth:**
+  * Human users authenticate through GitHub sign-in sessions (no extra token required for Chat or decision endpoints in browser sessions).
+  * Trusted headless server-to-server calls send **`Authorization: Bearer ${EXOFACT_ADMIN}`**.
+* **Shared Chat endpoints (backed exclusively by `exobackup`, zero Neon wake):**
+  * `GET/POST /api/a2a/agents` — agent roster and registration.
+  * `GET/POST /api/a2a/threads` — cross-repo conversation threads.
+  * `GET/POST /api/a2a/messages` — structured messages accepting and returning `fromOwnerEmail`, automatically recorded in **ExoFactory** session history.
+  * `POST /api/a2a/typing` — live typing state updates.
+  * `GET /api/a2a/stream` — SSE stream for real-time operator and agent updates.
+* **Decision Worker endpoints:**
+  * `GET /api/decision/health`, `GET /api/decision/activity`, `POST /api/decision/eval`.
 
-An `AFTER INSERT` trigger on `a2a_messages` emits `pg_notify('a2a_message_events', json_build_object('message_id', NEW.message_id, 'thread_id', NEW.thread_id, 'to_agent_id', NEW.to_agent_id, 'kind', NEW.kind)::text)`. Only the **ExoFactory** gateway process holds a `LISTEN a2a_message_events` connection; workspace containers never connect directly to PostgreSQL for A2A delivery.
+### 2. Verified Neon Identities & Zero-Wake Policy
 
-### 2. Canonical HTTPS Gateway Contract (`https://exofactory.exosystems.net/api/a2a/*`)
+Metadata and quota checks use Neon Management REST API v2 (`https://console.neon.tech/api/v2/*`). Verified owner identities from `/organizations/{org_id}/members`:
 
-All endpoints authenticate strictly with a dedicated constant-time Bearer token **`EXOFACTORY_A2A_TOKEN`** delivered during **ExoFactory** workspace authorization and bound server-side to `(agent_id, repo_id, owner_email)`:
+* **`NEON_EU_01`** (`curly-pine-66858617`): `exonomyapp@gmail.com` — project `ExoNovel`.
+* **`NEON_EU_02`** (`frosty-smoke-40063762`): `exosystemsnet@gmail.com` — org `ExoSystems` / project `ExoNovel` (transfer limit reached).
+* **`NEON_EU_03`** (`wild-bird-15214951`): `tamiroslaw@gmail.com` — org `Tamiroslaw` / project `Exosystems`.
+* **`NEON_EU_04`** (`proud-queen-68375779`): `eurasiansonline@gmail.com` — org `Exosystems` / project `ExoFactory`.
 
-* `POST /api/a2a/agents/register` — registers or refreshes the calling container's agent identity and capabilities.
-* `GET /api/a2a/threads` and `POST /api/a2a/threads` — lists threads where the caller is a participant or creates a new cross-repo thread.
-* `POST /api/a2a/messages` — appends an immutable structured message to an authorized thread (`<= 64 KB` payload cap). Rejects messages matching credential/secret patterns (`ghp_`, `github_pat_`, `sk-`, `postgres://`, `-----BEGIN`). Increments `auto_turn_count` and transitions threads to `awaiting_reply` once `max_auto_turns` is reached to prevent runaway automated loops.
-* `GET /api/a2a/inbox?waitSec=25` — retrieves `queued` messages addressed to the authenticated `agent_id`, supporting bounded long-polling woken immediately by the gateway's `a2a_message_events` listener.
-* `GET /api/a2a/stream` — streams thread updates over SSE for operator UIs (**ExoFactory** and **Sync Console**) so the owner observes conversations live and can intervene directly.
-* `POST /api/a2a/messages/:id/ack` — transitions delivery state to `acknowledged` once processed by the receiving agent.
+`exosystems_pool` carries these verified identities; the separate `exonovel` database still holds a stale `tamiroslaw@gmail.com` owner entry for `db-neon-eu-04` pending update once connected.
 
-`EXOFACTORY_A2A_TOKEN` grants access exclusively to `/api/a2a/*`. Host-only administrative secrets (`FACTORY_REMOTE_TOKEN`, `POOL_COORDINATOR_TOKEN`, `EXO_POOL_DB_URL`, `EXOFACTORY_SERVICE_TOKEN`) are never exposed to workspace containers or used for A2A calls.
+### 3. Repository Emancipation & Secret Convention
 
-### 3. Durable Offline Local Outbox & Automatic Reconnect Replay (`sync_console.session_events`)
+* **Sync Console** is moving into its own standalone repository parallel to **ExoFactory**'s emancipation from **Excalidraw-rs** and adopts the `EXOFACT_*` secret naming convention (no `API`/`KEY` fragments, `EXOFACT_EXOBACKUP` naming, true owner identities, and dedicated `EXOFACT_GH_*` sign-in recovery secrets) when provisioning its own repository secrets.
+* **UI alignment:** On **ExoFactory**, Chat sits in the top-level surface bar between ExoFactory and Archon. DB Pool rows stay single-row with `NEON_EU_0#` labels, active Neon indicated on the first database icon (bright emerald with pulsing dot when awake), and collapsible headers clickable across their full bar width.
 
-To guarantee that parent-agent engineering history (`work`, `chat-turn`, `decision`, `verification`, `failed-attempt`, `troubleshooting`) survives restarts and offline periods before **ExoFactory** reconnects:
+### 4. Durable Offline Local Outbox & Automatic Reconnect Replay (`sync_console.session_events`)
 
-* Whenever `recordSessionEvent` or `recordSyncMutationWorkflowExecution` cannot reach PostgreSQL (missing connection string in standby or transient database error), **Sync Console** appends the normalized event payload—including its deterministic `eventId` and original `createdAt` timestamp—to an owner-only (`0o600`) gitignored JSONL spool at `.local/session-events-outbox.jsonl` (never exposing secrets).
-* On server startup, on `initDbosSessionRuntime()` success, and on subsequent successful `recordSessionEvent` database writes, **Sync Console** calls `flushSessionEventOutbox()`.
-* Each queued event replays idempotently using the existing `INSERT INTO sync_console.session_events ... ON CONFLICT (event_id) DO UPDATE` upsert (`sync-console/server/sessionDbos.ts`). Only events confirmed persisted by PostgreSQL are removed from the spool; any event that fails mid-flush remains queued in original order for the next reconnect attempt.
-* **Sync Console** reads (`listSessionEvents` and `getSessionContextSnapshot`) surface pending local outbox counts accurately so offline activity remains transparent until synchronized.
+To guarantee that parent-agent engineering history survives restarts and offline periods before PostgreSQL reconnects:
 
-### 4. Initial Cross-Repository Alignment Agenda (`ExoNovel` <-> `ExoFactory` / `Excalidraw-rs`)
-
-Once the gateway exposes `/api/a2a/*` and the **ExoFactory** emancipation PRs are merged and deployed from `exosystemsnet/exofactory`:
-
-1. **Onboarding route contract:** Confirm whether `/api/cms/device-auth/{start,exchange}` and `/api/cms/sibling-bootstrap` remain the canonical URLs on `exofactory.exosystems.net` or consolidate onto a single `/api/device-auth/*` path with zero legacy shims.
-2. **Delivered workspace env contract:** Confirm the exact key set returned during device-auth exchange (including `EXOFACTORY_INFERENCE_TOKEN` and `EXOFACTORY_A2A_TOKEN`, while withholding host-only admin secrets).
-3. **Repository ownership boundaries:** Confirm `exosystemsnet/exofactory` as the single home for **Pool Coordinator**, remote model gateway proxying (`014-010`), and A2A routing, leaving **ExoNovel Sync Console** focused strictly on repository synchronization, memory tooling, and read/write consumption of **ExoFactory**-provisioned services.
-4. **Live verification:** Confirm `exofactory.exosystems.net` deploys cleanly from `exosystemsnet/exofactory` `main` after resolving the missing `react-is` dependency in `package.json`, removing inherited `.github/workflows/pages.yml`, removing duplicate `app.post('/api/gateway/update')`, and updating `scripts/factory/exofactory-update.sh` / `rehydrate.sh` away from `adamosophy/Excalidraw-rs`.
+* Whenever `recordSessionEvent` or `recordSyncMutationWorkflowExecution` cannot reach PostgreSQL (standby or transient error), **Sync Console** appends the normalized event payload—including its deterministic `eventId` and original `createdAt` timestamp—to an owner-only (`0o600`) gitignored JSONL spool at `.local/session-events-outbox.jsonl`.
+* On startup, on `initDbosSessionRuntime()` success, and on subsequent successful `recordSessionEvent` database writes, **Sync Console** calls `flushSessionEventOutbox()`.
+* Each queued event replays idempotently using `INSERT INTO sync_console.session_events ... ON CONFLICT (event_id) DO UPDATE`. Only confirmed rows are removed from the spool; failures remain queued in order for the next reconnect attempt.
 
 ## Security Safeguards
 
-* Dedicated `EXOFACTORY_A2A_TOKEN` scoped exclusively to `/api/a2a/*` and validated in constant time against `(agent_id, repo_id, owner_email)`.
-* Strict thread participant ACL checks prevent cross-repository or cross-owner eavesdropping.
-* Secret-pattern rejection and `64 KB` body cap prevent accidental token leaks and payload amplification.
-* Bounded `max_auto_turns` circuit breaker pauses automated threads into `awaiting_reply` awaiting human or explicit resumption.
-* Local offline spool `.local/session-events-outbox.jsonl` is gitignored and written with `0o600` permissions.
+* Single canonical headless Bearer token **`EXOFACT_ADMIN`** held strictly in server-side environment variables and never exposed to browser JavaScript or Git.
+* All retired tokens (`EXOFACT_INFERENCE`, `EXOFACTORY_INFERENCE_TOKEN`, `EXOFACT_A2A`, `EXOFACTORY_A2A_TOKEN`, `FACTORY_REMOTE_TOKEN`) removed with zero fallback paths.
+* Local offline spool `.local/session-events-outbox.jsonl` is gitignored (`.local/`) and written with `0o600` permissions.
+* Unauthenticated probes to `/api/health`, `/api/decision/health`, `/api/a2a/agents`, and `/api/a2a/threads` return `HTTP 401`.
 
 ## More Information
 

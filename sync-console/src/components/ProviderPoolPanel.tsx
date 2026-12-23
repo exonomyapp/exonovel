@@ -1307,6 +1307,15 @@ export function ProviderPoolPanel({
                           typeof entry.metadata?.projectId === 'string'
                             ? entry.metadata.projectId.trim()
                             : '';
+                        const rawEndpointState =
+                          typeof entry.metadata?.neonEndpointState === 'string'
+                            ? entry.metadata.neonEndpointState.trim().toLowerCase()
+                            : '';
+                        const isSelfHostedDb =
+                          entry.provider === 'postgresql' || entry.provider === 'postgres_self_hosted';
+                        const isRowAwake = isSelfHostedDb
+                          ? entry.status === 'healthy'
+                          : rawEndpointState === 'active';
                         const isActiveSelected =
                           entry.serviceKind === 'database' &&
                           Boolean(activeWriterProjectId) &&
@@ -1314,11 +1323,24 @@ export function ProviderPoolPanel({
                         if (isActiveSelected) {
                           return (
                             <span
-                              className="inline-flex items-center justify-center w-5 h-5 rounded bg-[#1D4ED8] dark:bg-[#2563EB] shrink-0"
-                              title="Selected active database for reads and writes (still sleeps automatically when idle)"
-                              aria-label="Selected active database"
+                              className="relative inline-flex items-center justify-center w-5 h-5 rounded bg-emerald-500 dark:bg-emerald-500 shrink-0"
+                              title={
+                                isRowAwake
+                                  ? 'Active database (awake now)'
+                                  : 'Selected active database (idle / asleep until next query)'
+                              }
+                              aria-label={isRowAwake ? 'Active database awake' : 'Selected active database'}
                             >
                               <Database className="w-3.5 h-3.5 text-white" aria-hidden="true" />
+                              {isRowAwake && (
+                                <span
+                                  className="absolute -top-0.5 -right-0.5 flex h-2 w-2"
+                                  aria-hidden="true"
+                                >
+                                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-300 opacity-85" />
+                                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-200 border border-emerald-700/40" />
+                                </span>
+                              )}
                             </span>
                           );
                         }
@@ -1379,7 +1401,9 @@ export function ProviderPoolPanel({
                         </span>
                       )}
                       <span className="text-sm font-semibold text-[#1C1917] dark:text-[#ECEEF2] shrink-0">
-                        {entry.label}
+                        {entry.serviceKind === 'database' && /^neon-eu-\d+$/i.test(entry.label)
+                          ? entry.label.toUpperCase().replace(/-/g, '_')
+                          : entry.label}
                       </span>
                       {renderBrandIcon(entry.provider)}
                       {(() => {

@@ -19,7 +19,7 @@ Self-hosted System-1 decision classification (`SupersonicLabs/Julia-1-ONNX`, `14
 
 * Eliminate all local ML model weight downloads, Python ONNX virtualenvs, and loopback model daemons from workspace containers.
 * Place persistent model execution on long-lived host infrastructure without displacing PostgreSQL coordinator capacity, wake-relay port `443` traffic, or the production application host's RAM budget.
-* Enforce scoped, constant-time bearer authentication on remote inference traffic separate from administrative host control tokens.
+* Enforce constant-time **`EXOFACT_ADMIN`** bearer authentication on headless remote inference traffic (with GitHub sign-in sessions for human operators) and zero retired inference tokens.
 * Converge both existing containers and fresh clones onto one uniform execution path by actively pruning retired local caches.
 
 ## Considered Options
@@ -41,24 +41,25 @@ Chosen option: **Dedicated loopback model worker on the coordinator/model worker
 * **Production Gateway Host (`exofactory.exosystems.net`)**:
   * Terminates public HTTPS (`443`) and proxies `/api/decision/health`, `/api/decision/activity`, and `/api/decision/eval` to `DECISION_UPSTREAM_URL` (set to `http://127.0.0.1:3179`, forwarded through `exosystems-pool-tunnel.service` to model worker `127.0.0.1:3178`), allowing the gateway host to disable its local ONNX daemon and reclaim up to `760 MB` peak RAM.
 
-### 2. Scoped Inference Authentication
+### 2. Unified Option B Authentication (`EXOFACT_ADMIN`)
 
-* Gateway middleware accepts a dedicated `EXOFACTORY_INFERENCE_TOKEN` verified via `crypto.timingSafeEqual` strictly for `/api/decision/health`, `/api/decision/activity`, and `/api/decision/eval`.
-* `EXOFACTORY_INFERENCE_TOKEN` grants zero access to host mutation endpoints, pool credentials, GitHub tokens, or administrative routes (`FACTORY_REMOTE_TOKEN` remains host-only).
-* Sibling ExoNovel onboarding (`ALLOWED_BOOTSTRAP_ENV_KEYS` in `sync-console/server/index.ts`) delivers `EXOFACTORY_INFERENCE_TOKEN` cleanly into mode-`0600` `.env.local`.
+* Human users authenticate to `/api/decision/health`, `/api/decision/activity`, and `/api/decision/eval` through GitHub sign-in sessions with no extra token required.
+* Trusted headless server-to-server calls authenticate with **`EXOFACT_ADMIN`** verified via `crypto.timingSafeEqual` against the gateway environment (`exosystemsnet/exofactory@0be3096`).
+* Retired tokens (`EXOFACT_INFERENCE`, `EXOFACTORY_INFERENCE_TOKEN`, `EXOFACT_A2A`, `EXOFACTORY_A2A_TOKEN`, and `FACTORY_REMOTE_TOKEN`) are permanently removed with zero legacy fallback.
+* Workspace bootstrap allowlists (`ALLOWED_BOOTSTRAP_ENV_KEYS` in `sync-console/server/index.ts`) accept `EXOFACT_ADMIN` cleanly into mode-`0600` `.env.local` when provisioned.
 
-### 3. Single Canonical ExoNovel Cutover & Existing-Workspace Pruning
+### 3. Single Canonical Cutover & Existing-Workspace Pruning
 
 * `sync-console/server/memoryBridge.ts` and `scripts/memory/mem.py` communicate solely with `${EXOFACTORY_URL}/api/decision/{health,activity,eval}` (`https://exofactory.exosystems.net` by default) over HTTPS.
 * `scripts/memory/bootstrap_memory.py` removes all local `decision-venv`, Hugging Face range-download, `run_decision_server.py`, and local `:3178` daemon management, and actively deletes any residual `/root/.exonovel-memory/decision-venv`, `/root/.exonovel-memory/decision-model`, `/root/.exonovel-memory/runtime/decision_mcp.py`, and `/root/.exonovel-memory/runtime/run_decision_server.py` directories/scripts from existing containers on startup so every workspace runs identically.
-* Missing or unconfigured `EXOFACTORY_INFERENCE_TOKEN` surfaces as a crisp operational status message (`Awaiting ExoFactory inference token on ...`) rather than local download progress or silent fallback.
+* Missing or unconfigured `EXOFACT_ADMIN` surfaces as a crisp operational status message (`Awaiting EXOFACT_ADMIN token`) rather than local download progress or silent fallback.
 
 ## Consequences
 
 * Good, because fresh and existing ExoNovel workspaces drop ~`611 MB` of weights plus Python ML wheels and boot without slow Hugging Face downloads.
 * Good, because production web hosting frees up to `760 MB` RAM while persistent ONNX weights reside on the underutilized coordinator host behind an existing encrypted SSH tunnel and TLS gateway.
-* Good, because scoping inference access to `EXOFACTORY_INFERENCE_TOKEN` upholds least privilege across workspaces.
-* Bad, because `decide` classification requires reachability to `EXOFACTORY_URL` with a provisioned `EXOFACTORY_INFERENCE_TOKEN` (offline fallback inference is intentionally omitted per zero-legacy design).
+* Good, because one unified `EXOFACT_ADMIN` headless token and GitHub browser sessions replace redundant per-endpoint tokens.
+* Bad, because headless `decide` classification requires reachability to `EXOFACTORY_URL` with `EXOFACT_ADMIN` configured (offline fallback inference is intentionally omitted per zero-legacy design).
 
 ## Confirmation
 

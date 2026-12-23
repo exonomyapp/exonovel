@@ -13,9 +13,13 @@ Live operational reference for the cross-application database pool, runtime serv
 
 ## Current Database Peer Status
 
-- **Healthy / active**: `db-neon-eu-03` (`wild-bird-15214951`) and `db-neon-eu-04` (`proud-queen-68375779`, PostgreSQL 18, `aws-eu-central-1`, `enable_logical_replication = true`, databases `exonovel`, `exoflow`, `exofactory`, `neondb`), both stored as encrypted `enc:v1:` rows under `EXO_POOL_KEY` across `exosystems_pool`, `neon-eu-03`, and `neon-eu-04` so no extra AI Studio secret is required to display or route to either peer. `neon-eu-04` carries publication `exo_replication_rev` (`puballtables = true`), three burst-mode wake-relay subscriptions (`exofactory_from_exobackup_sub`, `exoflow_from_exobackup_sub`, `exonovel_from_exobackup_sub`, paired with ExoBackup slots `eb_exofactory_to_eu04`, `eb_exoflow_to_eu04`, `eb_exonovel_to_eu04`), and 81 armed `exo_emit_repl_wake` triggers. `neon-eu-03` carries one publication and 40 armed `exo_emit_repl_wake` triggers.
-- **Exhausted / quarantined**: `db-neon-eu-02` (`frosty-smoke-40063762`) — monthly transfer quota reached; remains registered for automatic recovery at billing-cycle reset. Free-tier plan rejects `suspend_timeout_seconds` changes (`HTTP 412`) and uses the fixed `300s` auto-suspend interval.
-- **Offline / quarantined**: `db-neon-eu-01` (`curly-pine-66858617`) — compute/quota depleted; remains registered for automatic recovery at billing-cycle reset.
+- **Verified Neon identities (`console.neon.tech/api/v2/organizations/{org_id}/members`)**:
+  - `NEON_EU_01` (`curly-pine-66858617`): `exonomyapp@gmail.com` — project `ExoNovel` (offline/quarantined until billing-cycle reset).
+  - `NEON_EU_02` (`frosty-smoke-40063762`): `exosystemsnet@gmail.com` — org `ExoSystems` / project `ExoNovel` (monthly transfer limit reached; free-tier fixed `300s` auto-suspend).
+  - `NEON_EU_03` (`wild-bird-15214951`): `tamiroslaw@gmail.com` — org `Tamiroslaw` / project `Exosystems` (healthy/active, one publication and 40 armed `exo_emit_repl_wake` triggers).
+  - `NEON_EU_04` (`proud-queen-68375779`): `eurasiansonline@gmail.com` — org `Exosystems` / project `ExoFactory` (healthy/active, PostgreSQL 18, `aws-eu-central-1`, `enable_logical_replication = true`, databases `exonovel`, `exoflow`, `exofactory`, `neondb`, publication `exo_replication_rev`, three burst-mode wake-relay subscriptions, and 81 armed `exo_emit_repl_wake` triggers).
+  - **Pending reconciliation**: `exosystems_pool` carries the verified owner emails above; the separate `exonovel` database still holds a stale `tamiroslaw@gmail.com` entry for `db-neon-eu-04` pending update once connected.
+- **Zero-wake Neon policy**: Routine metadata and quota checks query Neon Management REST API v2 (`https://console.neon.tech/api/v2/*`). Only **ExoBackup** (`EXOFACT_EXOBACKUP`) remains always-on.
 
 ## GitHub Actions Secret Inventory & Distribution Boundary
 
@@ -27,17 +31,19 @@ GitHub Actions Secrets on `exonomyapp/exonovel` are strictly write-only and conf
   - `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `DATABASE_URL_BACKUP`, `DATABASE_URL_BACKUP_UNPOOLED`: Pooled and direct PostgreSQL 18 connection strings for DBOS checkpoints, `file_leases`, `session_events`, `sync_console.settings`, and `sync_console.provider_pool`.
   - `EXO_POOL_KEY`: Shared 64-character encryption key for `enc:v1:` provider pool rows.
   - `EXONOVEL_GITHUB_PAT` (exported to runtime as `GITHUB_PAT`): Shared repository credential enabling sibling pushes and CI inspection on `exonomyapp/exonovel`.
-  - `EXOFACTORY_INFERENCE_TOKEN`: Scoped bearer token delivered to authorized sibling workspaces strictly for remote Decision Classifier endpoints (`/api/decision/health`, `/api/decision/activity`, `/api/decision/eval`) backed by `exosystems-decision.service` (`127.0.0.1:3178` on the coordinator/model worker host behind the gateway SSH tunnel).
+  - `EXOFACT_ADMIN`: Single canonical headless Bearer token for trusted server-to-server calls against `https://exofactory.exosystems.net` (`/api/decision/{health,activity,eval}` and `/api/a2a/*`). Human browser sessions authenticate via GitHub sign-in with no extra token required.
   - `NEON_API_KEY`, `NEON_API_KEY_BACKUP`, `NEON_EU_03`, `NEON_EU_04`: Neon management API keys for metadata-only quota checks and peer provisioning.
   - `BREVO_SMTP_KEY`, `BREVO_API_KEY`: Transactional/auth email relay credentials.
   - `GOOGLE_OAUTH_CLIENT_SECRET`: Google OAuth 2.0 web client secret for connected-app sign-in.
   - `GEMINI_API_KEY`: Optional server-side model API key when configured.
 - **Control-Plane / Host-Only (never sent to sibling workspaces)**:
   - `EXO_POOL_DB_URL`: Server-local loopback URI over `exosystems-pool-tunnel.service` (`127.0.0.1:5439`).
-  - `EXOFACTORY_SERVICE_TOKEN`, `FACTORY_REMOTE_TOKEN`, `POOL_COORDINATOR_TOKEN`, `DECISION_UPSTREAM_URL`: Gateway/coordinator service tokens and upstream tunnel endpoint stored strictly on host env files.
-  - `ALIBABA_PEM`, `EXOFACTORY_ROOT`: Root SSH keys reserved strictly for host administration outside CI and sibling workspaces.
-- **Retired Secrets (removed from deployments and CI)**:
-  - `EXONOVEL_POOL_KEY`, `EXONOVEL_HUB_TOKEN`, `ADMIN_PASSCODE`.
+  - `EXOFACTORY_SERVICE_TOKEN`, `POOL_COORDINATOR_TOKEN`, `DECISION_UPSTREAM_URL`: Gateway/coordinator service tokens and upstream tunnel endpoint stored strictly on host env files.
+  - `EXOFACT_EXOBACKUP` (replacing host-brand naming) and `EXOFACT_ROOT`: Host administration secrets reserved strictly outside CI and sibling workspaces.
+- **Retired Secrets (permanently removed from GitHub Secrets, code, and live hosts)**:
+  - `EXOFACT_INFERENCE`, `EXOFACTORY_INFERENCE_TOKEN`, `EXOFACT_A2A`, `EXOFACTORY_A2A_TOKEN`, `FACTORY_REMOTE_TOKEN`, `EXONOVEL_POOL_KEY`, `EXONOVEL_HUB_TOKEN`, `ADMIN_PASSCODE`.
+- **ExoFactory Secret Naming Convention (`exosystemsnet/exofactory`, 24 secrets at commit `0be3096`)**:
+  - Uses `EXOFACT_*` prefix omitting `API`/`KEY` fragments, `EXOFACT_EXOBACKUP`, `EXOFACT_ADMIN`, true owner identities where available, and 8 `EXOFACT_GH_*` sign-in recovery secrets used by `.github/workflows/recover-auth.yml`. **Sync Console** adopts this convention when emancipated into its own repository.
 
 ## AI Studio Secrets Audit & Popup Prevention
 

@@ -64,6 +64,6 @@ Environment variable names used by Sync Console (set via server secrets / `.env`
 - `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BASE_BRANCH`, `PRODUCTION_SITE_URL` — Optional repository and site overrides (owner/repo auto-detected from `.git/config` when unset)
 - `EXO_POOL_KEY` — Shared AES-256-GCM wrapping key across **Exosystems** apps and workspaces for decrypting `sync_console.provider_pool` credentials
 - `EXO_POOL_DB_URL` — Optional PostgreSQL URI targeting **ExoBackup** `exosystems_pool` as the canonical cross-app provider registry
-- `EXOFACTORY_URL` / `EXOFACTORY_SERVICE_TOKEN` / `EXOFACTORY_INFERENCE_TOKEN` — Optional **ExoFactory** control-plane URL (default `https://exofactory.exosystems.net`), headless service token for automated workspace onboarding, and scoped Bearer token for remote Decision Classifier calls (`/api/decision/*`)
+- `EXOFACTORY_URL` / `EXOFACTORY_SERVICE_TOKEN` / `EXOFACT_ADMIN` — Optional **ExoFactory** control-plane URL (default `https://exofactory.exosystems.net`), headless service token for automated workspace onboarding, and single admin Bearer token for trusted server-to-server calls (`/api/decision/*`, `/api/a2a/*`)
 - `DATABASE_URL_BACKUP` / `NEON_API_KEY_BACKUP` / `DATABASE_URL` / `NEON_API_KEY` — PostgreSQL connection / API credentials for `sync_console.*` persistence
 

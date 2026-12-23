@@ -723,8 +723,8 @@ export function getDecisionGatewayBaseUrl(): string {
   return (raw || DEFAULT_EXOFACTORY_URL).replace(/\/+$/, '');
 }
 
-export function getDecisionInferenceToken(): string {
-  return (process.env.EXOFACTORY_INFERENCE_TOKEN || '').trim();
+export function getExoFactoryAdminToken(): string {
+  return (process.env.EXOFACT_ADMIN || '').trim();
 }
 
 function buildDecisionGatewayHeaders(includeJsonContentType = false): Record<string, string> {
@@ -734,7 +734,7 @@ function buildDecisionGatewayHeaders(includeJsonContentType = false): Record<str
   if (includeJsonContentType) {
     headers['Content-Type'] = 'application/json';
   }
-  const token = getDecisionInferenceToken();
+  const token = getExoFactoryAdminToken();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -770,9 +770,9 @@ export async function fetchDecisionHealth(): Promise<DecisionModelState> {
       return {
         ...baseFallback,
         authRequired: true,
-        error: getDecisionInferenceToken()
-          ? 'ExoFactory inference token rejected'
-          : 'ExoFactory inference token required',
+        error: getExoFactoryAdminToken()
+          ? 'EXOFACT_ADMIN token rejected'
+          : 'EXOFACT_ADMIN token required',
       };
     }
     if (res.ok) {
@@ -1869,7 +1869,7 @@ export async function getMemoryActivityPayload(
         : decReady
           ? `Remote classifier ready (${decisionGatewayHost})`
           : decisionState?.authRequired
-            ? 'Awaiting ExoFactory inference token'
+            ? 'Awaiting EXOFACT_ADMIN token'
             : decAct.ok
               ? `Warming remote classifier (${decisionGatewayHost})`
               : `Remote classifier standby (${decisionState?.error || decisionGatewayHost})`,
@@ -1949,10 +1949,10 @@ export async function evaluateDecisionModel(body: {
     throw new Error('Decision evaluation requires 2 to 20 non-empty options.');
   }
 
-  const token = getDecisionInferenceToken();
+  const token = getExoFactoryAdminToken();
   if (!token) {
     throw new Error(
-      'Remote decision classifier requires EXOFACTORY_INFERENCE_TOKEN in .env.local.'
+      'Remote decision classifier requires EXOFACT_ADMIN in .env.local.'
     );
   }
 
@@ -1973,7 +1973,7 @@ export async function evaluateDecisionModel(body: {
     throw new Error(
       typeof payload.error === 'string'
         ? payload.error
-        : 'Remote decision classifier rejected EXOFACTORY_INFERENCE_TOKEN.'
+        : 'Remote decision classifier rejected EXOFACT_ADMIN.'
     );
   }
   if (!res.ok) {
