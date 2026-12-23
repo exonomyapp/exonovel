@@ -117,6 +117,7 @@ import {
   listActiveFileLeases,
   listAvailableSessionFilterOptions,
   listSessionEvents,
+  readPendingSessionEventOutbox,
   recordSessionEvent,
   reinitDbosSessionRuntimeAfterEnvChange,
   releaseFileLease,
@@ -159,6 +160,7 @@ const ALLOWED_BOOTSTRAP_ENV_KEYS = new Set<string>([
   'EXOFACTORY_URL',
   'EXOFACTORY_SERVICE_TOKEN',
   'EXOFACTORY_INFERENCE_TOKEN',
+  'EXOFACTORY_A2A_TOKEN',
   'EXOFACTORY_AUTH_CODE',
   'EXOFACTORY_AUTHORIZED_AT',
   'EXONOVEL_SESSION_AUTHOR',
@@ -2504,7 +2506,7 @@ ORDER BY time_updated_ms DESC;`,
           limit: 20,
         });
         const cutoffMs = Date.now() - 12 * 60 * 60 * 1000;
-        const hasRecentCheckpoint = recentEvents.some((ev) => {
+        const hasRecentDbCheckpoint = recentEvents.some((ev) => {
           const ts = Date.parse(ev.createdAt);
           return (
             Number.isFinite(ts) &&
@@ -2512,7 +2514,22 @@ ORDER BY time_updated_ms DESC;`,
             (ev.status === 'in_progress' || ev.status === 'completed')
           );
         });
-        if (!hasRecentCheckpoint) {
+        const hasRecentOfflineCheckpoint =
+          !hasRecentDbCheckpoint &&
+          readPendingSessionEventOutbox().some((entry) => {
+            const ts = Date.parse(entry.createdAt);
+            const authorMatch =
+              !activeAuthor ||
+              entry.normalized.authorEmail.toLowerCase() === activeAuthor.toLowerCase();
+            return (
+              authorMatch &&
+              Number.isFinite(ts) &&
+              ts >= cutoffMs &&
+              (entry.normalized.status === 'in_progress' ||
+                entry.normalized.status === 'completed')
+            );
+          });
+        if (!hasRecentDbCheckpoint && !hasRecentOfflineCheckpoint) {
           missingReasons.push(
             `No DBOS session checkpoint recorded in the last 12 hours for ${activeAuthor || 'active account'} (run mem.py session-record).`
           );

@@ -127,6 +127,7 @@ export interface SessionEventsRuntimeStatus {
   schemaReady: boolean;
   dbosWorkflowTableReady: boolean;
   lastError: string | null;
+  pendingOutboxCount?: number;
 }
 
 interface NormalizedSessionEvent {
@@ -638,6 +639,149 @@ async function validateNormalizedEventStep(
   return normalized;
 }
 
+interface QueuedSessionEventEntry {
+  normalized: NormalizedSessionEvent;
+  createdAt: string;
+}
+
+let outboxFlushPromise: Promise<{ flushed: number; remaining: number }> | null = null;
+
+export function getSessionOutboxPath(): string {
+  const rootDir = process.env.SYNC_CONSOLE_ROOT_DIR || process.cwd();
+  return path.join(rootDir, '.local', 'session-events-outbox.jsonl');
+}
+
+export function readPendingSessionEventOutbox(): QueuedSessionEventEntry[] {
+  const outboxPath = getSessionOutboxPath();
+  if (!fs.existsSync(outboxPath)) return [];
+  try {
+    const raw = fs.readFileSync(outboxPath, 'utf8');
+    const entries: QueuedSessionEventEntry[] = [];
+    const seen = new Set<string>();
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as QueuedSessionEventEntry;
+        const evId = parsed?.normalized?.eventId;
+        if (!evId || seen.has(evId)) continue;
+        seen.add(evId);
+        entries.push({
+          normalized: parsed.normalized,
+          createdAt:
+            typeof parsed.createdAt === 'string' && parsed.createdAt.trim()
+              ? parsed.createdAt
+              : new Date().toISOString(),
+        });
+      } catch {
+        // Skip malformed partial line safely
+      }
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export function countPendingSessionEventOutbox(): number {
+  return readPendingSessionEventOutbox().length;
+}
+
+function writeSessionEventOutboxAtomic(entries: QueuedSessionEventEntry[]): void {
+  const outboxPath = getSessionOutboxPath();
+  if (entries.length === 0) {
+    try {
+      if (fs.existsSync(outboxPath)) fs.unlinkSync(outboxPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    return;
+  }
+  fs.mkdirSync(path.dirname(outboxPath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${outboxPath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`;
+  fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, outboxPath);
+  try {
+    fs.chmodSync(outboxPath, 0o600);
+  } catch {
+    // Best-effort permission tightening
+  }
+}
+
+export function queueSessionEventInOutbox(
+  normalized: NormalizedSessionEvent,
+  createdAtIso: string = new Date().toISOString()
+): SessionEventRecord {
+  const existing = readPendingSessionEventOutbox();
+  const next = existing.filter((e) => e.normalized.eventId !== normalized.eventId);
+  next.push({
+    normalized: {
+      ...normalized,
+      metadata: {
+        ...(normalized.metadata || {}),
+        capturedOfflineAt: createdAtIso,
+      },
+    },
+    createdAt: createdAtIso,
+  });
+  writeSessionEventOutboxAtomic(next);
+  return {
+    id: 0,
+    eventId: normalized.eventId,
+    workflowId: null,
+    authorEmail: normalized.authorEmail,
+    sessionId: normalized.sessionId,
+    actionType: normalized.actionType,
+    title: normalized.title,
+    summary: normalized.summary,
+    filesChanged: normalized.filesChanged,
+    status: normalized.status,
+    metadata: {
+      ...(normalized.metadata || {}),
+      capturedOfflineAt: createdAtIso,
+      queuedOffline: true,
+    },
+    createdAt: createdAtIso,
+    dbosWorkflowStatus: null,
+    dbosExecutorId: null,
+  };
+}
+
+export async function flushSessionEventOutbox(): Promise<{
+  flushed: number;
+  remaining: number;
+}> {
+  if (outboxFlushPromise) return outboxFlushPromise;
+  outboxFlushPromise = (async () => {
+    const pending = readPendingSessionEventOutbox();
+    if (pending.length === 0) {
+      return { flushed: 0, remaining: 0 };
+    }
+    const pool = await getSessionSchemaPool().catch(() => null);
+    if (!pool) {
+      return { flushed: 0, remaining: pending.length };
+    }
+    let flushed = 0;
+    const stillPending: QueuedSessionEventEntry[] = [];
+    for (let i = 0; i < pending.length; i++) {
+      const entry = pending[i];
+      try {
+        await persistSessionEventStep(entry.normalized, null);
+        flushed += 1;
+      } catch {
+        stillPending.push(...pending.slice(i));
+        break;
+      }
+    }
+    writeSessionEventOutboxAtomic(stillPending);
+    return { flushed, remaining: stillPending.length };
+  })().finally(() => {
+    outboxFlushPromise = null;
+  });
+  return outboxFlushPromise;
+}
+
 async function persistSessionEventStep(
   normalized: NormalizedSessionEvent,
   workflowId: string | null
@@ -779,6 +923,9 @@ export async function initDbosSessionRuntime(): Promise<SessionEventsRuntimeStat
       schemaReady = schemaState.schemaReady;
       dbosWorkflowTableReady = schemaState.dbosWorkflowTableReady;
       lastDbosInitError = null;
+      if (schemaReady) {
+        await flushSessionEventOutbox().catch(() => {});
+      }
     } catch (err) {
       reportNeonQueryError(err);
       lastDbosInitError = err instanceof Error ? err.message : String(err);
@@ -860,6 +1007,7 @@ export async function getSessionEventsRuntimeStatus(): Promise<SessionEventsRunt
     schemaReady,
     dbosWorkflowTableReady,
     lastError: lastDbosInitError,
+    pendingOutboxCount: countPendingSessionEventOutbox(),
   };
 }
 
@@ -867,28 +1015,53 @@ export async function recordSessionEvent(input: SessionEventInput): Promise<{
   event: SessionEventRecord;
   workflowId: string | null;
   durableViaDbos: boolean;
+  queuedOffline?: boolean;
 }> {
   const normalized = normalizeSessionEventInput(input);
 
   if (DBOS.isInitialized()) {
-    const workflowID = `sess-${normalized.eventId}-${crypto.randomBytes(4).toString('hex')}`;
-    const handle = await DBOS.startWorkflow(recordSessionEventWorkflow, {
-      workflowID,
-    })(normalized);
-    const saved = await handle.getResult();
-    return {
-      event: saved,
-      workflowId: handle.workflowID || saved.workflowId || workflowID,
-      durableViaDbos: true,
-    };
+    try {
+      const workflowID = `sess-${normalized.eventId}-${crypto.randomBytes(4).toString('hex')}`;
+      const handle = await DBOS.startWorkflow(recordSessionEventWorkflow, {
+        workflowID,
+      })(normalized);
+      const saved = await handle.getResult();
+      await flushSessionEventOutbox().catch(() => {});
+      return {
+        event: saved,
+        workflowId: handle.workflowID || saved.workflowId || workflowID,
+        durableViaDbos: true,
+        queuedOffline: false,
+      };
+    } catch {
+      const queued = queueSessionEventInOutbox(normalized);
+      return {
+        event: queued,
+        workflowId: null,
+        durableViaDbos: false,
+        queuedOffline: true,
+      };
+    }
   }
 
-  const saved = await persistSessionEventStep(normalized, null);
-  return {
-    event: saved,
-    workflowId: saved.workflowId,
-    durableViaDbos: false,
-  };
+  try {
+    const saved = await persistSessionEventStep(normalized, null);
+    await flushSessionEventOutbox().catch(() => {});
+    return {
+      event: saved,
+      workflowId: saved.workflowId,
+      durableViaDbos: false,
+      queuedOffline: false,
+    };
+  } catch {
+    const queued = queueSessionEventInOutbox(normalized);
+    return {
+      event: queued,
+      workflowId: null,
+      durableViaDbos: false,
+      queuedOffline: true,
+    };
+  }
 }
 
 export interface SyncMutationWorkflowInput {

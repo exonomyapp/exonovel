@@ -3591,6 +3591,106 @@ print(json.dumps(mod.ensure_and_flush(pathlib.Path(sys.argv[2]), "exonomyapp@gma
       else process.env.EXOFACTORY_INFERENCE_TOKEN = prevToken;
     }
   });
+
+  it('spools session events to owner-only local outbox while offline and replays them idempotently on reconnect', async () => {
+    const neonDb = await import('../neonDb.js');
+    const sessionDbos = await import('../sessionDbos.js');
+
+    neonDb.__resetSyncBaselineTestState();
+    sessionDbos.__resetSessionEventsSchemaCacheForTests();
+
+    const prevDbUrl = process.env.DATABASE_URL;
+    const prevUnpooled = process.env.DATABASE_URL_UNPOOLED;
+    const prevDbos = process.env.DBOS_SYSTEM_DATABASE_URL;
+    const prevDbBackup = process.env.DATABASE_URL_BACKUP;
+    const prevNeonKey = process.env.NEON_API_KEY;
+    const prevNeonKeyBackup = process.env.NEON_API_KEY_BACKUP;
+
+    try {
+      delete process.env.DATABASE_URL;
+      delete process.env.DATABASE_URL_UNPOOLED;
+      delete process.env.DBOS_SYSTEM_DATABASE_URL;
+      delete process.env.DATABASE_URL_BACKUP;
+      delete process.env.NEON_API_KEY;
+      delete process.env.NEON_API_KEY_BACKUP;
+
+      const offlineRes = await sessionDbos.recordSessionEvent({
+        eventId: 'evt_offline_replay_001',
+        authorEmail: 'exonomyapp@gmail.com',
+        actionType: 'decision',
+        title: 'Offline A2A design record',
+        summary: 'Captured while ExoFactory was disconnected.',
+        filesChanged: ['docs/adr/014-agent-memory/011-a2a-exofactory-channel.md'],
+      });
+      assert.equal(offlineRes.queuedOffline, true);
+      assert.equal(offlineRes.durableViaDbos, false);
+      assert.equal(sessionDbos.countPendingSessionEventOutbox(), 1);
+      const outboxPath = sessionDbos.getSessionOutboxPath();
+      assert.equal(fs.existsSync(outboxPath), true);
+      const mode = fs.statSync(outboxPath).mode & 0o777;
+      assert.equal(mode, 0o600, 'Offline session outbox must be owner-only (0600)');
+
+      const replayedRows: Array<{ event_id: string; title: string }> = [];
+      (neonDb.__setSyncNeonUnpooledPoolForTests as (pool: unknown) => void)({
+        async query(sql: string, params: unknown[] = []) {
+          const trimmed = sql.trim();
+          if (trimmed.includes('to_regclass')) {
+            return { rows: [{ reg: null }] };
+          }
+          if (trimmed.startsWith('CREATE ')) {
+            return { rows: [] };
+          }
+          if (trimmed.includes('INSERT INTO sync_console.session_events')) {
+            const eventId = String(params[0]);
+            const title = String(params[5]);
+            replayedRows.push({ event_id: eventId, title });
+            return {
+              rows: [
+                {
+                  id: replayedRows.length,
+                  event_id: eventId,
+                  workflow_id: null,
+                  author_email: String(params[2]),
+                  session_id: String(params[3]),
+                  action_type: String(params[4]),
+                  title,
+                  summary: String(params[6]),
+                  files_changed: params[7] as string[],
+                  status: String(params[9]),
+                  metadata: JSON.parse(String(params[10] || '{}')),
+                  created_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+      });
+
+      const flushed = await sessionDbos.flushSessionEventOutbox();
+      assert.deepEqual(flushed, { flushed: 1, remaining: 0 });
+      assert.equal(sessionDbos.countPendingSessionEventOutbox(), 0);
+      assert.equal(fs.existsSync(outboxPath), false);
+      assert.deepEqual(replayedRows, [
+        { event_id: 'evt_offline_replay_001', title: 'Offline A2A design record' },
+      ]);
+    } finally {
+      neonDb.__resetSyncBaselineTestState();
+      sessionDbos.__resetSessionEventsSchemaCacheForTests();
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+      if (prevUnpooled === undefined) delete process.env.DATABASE_URL_UNPOOLED;
+      else process.env.DATABASE_URL_UNPOOLED = prevUnpooled;
+      if (prevDbos === undefined) delete process.env.DBOS_SYSTEM_DATABASE_URL;
+      else process.env.DBOS_SYSTEM_DATABASE_URL = prevDbos;
+      if (prevDbBackup === undefined) delete process.env.DATABASE_URL_BACKUP;
+      else process.env.DATABASE_URL_BACKUP = prevDbBackup;
+      if (prevNeonKey === undefined) delete process.env.NEON_API_KEY;
+      else process.env.NEON_API_KEY = prevNeonKey;
+      if (prevNeonKeyBackup === undefined) delete process.env.NEON_API_KEY_BACKUP;
+      else process.env.NEON_API_KEY_BACKUP = prevNeonKeyBackup;
+    }
+  });
 });
 
 process.on('exit', () => {
