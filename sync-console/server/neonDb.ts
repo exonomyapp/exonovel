@@ -494,6 +494,10 @@ export function selectDualNeonRouting(params: {
   watermarkRatio?: number;
   readStrategy?: NeonReadStrategy;
   pinOverride?: NeonNodeRole | null;
+  priorities?: {
+    primary?: number | null;
+    backup?: number | null;
+  };
 }): DualNeonRoutingDecision {
   const watermarkRatio = 1;
   const readStrategy: NeonReadStrategy =
@@ -505,6 +509,15 @@ export function selectDualNeonRouting(params: {
   };
 
   const isHealthy = (s: NeonNodeStatus): boolean => s.configured && s.reachable && s.withinBudget;
+  const primaryPri =
+    typeof params.priorities?.primary === 'number' && Number.isFinite(params.priorities.primary)
+      ? params.priorities.primary
+      : null;
+  const backupPri =
+    typeof params.priorities?.backup === 'number' && Number.isFinite(params.priorities.backup)
+      ? params.priorities.backup
+      : null;
+  const hasExplicitPriorities = primaryPri !== null && backupPri !== null;
 
   let activeWriter: NeonNodeRole = params.backup.configured ? 'backup' : 'primary';
   let failedOver = false;
@@ -513,21 +526,31 @@ export function selectDualNeonRouting(params: {
   if (params.pinOverride === 'primary' && statusMap.primary.configured && statusMap.primary.reachable) {
     activeWriter = 'primary';
     failedOver = false;
-    reason = 'Pinned override selected (neon-eu-01)';
+    reason = 'Pinned override selected (primary)';
+  } else if (hasExplicitPriorities && isHealthy(params.primary) && isHealthy(params.backup)) {
+    if (primaryPri < backupPri) {
+      activeWriter = 'primary';
+      failedOver = false;
+      reason = `Priority-elected primary (P${primaryPri} < P${backupPri}, ${(params.primary.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+    } else {
+      activeWriter = 'backup';
+      failedOver = true;
+      reason = `Priority-elected backup (P${backupPri} <= P${primaryPri}, ${(params.backup.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+    }
   } else if (isHealthy(params.backup)) {
     activeWriter = 'backup';
     failedOver = true;
-    reason = `neon-eu-02 active (${(params.backup.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+    reason = `Backup active (${(params.backup.computeUsageRatio * 100).toFixed(1)}% compute used)`;
   } else if (params.backup.configured && params.backup.reachable) {
     activeWriter = 'backup';
     failedOver = true;
-    reason = 'neon-eu-02 active (reachable)';
+    reason = 'Backup active (reachable)';
   } else if (isHealthy(params.primary) || (params.primary.configured && params.primary.reachable)) {
     activeWriter = 'primary';
     failedOver = false;
     reason = params.backup.configured
-      ? 'Fallback to reachable neon-eu-01 (neon-eu-02 unreachable)'
-      : `neon-eu-01 active (${(params.primary.computeUsageRatio * 100).toFixed(1)}% compute used)`;
+      ? 'Fallback to reachable primary (backup unreachable)'
+      : `Primary active (${(params.primary.computeUsageRatio * 100).toFixed(1)}% compute used)`;
   } else {
     activeWriter = params.backup.configured ? 'backup' : 'primary';
     failedOver = activeWriter === 'backup';
@@ -1178,12 +1201,39 @@ export async function refreshDualNeonCoordinator(force = false): Promise<DualNeo
     const backup = backupMeta.status;
     const routingBaseWriter: NeonNodeRole = backup.configured ? 'backup' : 'primary';
 
+    let poolPriorities: { primary?: number | null; backup?: number | null } | undefined;
+    if (primary.configured && backup.configured && primary.projectId && backup.projectId) {
+      const lookupPool = getOrCreateNodePool(backup.reachable ? 'backup' : 'primary', true);
+      if (lookupPool) {
+        try {
+          const priRes = await lookupPool.query<{ project_id: string; priority: number }>(
+            `SELECT metadata->>'projectId' AS project_id, priority
+             FROM sync_console.provider_pool
+             WHERE service_kind = 'database' AND enabled = TRUE AND metadata->>'projectId' = ANY($1::text[])`,
+            [[primary.projectId, backup.projectId]]
+          );
+          let primaryPri: number | null = null;
+          let backupPri: number | null = null;
+          for (const row of priRes.rows) {
+            if (row.project_id === primary.projectId) primaryPri = Number(row.priority);
+            if (row.project_id === backup.projectId) backupPri = Number(row.priority);
+          }
+          if (primaryPri !== null && backupPri !== null) {
+            poolPriorities = { primary: primaryPri, backup: backupPri };
+          }
+        } catch {
+          poolPriorities = undefined;
+        }
+      }
+    }
+
     const decision = selectDualNeonRouting({
       primary,
       backup,
       currentWriter: routingBaseWriter,
       readStrategy,
       pinOverride,
+      priorities: poolPriorities,
     });
 
     const prevWriter = currentActiveWriter;
@@ -1614,7 +1664,7 @@ function sanitizeIndexedDocPath(raw: unknown): string | null {
   return clean;
 }
 
-function sanitizeBooleanPanelMap(raw: unknown): Record<string, boolean> {
+function sanitizeBooleanPanelMap(raw: unknown, keepFalse = false): Record<string, boolean> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {};
   }
@@ -1626,13 +1676,28 @@ function sanitizeBooleanPanelMap(raw: unknown): Record<string, boolean> {
     if (!cleanKey || cleanKey.length > 120 || !/^[a-zA-Z0-9_.:-]+$/.test(cleanKey)) {
       continue;
     }
-    if (val) {
-      out[cleanKey] = true;
+    if (val || keepFalse) {
+      out[cleanKey] = val;
     }
     count += 1;
     if (count >= 250) break;
   }
   return out;
+}
+
+function mergeBooleanPanelMap(
+  current: Record<string, boolean> | undefined,
+  patch: Record<string, boolean>
+): Record<string, boolean> {
+  const next: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(current || {})) {
+    if (v) next[k] = true;
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    if (v) next[k] = true;
+    else delete next[k];
+  }
+  return next;
 }
 
 function sanitizeMemorySubTab(raw: unknown): SyncConsoleMemorySubTab {
@@ -1790,7 +1855,7 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
     typeof input.collapsedPanels === 'object' &&
     !Array.isArray(input.collapsedPanels)
   ) {
-    out.collapsedPanels = sanitizeBooleanPanelMap(input.collapsedPanels);
+    out.collapsedPanels = sanitizeBooleanPanelMap(input.collapsedPanels, true);
   }
   if (
     'openHelpPanels' in input &&
@@ -1798,7 +1863,7 @@ function sanitizeUiPrefsPatch(raw: unknown): Partial<SyncConsoleUiPrefs> & {
     typeof input.openHelpPanels === 'object' &&
     !Array.isArray(input.openHelpPanels)
   ) {
-    out.openHelpPanels = sanitizeBooleanPanelMap(input.openHelpPanels);
+    out.openHelpPanels = sanitizeBooleanPanelMap(input.openHelpPanels, true);
   }
   if (typeof input.poolServiceFilter === 'string') {
     const allowed = new Set(['all', 'database', 'inference', 'email', 'oauth', 'repo', 'hub']);
@@ -1970,11 +2035,11 @@ export async function updateSyncConsoleUiPrefsInDb(
         : current.memQueryResultText,
     collapsedPanels:
       patch.collapsedPanels !== undefined
-        ? { ...(current.collapsedPanels || {}), ...patch.collapsedPanels }
+        ? mergeBooleanPanelMap(current.collapsedPanels, patch.collapsedPanels)
         : current.collapsedPanels,
     openHelpPanels:
       patch.openHelpPanels !== undefined
-        ? { ...(current.openHelpPanels || {}), ...patch.openHelpPanels }
+        ? mergeBooleanPanelMap(current.openHelpPanels, patch.openHelpPanels)
         : current.openHelpPanels,
     poolServiceFilter:
       typeof patch.poolServiceFilter === 'string'

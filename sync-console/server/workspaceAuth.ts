@@ -333,14 +333,23 @@ export async function getWorkspaceAuthStatus(_req?: Request): Promise<{
   needsOnboarding: boolean;
   authorEmail: string;
   hubUrl: string;
+  exofactoryAuthorized: boolean;
+  exofactoryAuthCode: string | null;
+  exofactoryAuthorizedAt: string | null;
 }> {
+  const needsOnboarding = isWorkspaceOnboardingNeeded();
+  const authCode = process.env.EXOFACTORY_AUTH_CODE?.trim() || null;
+  const authorizedAt = process.env.EXOFACTORY_AUTHORIZED_AT?.trim() || null;
   return {
     claimed: true,
     source: 'aistudio-workspace',
     unlocked: true,
-    needsOnboarding: isWorkspaceOnboardingNeeded(),
+    needsOnboarding,
     authorEmail: getResolvedWorkspaceAuthorEmail(),
     hubUrl: getWorkspaceHubUrl(),
+    exofactoryAuthorized: !needsOnboarding,
+    exofactoryAuthCode: authCode,
+    exofactoryAuthorizedAt: authorizedAt,
   };
 }
 

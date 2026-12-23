@@ -41,6 +41,9 @@ interface WorkspaceAuthStatus {
   needsOnboarding?: boolean;
   authorEmail?: string;
   hubUrl?: string;
+  exofactoryAuthorized?: boolean;
+  exofactoryAuthCode?: string | null;
+  exofactoryAuthorizedAt?: string | null;
   token?: string;
   aiStudioRestricted?: boolean;
   repo?: string;
@@ -252,6 +255,21 @@ export default function App() {
   }, []);
 
   const patchIndexedDocPrefs = useCallback((patch: Partial<IndexedDocPrefs>) => {
+    const mergeBoolMap = (
+      base: Record<string, boolean> | undefined,
+      delta: Record<string, boolean> | undefined
+    ): Record<string, boolean> | undefined => {
+      if (!delta) return base;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(base || {})) {
+        if (v) next[k] = true;
+      }
+      for (const [k, v] of Object.entries(delta)) {
+        if (v) next[k] = true;
+        else delete next[k];
+      }
+      return next;
+    };
     setIndexedDocPrefs((prev) => ({
       ...prev,
       ...patch,
@@ -259,14 +277,8 @@ export default function App() {
         patch.memTimeWindows && prev.memTimeWindows
           ? { ...prev.memTimeWindows, ...patch.memTimeWindows }
           : (patch.memTimeWindows ?? prev.memTimeWindows),
-      collapsedPanels:
-        patch.collapsedPanels && prev.collapsedPanels
-          ? { ...prev.collapsedPanels, ...patch.collapsedPanels }
-          : (patch.collapsedPanels ?? prev.collapsedPanels),
-      openHelpPanels:
-        patch.openHelpPanels && prev.openHelpPanels
-          ? { ...prev.openHelpPanels, ...patch.openHelpPanels }
-          : (patch.openHelpPanels ?? prev.openHelpPanels),
+      collapsedPanels: mergeBoolMap(prev.collapsedPanels, patch.collapsedPanels),
+      openHelpPanels: mergeBoolMap(prev.openHelpPanels, patch.openHelpPanels),
     }));
     void fetch('/api/workspace/ui-prefs', {
       method: 'PATCH',
@@ -540,6 +552,7 @@ export default function App() {
             },
             body: JSON.stringify({
               deviceCode: deviceChallenge.deviceCode,
+              userCode: deviceChallenge.userCode,
               authorEmail: onboardAuthorEmail.trim(),
             }),
           });
@@ -1208,6 +1221,11 @@ export default function App() {
                 uiPrefsLoaded={uiPrefsLoaded}
                 indexedDocPrefs={indexedDocPrefs}
                 onPatchIndexedDocPrefs={patchIndexedDocPrefs}
+                exofactoryAuthorized={Boolean(authStatus.exofactoryAuthorized ?? !authStatus.needsOnboarding)}
+                exofactoryAuthCode={authStatus.exofactoryAuthCode ?? null}
+                exofactoryAuthorizedAt={authStatus.exofactoryAuthorizedAt ?? null}
+                authorEmail={authStatus.authorEmail || ''}
+                hubUrl={authStatus.hubUrl || ''}
               />
               <MemoryToolingPanel
                 section="providers"

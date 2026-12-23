@@ -1606,24 +1606,41 @@ export function GitHubSyncPanel({
                                     </span>
                                   </span>
                                 ))}
-                                {prodProbe.gitSha && githubStatus.headSha && (
-                                  <span
-                                    className={
-                                      prodProbe.gitSha === githubStatus.headSha
-                                        ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                                        : 'text-amber-700 dark:text-amber-400 font-medium'
-                                    }
-                                    title={
-                                      prodProbe.buildTime
-                                        ? `Built ${prodProbe.buildTime}`
-                                        : undefined
-                                    }
-                                  >
-                                    {prodProbe.gitSha === githubStatus.headSha
-                                      ? `matches main (${prodProbe.gitSha.slice(0, 7)})`
-                                      : `stale vs main (${prodProbe.gitSha.slice(0, 7)} != ${githubStatus.headSha.slice(0, 7)})`}
-                                  </span>
-                                )}
+                                {prodProbe.gitSha && githubStatus.headSha && (() => {
+                                  const matchesMain = prodProbe.gitSha === githubStatus.headSha;
+                                  const appDeploySkipped =
+                                    !matchesMain &&
+                                    githubStatus.checkRuns.some(
+                                      (r) =>
+                                        (r.name.includes('Deploy Finished ExoNovel') ||
+                                          r.name.includes('Build & Package ExoNovel')) &&
+                                        r.conclusion === 'skipped'
+                                    );
+                                  const shortProd = prodProbe.gitSha.slice(0, 7);
+                                  const shortMain = githubStatus.headSha.slice(0, 7);
+                                  return (
+                                    <span
+                                      className={
+                                        matchesMain || appDeploySkipped
+                                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                          : 'text-amber-700 dark:text-amber-400 font-medium'
+                                      }
+                                      title={
+                                        appDeploySkipped
+                                          ? `No production app changes since ${shortProd} (main is ${shortMain}).${prodProbe.buildTime ? ` Built ${prodProbe.buildTime}.` : ''}`
+                                          : prodProbe.buildTime
+                                            ? `Built ${prodProbe.buildTime}`
+                                            : undefined
+                                      }
+                                    >
+                                      {matchesMain
+                                        ? `matches main (${shortProd})`
+                                        : appDeploySkipped
+                                          ? `current (${shortProd} · no app changes)`
+                                          : `stale vs main (${shortProd} != ${shortMain})`}
+                                    </span>
+                                  );
+                                })()}
                               </>
                             )}
                           </div>

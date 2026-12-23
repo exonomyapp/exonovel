@@ -97,6 +97,11 @@ interface ProviderPoolPanelProps {
   uiPrefsLoaded: boolean;
   indexedDocPrefs: IndexedDocPrefs;
   onPatchIndexedDocPrefs: (patch: Partial<IndexedDocPrefs>) => void;
+  exofactoryAuthorized?: boolean;
+  exofactoryAuthCode?: string | null;
+  exofactoryAuthorizedAt?: string | null;
+  authorEmail?: string;
+  hubUrl?: string;
 }
 
 const SERVICE_FILTERS: Array<{ id: PoolServiceKind; label: string }> = [
@@ -499,6 +504,11 @@ export function ProviderPoolPanel({
   uiPrefsLoaded,
   indexedDocPrefs,
   onPatchIndexedDocPrefs,
+  exofactoryAuthorized = false,
+  exofactoryAuthCode = null,
+  exofactoryAuthorizedAt = null,
+  authorEmail = '',
+  hubUrl = '',
 }: ProviderPoolPanelProps) {
   const [entries, setEntries] = useState<ProviderPoolEntryPublic[]>([]);
   const [events, setEvents] = useState<ProviderPoolEventItem[]>([]);
@@ -1090,9 +1100,26 @@ export function ProviderPoolPanel({
       {/* Top summary card with actions anchored bottom-right */}
       <section className="rounded-lg border border-[#E5E0D5] dark:border-[#262B36] bg-[#FFFFFF] dark:bg-[#171A21] p-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-          <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2] min-w-0">
-            Unified Database &amp; Service Credential Pool
-          </h2>
+          <div className="min-w-0">
+            <h2 className="font-display text-lg font-semibold tracking-tight text-[#1C1917] dark:text-[#ECEEF2]">
+              Unified Database &amp; Service Credential Pool
+            </h2>
+            {exofactoryAuthorized && (
+              <p
+                className="mt-0.5 text-[11px] font-mono text-emerald-700 dark:text-emerald-400 truncate"
+                title={[
+                  hubUrl ? `Authorized via ${hubUrl}` : 'Authorized via ExoFactory',
+                  exofactoryAuthorizedAt ? `at ${formatTs(exofactoryAuthorizedAt)}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+              >
+                ExoFactory authorized
+                {authorEmail ? ` · ${authorEmail}` : ''}
+                {exofactoryAuthCode ? ` · ${exofactoryAuthCode}` : ''}
+              </p>
+            )}
+          </div>
           <label
             className="inline-flex items-center justify-between sm:justify-end gap-1.5 text-[11px] text-[#57534E] dark:text-[#9CA3AF] shrink-0"
             title="How often usage, allowance, and awake/sleeping status refresh automatically without waking sleeping databases. Choose Manual to refresh only when you click Refresh."

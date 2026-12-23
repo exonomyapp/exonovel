@@ -157,6 +157,8 @@ const ALLOWED_BOOTSTRAP_ENV_KEYS = new Set<string>([
   'GITHUB_PAT',
   'EXOFACTORY_URL',
   'EXOFACTORY_SERVICE_TOKEN',
+  'EXOFACTORY_AUTH_CODE',
+  'EXOFACTORY_AUTHORIZED_AT',
   'EXONOVEL_SESSION_AUTHOR',
   'PRODUCTION_SITE_URL',
   'PUBLIC_SITE_URL',
@@ -1125,8 +1127,16 @@ async function startServer() {
         });
         return;
       }
+      const userCode =
+        typeof body.userCode === 'string' && body.userCode.trim()
+          ? body.userCode.trim().slice(0, 32)
+          : '';
       const applied = await applyWorkspaceBootstrapPayload({
-        env: data.env,
+        env: {
+          ...data.env,
+          ...(userCode ? { EXOFACTORY_AUTH_CODE: userCode } : {}),
+          EXOFACTORY_AUTHORIZED_AT: new Date().toISOString(),
+        },
         authorEmail,
       });
       res.setHeader('Cache-Control', 'no-store');
