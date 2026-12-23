@@ -2844,7 +2844,7 @@ export function MemoryToolingPanel({
         const decVer = tv?.decisionClassifier.version ? `ONNX Runtime ${tv.decisionClassifier.version}` : null;
         const cliBrand = tv?.codingCli.brand || 'OpenCode';
         const cliVer = toolVer('opencode') || tv?.codingCli.version || status?.opencodeVersion || null;
-        const dbBrand = tv?.lessonsDb.brand || 'Shared PostgreSQL';
+        const dbBrand = tv?.lessonsDb.brand || 'Not connected';
         const dbVer = tv?.lessonsDb.version || null;
         const dbosBrand = tv?.dbosSdk?.brand || '@dbos-inc/dbos-sdk';
         const dbosVer = toolVer('dbos') || tv?.dbosSdk?.version || sessionRuntime?.dbosSdkVersion || null;
@@ -3000,7 +3000,7 @@ export function MemoryToolingPanel({
                   </span>
                   <span>·</span>
                   <span>
-                    Shared DB:{' '}
+                    Active DB:{' '}
                     <span className="text-[#1C1917] dark:text-[#ECEEF2]">
                       {dbBrand}
                       {dbVer ? ` (${dbVer})` : ''}

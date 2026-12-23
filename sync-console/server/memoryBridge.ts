@@ -6,6 +6,7 @@ import {
   buildMemoryOpEventKey,
   getActiveNeonProjectId,
   getNeonPostgresVersion,
+  getSyncNeonReadPool,
   listMemoryOpEventsFromDb,
   syncMemoryLessonsWithDb,
   upsertMemoryLessonInDb,
@@ -28,6 +29,7 @@ const CBM_ACTIVITY_DB = path.join(CBM_CACHE_DIR, 'activity.db');
 const LADYBUG_PORT = Number(process.env.LADYBUG_PORT || 3177);
 const DECISION_PORT = Number(process.env.DECISION_PORT || 3178);
 const LADYBUG_HOST = process.env.LADYBUG_HOST || '127.0.0.1';
+let cachedActivePoolLabel: { projectId: string; label: string | null } | null = null;
 
 const WATCHED_SUBDIRS = [
   'scripts/memory',
@@ -861,19 +863,45 @@ export async function getMemoryBridgeStatus(): Promise<MemoryBridgeStatus> {
       version: normalizeSemverLabel(opencodeVersion, 'opencode'),
       detail: 'Free-tier coding assistant runner',
     },
-    lessonsDb: (() => {
+    lessonsDb: await (async () => {
       const activeProj = getActiveNeonProjectId();
-      const brandLabel = activeProj
-        ? `PostgreSQL · ${activeProj}`
-        : pgServerVersionShort
-          ? 'Shared PostgreSQL'
-          : 'Shared PostgreSQL (disconnected)';
+      let poolLabel: string | null = null;
+      if (activeProj && pgServerVersionShort) {
+        if (cachedActivePoolLabel?.projectId === activeProj) {
+          poolLabel = cachedActivePoolLabel.label;
+        } else {
+          try {
+            const rPool = await getSyncNeonReadPool();
+            if (rPool) {
+              const lblRes = await rPool.query<{ label: string }>(
+                `SELECT label FROM sync_console.provider_pool WHERE metadata->>'projectId' = $1 LIMIT 1`,
+                [activeProj]
+              );
+              poolLabel = lblRes.rows[0]?.label?.trim() || null;
+              cachedActivePoolLabel = { projectId: activeProj, label: poolLabel };
+            }
+          } catch {
+            poolLabel = null;
+          }
+        }
+      }
+      const brandLabel = poolLabel
+        ? poolLabel
+        : activeProj
+          ? activeProj
+          : pgServerVersionShort
+            ? 'PostgreSQL'
+            : 'Not connected';
       return {
         brand: brandLabel,
         version: pgServerVersionShort,
-        detail: pgPkgVersion
-          ? `sync_console.memory_lessons · pg driver ${pgPkgVersion}`
-          : 'sync_console.memory_lessons',
+        detail: [
+          activeProj ? `Project ${activeProj}` : null,
+          pgPkgVersion ? `pg connector ${pgPkgVersion}` : null,
+          'sync_console.memory_lessons',
+        ]
+          .filter(Boolean)
+          .join(' · '),
       };
     })(),
     dbosSdk: {

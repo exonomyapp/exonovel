@@ -1,0 +1,206 @@
+name: Ops Dispatch (Centralized Secrets Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Centralized operation to execute using GitHub encrypted secrets"
+        required: true
+        type: choice
+        options:
+          - verify-secrets-inventory
+          - ensure-main-ruleset
+          - neon-pool-health
+          - neon-active-connections
+      target_note:
+        description: "Optional note logged in the workflow summary (no secrets)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  ops:
+    name: Run Centralized Ops Task
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Execute allowlisted operation
+        env:
+          OP: ${{ inputs.operation }}
+          TARGET_NOTE: ${{ inputs.target_note }}
+          GH_ADMIN_TOKEN: ${{ secrets.EXONOVEL_GITHUB_PAT }}
+          NEON_KEY_PRIMARY: ${{ secrets.NEON_API_KEY }}
+          NEON_KEY_BACKUP: ${{ secrets.NEON_API_KEY_BACKUP }}
+          NEON_KEY_EU03: ${{ secrets.NEON_EU_03 }}
+          DB_URL_PRIMARY: ${{ secrets.DATABASE_URL }}
+          DB_URL_BACKUP: ${{ secrets.DATABASE_URL_BACKUP }}
+          POOL_DB_URL: ${{ secrets.EXO_POOL_DB_URL }}
+          POOL_KEY: ${{ secrets.EXO_POOL_KEY }}
+          BREVO_KEY: ${{ secrets.BREVO_SMTP_KEY }}
+          GOOGLE_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          DEPLOY_HOST_VAL: ${{ secrets.DEPLOY_HOST }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p ops-output
+          echo "### Ops Dispatch: \`${OP}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$TARGET_NOTE" ]; then
+            echo "Note: ${TARGET_NOTE}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          case "$OP" in
+            verify-secrets-inventory)
+              node --input-type=module -e "
+                import fs from 'node:fs';
+                const keys = [
+                  ['EXONOVEL_GITHUB_PAT', process.env.GH_ADMIN_TOKEN],
+                  ['NEON_API_KEY', process.env.NEON_KEY_PRIMARY],
+                  ['NEON_API_KEY_BACKUP', process.env.NEON_KEY_BACKUP],
+                  ['NEON_EU_03', process.env.NEON_KEY_EU03],
+                  ['DATABASE_URL', process.env.DB_URL_PRIMARY],
+                  ['DATABASE_URL_BACKUP', process.env.DB_URL_BACKUP],
+                  ['EXO_POOL_DB_URL', process.env.POOL_DB_URL],
+                  ['EXO_POOL_KEY', process.env.POOL_KEY],
+                  ['BREVO_SMTP_KEY', process.env.BREVO_KEY],
+                  ['GOOGLE_OAUTH_CLIENT_SECRET', process.env.GOOGLE_SECRET],
+                  ['DEPLOY_HOST', process.env.DEPLOY_HOST_VAL],
+                ];
+                const report = keys.map(([name, val]) => ({ name, present: Boolean(val && val.trim().length > 0) }));
+                fs.writeFileSync('ops-output/result.json', JSON.stringify({ operation: 'verify-secrets-inventory', report }, null, 2));
+                console.log(report.map(r => r.name + ': ' + (r.present ? 'present' : 'missing')).join('\n'));
+              "
+              ;;
+
+            ensure-main-ruleset)
+              node --input-type=module -e "
+                import fs from 'node:fs';
+                const tok = process.env.GH_ADMIN_TOKEN;
+                const repo = process.env.REPO;
+                if (!tok) throw new Error('EXONOVEL_GITHUB_PAT secret is missing.');
+                const headers = {
+                  Authorization: 'Bearer ' + tok,
+                  Accept: 'application/vnd.github+json',
+                  'Content-Type': 'application/json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'exonovel-ops-dispatch',
+                };
+                const existing = await fetch('https://api.github.com/repos/' + repo + '/rulesets', { headers }).then(r => r.json());
+                const found = Array.isArray(existing) ? existing.find(r => r.name === 'Protect main (no force-push or deletion)') : null;
+                if (found) {
+                  fs.writeFileSync('ops-output/result.json', JSON.stringify({ ok: true, status: 'already_exists', id: found.id }, null, 2));
+                  console.log('Ruleset already exists:', found.id);
+                } else {
+                  const res = await fetch('https://api.github.com/repos/' + repo + '/rulesets', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                      name: 'Protect main (no force-push or deletion)',
+                      target: 'branch',
+                      enforcement: 'active',
+                      conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+                      rules: [{ type: 'deletion' }, { type: 'non_fast_forward' }],
+                    }),
+                  });
+                  const body = await res.json();
+                  if (!res.ok) throw new Error('Ruleset API ' + res.status + ': ' + JSON.stringify(body));
+                  fs.writeFileSync('ops-output/result.json', JSON.stringify({ ok: true, status: 'created', id: body.id }, null, 2));
+                  console.log('Ruleset created:', body.id);
+                }
+              "
+              ;;
+
+            neon-pool-health)
+              node --input-type=module -e "
+                import fs from 'node:fs';
+                const entries = [
+                  ['NEON_API_KEY', process.env.NEON_KEY_PRIMARY],
+                  ['NEON_API_KEY_BACKUP', process.env.NEON_KEY_BACKUP],
+                  ['NEON_EU_03', process.env.NEON_KEY_EU03],
+                ].filter(([, k]) => k && k.trim().length > 0);
+                const results = [];
+                for (const [label, key] of entries) {
+                  const headers = { Authorization: 'Bearer ' + key.trim(), Accept: 'application/json' };
+                  const res = await fetch('https://console.neon.tech/api/v2/projects', { headers });
+                  if (!res.ok) {
+                    results.push({ secret: label, ok: false, status: res.status });
+                    continue;
+                  }
+                  const data = await res.json();
+                  for (const p of data.projects || []) {
+                    const epRes = await fetch('https://console.neon.tech/api/v2/projects/' + p.id + '/endpoints', { headers });
+                    const eps = epRes.ok ? ((await epRes.json()).endpoints || []) : [];
+                    results.push({
+                      secret: label,
+                      ok: true,
+                      projectId: p.id,
+                      name: p.name,
+                      pgVersion: p.pg_version,
+                      endpoints: eps.map(e => ({ id: e.id, state: e.current_state, lastActive: e.last_active })),
+                    });
+                  }
+                }
+                fs.writeFileSync('ops-output/result.json', JSON.stringify({ ok: true, results }, null, 2));
+                console.log(JSON.stringify(results, null, 2));
+              "
+              ;;
+
+            neon-active-connections)
+              npm install --no-save pg@8 >/dev/null
+              node --input-type=module -e "
+                import fs from 'node:fs';
+                import pg from 'pg';
+                const targets = [
+                  ['DATABASE_URL', process.env.DB_URL_PRIMARY],
+                  ['DATABASE_URL_BACKUP', process.env.DB_URL_BACKUP],
+                ].filter(([, u]) => u && u.trim().length > 0);
+                const results = [];
+                for (const [label, url] of targets) {
+                  const client = new pg.Client({ connectionString: url.trim(), ssl: { rejectUnauthorized: false } });
+                  try {
+                    await client.connect();
+                    const ver = await client.query('SELECT current_setting(\x27server_version\x27) AS v');
+                    const act = await client.query('SELECT datname, application_name, state, query_start, left(query, 140) AS q FROM pg_stat_activity WHERE datname IS NOT NULL AND pid <> pg_backend_pid() ORDER BY query_start DESC NULLS LAST LIMIT 15');
+                    results.push({ target: label, ok: true, serverVersion: ver.rows[0]?.v || null, sessions: act.rows });
+                  } catch (e) {
+                    results.push({ target: label, ok: false, error: e instanceof Error ? e.message : String(e) });
+                  } finally {
+                    await client.end().catch(() => {});
+                  }
+                }
+                fs.writeFileSync('ops-output/result.json', JSON.stringify({ ok: true, results }, null, 2));
+                console.log(JSON.stringify(results, null, 2));
+              "
+              ;;
+
+            *)
+              echo "Unsupported operation: $OP" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ -f ops-output/result.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat ops-output/result.json >> "$GITHUB_STEP_SUMMARY"
+            echo '' >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload non-secret diagnostic result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ops-dispatch-result-${{ github.run_id }}
+          path: ops-output/result.json
+          if-no-files-found: ignore
+          retention-days: 7
