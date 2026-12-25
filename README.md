@@ -22,8 +22,6 @@ docs/
 .github/
   workflows/    CI build (`audit.py`, `npm run test:sync`, Playwright Chromium tests, `cargo check`, `cargo test`, `cargo leptos build --release`) and production deployment
 .agents/skills/ Project engineering audit, memory workflow & UI craft skills (`exonovel-rust-audit`, `exonovel-memory`, `exonovel-ui-craft`)
-scripts/memory/ Event-triggered dual memory (`LadybugDB`, `codebase-memory-mcp`), CPU ONNX decision model (`local/julia-1-onnx`), and OpenCode CLI orchestration
-sync-console/   Segregated AI Studio development workspace synchronization & Dual-Memory (`Memory Tooling`) console (not deployed to production)
 ```
 
 ---
@@ -51,5 +49,5 @@ sync-console/   Segregated AI Studio development workspace synchronization & Dua
 ## Documentation Policy
 
 - Product and architectural decisions are recorded as standard ADRs under [`docs/adr/`](docs/adr/).
-- Multi-account engineering and session history is recorded with per-author attribution in Neon/DBOS (`scripts/memory/mem.py` and Sync Console **Session History**).
+- Multi-account engineering and session history is recorded with per-author attribution in Neon/DBOS (managed in standalone `exosystemsnet/sync-console`).
 - Workspace behavioral rules live in [`AGENTS.md`](AGENTS.md); workspace environment notes live in [`workspace.md`](workspace.md).

@@ -72,8 +72,6 @@ jobs:
               - '.github/workflows/deploy.yml'
               - '.agents/skills/exonovel-rust-audit/**'
             sync_console:
-              - 'sync-console/**'
-              - 'scripts/memory/**'
               - 'playwright.config.*'
               - 'package.json'
               - 'package-lock.json'

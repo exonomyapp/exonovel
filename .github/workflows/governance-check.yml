@@ -5,12 +5,10 @@ on:
     branches: [main]
     paths:
       - 'crates/**'
-      - 'sync-console/**'
       - 'docs/adr/**'
   pull_request:
     paths:
       - 'crates/**'
-      - 'sync-console/**'
       - 'docs/adr/**'
 
 concurrency:
@@ -44,8 +42,8 @@ jobs:
           CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(crates/|sync-console/)' && ! echo "$CHANGED" | grep -qE '^docs/adr/'; then
-            echo "::warning::Code changed under crates/ or sync-console/ without an updated docs/adr/ record; confirm governance checkpoint is logged in DBOS."
+          if echo "$CHANGED" | grep -qE '^crates/' && ! echo "$CHANGED" | grep -qE '^docs/adr/'; then
+            echo "::warning::Code changed under crates/ without an updated docs/adr/ record; confirm governance checkpoint is logged in DBOS."
           fi
           if [ -d target ]; then
             echo "::error::Local Rust target/ directory must never be committed."
