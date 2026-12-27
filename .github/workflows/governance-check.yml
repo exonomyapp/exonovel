@@ -31,10 +31,13 @@ jobs:
 
       - name: Verify Conventional Commit header and ADR tracking
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            SUBJECT="${{ github.event.pull_request.title }}"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            SUBJECT="$PR_TITLE"
           else
             SUBJECT="$(git log -1 --pretty=%s)"
           fi
@@ -43,7 +46,7 @@ jobs:
             echo "::error::Commit subject does not follow Conventional Commit format (e.g. feat(pool): ...)."
             exit 1
           fi
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             CHANGED="$(git diff --name-only HEAD^1 HEAD^2 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
           else
             CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
