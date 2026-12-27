@@ -64,4 +64,4 @@ Confirmed through repository specifications, code review, and automated CI check
 - [008-key-pool](002-data/008-key-pool.md) — Multi-account encrypted credential pool, metadata co-retrieval & load-balanced rotation (Neon, OpenCode, NVIDIA NIM, OpenRouter)
 - [009-backup-cutover](002-data/009-backup-cutover.md) — Selectable active writer cutover & non-retiring peer operation
 - [010-peer-pool-sync](002-data/010-peer-pool-sync.md) — Multi-peer managed & self-hosted PostgreSQL pool, `dblink`+`NOTIFY` data-triggered pulsed sync (`origin = 'none'`), and automatic exhaustion/recovery quarantine
-- [011-external-resource-management](002-data/011-external-resource-management.md) — Remove embedded DB pool management from ExoNovel so it runs as a platform-agnostic app with standard `DATABASE_URL` configuration (Proposed)
+- [011-external-resource-management](002-data/011-external-resource-management.md) — Remove embedded DB pool management from ExoNovel in favor of ExoFactory's vendor-neutral service-abstraction boundary (Proposed)
