@@ -200,6 +200,109 @@ pub fn spawn_live_listener(_bus: LiveBus) {
     // Real-time updates broadcast in-process via LiveBus without direct Postgres LISTEN sockets.
 }
 
+pub async fn api_issue_sse_ticket(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let did = user.did_peer.clone().unwrap_or(user.auth_user_id);
+    let ticket = state
+        .live_bus
+        .issue_ticket(did, user.authorized, user.is_admin)
+        .await;
+    Ok(Json(serde_json::json!({ "ticket": ticket })))
+}
+
+#[derive(Deserialize)]
+pub struct StreamQuery {
+    pub ticket: String,
+}
+
+fn event_matches_principal(ev: &LivePatchEvent, p: &SseTicketPrincipal) -> bool {
+    let scope = ev.scope_did.as_str();
+    if scope == "*" {
+        return true;
+    }
+    if scope == "admin" {
+        return p.is_admin;
+    }
+    if scope == "authorized" {
+        return p.authorized || p.is_admin;
+    }
+    if let Some(target_did) = scope.strip_prefix("user:") {
+        return target_did == p.did_peer;
+    }
+    scope == p.did_peer
+}
+
+pub async fn api_events_stream(
+    State(state): State<AppState>,
+    Query(query): Query<StreamQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let Some(principal) = state.live_bus.consume_ticket(query.ticket.trim()).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    let rx = state.live_bus.subscribe();
+    let sse_guard = Arc::new(state.live_bus.connect_sse_guard());
+    let stream = BroadcastStream::new(rx);
+
+    let sse_stream = stream.filter_map(move |item| {
+        let p = principal.clone();
+        let _guard = sse_guard.clone();
+        async move {
+            let _ = &_guard;
+            match item {
+                Ok(ev) if event_matches_principal(&ev, &p) => {
+                    let event = Event::default()
+                        .id(ev.seq.to_string())
+                        .event("live_patch")
+                        .json_data(&ev)
+                        .unwrap_or_else(|_| Event::default().comment("encode_error"));
+                    Some(Ok::<Event, std::convert::Infallible>(event))
+                }
+                Ok(_) => None,
+                Err(BroadcastStreamRecvError::Lagged(_)) => {
+                    let sync_ev = LivePatchEvent {
+                        seq: 0,
+                        scope_did: format!("user:{}", p.did_peer),
+                        entity_kind: "system".to_string(),
+                        entity_id: "resync".to_string(),
+                        op: "reload".to_string(),
+                        changed_fields: Vec::new(),
+                        payload: serde_json::json!({ "reason": "lagged" }),
+                        origin: "cloud".to_string(),
+                        emitted_at_ms: 0,
+                    };
+                    Event::default()
+                        .event("live_patch")
+                        .json_data(&sync_ev)
+                        .ok()
+                        .map(Ok::<Event, std::convert::Infallible>)
+                }
+            }
+        }
+    });
+
+    let mut resp = Sse::new(sse_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("keep-alive"),
+        )
+        .into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        "x-accel-buffering",
+        axum::http::HeaderValue::from_static("no"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    Ok(resp)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

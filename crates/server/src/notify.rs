@@ -5,7 +5,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
+use crate::platform::{ExoDataPool, ExoError};
 
 use crate::{
     auth::AuthUser,
@@ -84,7 +84,7 @@ pub struct BillingLedgerItem {
 }
 
 pub async fn ensure_notify_and_billing_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS notification_preferences (
             did_peer TEXT PRIMARY KEY REFERENCES user_identities(did_peer) ON DELETE CASCADE,
@@ -110,7 +110,7 @@ pub async fn ensure_notify_and_billing_schema(pool: &ExoDataPool) -> Result<(), 
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS notification_devices (
             device_id TEXT PRIMARY KEY,
@@ -129,7 +129,7 @@ pub async fn ensure_notify_and_billing_schema(pool: &ExoDataPool) -> Result<(), 
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS notifications (
             id TEXT PRIMARY KEY,
@@ -151,19 +151,19 @@ pub async fn ensure_notify_and_billing_schema(pool: &ExoDataPool) -> Result<(), 
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS meta_json JSONB NOT NULL DEFAULT '{}'::jsonb;",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON notifications(recipient_did, created_at DESC);",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS billing_ledger (
             id TEXT PRIMARY KEY,
@@ -194,14 +194,14 @@ pub async fn get_or_init_preferences(
     did_peer: &str,
 ) -> Result<NotificationPreferences, String> {
     let mut tx = begin_tenant_tx(pool, did_peer, "").await?;
-    let _ = query(
+    let _ = crate::platform::query(
         "INSERT INTO notification_preferences (did_peer) VALUES ($1) ON CONFLICT (did_peer) DO NOTHING",
     )
     .bind(did_peer)
     .execute(&mut tx)
     .await;
 
-    let r = query(
+    let r = crate::platform::query(
         r#"
         SELECT
             did_peer, in_app_enabled, web_push_enabled, native_push_enabled,
@@ -599,7 +599,7 @@ pub async fn dispatch_notification_full(
     };
     if should_email {
         let mut r_tx = begin_tenant_tx(pool, recipient_did, "").await?;
-        let opt_row = query(
+        let opt_row = crate::platform::query(
             r#"
             SELECT ui.email, COALESCE(up.display_name, '') AS display_name
             FROM user_identities ui
@@ -609,7 +609,7 @@ pub async fn dispatch_notification_full(
             "#,
         )
         .bind(recipient_did)
-        .fetch_optional(&mut *r_tx)
+        .fetch_optional(&mut r_tx)
         .await
         .ok()
         .flatten();
@@ -649,7 +649,7 @@ pub async fn dispatch_notification_full(
     }
 
     let mut tx = begin_tenant_tx(pool, recipient_did, "").await?;
-    let row = query(
+    let row = crate::platform::query(
         r#"
         INSERT INTO notifications (
             id, recipient_did, kind, title, body, action_url,
@@ -738,7 +738,7 @@ pub async fn api_list_notifications(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             id, recipient_did, kind, title, body, action_url, is_read, email_sent,
@@ -814,12 +814,12 @@ pub async fn api_mark_notification_read(
 
     if let Ok(mut tx) = begin_tenant_tx(pool, did, "").await {
         if id == "all" {
-            let _ = query("UPDATE notifications SET is_read = TRUE WHERE recipient_did = $1")
+            let _ = crate::platform::query("UPDATE notifications SET is_read = TRUE WHERE recipient_did = $1")
                 .bind(did)
                 .execute(&mut tx)
                 .await;
         } else {
-            let _ = query(
+            let _ = crate::platform::query(
                 "UPDATE notifications SET is_read = TRUE WHERE id = $1 AND recipient_did = $2",
             )
             .bind(&id)
@@ -871,7 +871,7 @@ pub async fn api_get_notification_prefs(
 
     let devices_rows = match begin_tenant_tx(pool, did, "").await {
         Ok(mut tx) => {
-            let rows = query(
+            let rows = crate::platform::query(
                 r#"
                 SELECT device_id, platform, transport, endpoint_or_token, device_label,
                        to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_seen_at,
@@ -969,7 +969,7 @@ pub async fn api_update_notification_prefs(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    query(
+    crate::platform::query(
         r#"
         UPDATE notification_preferences
         SET in_app_enabled = COALESCE($2, in_app_enabled),
@@ -1095,7 +1095,7 @@ pub async fn api_register_notification_device(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO notification_devices (
             device_id, did_peer, platform, transport, endpoint_or_token, p256dh, auth_secret, device_label
@@ -1208,7 +1208,7 @@ pub async fn api_list_billing(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT id, kind, currency, amount_cents, billing_cycle, status, counterparty_did,
                note, willow_path, willow_timestamp_us,
@@ -1310,7 +1310,7 @@ pub async fn api_activate_sync_plan(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    query(
+    crate::platform::query(
         r#"
         UPDATE user_profiles
         SET sync_plan_tier = $2,
@@ -1340,7 +1340,7 @@ pub async fn api_activate_sync_plan(
         body.payment_rail.trim()
     );
     let willow_path = format!("/billing/{entry_id}");
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO billing_ledger (
             id, owner_did, kind, currency, amount_cents, billing_cycle, status,

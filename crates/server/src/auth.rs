@@ -618,6 +618,55 @@ pub async fn verify_identity_token(
 }
 
 
+pub async fn build_verified_user_from_did(
+    pool: &crate::platform::ExoDataPool,
+    target_did: &str,
+) -> Result<Option<VerifiedSessionUser>, (StatusCode, Json<serde_json::Value>)> {
+    let loaded = load_identity_sync_by_did(pool, target_did)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+        })?;
+    let Some((t_auth_id, t_email, t_name, out)) = loaded else {
+        return Ok(None);
+    };
+    let authorized =
+        is_authorized_for_docs(Some(pool), Some(&out.did_peer), t_email.as_deref()).await;
+    let is_admin = is_system_admin(
+        Some(pool),
+        Some(&out.did_peer),
+        t_email.as_deref(),
+        &out.account_role,
+        &out.account_status,
+    )
+    .await;
+    let active_did = out.profile.active_persona_did.clone();
+    let active_p = out
+        .personas
+        .iter()
+        .find(|p| p.persona_did == active_did)
+        .or_else(|| out.personas.first())
+        .cloned();
+    Ok(Some(VerifiedSessionUser {
+        auth_user_id: t_auth_id,
+        email: t_email,
+        email_editable: out.email_editable,
+        name: t_name,
+        did_peer: Some(out.did_peer),
+        is_primary_session: false,
+        account_role: out.account_role,
+        account_status: out.account_status,
+        authorized,
+        is_admin,
+        profile: Some(out.profile),
+        personas: out.personas,
+        active_persona: active_p,
+    }))
+}
+
 async fn resolve_active_device_user(
     state: &AppState,
     pool: &crate::platform::ExoDataPool,

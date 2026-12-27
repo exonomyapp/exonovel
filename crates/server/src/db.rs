@@ -12,7 +12,7 @@ use ed25519_dalek::{
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use crate::platform::{query, query_scalar, ExoDataPool, ExoError, ExoTx, IdentityUserSnapshot, TenantContext};
+use crate::platform::{ExoDataPool, ExoError, ExoTx, IdentityUserSnapshot, TenantContext};
 
 use crate::media::ImageDerivative;
 
@@ -325,7 +325,7 @@ pub enum EmailUpdateError {
 }
 
 pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS user_identities (
             id SERIAL PRIMARY KEY,
@@ -345,14 +345,14 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_role TEXT NOT NULL DEFAULT 'user';")
+    crate::platform::query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_role TEXT NOT NULL DEFAULT 'user';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active';")
+    crate::platform::query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active';")
         .execute(pool)
         .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS user_profiles (
             did_peer TEXT PRIMARY KEY REFERENCES user_identities(did_peer) ON DELETE CASCADE,
@@ -395,89 +395,89 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS width_mode;")
+    crate::platform::query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS width_mode;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS active_persona_did TEXT NOT NULL DEFAULT '';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS active_persona_did TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_asset_id TEXT NOT NULL DEFAULT '';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_asset_id TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_thumb_url TEXT NOT NULL DEFAULT '';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_thumb_url TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_namespace TEXT NOT NULL DEFAULT 'exonovel';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_namespace TEXT NOT NULL DEFAULT 'exonovel';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_subspace TEXT NOT NULL DEFAULT '';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_subspace TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_path TEXT NOT NULL DEFAULT '/profile';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_path TEXT NOT NULL DEFAULT '/profile';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_timestamp_us BIGINT NOT NULL DEFAULT 0;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_timestamp_us BIGINT NOT NULL DEFAULT 0;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS ui_locale TEXT NOT NULL DEFAULT 'en';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS ui_locale TEXT NOT NULL DEFAULT 'en';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS default_input_locale TEXT NOT NULL DEFAULT 'en';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS default_input_locale TEXT NOT NULL DEFAULT 'en';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_ui_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_ui_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_input_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_input_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS sync_plan_tier TEXT NOT NULL DEFAULT 'free';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS sync_plan_tier TEXT NOT NULL DEFAULT 'free';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_sync_enabled BOOLEAN NOT NULL DEFAULT FALSE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_sync_enabled BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS settings_nav_width;")
+    crate::platform::query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS settings_nav_width;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_width INTEGER NOT NULL DEFAULT 260;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_width INTEGER NOT NULL DEFAULT 260;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_width INTEGER NOT NULL DEFAULT 260;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_width INTEGER NOT NULL DEFAULT 260;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_width INTEGER NOT NULL DEFAULT 260;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_width INTEGER NOT NULL DEFAULT 260;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_width INTEGER NOT NULL DEFAULT 320;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_width INTEGER NOT NULL DEFAULT 320;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS scratchpad_collabs_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS scratchpad_collabs_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_status TEXT NOT NULL DEFAULT 'Active';")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_status TEXT NOT NULL DEFAULT 'Active';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS show_presence_status BOOLEAN NOT NULL DEFAULT TRUE;")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS show_presence_status BOOLEAN NOT NULL DEFAULT TRUE;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_statuses TEXT[] NOT NULL DEFAULT ARRAY['Active', 'Working', 'Away']::text[];")
+    crate::platform::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_statuses TEXT[] NOT NULL DEFAULT ARRAY['Active', 'Working', 'Away']::text[];")
         .execute(pool)
         .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS user_personas (
             persona_did TEXT PRIMARY KEY,
@@ -503,11 +503,11 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("CREATE INDEX IF NOT EXISTS idx_user_personas_owner ON user_personas(owner_did);")
+    crate::platform::query("CREATE INDEX IF NOT EXISTS idx_user_personas_owner ON user_personas(owner_did);")
         .execute(pool)
         .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS media_assets (
             asset_id TEXT NOT NULL,
@@ -532,7 +532,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS docs_access_allowlist (
             email TEXT PRIMARY KEY,
@@ -549,20 +549,20 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS did_peer TEXT;")
+    crate::platform::query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS did_peer TEXT;")
         .execute(pool)
         .await?;
-    query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'reader';")
+    crate::platform::query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'reader';")
         .execute(pool)
         .await?;
 
-    query(
+    crate::platform::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_allowlist_did_peer ON docs_access_allowlist(did_peer) WHERE did_peer IS NOT NULL;",
     )
     .execute(pool)
     .await?;
 
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE docs_access_allowlist
         SET status = CASE
@@ -577,7 +577,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await;
 
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE docs_access_allowlist a
         SET did_peer = ui.did_peer
@@ -591,7 +591,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .await;
 
     let admin_email = get_admin_email();
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         INSERT INTO docs_access_allowlist (email, status, enabled, role, note, added_by)
         SELECT $1, 'admin', TRUE, 'admin', 'Initial documentation access entry', 'system'
@@ -603,7 +603,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS system_admin_allowlist (
             email TEXT PRIMARY KEY,
@@ -618,13 +618,13 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_system_admin_allowlist_did_peer ON system_admin_allowlist(did_peer) WHERE did_peer IS NOT NULL;",
     )
     .execute(pool)
     .await?;
 
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE system_admin_allowlist s
         SET did_peer = ui.did_peer
@@ -639,12 +639,12 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
 
     // One-time bootstrap when system_admin_allowlist is empty: migrate active DB admins or initial ADMIN_EMAIL.
     // Once populated, admins can rotate/remove any entry (including the initial owner) without forced re-seeding.
-    let admin_count: i64 = query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
+    let admin_count: i64 = crate::platform::query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
         .fetch_one(pool)
         .await
         .unwrap_or(0);
     if admin_count == 0 {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by)
             SELECT LOWER(TRIM(email)), did_peer, TRUE, 'Migrated system administrator account', 'system'
@@ -660,12 +660,12 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
         .await;
 
         let seeded_after_identities: i64 =
-            query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
+            crate::platform::query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
                 .fetch_one(pool)
                 .await
                 .unwrap_or(0);
         if seeded_after_identities == 0 {
-            let _ = query(
+            let _ = crate::platform::query(
                 r#"
                 INSERT INTO system_admin_allowlist (email, enabled, note, added_by)
                 VALUES ($1, TRUE, 'Initial ExoNovel system administrator', 'system')
@@ -676,7 +676,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
             .execute(pool)
             .await;
 
-            let _ = query(
+            let _ = crate::platform::query(
                 "UPDATE user_identities SET account_role = 'admin', account_status = 'active' WHERE LOWER(email) = LOWER($1);",
             )
             .bind(&admin_email)
@@ -685,7 +685,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
         }
     }
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS groups (
             group_id TEXT PRIMARY KEY,
@@ -707,19 +707,19 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS group_kind TEXT NOT NULL DEFAULT 'custom';")
+    crate::platform::query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS group_kind TEXT NOT NULL DEFAULT 'custom';")
         .execute(pool)
         .await?;
-    query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS context_scope TEXT NOT NULL DEFAULT 'both';")
+    crate::platform::query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS context_scope TEXT NOT NULL DEFAULT 'both';")
         .execute(pool)
         .await?;
-    query(
+    crate::platform::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_system_owner_kind ON groups(owner_did, group_kind) WHERE group_kind IN ('collaborators', 'readers');",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS group_members (
             group_id TEXT NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
@@ -739,7 +739,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS invites (
             code TEXT PRIMARY KEY,
@@ -762,11 +762,11 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("ALTER TABLE invites ADD COLUMN IF NOT EXISTS extra_group_ids TEXT[] NOT NULL DEFAULT ARRAY[]::text[];")
+    crate::platform::query("ALTER TABLE invites ADD COLUMN IF NOT EXISTS extra_group_ids TEXT[] NOT NULL DEFAULT ARRAY[]::text[];")
         .execute(pool)
         .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS referrals (
             id SERIAL PRIMARY KEY,
@@ -788,7 +788,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS device_sessions (
             slot_id TEXT PRIMARY KEY,
@@ -805,7 +805,7 @@ pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query("CREATE INDEX IF NOT EXISTS idx_device_sessions_did ON device_sessions(did_peer);")
+    crate::platform::query("CREATE INDEX IF NOT EXISTS idx_device_sessions_did ON device_sessions(did_peer);")
         .execute(pool)
         .await?;
 
@@ -974,7 +974,7 @@ pub async fn resolve_and_sync_identity(
         .unwrap_or_else(|| "exofactory-identity".to_string());
 
     let is_listed_system_admin = if let Some(email) = ctx.email.as_deref() {
-        query_scalar::<_, bool>(
+        crate::platform::query_scalar::<bool>(
             "SELECT EXISTS(SELECT 1 FROM system_admin_allowlist WHERE enabled = TRUE AND LOWER(email) = LOWER($1))",
         )
         .bind(email)
@@ -985,7 +985,7 @@ pub async fn resolve_and_sync_identity(
         false
     };
 
-    let existing_row = query(
+    let existing_row = crate::platform::query(
         r#"
         SELECT did_peer, public_key, encrypted_private_key, email, account_role, account_status
         FROM user_identities
@@ -1015,7 +1015,7 @@ pub async fn resolve_and_sync_identity(
             }
 
             let next_email = ctx.email.as_deref().or(existing_email.as_deref());
-            let _ = query(
+            let _ = crate::platform::query(
                 "UPDATE user_identities SET email = COALESCE($1, email), provider = $2, account_role = $3, account_status = $4, updated_at = NOW() WHERE did_peer = $5",
             )
             .bind(next_email)
@@ -1030,7 +1030,7 @@ pub async fn resolve_and_sync_identity(
         } else {
             let (minted_did, pub_b58, encrypted_priv) = mint_did_peer_keypair()?;
             let init_role = if is_listed_system_admin { "admin" } else { "user" };
-            let inserted = query(
+            let inserted = crate::platform::query(
                 r#"
                 INSERT INTO user_identities (did_peer, public_key, encrypted_private_key, auth_user_id, email, provider, account_role, account_status)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
@@ -1062,14 +1062,14 @@ pub async fn resolve_and_sync_identity(
         };
 
     if let Some(email) = ctx.email.as_deref() {
-        let _ = query(
+        let _ = crate::platform::query(
             "UPDATE docs_access_allowlist SET did_peer = $1 WHERE LOWER(email) = LOWER($2) AND (did_peer IS NULL OR did_peer = '')",
         )
         .bind(&did_peer)
         .bind(email)
         .execute(pool)
         .await;
-        let _ = query(
+        let _ = crate::platform::query(
             "UPDATE system_admin_allowlist SET did_peer = $1 WHERE LOWER(email) = LOWER($2) AND (did_peer IS NULL OR did_peer = '')",
         )
         .bind(&did_peer)
@@ -1111,7 +1111,7 @@ pub async fn resolve_and_sync_identity(
     let mut tx = begin_tenant_tx(pool, &did_peer, &did_peer).await?;
 
     // Seed default persona anchored on owner's did:peer so every user starts with a default persona
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         INSERT INTO user_personas (
             persona_did, owner_did, public_key, encrypted_private_key,
@@ -1135,7 +1135,7 @@ pub async fn resolve_and_sync_identity(
     .execute(&mut tx)
     .await;
 
-    let row = query(
+    let row = crate::platform::query(
         r#"
         INSERT INTO user_profiles (
             did_peer, active_persona_did, display_name, avatar_url, avatar_thumb_url, locale,
@@ -1211,7 +1211,7 @@ pub async fn resolve_and_sync_identity(
     .map_err(|e| format!("Profile sync failed: {e}"))?;
 
     let mut profile = profile_from_row(&row)?;
-    let persona_rows = query(
+    let persona_rows = crate::platform::query(
         r#"
         SELECT
             persona_did, owner_did, public_key, is_default,
@@ -1334,7 +1334,7 @@ fn persona_from_row(row: &crate::platform::ExoRow) -> Result<UserPersona, String
 
 pub async fn list_personas(pool: &ExoDataPool, owner_did: &str) -> Result<Vec<UserPersona>, String> {
     let mut tx = begin_tenant_tx(pool, owner_did, owner_did).await?;
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             persona_did, owner_did, public_key, is_default,
@@ -1371,7 +1371,7 @@ pub async fn create_persona(
     let willow_path = format!("/personas/{persona_did}");
 
     let mut tx = begin_tenant_tx(pool, owner_did, &persona_did).await?;
-    let row = query(
+    let row = crate::platform::query(
         r#"
         INSERT INTO user_personas (
             persona_did, owner_did, public_key, encrypted_private_key,
@@ -1432,7 +1432,7 @@ pub async fn update_persona(
     }
     let ts_us = now_timestamp_us();
     let mut tx = begin_tenant_tx(pool, owner_did, input.persona_did.trim()).await?;
-    let row = query(
+    let row = crate::platform::query(
         r#"
         UPDATE user_personas
         SET display_name = COALESCE(NULLIF($3, ''), display_name),
@@ -1466,7 +1466,7 @@ pub async fn update_persona(
 
     let updated = persona_from_row(&row)?;
     if updated.is_default {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             UPDATE user_profiles
             SET display_name = $2,
@@ -1601,7 +1601,7 @@ pub async fn update_user_profile(
     let mut tx = begin_tenant_tx(pool, did_peer, active_p).await?;
 
     if let Some(target_persona) = input.active_persona_did.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let owns_persona = query(
+        let owns_persona = crate::platform::query(
             "SELECT 1 FROM user_personas WHERE persona_did = $1 AND owner_did = $2 LIMIT 1",
         )
         .bind(target_persona)
@@ -1670,7 +1670,7 @@ pub async fn update_user_profile(
     });
 
     let ts_us = now_timestamp_us();
-    let row = query(
+    let row = crate::platform::query(
         r#"
         UPDATE user_profiles
         SET active_persona_did = COALESCE(NULLIF($2, ''), active_persona_did),
@@ -1769,7 +1769,7 @@ pub async fn update_user_profile(
     let updated = profile_from_row(&row)?;
 
     // Keep default persona aligned with primary profile edits
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE user_personas
         SET display_name = $2,
@@ -1813,7 +1813,7 @@ pub async fn save_avatar_asset(
 
     let mut tx = begin_tenant_tx(pool, owner_did, persona_did).await?;
 
-    let owns = query(
+    let owns = crate::platform::query(
         "SELECT is_default FROM user_personas WHERE persona_did = $1 AND owner_did = $2 LIMIT 1",
     )
     .bind(persona_did)
@@ -1829,7 +1829,7 @@ pub async fn save_avatar_asset(
 
     for d in &derivatives {
         let willow_path = format!("/media/{asset_id}/{}", d.variant);
-        query(
+        crate::platform::query(
             r#"
             INSERT INTO media_assets (
                 asset_id, variant, owner_did, persona_did,
@@ -1861,7 +1861,7 @@ pub async fn save_avatar_asset(
     let medium_url = format!("/api/media/{asset_id}/medium");
     let large_url = format!("/api/media/{asset_id}/large");
 
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE user_personas
         SET avatar_asset_id = $2, avatar_url = $3, avatar_thumb_url = $4, willow_timestamp_us = $5, updated_at = NOW()
@@ -1878,7 +1878,7 @@ pub async fn save_avatar_asset(
     .await;
 
     if is_default {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             UPDATE user_profiles
             SET avatar_asset_id = $2, avatar_url = $3, avatar_thumb_url = $4, willow_timestamp_us = $5, updated_at = NOW()
@@ -1912,7 +1912,7 @@ pub async fn load_media_variant(
     if !["thumb", "medium", "large"].contains(&variant) {
         return None;
     }
-    let row = query(
+    let row = crate::platform::query(
         "SELECT mime_type, payload_digest, bytes FROM exo_load_media_variant($1, $2) LIMIT 1",
     )
     .bind(asset_id)
@@ -1934,7 +1934,7 @@ async fn count_active_system_admins_excluding(
     exclude_email: Option<&str>,
     exclude_did: Option<&str>,
 ) -> Result<i64, String> {
-    let allowlist_remaining: i64 = query_scalar(
+    let allowlist_remaining: i64 = crate::platform::query_scalar(
         r#"
         SELECT COUNT(*)
         FROM system_admin_allowlist s
@@ -1956,7 +1956,7 @@ async fn count_active_system_admins_excluding(
     .await
     .map_err(|e| e.to_string())?;
 
-    let identities_remaining: i64 = query_scalar(
+    let identities_remaining: i64 = crate::platform::query_scalar(
         r#"
         SELECT COUNT(*)
         FROM user_identities ui
@@ -1994,7 +1994,7 @@ pub async fn update_identity_account_role(
         }
     }
 
-    let row = query(
+    let row = crate::platform::query(
         "SELECT email, account_role, account_status FROM user_identities WHERE did_peer = $1 LIMIT 1",
     )
     .bind(did_peer)
@@ -2020,7 +2020,7 @@ pub async fn update_identity_account_role(
         return Err("Cannot remove or suspend the last remaining active system administrator.".to_string());
     }
 
-    query(
+    crate::platform::query(
         r#"
         UPDATE user_identities
         SET account_role = COALESCE($2, account_role),
@@ -2038,7 +2038,7 @@ pub async fn update_identity_account_role(
 
     if let Some(em) = existing_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if next_role == "admin" && next_status == "active" {
-            let _ = query(
+            let _ = crate::platform::query(
                 r#"
                 INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by, updated_at)
                 VALUES ($1, $2, TRUE, 'Synced from Registered Accounts role', 'system', NOW())
@@ -2053,7 +2053,7 @@ pub async fn update_identity_account_role(
             .execute(pool)
             .await;
         } else if removing_admin {
-            let _ = query(
+            let _ = crate::platform::query(
                 "UPDATE system_admin_allowlist SET enabled = FALSE, updated_at = NOW() WHERE did_peer = $1 OR LOWER(email) = LOWER($2)",
             )
             .bind(did_peer)
@@ -2083,7 +2083,7 @@ pub async fn is_authorized_for_docs(
         return false;
     };
 
-    let row = query(
+    let row = crate::platform::query(
         r#"
         SELECT status, enabled
         FROM docs_access_allowlist
@@ -2139,7 +2139,7 @@ pub async fn is_system_admin(
 
     let normalized_email = email.map(|e| e.trim().to_lowercase());
     let allowlist_enabled = if let Some(db) = pool {
-        query_scalar::<_, bool>(
+        crate::platform::query_scalar::<bool>(
             r#"
             SELECT enabled
             FROM system_admin_allowlist
@@ -2163,7 +2163,7 @@ pub async fn is_system_admin(
 }
 
 pub async fn list_identities(pool: &ExoDataPool) -> Result<Vec<IdentityRecord>, String> {
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             ui.did_peer,
@@ -2199,7 +2199,7 @@ pub async fn list_identities(pool: &ExoDataPool) -> Result<Vec<IdentityRecord>, 
         let did_peer: String = r.try_get("did_peer").map_err(|e| e.to_string())?;
         let provider: String = r.try_get("provider").map_err(|e| e.to_string())?;
         let mut tx = begin_tenant_tx(pool, &did_peer, "").await?;
-        let p_row = query(
+        let p_row = crate::platform::query(
             r#"
             SELECT
                 did_peer, active_persona_did, display_name, pen_name, bio,
@@ -2278,7 +2278,7 @@ pub async fn list_identities(pool: &ExoDataPool) -> Result<Vec<IdentityRecord>, 
 }
 
 pub async fn list_allowlist(pool: &ExoDataPool) -> Result<Vec<AllowlistEntry>, String> {
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             COALESCE(a.did_peer, ui.did_peer) AS did_peer,
@@ -2344,7 +2344,7 @@ pub async fn upsert_allowlist_entry(
 
     let (resolved_did, resolved_email) = match (clean_did, clean_email) {
         (Some(did), email_opt) => {
-            let row = query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
+            let row = crate::platform::query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
                 .bind(&did)
                 .fetch_optional(pool)
                 .await
@@ -2354,7 +2354,7 @@ pub async fn upsert_allowlist_entry(
             (Some(did), final_email)
         }
         (None, Some(em)) => {
-            let row = query(
+            let row = crate::platform::query(
                 "SELECT did_peer FROM user_identities WHERE LOWER(email) = LOWER($1) LIMIT 1",
             )
             .bind(&em)
@@ -2375,7 +2375,7 @@ pub async fn upsert_allowlist_entry(
     };
     let final_enabled = ["admin", "moderator", "reader"].contains(&final_status.as_str());
 
-    let existing_entry = query(
+    let existing_entry = crate::platform::query(
         r#"
         SELECT email
         FROM docs_access_allowlist
@@ -2392,7 +2392,7 @@ pub async fn upsert_allowlist_entry(
 
     if let Some(row) = existing_entry {
         let existing_email: String = row.try_get("email").map_err(|e| e.to_string())?;
-        query(
+        crate::platform::query(
             r#"
             UPDATE docs_access_allowlist
             SET did_peer = COALESCE($2, did_peer),
@@ -2414,7 +2414,7 @@ pub async fn upsert_allowlist_entry(
         .await
         .map_err(|e| e.to_string())?;
     } else {
-        query(
+        crate::platform::query(
             r#"
             INSERT INTO docs_access_allowlist (email, did_peer, status, enabled, role, note, added_by, updated_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
@@ -2445,13 +2445,13 @@ pub async fn delete_allowlist_entry(
     email: Option<&str>,
 ) -> Result<bool, String> {
     let res = if let Some(did) = did_peer.map(str::trim).filter(|s| !s.is_empty()) {
-        query("DELETE FROM docs_access_allowlist WHERE did_peer = $1")
+        crate::platform::query("DELETE FROM docs_access_allowlist WHERE did_peer = $1")
             .bind(did)
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?
     } else if let Some(em) = email.map(str::trim).filter(|s| !s.is_empty()) {
-        query("DELETE FROM docs_access_allowlist WHERE LOWER(email) = LOWER($1)")
+        crate::platform::query("DELETE FROM docs_access_allowlist WHERE LOWER(email) = LOWER($1)")
             .bind(em)
             .execute(pool)
             .await
@@ -2463,7 +2463,7 @@ pub async fn delete_allowlist_entry(
 }
 
 pub async fn list_system_admin_allowlist(pool: &ExoDataPool) -> Result<Vec<SystemAdminEntry>, String> {
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             COALESCE(s.did_peer, ui.did_peer) AS did_peer,
@@ -2520,7 +2520,7 @@ pub async fn upsert_system_admin_entry(
 
     let (resolved_did, resolved_email) = match (clean_did, clean_email) {
         (Some(did), email_opt) => {
-            let row = query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
+            let row = crate::platform::query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
                 .bind(&did)
                 .fetch_optional(pool)
                 .await
@@ -2530,7 +2530,7 @@ pub async fn upsert_system_admin_entry(
             (Some(did), final_email)
         }
         (None, Some(em)) => {
-            let row = query(
+            let row = crate::platform::query(
                 "SELECT did_peer FROM user_identities WHERE LOWER(email) = LOWER($1) LIMIT 1",
             )
             .bind(&em)
@@ -2555,7 +2555,7 @@ pub async fn upsert_system_admin_entry(
         return Err("Cannot disable the last remaining active system administrator.".to_string());
     }
 
-    let existing_entry = query(
+    let existing_entry = crate::platform::query(
         r#"
         SELECT email
         FROM system_admin_allowlist
@@ -2572,7 +2572,7 @@ pub async fn upsert_system_admin_entry(
 
     if let Some(row) = existing_entry {
         let existing_email: String = row.try_get("email").map_err(|e| e.to_string())?;
-        query(
+        crate::platform::query(
             r#"
             UPDATE system_admin_allowlist
             SET did_peer = COALESCE($2, did_peer),
@@ -2590,7 +2590,7 @@ pub async fn upsert_system_admin_entry(
         .await
         .map_err(|e| e.to_string())?;
     } else {
-        query(
+        crate::platform::query(
             r#"
             INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by, updated_at)
             VALUES ($1, $2, $3, $4, $5, NOW())
@@ -2607,7 +2607,7 @@ pub async fn upsert_system_admin_entry(
     }
 
     let next_role = if enabled { "admin" } else { "user" };
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE user_identities
         SET account_role = $1,
@@ -2645,13 +2645,13 @@ pub async fn delete_system_admin_entry(
     }
 
     let res = if let Some(did) = clean_did {
-        query("DELETE FROM system_admin_allowlist WHERE did_peer = $1")
+        crate::platform::query("DELETE FROM system_admin_allowlist WHERE did_peer = $1")
             .bind(did)
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?
     } else {
-        query("DELETE FROM system_admin_allowlist WHERE LOWER(email) = LOWER($1)")
+        crate::platform::query("DELETE FROM system_admin_allowlist WHERE LOWER(email) = LOWER($1)")
             .bind(clean_email.unwrap_or_default())
             .execute(pool)
             .await
@@ -2659,7 +2659,7 @@ pub async fn delete_system_admin_entry(
     };
 
     if res.rows_affected() > 0 {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             UPDATE user_identities
             SET account_role = 'user',
@@ -2707,7 +2707,7 @@ pub async fn ensure_system_groups_for_user(
     for (kind, name, desc, scope) in specs {
         let gid = random_token("grp", 12);
         let willow_path = format!("/groups/{gid}");
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             INSERT INTO groups (
                 group_id, owner_did, created_by_persona_did, name, description,
@@ -2732,7 +2732,7 @@ pub async fn ensure_system_groups_for_user(
         .await;
     }
 
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT group_id, group_kind
         FROM groups
@@ -2756,7 +2756,7 @@ pub async fn ensure_system_groups_for_user(
         }
         if !gid.is_empty() {
             let member_path = format!("/groups/{gid}/members/{owner_did}");
-            let _ = query(
+            let _ = crate::platform::query(
                 r#"
                 INSERT INTO group_members (
                     group_id, member_owner_did, member_persona_did, role, invited_by_did,
@@ -2797,7 +2797,7 @@ pub async fn add_member_to_group(
         member_persona_did.trim()
     };
     let mut tx = begin_tenant_tx(pool, invited_by_did, "").await?;
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO group_members (
             group_id, member_owner_did, member_persona_did, role, invited_by_did,
@@ -2837,7 +2837,7 @@ pub async fn create_group(
     let willow_path = format!("/groups/{group_id}");
 
     let mut tx = begin_tenant_tx(pool, owner_did, persona_did).await?;
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO groups (
             group_id, owner_did, created_by_persona_did, name, description,
@@ -2859,7 +2859,7 @@ pub async fn create_group(
     .map_err(|e| format!("Failed to create group: {e}"))?;
 
     let member_path = format!("/groups/{group_id}/members/{owner_did}");
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO group_members (
             group_id, member_owner_did, member_persona_did, role, invited_by_did,
@@ -2888,7 +2888,7 @@ pub async fn create_group(
 pub async fn list_groups_for_user(pool: &ExoDataPool, owner_did: &str) -> Result<Vec<GroupView>, String> {
     let _ = ensure_system_groups_for_user(pool, owner_did, owner_did).await;
     let mut tx = begin_tenant_tx(pool, owner_did, "").await?;
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             g.group_id, g.owner_did, g.created_by_persona_did, g.name, g.description,
@@ -2918,7 +2918,7 @@ pub async fn list_groups_for_user(pool: &ExoDataPool, owner_did: &str) -> Result
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let group_id: String = r.try_get("group_id").map_err(|e| e.to_string())?;
-        let member_rows = query(
+        let member_rows = crate::platform::query(
             r#"
             SELECT
                 gm.member_owner_did,
@@ -2983,7 +2983,7 @@ pub async fn set_group_member_role(
     }
 
     let mut tx = begin_tenant_tx(pool, actor_owner_did, "").await?;
-    let auth_row = query(
+    let auth_row = crate::platform::query(
         r#"
         SELECT g.owner_did, gm.role AS actor_role
         FROM groups g
@@ -3012,7 +3012,7 @@ pub async fn set_group_member_role(
         return Err("The group creator remains a manager.".to_string());
     }
 
-    query(
+    crate::platform::query(
         "UPDATE group_members SET role = $3, willow_timestamp_us = $4 WHERE group_id = $1 AND member_owner_did = $2",
     )
     .bind(group_id)
@@ -3048,7 +3048,7 @@ pub async fn create_invite(
     let mut tx = begin_tenant_tx(pool, inviter_owner_did, inviter_persona_did).await?;
     let mut primary_kind = String::new();
     if let Some(gid) = clean_group_id {
-        let check = query(
+        let check = crate::platform::query(
             r#"
             SELECT g.owner_did, COALESCE(g.group_kind, 'custom') AS group_kind, gm.role
             FROM groups g
@@ -3079,7 +3079,7 @@ pub async fn create_invite(
         if egid.is_empty() || Some(egid) == clean_group_id || validated_extras.iter().any(|x| x == egid) {
             continue;
         }
-        let allowed = query(
+        let allowed = crate::platform::query(
             r#"
             SELECT g.owner_did, gm.role
             FROM groups g
@@ -3117,7 +3117,7 @@ pub async fn create_invite(
     let ts_us = now_timestamp_us();
     let willow_path = format!("/invites/{code}");
 
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO invites (
             code, inviter_owner_did, inviter_persona_did, group_id, extra_group_ids,
@@ -3152,7 +3152,7 @@ pub async fn preview_invite(pool: &ExoDataPool, code: &str) -> Result<InvitePrev
     if clean.is_empty() {
         return Err("Missing invite code.".to_string());
     }
-    let row = query(
+    let row = crate::platform::query(
         r#"
         SELECT
             code,
@@ -3201,7 +3201,7 @@ pub async fn claim_invite(
         return Ok(false);
     }
 
-    let inv_row = query(
+    let inv_row = crate::platform::query(
         r#"
         SELECT inviter_owner_did, inviter_persona_did, group_id, extra_group_ids, target_group_role, active
         FROM exo_lookup_invite($1)
@@ -3234,7 +3234,7 @@ pub async fn claim_invite(
     let ts_us = now_timestamp_us();
     let ref_path = format!("/referrals/{clean}/{claimer_owner_did}");
     let mut tx = begin_tenant_tx(pool, claimer_owner_did, claimer_persona_did).await?;
-    let inserted = query(
+    let inserted = crate::platform::query(
         r#"
         INSERT INTO referrals (
             referrer_owner_did, referrer_persona_did,
@@ -3261,7 +3261,7 @@ pub async fn claim_invite(
 
     if inserted.rows_affected() > 0 {
         let mut inv_tx = begin_tenant_tx(pool, &inviter_owner_did, &inviter_persona_did).await?;
-        let _ = query("UPDATE invites SET use_count = use_count + 1 WHERE code = $1")
+        let _ = crate::platform::query("UPDATE invites SET use_count = use_count + 1 WHERE code = $1")
             .bind(clean)
             .execute(&mut inv_tx)
             .await;
@@ -3282,7 +3282,7 @@ pub async fn claim_invite(
     let role_to_grant = if target_role == "manager" { "manager" } else { "member" };
     for gid in &target_gids {
         let mut g_tx = begin_tenant_tx(pool, &inviter_owner_did, &inviter_persona_did).await?;
-        let kind_opt: Option<String> = query_scalar(
+        let kind_opt: Option<String> = crate::platform::query_scalar(
             "SELECT COALESCE(group_kind, 'custom') FROM groups WHERE group_id = $1 LIMIT 1",
         )
         .bind(gid)
@@ -3331,7 +3331,7 @@ pub async fn list_invites_and_referrals(
     owner_did: &str,
 ) -> Result<(Vec<InviteView>, Vec<ReferralView>, Option<ReferrerInfo>), String> {
     let mut tx = begin_tenant_tx(pool, owner_did, "").await?;
-    let inv_rows = query(
+    let inv_rows = crate::platform::query(
         r#"
         SELECT
             i.code, i.group_id, g.name AS group_name,
@@ -3366,7 +3366,7 @@ pub async fn list_invites_and_referrals(
         })
         .collect();
 
-    let ref_rows = query(
+    let ref_rows = crate::platform::query(
         r#"
         SELECT
             rf.referred_owner_did,
@@ -3401,7 +3401,7 @@ pub async fn list_invites_and_referrals(
         })
         .collect();
 
-    let referred_by_row = query(
+    let referred_by_row = crate::platform::query(
         r#"
         SELECT
             rf.referrer_owner_did,
@@ -3452,7 +3452,7 @@ pub async fn list_received_scratchpad_invites(
     caller_did: &str,
 ) -> Result<Vec<ReceivedScratchpadInviteView>, String> {
     let mut tx = begin_tenant_tx(pool, caller_did, "").await?;
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             sc.scratchpad_id,
@@ -3525,7 +3525,7 @@ pub async fn update_user_email(
         ));
     }
 
-    let id_row = query(
+    let id_row = crate::platform::query(
         "SELECT auth_user_id, provider FROM user_identities WHERE did_peer = $1 LIMIT 1",
     )
     .bind(did_peer)
@@ -3544,7 +3544,7 @@ pub async fn update_user_email(
         ));
     }
 
-    let dup = query(
+    let dup = crate::platform::query(
         "SELECT 1 FROM user_identities WHERE LOWER(email) = LOWER($1) AND did_peer <> $2 LIMIT 1",
     )
     .bind(&cleaned)
@@ -3558,7 +3558,7 @@ pub async fn update_user_email(
         ));
     }
 
-    let res = query(
+    let res = crate::platform::query(
         "UPDATE user_identities SET email = $2, updated_at = NOW() WHERE did_peer = $1",
     )
     .bind(did_peer)
@@ -3570,7 +3570,7 @@ pub async fn update_user_email(
         return Err(EmailUpdateError::NotFound);
     }
 
-    let _ = query(
+    let _ = crate::platform::query(
         "UPDATE docs_access_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM docs_access_allowlist d2 WHERE LOWER(d2.email) = LOWER($2) AND (d2.did_peer IS NULL OR d2.did_peer <> $1))",
     )
     .bind(did_peer)
@@ -3578,7 +3578,7 @@ pub async fn update_user_email(
     .execute(pool)
     .await;
 
-    let _ = query(
+    let _ = crate::platform::query(
         "UPDATE system_admin_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM system_admin_allowlist s2 WHERE LOWER(s2.email) = LOWER($2) AND (s2.did_peer IS NULL OR s2.did_peer <> $1))",
     )
     .bind(did_peer)
@@ -3593,7 +3593,7 @@ pub async fn load_identity_sync_by_did(
     pool: &ExoDataPool,
     did_peer: &str,
 ) -> Result<Option<(String, Option<String>, Option<String>, IdentitySyncOutput)>, String> {
-    let id_row = query(
+    let id_row = crate::platform::query(
         r#"
         SELECT auth_user_id, email, provider, account_role, account_status
         FROM user_identities
@@ -3617,7 +3617,7 @@ pub async fn load_identity_sync_by_did(
     let account_status: String = ir.try_get("account_status").unwrap_or_else(|_| "active".to_string());
 
     let mut tx = begin_tenant_tx(pool, did_peer, did_peer).await?;
-    let p_row = query(
+    let p_row = crate::platform::query(
         r#"
         SELECT
             did_peer, active_persona_did, display_name, pen_name, bio,
@@ -3707,7 +3707,7 @@ pub async fn remember_device_session(
     let mut tx = begin_tenant_tx(pool, did_peer, "").await?;
     for (slot_id, raw_token) in existing_slots {
         let token_hash = sha256_hex(raw_token);
-        let row = query(
+        let row = crate::platform::query(
             r#"
             UPDATE device_sessions
             SET last_used_at = NOW(), expires_at = NOW() + INTERVAL '30 days'
@@ -3735,7 +3735,7 @@ pub async fn remember_device_session(
     let raw_token = random_hex_token(32);
     let token_hash = sha256_hex(&raw_token);
 
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO device_sessions (slot_id, slot_token_hash, auth_user_id, did_peer)
         VALUES ($1, $2, $3, $4)
@@ -3759,7 +3759,7 @@ pub async fn verify_device_slot(
     raw_token: &str,
 ) -> Result<Option<(String, String)>, String> {
     let token_hash = sha256_hex(raw_token);
-    let row = query(
+    let row = crate::platform::query(
         "SELECT auth_user_id, did_peer FROM exo_verify_device_slot($1, $2) LIMIT 1",
     )
     .bind(slot_id)
@@ -3778,7 +3778,7 @@ pub async fn verify_device_slot(
 }
 
 pub async fn touch_device_slot(pool: &ExoDataPool, slot_id: &str) {
-    let _ = query("SELECT exo_touch_device_slot($1)")
+    let _ = crate::platform::query("SELECT exo_touch_device_slot($1)")
         .bind(slot_id)
         .execute(pool)
         .await;
@@ -3795,7 +3795,7 @@ pub async fn list_device_sessions_for_slots(
     let slot_ids: Vec<String> = slots.iter().map(|(id, _)| id.clone()).collect();
     let token_hashes: Vec<String> = slots.iter().map(|(_, tok)| sha256_hex(tok)).collect();
 
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             slot_id,
@@ -3845,7 +3845,7 @@ pub async fn forget_device_session(
     raw_token: &str,
 ) -> Result<bool, String> {
     let token_hash = sha256_hex(raw_token);
-    let revoked: Option<bool> = query_scalar("SELECT exo_forget_device_slot($1, $2)")
+    let revoked: Option<bool> = crate::platform::query_scalar("SELECT exo_forget_device_slot($1, $2)")
         .bind(slot_id)
         .bind(&token_hash)
         .fetch_optional(pool)
@@ -4394,7 +4394,7 @@ pub fn build_rls_statements() -> Vec<String> {
 
 pub async fn ensure_rls_policies(pool: &ExoDataPool) -> Result<(), ExoError> {
     for stmt in build_rls_statements() {
-        query(&stmt).execute(pool).await?;
+        crate::platform::query(&stmt).execute(pool).await?;
     }
 
     if let Ok(raw_role) = std::env::var("DATABASE_RUNTIME_ROLE") {
@@ -4426,7 +4426,7 @@ pub async fn ensure_rls_policies(pool: &ExoDataPool) -> Result<(), ExoError> {
                 END $$;
                 "#
             );
-            let _ = query(&role_sql).execute(pool).await;
+            let _ = crate::platform::query(&role_sql).execute(pool).await;
         }
     }
 

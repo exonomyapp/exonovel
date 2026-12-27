@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
+use crate::platform::{ExoDataPool, ExoError};
 
 use crate::{
     docs::{extract_title_and_headings, normalize_doc_locale, render_safe_gfm_html, DocHeading},
@@ -70,7 +70,7 @@ fn now_timestamp_us() -> i64 {
 }
 
 pub async fn ensure_guides_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS dear_world_guides (
             slug TEXT PRIMARY KEY,
@@ -88,7 +88,7 @@ pub async fn ensure_guides_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS dear_world_guide_translations (
             slug TEXT NOT NULL REFERENCES dear_world_guides(slug) ON DELETE CASCADE,
@@ -154,7 +154,7 @@ pub async fn seed_guides_from_disk(pool: &ExoDataPool, root_dir: &Path) {
     let ts_us = now_timestamp_us();
     for (order, slug, file_name, en_md) in &files {
         let willow_guide_path = format!("/dear-world/{slug}");
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             INSERT INTO dear_world_guides (
                 slug, chapter_order, audience, willow_namespace, willow_subspace, willow_path, willow_timestamp_us
@@ -195,7 +195,7 @@ pub async fn seed_guides_from_disk(pool: &ExoDataPool, root_dir: &Path) {
             let headings_json = serde_json::to_value(&headings).unwrap_or_else(|_| serde_json::json!([]));
             let willow_loc_path = format!("/dear-world/{loc}/{slug}");
 
-            let _ = query(
+            let _ = crate::platform::query(
                 r#"
                 INSERT INTO dear_world_guide_translations (
                     slug, locale, title, summary, raw_markdown, html, headings_json,
@@ -299,7 +299,7 @@ pub async fn api_list_guides(
 
     if let Some(pool_handle) = state.data_service().await {
         let pool = &pool_handle;
-        if let Ok(rows) = query(
+        if let Ok(rows) = crate::platform::query(
             r#"
             SELECT g.slug,
                    g.chapter_order,
@@ -421,7 +421,7 @@ pub async fn api_get_guide(
 
     if let Some(pool_handle) = state.data_service().await {
         let pool = &pool_handle;
-        if let Ok(Some(r)) = query(
+        if let Ok(Some(r)) = crate::platform::query(
             r#"
             SELECT g.slug,
                    g.chapter_order,

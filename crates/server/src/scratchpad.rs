@@ -21,7 +21,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{sink::SinkExt, stream::StreamExt};
 use loro::{ExportMode, LoroDoc};
 use serde::{Deserialize, Serialize};
-use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
+use crate::platform::{ExoDataPool, ExoError};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::{
@@ -193,7 +193,7 @@ pub struct WorkSummaryView {
 }
 
 pub async fn ensure_scratchpad_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS scratchpads (
             scratchpad_id TEXT PRIMARY KEY,
@@ -217,13 +217,13 @@ pub async fn ensure_scratchpad_schema(pool: &ExoDataPool) -> Result<(), ExoError
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "CREATE INDEX IF NOT EXISTS idx_scratchpads_owner ON scratchpads(owner_did, updated_at DESC);",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS scratchpad_collaborators (
             scratchpad_id TEXT NOT NULL REFERENCES scratchpads(scratchpad_id) ON DELETE CASCADE,
@@ -247,19 +247,19 @@ pub async fn ensure_scratchpad_schema(pool: &ExoDataPool) -> Result<(), ExoError
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "ALTER TABLE scratchpad_collaborators ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'collaborator';",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "CREATE INDEX IF NOT EXISTS idx_scratchpad_collabs_member ON scratchpad_collaborators(collaborator_did, status);",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS scratchpad_updates (
             seq BIGSERIAL PRIMARY KEY,
@@ -275,19 +275,19 @@ pub async fn ensure_scratchpad_schema(pool: &ExoDataPool) -> Result<(), ExoError
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "ALTER TABLE scratchpad_updates ADD COLUMN IF NOT EXISTS author_persona_did TEXT NOT NULL DEFAULT '';",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "CREATE INDEX IF NOT EXISTS idx_scratchpad_updates_pad ON scratchpad_updates(scratchpad_id, seq DESC);",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS works (
             work_id TEXT PRIMARY KEY,
@@ -309,13 +309,13 @@ pub async fn ensure_scratchpad_schema(pool: &ExoDataPool) -> Result<(), ExoError
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         "CREATE INDEX IF NOT EXISTS idx_works_owner ON works(owner_did, updated_at DESC);",
     )
     .execute(pool)
     .await?;
 
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS work_collaborators (
             work_id TEXT NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
@@ -370,7 +370,7 @@ async fn ensure_personal_scratchpad(
     let mut tx = begin_tenant_tx(pool, owner_did, persona_did)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(existing) = query_scalar::<_, String>(
+    if let Some(existing) = crate::platform::query_scalar::<String>(
         "SELECT scratchpad_id FROM scratchpads WHERE owner_did = $1 ORDER BY updated_at DESC, created_at ASC LIMIT 1",
     )
     .bind(owner_did)
@@ -391,7 +391,7 @@ async fn ensure_personal_scratchpad(
     } else {
         persona_did.trim()
     };
-    let default_locale: String = query_scalar(
+    let default_locale: String = crate::platform::query_scalar(
         "SELECT COALESCE(NULLIF(default_input_locale, ''), 'en') FROM user_profiles WHERE did_peer = $1 LIMIT 1",
     )
     .bind(owner_did)
@@ -401,7 +401,7 @@ async fn ensure_personal_scratchpad(
     .flatten()
     .unwrap_or_else(|| "en".to_string());
 
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO scratchpads (
             scratchpad_id, owner_did, owner_persona_did, title, body, input_locale,
@@ -433,7 +433,7 @@ async fn user_can_read_or_edit_scratchpad(
     let mut tx = begin_tenant_tx(pool, caller_did, "")
         .await
         .map_err(|e| e.to_string())?;
-    let row = query(
+    let row = crate::platform::query(
         r#"
         SELECT
             s.owner_did,
@@ -480,7 +480,7 @@ async fn active_recipient_dids_for_scratchpad(
     let Ok(mut tx) = begin_tenant_tx(pool, caller_did, "").await else {
         return targets;
     };
-    if let Ok(Some(owner)) = query_scalar::<_, String>(
+    if let Ok(Some(owner)) = crate::platform::query_scalar::<String>(
         "SELECT owner_did FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1",
     )
     .bind(scratchpad_id)
@@ -489,7 +489,7 @@ async fn active_recipient_dids_for_scratchpad(
     {
         targets.push(owner);
     }
-    if let Ok(rows) = query_scalar::<_, String>(
+    if let Ok(rows) = crate::platform::query_scalar::<String>(
         "SELECT collaborator_did FROM scratchpad_collaborators WHERE scratchpad_id = $1 AND status = 'active'",
     )
     .bind(scratchpad_id)
@@ -537,7 +537,7 @@ async fn list_scratchpads_for_user(
     let mut tx = begin_tenant_tx(pool, caller_did, "")
         .await
         .map_err(|e| e.to_string())?;
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT
             s.scratchpad_id,
@@ -592,7 +592,7 @@ async fn load_scratchpad_state(
         .await
         .map_err(|e| e.to_string())?;
 
-    let row = query(
+    let row = crate::platform::query(
         r#"
         SELECT
             s.scratchpad_id, s.owner_did, s.owner_persona_did, s.title, s.body,
@@ -628,7 +628,7 @@ async fn load_scratchpad_state(
         doc_body
     };
 
-    let owner_profile = query(
+    let owner_profile = crate::platform::query(
         "SELECT display_name, handle, avatar_thumb_url FROM exo_writer_display($1, $2)",
     )
     .bind(&owner_did)
@@ -656,7 +656,7 @@ async fn load_scratchpad_state(
         });
     }
 
-    let collab_rows = query(
+    let collab_rows = crate::platform::query(
         r#"
         SELECT
             sc.collaborator_did,
@@ -728,7 +728,7 @@ async fn load_scratchpad_state(
         }
     }
 
-    let candidate_rows = query(
+    let candidate_rows = crate::platform::query(
         "SELECT did_peer, display_name, handle, avatar_thumb_url, in_collaborators, scratchpad_status FROM exo_list_scratchpad_candidates($1, $2, $3, $4)",
     )
     .bind(&collab_gid)
@@ -933,7 +933,7 @@ pub async fn api_loro_sync_scratchpad(
             )
         })?;
 
-    let row = query(
+    let row = crate::platform::query(
         "SELECT loro_snapshot, input_locale FROM scratchpads WHERE scratchpad_id = $1 FOR UPDATE",
     )
     .bind(pad_id)
@@ -980,7 +980,7 @@ pub async fn api_loro_sync_scratchpad(
         })?;
     let ts_us = now_timestamp_us();
 
-    let updated_row = query(
+    let updated_row = crate::platform::query(
         r#"
         UPDATE scratchpads
         SET title = $2,
@@ -1009,7 +1009,7 @@ pub async fn api_loro_sync_scratchpad(
     })?;
 
     if !delta_bytes.is_empty() {
-        let _ = query(
+        let _ = crate::platform::query(
             "INSERT INTO scratchpad_updates (scratchpad_id, author_did, author_persona_did, loro_update, willow_timestamp_us) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(pad_id)
@@ -1241,7 +1241,7 @@ pub async fn api_invite_scratchpad_collaborator(
         ));
     }
 
-    let target_exists = query_scalar::<_, String>(
+    let target_exists = crate::platform::query_scalar::<String>(
         "SELECT did_peer FROM user_identities WHERE did_peer = $1 LIMIT 1",
     )
     .bind(target_did)
@@ -1285,11 +1285,11 @@ pub async fn api_invite_scratchpad_collaborator(
             )
         })?;
     let target_persona: String = if let Ok(mut ttx) = begin_tenant_tx(pool, target_did, "").await {
-        let tp = query_scalar::<_, String>(
+        let tp = crate::platform::query_scalar::<String>(
             "SELECT COALESCE(NULLIF(active_persona_did, ''), $1) FROM user_profiles WHERE did_peer = $1 LIMIT 1",
         )
         .bind(target_did)
-        .fetch_optional(&mut *ttx)
+        .fetch_optional(&mut ttx)
         .await
         .ok()
         .flatten()
@@ -1324,7 +1324,7 @@ pub async fn api_invite_scratchpad_collaborator(
             )
         })?;
 
-    let pad_title: String = query_scalar(
+    let pad_title: String = crate::platform::query_scalar(
         "SELECT COALESCE(NULLIF(title, ''), 'Shared Scratchpad') FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1",
     )
     .bind(pad_id)
@@ -1337,7 +1337,7 @@ pub async fn api_invite_scratchpad_collaborator(
     let ts_us = now_timestamp_us();
     if grant_collab {
         let willow_path = format!("/scratchpads/{pad_id}/collaborators/{target_did}");
-        query(
+        crate::platform::query(
             r#"
             INSERT INTO scratchpad_collaborators (
                 scratchpad_id, collaborator_did, collaborator_persona_did,
@@ -1406,7 +1406,7 @@ pub async fn api_invite_scratchpad_collaborator(
         .await
         {
             if let Ok(mut tx_ntf) = begin_tenant_tx(pool, caller_did, caller_persona).await {
-                let _ = query(
+                let _ = crate::platform::query(
                     "UPDATE scratchpad_collaborators SET notification_id = $3 WHERE scratchpad_id = $1 AND collaborator_did = $2",
                 )
                 .bind(pad_id)
@@ -1419,7 +1419,7 @@ pub async fn api_invite_scratchpad_collaborator(
         }
     } else {
         let willow_path = format!("/scratchpads/{pad_id}/readers/{target_did}");
-        query(
+        crate::platform::query(
             r#"
             INSERT INTO scratchpad_collaborators (
                 scratchpad_id, collaborator_did, collaborator_persona_did,
@@ -1488,7 +1488,7 @@ pub async fn api_invite_scratchpad_collaborator(
         .await
         {
             if let Ok(mut tx_ntf) = begin_tenant_tx(pool, caller_did, caller_persona).await {
-                let _ = query(
+                let _ = crate::platform::query(
                     "UPDATE scratchpad_collaborators SET notification_id = $3 WHERE scratchpad_id = $1 AND collaborator_did = $2",
                 )
                 .bind(pad_id)
@@ -1600,7 +1600,7 @@ pub async fn api_accept_scratchpad_invite(
             )
         })?;
 
-    let pad_row = query(
+    let pad_row = crate::platform::query(
         "SELECT owner_did, owner_persona_did FROM scratchpads WHERE scratchpad_id = $1 LIMIT 1",
     )
     .bind(pad_id)
@@ -1621,7 +1621,7 @@ pub async fn api_accept_scratchpad_invite(
     let owner_did: String = pr.try_get("owner_did").unwrap_or_default();
     let owner_persona: String = pr.try_get("owner_persona_did").unwrap_or_default();
 
-    let updated = query(
+    let updated = crate::platform::query(
         r#"
         UPDATE scratchpad_collaborators
         SET status = 'active',
@@ -1658,7 +1658,7 @@ pub async fn api_accept_scratchpad_invite(
         .unwrap_or_else(|| "collaborator".to_string());
 
     if let Some(ntf_id) = body.notification_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             UPDATE notifications
             SET is_read = TRUE,
@@ -1672,7 +1672,7 @@ pub async fn api_accept_scratchpad_invite(
         .await;
     }
 
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         UPDATE notifications
         SET is_read = TRUE,
@@ -1791,7 +1791,7 @@ pub async fn api_create_work_from_scratchpad(
             )
         })?;
 
-    let pad_row = query(
+    let pad_row = crate::platform::query(
         r#"
         SELECT owner_did, title, body, loro_snapshot, promoted_work_id, promoted_work_title
         FROM scratchpads
@@ -1875,7 +1875,7 @@ pub async fn api_create_work_from_scratchpad(
     let ts_us = now_timestamp_us();
     let willow_path = format!("/works/{work_id}");
 
-    query(
+    crate::platform::query(
         r#"
         INSERT INTO works (
             work_id, owner_did, source_scratchpad_id, title, format, body, loro_snapshot,
@@ -1904,7 +1904,7 @@ pub async fn api_create_work_from_scratchpad(
 
     // Owner + all active Scratchpad collaborators automatically share the newly created Work
     let owner_member_path = format!("/works/{work_id}/collaborators/{owner_did}");
-    let _ = query(
+    let _ = crate::platform::query(
         r#"
         INSERT INTO work_collaborators (
             work_id, collaborator_did, role,
@@ -1921,7 +1921,7 @@ pub async fn api_create_work_from_scratchpad(
     .execute(&mut tx)
     .await;
 
-    let active_collabs: Vec<String> = query_scalar(
+    let active_collabs: Vec<String> = crate::platform::query_scalar(
         "SELECT collaborator_did FROM scratchpad_collaborators WHERE scratchpad_id = $1 AND status = 'active' AND COALESCE(role, 'collaborator') <> 'reader' AND collaborator_did <> $2",
     )
     .bind(pad_id)
@@ -1932,7 +1932,7 @@ pub async fn api_create_work_from_scratchpad(
 
     for collab_did in &active_collabs {
         let member_path = format!("/works/{work_id}/collaborators/{collab_did}");
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             INSERT INTO work_collaborators (
                 work_id, collaborator_did, role,
@@ -1951,7 +1951,7 @@ pub async fn api_create_work_from_scratchpad(
         .await;
     }
 
-    let _ = query(
+    let _ = crate::platform::query(
         "UPDATE scratchpads SET promoted_work_id = $2, promoted_work_title = $3, updated_at = NOW() WHERE scratchpad_id = $1",
     )
     .bind(pad_id)
@@ -2054,7 +2054,7 @@ pub async fn api_list_works(
             )
         })?;
 
-    let rows = query(
+    let rows = crate::platform::query(
         r#"
         SELECT DISTINCT
             w.work_id, w.owner_did, w.source_scratchpad_id, w.title, w.format,
@@ -2083,7 +2083,7 @@ pub async fn api_list_works(
     let mut works = Vec::with_capacity(rows.len());
     for r in rows {
         let work_id: String = r.try_get("work_id").unwrap_or_default();
-        let collab_rows = query(
+        let collab_rows = crate::platform::query(
             r#"
             SELECT
                 wc.collaborator_did,

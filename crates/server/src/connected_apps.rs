@@ -11,7 +11,7 @@ use base64::{
     Engine as _,
 };
 use serde::{Deserialize, Serialize};
-use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
+use crate::platform::{ExoDataPool, ExoError};
 use url::{form_urlencoded::byte_serialize, Url};
 
 use crate::{
@@ -283,7 +283,7 @@ async fn unwrap_oauth_token(ciphertext: &str) -> Result<String, String> {
 }
 
 pub async fn ensure_connected_apps_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
-    query(
+    crate::platform::query(
         r#"
         CREATE TABLE IF NOT EXISTS connected_apps (
             id SERIAL PRIMARY KEY,
@@ -355,7 +355,7 @@ pub async fn api_list_connected_apps(
     let mut tx = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let app_rows = query(
+    let app_rows = crate::platform::query(
         r#"
         SELECT
             provider,
@@ -708,7 +708,7 @@ pub async fn api_google_oauth_callback(
     let willow_path = format!("/connected_apps/{GOOGLE_DRIVE_PROVIDER}");
     let save_res: Result<(), String> = async {
         let mut tx = begin_tenant_tx(pool, &state_payload.did_peer, "").await?;
-        query(
+        crate::platform::query(
             r#"
             INSERT INTO connected_apps (
                 owner_did, provider, provider_account_id, provider_email, scopes,
@@ -805,7 +805,7 @@ pub async fn api_google_oauth_revoke(
     let mut tx_read = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let row = query(
+    let row = crate::platform::query(
         r#"
         SELECT encrypted_access_token, encrypted_refresh_token
         FROM connected_apps
@@ -851,7 +851,7 @@ pub async fn api_google_oauth_revoke(
     let mut tx_write = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    query(
+    crate::platform::query(
         r#"
         UPDATE connected_apps
         SET status = 'revoked',
@@ -898,7 +898,7 @@ pub async fn api_google_oauth_revoke(
 async fn mark_google_revoked(pool: &ExoDataPool, did_peer: &str) {
     let ts_us = now_timestamp_us();
     if let Ok(mut tx) = begin_tenant_tx(pool, did_peer, "").await {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             UPDATE connected_apps
             SET status = 'revoked',
@@ -926,7 +926,7 @@ async fn get_valid_google_access_token(
     let mut tx_read = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let row = query(
+    let row = crate::platform::query(
         r#"
         SELECT
             status,
@@ -1033,7 +1033,7 @@ async fn get_valid_google_access_token(
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     if let Ok(mut tx_write) = begin_tenant_tx(pool, did_peer, "").await {
-        let _ = query(
+        let _ = crate::platform::query(
             r#"
             UPDATE connected_apps
             SET encrypted_access_token = $2,
@@ -1640,7 +1640,7 @@ pub async fn api_drive_save_doc(
                 "Docs access authorization is required to export ExoNovel ADR documents.",
             ));
         }
-        let db_doc = query(
+        let db_doc = crate::platform::query(
             "SELECT title, raw_markdown FROM adr_records WHERE rel_path = $1 LIMIT 1",
         )
         .bind(rel)
@@ -1803,7 +1803,7 @@ pub async fn api_drive_backup_archive(
         .filter(|s| !s.is_empty())
         .unwrap_or("ExoNovel Docs");
 
-    let rows = query(
+    let rows = crate::platform::query(
         "SELECT rel_path, title, raw_markdown FROM adr_records ORDER BY rel_path ASC",
     )
     .fetch_all(pool)
