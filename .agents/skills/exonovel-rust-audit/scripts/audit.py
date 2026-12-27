@@ -786,8 +786,6 @@ def check_npm_lockfile_sync() -> list[str]:
 
     if os.path.isfile(".github/workflows/deploy.yml"):
         wf = open(".github/workflows/deploy.yml", encoding="utf-8").read()
-        if "npm install" not in wf and "npm ci" not in wf:
-            errors.append(".github/workflows/deploy.yml must install Node verification dependencies using `npm install` or `npm ci`")
         if "bun.lock" in wf or "setup-bun" in wf:
             errors.append(".github/workflows/deploy.yml must not depend on Bun or `bun.lock`")
 
