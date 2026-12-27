@@ -2158,8 +2158,32 @@ impl DualNeonRouter {
         Some(pool)
     }
 
+    /// Runs stale 15-minute router refreshes in the background once initialized
+    /// so incoming HTTP requests (/api/health, /api/auth-config) never stall.
+    async fn ensure_initialized_or_refresh_bg(&self) {
+        let (initialized, stale) = {
+            let guard = self.inner.state.read().await;
+            let init = guard.last_checked.is_some();
+            let is_stale = self.inner.invalidated.load(Ordering::Acquire)
+                || guard
+                    .last_checked
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(900));
+            (init, is_stale)
+        };
+        if !initialized {
+            self.refresh(false).await;
+            return;
+        }
+        if stale {
+            let router = self.clone();
+            tokio::spawn(async move {
+                router.refresh(false).await;
+            });
+        }
+    }
+
     pub async fn writer_pool(&self) -> Option<PgPool> {
-        self.refresh(false).await;
+        self.ensure_initialized_or_refresh_bg().await;
         let writer = {
             let guard = self.inner.state.read().await;
             guard.decision.active_writer
@@ -2168,7 +2192,7 @@ impl DualNeonRouter {
     }
 
     pub async fn reader_pool(&self) -> Option<PgPool> {
-        self.refresh(false).await;
+        self.ensure_initialized_or_refresh_bg().await;
         let picked = {
             let guard = self.inner.state.read().await;
             let nodes = &guard.decision.read_nodes;
@@ -2220,7 +2244,7 @@ impl DualNeonRouter {
     }
 
     pub async fn active_auth_endpoints(&self) -> Option<(String, String)> {
-        self.refresh(false).await;
+        self.ensure_initialized_or_refresh_bg().await;
         let guard = self.inner.state.read().await;
         let active = match guard.decision.active_writer {
             NeonNodeRole::Primary => &guard.primary,

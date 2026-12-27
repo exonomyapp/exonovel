@@ -31,15 +31,26 @@ jobs:
 
       - name: Verify Conventional Commit header and ADR tracking
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          SUBJECT="$(git log -1 --pretty=%s)"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            SUBJECT="$PR_TITLE"
+          else
+            SUBJECT="$(git log -1 --pretty=%s)"
+          fi
           echo "Commit subject: $SUBJECT"
           if ! echo "$SUBJECT" | grep -qE '^(feat|fix|docs|refactor|chore|ci|perf|test)(\([^)]+\))?!?: .+'; then
             echo "::error::Commit subject does not follow Conventional Commit format (e.g. feat(pool): ...)."
             exit 1
           fi
-          CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD^2 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          else
+            CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          fi
           echo "Changed files:"
           echo "$CHANGED"
           if echo "$CHANGED" | grep -qE '^crates/' && ! echo "$CHANGED" | grep -qE '^docs/adr/'; then
