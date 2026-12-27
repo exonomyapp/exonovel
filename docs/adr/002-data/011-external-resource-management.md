@@ -11,80 +11,66 @@ related:
   - 009-backup-cutover.md
   - 010-peer-pool-sync.md
   - ../006-stack/004-provider-pool.md
-supersedes-scope: "App-embedded DB pool governance, read/write peer routing, provider-pool reads/writes, quota polling, and direct vendor-endpoint exposure inside ExoNovel"
+supersedes-scope: "App-embedded DB pool governance, read/write peer routing, provider-pool reads/writes, quota polling, Neon Better Auth coupling, and all direct vendor-endpoint exposure inside ExoNovel"
 ---
 
-# 002-011. Remove Embedded DB Pool Management — ExoFactory Service-Abstraction Boundary
+# 002-011. Complete ExoFactory Platform Service API Boundary & Removal of Neon Better Auth
 
 ## Context and Problem Statement
 
-ExoNovel currently embeds infrastructure governance directly inside `crates/server/src/db.rs`:
+ExoNovel currently embeds infrastructure governance and vendor-specific service wiring directly inside `crates/server/`:
 
-* It connects directly to `exosystems_pool.sync_console.provider_pool` (`EXO_POOL_DB_URL`) and reads/writes `sync_console.provider_pool`, `sync_console.provider_pool_events`, and `sync_console.sibling_accounts`.
-* It decrypts shared pool credentials using `EXO_POOL_KEY`.
-* It polls Neon control-plane APIs across multiple organizations using `NEON_API_KEY*` secrets, evaluates compute/egress budget ratios, runs a 15-minute metadata refresh loop, executes a 4-hour peer rebalance cycle, and maintains `writer_pool()` / `reader_pool()` peer selection plus `active_auth_endpoints()` routing.
+* **Pool governance in app code (`crates/server/src/db.rs`):** Connects directly to `exosystems_pool.sync_console.provider_pool` (`EXO_POOL_DB_URL`), decrypts shared credentials with `EXO_POOL_KEY`, polls multi-org Neon APIs (`NEON_API_KEY*`), runs 15-minute metadata refreshes and 4-hour rebalance cycles, and maintains `writer_pool()` / `reader_pool()` peer routing.
+* **Neon Better Auth coupling (38 lines across 6 files):** Verifies end-user tokens against `NEON_AUTH_BASE_URL*` / `NEON_AUTH_JWKS_URL*` / `NEON_AUTH_COOKIE_SECRET` and queries `neon_auth."user"` and `neon_auth.account`. Neither Sync Console nor ExoFactory uses Neon Better Auth at all—keeping Better Auth enabled forces every pool member to carry vendor-specific auth configuration and forces ExoFactory's pool sync to special-case `--exclude-schema=neon_auth`.
 
-That design predates ExoFactory acting as the central application development support platform (see `002-007`, `002-010`, and `006-004`). Even exposing a raw active Neon database URL or Neon Better Auth URL to ExoNovel leaks ExoFactory's *internal organs*—vendor identity, hostnames, failover topology, and credential layout.
+Even passing raw active database URLs or standing up a long-lived SQL proxy shortcut leaves ExoNovel coupled to underlying database internals. The full, complete architecture replaces all of this directly—nothing deferred to "later."
 
 ## Decision Drivers
 
-* ExoNovel must be a **normal ExoFactory-supported application** that speaks **ExoFactory's service vocabulary**, not vendor internals (Neon, PostgreSQL pool peers, backup hosts, or `sync_console.*` tables).
-* All resource provisioning, quota tracking, replication, peer readiness, read-scaling, failover election, backup, and secret rotation live **exclusively** inside ExoFactory.
-* Remove `reader_pool()` / multi-peer read-routing concepts from ExoNovel; ExoNovel never needed a separate `read` URL outside the legacy dual-Neon router.
-* Keep a crisp distinction between **operator sign-in** (GitHub sign-in used by Sync Console and ExoFactory) and **end-user identity** (writers and readers signing into ExoNovel itself).
-* Maintain strong security and least privilege: ExoNovel receives only a revocable, project-scoped ExoFactory service credential—never multi-org provider keys or raw vendor URLs.
-
-## Considered Options
-
-1. **Keep pool management inside ExoNovel (status quo):** Rejected. Duplicates ownership with ExoFactory and leaks internal platform schemas and provider keys into app code.
-2. **Inject raw active Neon database/auth URLs into ExoNovel:** Rejected. Still leaks ExoFactory's underlying provider, active host, and failover topology instead of abstracting them behind platform services.
-3. **ExoFactory service-abstraction contract (chosen):** ExoNovel consumes ExoFactory's named platform services through an ExoFactory-owned boundary using its own project-scoped identity. Zero knowledge of Neon, pool peers, backups, or `sync_console.*`.
+* **Full implementation now:** This ADR specifies the complete end-state that satisfies the requirement. No temporary SQL-proxy compromise, no transitional Neon URL injection, and no phased "later" deferral.
+* **ExoFactory service vocabulary:** ExoNovel speaks exclusively to **typed ExoFactory Platform Service APIs** using a single revocable, project-scoped ExoFactory service credential. Zero knowledge of Neon, PostgreSQL hosts, backup servers, peer labels, or `sync_console.*`.
+* **Decommission Neon Better Auth completely:** Stop configuring or provisioning Better Auth on any Neon database in the pool. All ExoNovel end-user identity (writers and readers) is served by **ExoFactory's End-User Identity Service**.
+* **Distinct auth domains:** Developer/operator sign-in for Sync Console and ExoFactory uses **GitHub sign-in only**; ExoNovel end-user sign-in uses **ExoFactory's End-User Identity Service**.
 
 ## Decision Outcome
 
-Chosen option: **ExoFactory service-abstraction contract.**
+Build and cut over directly to the **complete ExoFactory Platform Service API boundary**:
 
-### 1. Service Vocabulary (What ExoNovel Sees)
+### 1. Typed ExoFactory Data Service API (Replaces All Direct DB & Pool Code)
 
-Instead of knowing about Neon, PostgreSQL pool peers, `reader_pool()` replicas, or `sync_console.*`, ExoNovel depends only on **ExoFactory logical services** behind a stable, vendor-neutral ExoFactory boundary:
+ExoNovel calls ExoFactory's typed **Data Service API** with its project-scoped service token for all persistence operations—preserving existing tenant isolation (`002-006`) inside ExoFactory's server-side execution layer:
 
-* **Project Identity:** One ExoFactory service base endpoint and a short-lived, project-scoped service credential (revocable and rotatable by ExoFactory without app changes).
-* **Data Service** (replaces raw active Neon DB URLs, `writer_pool()`, `reader_pool()`, and `db_router`): ExoFactory owns storage placement, active/standby routing, read scaling, connection pooling, quota tracking, replication, and failover entirely behind this service boundary. *(During transition, if ExoNovel still executes direct SQL transactions for Row-Level Security `002-006`, ExoFactory terminates the connection through an ExoFactory-owned neutral data proxy—never exposing Neon hostnames, peer labels, or provider credentials—while typed Data Service APIs mature over time.)*
-* **End-User Identity Service** (replaces `NEON_AUTH_BASE_URL` / `NEON_AUTH_JWKS_URL` / `active_auth_endpoints()`): Used strictly for **ExoNovel end users (writers and readers)** signing into ExoNovel itself. Completely separate from GitHub sign-in used by developers/operators in Sync Console and ExoFactory. ExoFactory hides which auth engine powers it behind this neutral service name.
-* **Optional Future Capabilities:** Additional platform concerns (media/blob storage, event streams, session/audit history, scheduled jobs) follow the same pattern—named ExoFactory capabilities, never vendor brands or server addresses.
+* Typed record/query/transaction endpoints scoped to the authenticated ExoNovel end-user identity and workspace/group context.
+* Atomic multi-step mutations executed as server-side transactions enforced with the exact same non-owner tenant isolation guarantees specified in `002-006`.
+* ExoFactory handles storage engine selection, active/standby routing, read scaling, connection pooling, quota tracking, replication, backups, and failover strictly behind the API.
+* ExoNovel holds **zero** database drivers/DSNs, **zero** `writer_pool()` / `reader_pool()` helpers, **zero** vendor names, and **zero** pool or rebalancing logic.
 
-### 2. What Leaves ExoNovel
+### 2. ExoFactory End-User Identity Service API (Replaces Neon Better Auth Completely)
 
-* All reads, writes, and DDL touching `sync_console.provider_pool`, `sync_console.provider_pool_events`, `sync_console.sibling_accounts`, or `exosystems_pool`.
-* All references to `EXO_POOL_DB_URL`, `EXO_POOL_KEY`, `EXO_REBALANCE_INTERVAL_HOURS`, `NEON_API_KEY*`, `NEON_AUTH_BASE_URL*`, and `NEON_AUTH_JWKS_URL*` inside the ExoNovel server binary.
-* `reader_pool()` peer round-robin logic (existed solely inside the legacy dual-Neon router; no separate read URL is introduced).
-* All Neon control-plane API polling, compute/egress budget math, 15-minute metadata refresh loops, 4-hour rebalance cycles, exhaustion quarantine, and peer parity checks.
-* Any vendor/pool metadata in `/api/health`, which reports only application readiness and abstract service health (*data: ok/unavailable*, *identity: ok/unavailable*).
+* ExoNovel delegates end-user sign-up, sign-in, session issuance, token verification, linked SSO account management, and profile snapshot reads to **ExoFactory's End-User Identity Service API**.
+* One-time migration copies any existing user/account records from `neon_auth."user"` and `neon_auth.account` into ExoFactory's Identity Service while preserving `auth_user_id` → `did:peer` linkage.
+* After cutover, **Neon Better Auth is disabled and removed from our entire operational model**—new and existing Neon pool members are provisioned as plain PostgreSQL with zero Better Auth configuration and zero `--exclude-schema=neon_auth` exceptions.
 
-### 3. Further Abstraction Rules for All ExoFactory Projects
+### 3. Complete Platform Capabilities & Health Contract
 
-* **Capability names over vendor names:** App code, config, and health checks name *what* the app needs (`data`, `identity`, `media`, `events`), never *who* provides it (`neon`, `eu-05`, `alibaba`).
-* **Project-scoped service credentials:** No shared cross-project encryption keys or multi-org admin API keys in app runtimes.
-* **Zero control-plane leakage:** Provisioning, scaling, backups, quota alerts, and failover remain strictly inside ExoFactory; apps simply experience stable service continuity and standard retry behavior.
-* **Standalone portability:** When run outside ExoFactory (e.g. local dev or third-party hosting), any adapter implements the same logical service contract without changing ExoNovel domain code.
+* **Project Identity:** One ExoFactory service base URL and one revocable, rotatable, project-scoped service credential.
+* **Abstract Health (`/api/health`):** Reports only ExoNovel readiness, build identity, and abstract ExoFactory capability status (`data: ok|unavailable`, `identity: ok|unavailable`). Zero vendor brands, hostnames, peer labels, or quota metrics.
+* **Zero leftover internals:** All of the following are deleted from ExoNovel as part of this single complete deliverable:
+  * `sync_console.provider_pool`, `sync_console.provider_pool_events`, `sync_console.sibling_accounts`, and `exosystems_pool` access.
+  * `EXO_POOL_DB_URL`, `EXO_POOL_KEY`, `EXO_REBALANCE_INTERVAL_HOURS`, `NEON_API_KEY*`, `DATABASE_URL*`.
+  * `NEON_AUTH_BASE_URL*`, `NEON_AUTH_JWKS_URL*`, `NEON_AUTH_COOKIE_SECRET`, `neon_auth."user"`, `neon_auth.account`, and `neon_auth_session_verifier`.
+  * `DbRouter`, `writer_pool()`, `reader_pool()`, `active_auth_endpoints()`, and all control-plane polling loops.
 
-## Consequences
+## Full Coordinated Implementation Scope (Delivered Together)
 
-* **Good:** True separation of concerns—ExoFactory owns infrastructure and service continuity; ExoNovel owns storytelling and product features.
-* **Good:** Zero leaked vendor URLs, org keys, or pool internals inside ExoNovel.
-* **Good:** Eliminates both the `reader_pool()` dead weight and the ~16.5 s control-plane stall pattern from app request paths.
-* **Good:** Establishes a reusable, vendor-neutral ExoFactory service vocabulary for every future app developed on the platform.
-* **Bad / Trade-off:** Requires ExoFactory to stand up the neutral service boundary (data gateway/proxy and identity facade) before the legacy pool code is deleted from `crates/server/src/db.rs`.
-
-## Migration Plan (After Approval — No Code Changes in This ADR)
-
-1. **ExoFactory service boundary:** Define and deploy ExoFactory's vendor-neutral **Data Service** (preserving RLS transaction compatibility `002-006`) and **End-User Identity Service** facade with project-scoped credentials.
-2. **Swap ExoNovel to the service contract:** Replace `DbRouter`, `writer_pool()`, `reader_pool()`, and `active_auth_endpoints()` in `crates/server/src/db.rs` with thin adapters targeting ExoFactory's logical services.
-3. **Remove leaked internals:** Delete `sync_console.*` queries/DDL, `EXO_POOL_*`, `NEON_API_KEY*`, and `NEON_AUTH_*` references from `crates/server/`, `.env.example`, and production app env; simplify `/api/health` to abstract service status only.
-4. **Update superseded ADRs & verify:** Mark embedded pool governance in `002-010` and `006-004` superseded by ExoFactory's platform boundary; verify ExoNovel CI, RLS tests, end-user sign-in, and transparent backend failover with zero ExoNovel code changes.
+1. **ExoFactory (`exosystemsnet/exofactory` ADR 021):** Ship the typed **Data Service API** (with tenant-isolated transactions), the **End-User Identity Service API** (with one-time `neon_auth` user migration), project-scoped service credentials, and remove Better Auth provisioning/exclusions from the pool coordinator.
+2. **ExoNovel (this repo):** Replace `crates/server/src/db.rs` pool/router code and the 38 Neon Better Auth lines across `auth.rs`, `connected_apps.rs`, `db.rs`, `main.rs`, `crates/app/src/lib.rs`, and `crates/app/src/models.rs` with the typed ExoFactory Data Service and End-User Identity Service clients; remove all deleted env vars from `.env.example` and runtime configs; simplify `/api/health`.
+3. **Sync Console (`exosystemsnet/sync-console` ADR 020):** Remove the 2 dead `NEON_AUTH_BASE_URL*` fallback lines in `server/providerPool.ts` alongside its sign-in gate, empty-user state, and GitHub repo picker.
+4. **Operational Verification:** Migrate existing `neon_auth` user rows into ExoFactory Identity Service, confirm zero Neon Better Auth configuration remains on any pool member, run full CI/RLS/auth/end-to-end tests across all three repos, and verify transparent backend failover in ExoFactory with zero ExoNovel config or code changes.
 
 ## Confirmation
 
-* `grep` across `crates/` finds zero references to `sync_console.provider_pool`, `exosystems_pool`, `EXO_POOL_DB_URL`, `EXO_POOL_KEY`, `NEON_API_KEY`, `EXO_REBALANCE_INTERVAL_HOURS`, or `reader_pool`.
-* ExoNovel runtime config contains zero Neon hostnames, peer labels, or vendor API keys.
-* ExoFactory can promote a new underlying data backend transparently with zero ExoNovel config edits or code changes.
+* `grep` across ExoNovel `crates/` returns zero matches for `sync_console.provider_pool`, `exosystems_pool`, `EXO_POOL_`, `NEON_API_KEY`, `EXO_REBALANCE_`, `DATABASE_URL`, `reader_pool`, `neon_auth`, `NEON_AUTH_`, or `better-auth`.
+* Zero pool members in ExoFactory require or configure Neon Better Auth.
+* ExoNovel passes build, SSR/WASM checks, end-user sign-in/SSO, tenant-isolation tests, and live `/api/health` using **only** its ExoFactory service endpoint and project-scoped credential.
+* Switching the active backend inside ExoFactory completes with zero ExoNovel restarts, config edits, or code changes.
