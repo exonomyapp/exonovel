@@ -1912,7 +1912,13 @@ mod tests {
             .expect("read health body");
         let parsed: serde_json::Value =
             serde_json::from_slice(&bytes).expect("health response should be valid JSON");
-        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert_eq!(parsed["ok"].as_bool(), Some(false));
+        assert_eq!(parsed["data"].as_str(), Some("unavailable"));
+        assert_eq!(parsed["identity"].as_str(), Some("unavailable"));
+        assert_eq!(parsed["capabilities"]["data"].as_str(), Some("unavailable"));
+        assert_eq!(parsed["capabilities"]["identity"].as_str(), Some("unavailable"));
+        assert!(parsed.get("dualNeon").is_none());
+        assert!(parsed.get("version").is_some());
         assert_eq!(parsed["runtime"].as_str(), Some("rust-leptos"));
         assert!(parsed.get("gitSha").is_some());
         assert!(parsed.get("buildTime").is_some());
