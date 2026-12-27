@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
 
 use crate::{
     docs::{extract_title_and_headings, normalize_doc_locale, render_safe_gfm_html, DocHeading},
@@ -69,8 +69,8 @@ fn now_timestamp_us() -> i64 {
         .unwrap_or(0)
 }
 
-pub async fn ensure_guides_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_guides_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS dear_world_guides (
             slug TEXT PRIMARY KEY,
@@ -88,7 +88,7 @@ pub async fn ensure_guides_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS dear_world_guide_translations (
             slug TEXT NOT NULL REFERENCES dear_world_guides(slug) ON DELETE CASCADE,
@@ -133,7 +133,7 @@ fn extract_guide_summary(markdown: &str) -> String {
     String::new()
 }
 
-pub async fn seed_guides_from_disk(pool: &PgPool, root_dir: &Path) {
+pub async fn seed_guides_from_disk(pool: &ExoDataPool, root_dir: &Path) {
     let en_dir = root_dir.join("docs").join("guides");
     let Ok(entries) = fs::read_dir(&en_dir) else {
         return;
@@ -154,7 +154,7 @@ pub async fn seed_guides_from_disk(pool: &PgPool, root_dir: &Path) {
     let ts_us = now_timestamp_us();
     for (order, slug, file_name, en_md) in &files {
         let willow_guide_path = format!("/dear-world/{slug}");
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO dear_world_guides (
                 slug, chapter_order, audience, willow_namespace, willow_subspace, willow_path, willow_timestamp_us
@@ -195,7 +195,7 @@ pub async fn seed_guides_from_disk(pool: &PgPool, root_dir: &Path) {
             let headings_json = serde_json::to_value(&headings).unwrap_or_else(|_| serde_json::json!([]));
             let willow_loc_path = format!("/dear-world/{loc}/{slug}");
 
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO dear_world_guide_translations (
                     slug, locale, title, summary, raw_markdown, html, headings_json,
@@ -297,9 +297,9 @@ pub async fn api_list_guides(
 ) -> impl IntoResponse {
     let req_locale = normalize_doc_locale(query.locale.as_deref().unwrap_or("en"));
 
-    if let Some(pool_handle) = state.reader_db().await {
+    if let Some(pool_handle) = state.data_service().await {
         let pool = &pool_handle;
-        if let Ok(rows) = sqlx::query(
+        if let Ok(rows) = query(
             r#"
             SELECT g.slug,
                    g.chapter_order,
@@ -419,9 +419,9 @@ pub async fn api_get_guide(
 
     let req_locale = normalize_doc_locale(query.locale.as_deref().unwrap_or("en"));
 
-    if let Some(pool_handle) = state.reader_db().await {
+    if let Some(pool_handle) = state.data_service().await {
         let pool = &pool_handle;
-        if let Ok(Some(r)) = sqlx::query(
+        if let Ok(Some(r)) = query(
             r#"
             SELECT g.slug,
                    g.chapter_order,

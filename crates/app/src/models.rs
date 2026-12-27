@@ -1124,7 +1124,7 @@ pub async fn fetch_session_jwt(auth_url: &str, verifier: Option<&str>) -> Option
     }
     let ts = now_ms as u64;
     let session_url = match verifier {
-        Some(v) => format!("{base}/get-session?neon_auth_session_verifier={v}&ts={ts}"),
+        Some(v) => format!("{base}/get-session?session_verifier={v}&ts={ts}"),
         None => format!("{base}/get-session?ts={ts}"),
     };
     if let Ok(s_resp) = Request::get(&session_url)

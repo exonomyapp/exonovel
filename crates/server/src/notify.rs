@@ -5,7 +5,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
 
 use crate::{
     auth::AuthUser,
@@ -83,8 +83,8 @@ pub struct BillingLedgerItem {
     pub created_at: String,
 }
 
-pub async fn ensure_notify_and_billing_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_notify_and_billing_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS notification_preferences (
             did_peer TEXT PRIMARY KEY REFERENCES user_identities(did_peer) ON DELETE CASCADE,
@@ -110,7 +110,7 @@ pub async fn ensure_notify_and_billing_schema(pool: &PgPool) -> Result<(), sqlx:
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS notification_devices (
             device_id TEXT PRIMARY KEY,
@@ -129,7 +129,7 @@ pub async fn ensure_notify_and_billing_schema(pool: &PgPool) -> Result<(), sqlx:
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS notifications (
             id TEXT PRIMARY KEY,
@@ -151,19 +151,19 @@ pub async fn ensure_notify_and_billing_schema(pool: &PgPool) -> Result<(), sqlx:
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS meta_json JSONB NOT NULL DEFAULT '{}'::jsonb;",
     )
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         "CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON notifications(recipient_did, created_at DESC);",
     )
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS billing_ledger (
             id TEXT PRIMARY KEY,
@@ -190,18 +190,18 @@ pub async fn ensure_notify_and_billing_schema(pool: &PgPool) -> Result<(), sqlx:
 }
 
 pub async fn get_or_init_preferences(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: &str,
 ) -> Result<NotificationPreferences, String> {
     let mut tx = begin_tenant_tx(pool, did_peer, "").await?;
-    let _ = sqlx::query(
+    let _ = query(
         "INSERT INTO notification_preferences (did_peer) VALUES ($1) ON CONFLICT (did_peer) DO NOTHING",
     )
     .bind(did_peer)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await;
 
-    let r = sqlx::query(
+    let r = query(
         r#"
         SELECT
             did_peer, in_app_enabled, web_push_enabled, native_push_enabled,
@@ -217,7 +217,7 @@ pub async fn get_or_init_preferences(
         "#,
     )
     .bind(did_peer)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -530,7 +530,7 @@ pub async fn send_brevo_email_full(
 }
 
 pub async fn dispatch_notification(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     bus: &LiveBus,
     recipient_did: &str,
     kind: &str,
@@ -552,7 +552,7 @@ pub async fn dispatch_notification(
 }
 
 pub async fn dispatch_notification_with_meta(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     bus: &LiveBus,
     recipient_did: &str,
     kind: &str,
@@ -577,7 +577,7 @@ pub async fn dispatch_notification_with_meta(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_notification_full(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     bus: &LiveBus,
     recipient_did: &str,
     kind: &str,
@@ -599,7 +599,7 @@ pub async fn dispatch_notification_full(
     };
     if should_email {
         let mut r_tx = begin_tenant_tx(pool, recipient_did, "").await?;
-        let opt_row = sqlx::query(
+        let opt_row = query(
             r#"
             SELECT ui.email, COALESCE(up.display_name, '') AS display_name
             FROM user_identities ui
@@ -649,7 +649,7 @@ pub async fn dispatch_notification_full(
     }
 
     let mut tx = begin_tenant_tx(pool, recipient_did, "").await?;
-    let row = sqlx::query(
+    let row = query(
         r#"
         INSERT INTO notifications (
             id, recipient_did, kind, title, body, action_url,
@@ -673,7 +673,7 @@ pub async fn dispatch_notification_full(
     .bind(&meta_json)
     .bind(&willow_path)
     .bind(ts_us)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -718,7 +718,7 @@ pub async fn api_list_notifications(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -738,7 +738,7 @@ pub async fn api_list_notifications(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT
             id, recipient_did, kind, title, body, action_url, is_read, email_sent,
@@ -752,7 +752,7 @@ pub async fn api_list_notifications(
         "#,
     )
     .bind(did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| {
         (
@@ -798,7 +798,7 @@ pub async fn api_mark_notification_read(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -814,17 +814,17 @@ pub async fn api_mark_notification_read(
 
     if let Ok(mut tx) = begin_tenant_tx(pool, did, "").await {
         if id == "all" {
-            let _ = sqlx::query("UPDATE notifications SET is_read = TRUE WHERE recipient_did = $1")
+            let _ = query("UPDATE notifications SET is_read = TRUE WHERE recipient_did = $1")
                 .bind(did)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await;
         } else {
-            let _ = sqlx::query(
+            let _ = query(
                 "UPDATE notifications SET is_read = TRUE WHERE id = $1 AND recipient_did = $2",
             )
             .bind(&id)
             .bind(did)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await;
         }
         let _ = tx.commit().await;
@@ -849,7 +849,7 @@ pub async fn api_get_notification_prefs(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -871,7 +871,7 @@ pub async fn api_get_notification_prefs(
 
     let devices_rows = match begin_tenant_tx(pool, did, "").await {
         Ok(mut tx) => {
-            let rows = sqlx::query(
+            let rows = query(
                 r#"
                 SELECT device_id, platform, transport, endpoint_or_token, device_label,
                        to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_seen_at,
@@ -882,7 +882,7 @@ pub async fn api_get_notification_prefs(
                 "#,
             )
             .bind(did)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut tx)
             .await
             .unwrap_or_default();
             let _ = tx.commit().await;
@@ -940,7 +940,7 @@ pub async fn api_update_notification_prefs(
     AuthUser(user): AuthUser,
     Json(body): Json<UpdateNotificationPrefsBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -969,7 +969,7 @@ pub async fn api_update_notification_prefs(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    sqlx::query(
+    query(
         r#"
         UPDATE notification_preferences
         SET in_app_enabled = COALESCE($2, in_app_enabled),
@@ -1007,7 +1007,7 @@ pub async fn api_update_notification_prefs(
     .bind(body.notify_security_signins)
     .bind(body.notify_maturity_releases)
     .bind(body.notify_maturity_unblocked)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| {
         (
@@ -1055,7 +1055,7 @@ pub async fn api_register_notification_device(
     AuthUser(user): AuthUser,
     Json(body): Json<RegisterDeviceBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1095,7 +1095,7 @@ pub async fn api_register_notification_device(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    sqlx::query(
+    query(
         r#"
         INSERT INTO notification_devices (
             device_id, did_peer, platform, transport, endpoint_or_token, p256dh, auth_secret, device_label
@@ -1111,7 +1111,7 @@ pub async fn api_register_notification_device(
     .bind(body.p256dh.as_deref().unwrap_or(""))
     .bind(body.auth_secret.as_deref().unwrap_or(""))
     .bind(body.device_label.as_deref().unwrap_or("Registered Device"))
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| {
         (
@@ -1145,7 +1145,7 @@ pub async fn api_test_notification(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1188,7 +1188,7 @@ pub async fn api_list_billing(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1208,7 +1208,7 @@ pub async fn api_list_billing(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT id, kind, currency, amount_cents, billing_cycle, status, counterparty_did,
                note, willow_path, willow_timestamp_us,
@@ -1220,7 +1220,7 @@ pub async fn api_list_billing(
         "#,
     )
     .bind(did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| {
         (
@@ -1269,7 +1269,7 @@ pub async fn api_activate_sync_plan(
     AuthUser(user): AuthUser,
     Json(body): Json<ActivateSyncPlanBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1310,7 +1310,7 @@ pub async fn api_activate_sync_plan(
             Json(serde_json::json!({ "error": e })),
         )
     })?;
-    sqlx::query(
+    query(
         r#"
         UPDATE user_profiles
         SET sync_plan_tier = $2,
@@ -1324,7 +1324,7 @@ pub async fn api_activate_sync_plan(
     .bind(&body.plan_tier)
     .bind(willow_enabled)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| {
         (
@@ -1340,7 +1340,7 @@ pub async fn api_activate_sync_plan(
         body.payment_rail.trim()
     );
     let willow_path = format!("/billing/{entry_id}");
-    sqlx::query(
+    query(
         r#"
         INSERT INTO billing_ledger (
             id, owner_did, kind, currency, amount_cents, billing_cycle, status,
@@ -1357,7 +1357,7 @@ pub async fn api_activate_sync_plan(
     .bind(&note)
     .bind(&willow_path)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| {
         (

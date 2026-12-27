@@ -10,6 +10,7 @@ mod i18n;
 mod live;
 mod media;
 mod notify;
+mod platform;
 mod scratchpad;
 
 use std::{
@@ -32,13 +33,12 @@ use leptos::prelude::*;
 use leptos_axum::{generate_route_list, LeptosRoutes};
 use leptos_meta::{HashedStylesheet, MetaTags};
 use serde::Deserialize;
-use sqlx::PgPool;
 
 use crate::{
     auth::{
         append_session_cookies, build_verified_user_from_did, encode_active_slot,
         encode_device_slots, is_https_request, parse_active_slot, parse_device_slots,
-        verify_any_device_slot, verify_same_origin, AuthCache, AuthUser, JwksCache,
+        verify_any_device_slot, verify_same_origin, AuthCache, AuthUser,
         OptionalPrimaryAuthUser,
     },
     cms::{
@@ -55,7 +55,7 @@ use crate::{
         api_list_connected_apps, ensure_connected_apps_schema,
     },
     db::{
-        claim_invite, connect_migration_pool, connect_pool, create_group, create_invite,
+        claim_invite, create_group, create_invite,
         create_persona, delete_allowlist_entry, delete_system_admin_entry, ensure_rls_policies,
         ensure_schema, forget_device_session, get_admin_email, list_allowlist,
         list_device_sessions_for_slots, list_groups_for_user, list_identities,
@@ -63,7 +63,7 @@ use crate::{
         list_system_admin_allowlist, load_media_variant, preview_invite, remember_device_session,
         save_avatar_asset, set_group_member_role, touch_device_slot, update_identity_account_role,
         update_persona, update_user_email, update_user_profile, upsert_allowlist_entry,
-        upsert_system_admin_entry, verify_device_slot, DualNeonRouter, EmailUpdateError,
+        upsert_system_admin_entry, verify_device_slot, EmailUpdateError,
         PersonaUpdateInput, ProfileUpdateInput,
     },
     docs::{
@@ -72,8 +72,9 @@ use crate::{
     },
     guides::{api_get_guide, api_list_guides, ensure_guides_schema, seed_guides_from_disk},
     i18n::{api_i18n_catalog, api_i18n_pack},
+    platform::ExoPlatformClient,
     live::{
-        api_events_stream, api_issue_sse_ticket, emit_live_patch, spawn_pg_listener, LiveBus,
+        api_events_stream, api_issue_sse_ticket, emit_live_patch, spawn_live_listener, LiveBus,
     },
     media::{build_avatar_derivatives, decode_avatar_data_url},
     notify::{
@@ -91,7 +92,7 @@ use crate::{
 
 #[derive(Clone, Default)]
 pub struct HealthDbCache {
-    inner: Arc<tokio::sync::RwLock<Option<(Instant, bool)>>>,
+    inner: Arc<tokio::sync::RwLock<Option<(Instant, bool, bool)>>>,
 }
 
 impl HealthDbCache {
@@ -99,50 +100,31 @@ impl HealthDbCache {
         Self::default()
     }
 
-    /// Returns database readiness without issuing any SQL query so routine `/api/health`
-    /// probes never keep Neon computes awake across the 5-minute scale-to-zero window.
-    pub fn passive_ok(&self, pool_opt: Option<&PgPool>) -> bool {
-        let Some(pool) = pool_opt else {
-            return false;
-        };
-        if pool.is_closed() {
-            return false;
-        }
-        if let Ok(guard) = self.inner.try_read() {
-            if let Some((_, ok)) = *guard {
-                return ok;
-            }
-        }
-        true
-    }
-
-    pub async fn check(&self, pool_opt: Option<&PgPool>) -> bool {
-        let Some(pool) = pool_opt else {
-            return false;
+    pub async fn check(&self, platform_opt: Option<&ExoPlatformClient>) -> (bool, bool) {
+        let Some(platform) = platform_opt else {
+            return (false, false);
         };
         {
             let guard = self.inner.read().await;
-            if let Some((checked_at, true)) = *guard {
-                if checked_at.elapsed() < Duration::from_secs(120) {
-                    return true;
+            if let Some((checked_at, data_ok, id_ok)) = *guard {
+                if checked_at.elapsed() < Duration::from_secs(30) && data_ok && id_ok {
+                    return (data_ok, id_ok);
                 }
             }
         }
-        let ok = sqlx::query("SELECT 1").execute(pool).await.is_ok();
+        let h = platform.health().await;
+        let data_ok = h.data == "ok";
+        let id_ok = h.identity == "ok";
         let mut guard = self.inner.write().await;
-        *guard = Some((Instant::now(), ok));
-        ok
+        *guard = Some((Instant::now(), data_ok, id_ok));
+        (data_ok, id_ok)
     }
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub leptos_options: LeptosOptions,
-    pub db: Option<PgPool>,
-    pub db_router: Option<DualNeonRouter>,
-    pub neon_auth_base_url: Option<String>,
-    pub neon_auth_jwks_url: Option<String>,
-    pub jwks_cache: JwksCache,
+    pub platform: Option<ExoPlatformClient>,
     pub auth_cache: AuthCache,
     pub health_db_cache: HealthDbCache,
     pub live_bus: LiveBus,
@@ -151,69 +133,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn writer_db(&self) -> Option<PgPool> {
-        if let Some(router) = &self.db_router {
-            if let Some(pool) = router.writer_pool().await {
-                return Some(pool);
-            }
-        }
-        self.db.clone()
-    }
-
-    pub async fn reader_db(&self) -> Option<PgPool> {
-        if let Some(router) = &self.db_router {
-            if let Some(pool) = router.reader_pool().await {
-                return Some(pool);
-            }
-        }
-        self.db.clone()
-    }
-
-    pub async fn active_auth_endpoints(&self) -> Option<(String, String)> {
-        if let Some(router) = &self.db_router {
-            if let Some(pair) = router.active_auth_endpoints().await {
-                return Some(pair);
-            }
-        }
-        let base = self
-            .neon_auth_base_url
-            .as_deref()
-            .map(str::trim)
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        let jwks = self
-            .neon_auth_jwks_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{base}/.well-known/jwks.json"));
-        Some((base, jwks))
-    }
-
-    pub async fn auth_verification_candidates(&self) -> Vec<(String, String, bool)> {
-        let mut out = if let Some(router) = &self.db_router {
-            router.auth_verification_candidates().await
-        } else {
-            Vec::new()
-        };
-        if out.is_empty() {
-            if let Some(base) = self.neon_auth_base_url.as_deref() {
-                let base_trimmed = base.trim().trim_end_matches('/').to_string();
-                if !base_trimmed.is_empty() {
-                    let jwks = self
-                        .neon_auth_jwks_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("{base_trimmed}/.well-known/jwks.json"));
-                    out.push((base_trimmed, jwks, true));
-                }
-            }
-        }
-        out
+    pub async fn data_service(&self) -> Option<ExoPlatformClient> {
+        self.platform.clone()
     }
 }
 
@@ -239,20 +160,10 @@ async fn main() {
     let addr = leptos_options.site_addr;
 
     let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let db_router = DualNeonRouter::connect_and_start().await;
-    let db = if let Some(router) = &db_router {
-        router.writer_pool().await
-    } else {
-        connect_pool().await
-    };
-    let mig_pool_owned = if let Some(router) = &db_router {
-        router.active_migration_pool().await
-    } else {
-        connect_migration_pool().await
-    };
-    if let Some(pool) = mig_pool_owned.as_ref().or(db.as_ref()) {
+    let platform = ExoPlatformClient::from_env();
+    if let Some(pool) = platform.as_ref() {
         if let Err(err) = ensure_schema(pool).await {
-            eprintln!("Database schema initialization warning: {err}");
+            eprintln!("Schema initialization warning: {err}");
         }
         if let Err(err) = ensure_notify_and_billing_schema(pool).await {
             eprintln!("Notify/billing schema warning: {err}");
@@ -270,47 +181,21 @@ async fn main() {
             eprintln!("Scratchpad/works schema warning: {err}");
         }
         if let Err(err) = ensure_rls_policies(pool).await {
-            eprintln!("PostgreSQL RLS setup warning: {err}");
+            eprintln!("RLS policy setup warning: {err}");
         }
         seed_cms_from_disk(pool, &root_dir).await;
         seed_guides_from_disk(pool, &root_dir).await;
-    }
-    if let Some(mp) = mig_pool_owned {
-        mp.close().await;
+    } else {
+        eprintln!("EXOFACTORY_SERVICE_URL / EXOFACTORY_SERVICE_TOKEN not set; running without platform services.");
     }
 
     let live_bus = LiveBus::new();
-    spawn_pg_listener(live_bus.clone(), db_router.clone());
+    spawn_live_listener(live_bus.clone());
     let scratchpad_presence = ScratchpadPresenceHub::new();
-
-    let neon_auth_base_url = std::env::var("NEON_AUTH_BASE_URL_BACKUP")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("NEON_AUTH_BASE_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
-    let neon_auth_jwks_url = std::env::var("NEON_AUTH_JWKS_URL_BACKUP")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("NEON_AUTH_JWKS_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
 
     let state = AppState {
         leptos_options: leptos_options.clone(),
-        db,
-        db_router,
-        neon_auth_base_url,
-        neon_auth_jwks_url,
-        jwks_cache: JwksCache::new(),
+        platform,
         auth_cache: AuthCache::new(),
         health_db_cache: HealthDbCache::new(),
         live_bus,
@@ -515,23 +400,9 @@ struct HealthQuery {
 
 async fn api_health(
     State(state): State<AppState>,
-    Query(query): Query<HealthQuery>,
+    Query(_query): Query<HealthQuery>,
 ) -> impl IntoResponse {
-    let deep_db = matches!(
-        query.db.as_deref().map(str::trim),
-        Some("1" | "true" | "yes")
-    );
-    let writer_pool = state.writer_db().await;
-    let db_ok = if deep_db {
-        state.health_db_cache.check(writer_pool.as_ref()).await
-    } else {
-        state.health_db_cache.passive_ok(writer_pool.as_ref())
-    };
-    let dual_neon = match &state.db_router {
-        Some(router) => Some(router.snapshot().await),
-        None => None,
-    };
-    let auth_ok = state.active_auth_endpoints().await.is_some();
+    let (data_ok, identity_ok) = state.health_db_cache.check(state.platform.as_ref()).await;
     let git_sha = std::env::var("EXONOVEL_GIT_SHA")
         .ok()
         .map(|s| s.trim().to_string())
@@ -543,26 +414,28 @@ async fn api_health(
         .filter(|s| !s.is_empty())
         .or_else(|| option_env!("EXONOVEL_BUILD_TIME").map(str::to_string));
 
+    let data_status = if data_ok { "ok" } else { "unavailable" };
+    let identity_status = if identity_ok { "ok" } else { "unavailable" };
+
     Json(serde_json::json!({
-        "ok": true,
+        "ok": data_ok && identity_ok,
         "runtime": "rust-leptos",
+        "version": env!("CARGO_PKG_VERSION"),
         "gitSha": git_sha,
         "buildTime": build_time,
-        "services": {
-            "postgres": db_ok,
-            "auth": auth_ok,
+        "capabilities": {
+            "data": data_status,
+            "identity": identity_status,
         },
-        "dualNeon": dual_neon,
+        "data": data_status,
+        "identity": identity_status,
     }))
 }
 
 async fn api_auth_config(State(state): State<AppState>) -> impl IntoResponse {
-    let active_auth = state.active_auth_endpoints().await;
-    let auth_configured = active_auth.is_some();
-    let auth_url = active_auth.map(|(base, _)| base);
+    let auth_configured = state.platform.is_some();
     Json(serde_json::json!({
         "authConfigured": auth_configured,
-        "authUrl": auth_url,
         "adminEmail": get_admin_email(),
     }))
 }
@@ -579,7 +452,7 @@ async fn api_update_profile(
     AuthUser(user): AuthUser,
     Json(body): Json<ProfileUpdateInput>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((
@@ -647,7 +520,7 @@ async fn api_update_account_email(
     AuthUser(user): AuthUser,
     Json(body): Json<UpdateEmailBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((
@@ -695,7 +568,7 @@ async fn api_list_device_accounts(
     AuthUser(user): AuthUser,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let slots = parse_device_slots(&headers);
     let accounts = list_device_sessions_for_slots(pool, &slots, user.did_peer.as_deref())
@@ -734,7 +607,7 @@ async fn api_remember_device(
             Json(serde_json::json!({ "error": "Authentication required." })),
         ));
     };
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err((
@@ -829,7 +702,7 @@ async fn api_switch_account(
             Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let https = is_https_request(&headers);
     let mut resp_headers = axum::http::HeaderMap::new();
@@ -971,7 +844,7 @@ async fn api_forget_device_account(
             Json(serde_json::json!({ "error": "Cross-origin request rejected." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     if primary_opt.is_none() && verify_any_device_slot(pool, &headers).await.is_none() {
         return Err((
@@ -1032,7 +905,7 @@ async fn api_upload_avatar(
     AuthUser(user): AuthUser,
     Json(body): Json<UploadAvatarBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1065,7 +938,7 @@ async fn api_serve_media(
     State(state): State<AppState>,
     Path((asset_id, variant)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let pool = &pool_handle;
@@ -1096,7 +969,7 @@ async fn api_list_personas(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1123,7 +996,7 @@ async fn api_create_persona(
     AuthUser(user): AuthUser,
     Json(body): Json<CreatePersonaBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1161,7 +1034,7 @@ async fn api_update_persona(
     AuthUser(user): AuthUser,
     Json(body): Json<PersonaUpdateInput>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1192,7 +1065,7 @@ async fn api_list_groups(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1219,7 +1092,7 @@ async fn api_create_group(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateGroupBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1270,7 +1143,7 @@ async fn api_set_group_member_role(
     AuthUser(user): AuthUser,
     Json(body): Json<SetGroupRoleBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1305,7 +1178,7 @@ async fn api_list_invites(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1343,7 +1216,7 @@ async fn api_create_invite(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateInviteBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1392,7 +1265,7 @@ async fn api_preview_invite(
     State(state): State<AppState>,
     Query(query): Query<InvitePreviewQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let preview = preview_invite(pool, &query.code)
         .await
@@ -1411,7 +1284,7 @@ async fn api_claim_invite(
     AuthUser(user): AuthUser,
     Json(body): Json<ClaimInviteBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(owner_did) = user.did_peer.as_deref() else {
         return Err((
@@ -1533,7 +1406,7 @@ async fn api_admin_list(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let entries = list_allowlist(pool).await.map_err(|e| {
         (
@@ -1554,7 +1427,7 @@ async fn api_admin_identities(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let identities = list_identities(pool).await.map_err(|e| {
         (
@@ -1590,7 +1463,7 @@ async fn api_admin_update_identity_profile(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let did = body.did_peer.trim();
 
@@ -1677,7 +1550,7 @@ async fn api_admin_upsert(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let added_by = user.email.unwrap_or_else(get_admin_email);
     let status = body.status.as_deref().unwrap_or("reader");
@@ -1731,7 +1604,7 @@ async fn api_admin_delete(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let removed =
         delete_allowlist_entry(pool, query.did_peer.as_deref(), query.email.as_deref())
@@ -1767,7 +1640,7 @@ async fn api_admin_system_admins_list(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let entries = list_system_admin_allowlist(&pool_handle).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1797,7 +1670,7 @@ async fn api_admin_system_admins_upsert(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let added_by = user.email.unwrap_or_else(get_admin_email);
     let enabled = body.enabled.unwrap_or(true);
     let entry = upsert_system_admin_entry(
@@ -1843,7 +1716,7 @@ async fn api_admin_system_admins_delete(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let removed = delete_system_admin_entry(
         &pool_handle,
         query.did_peer.as_deref(),
@@ -1880,11 +1753,7 @@ mod tests {
     fn test_state() -> AppState {
         AppState {
             leptos_options: LeptosOptions::builder().output_name("exonovel").build(),
-            db: None,
-            db_router: None,
-            neon_auth_base_url: None,
-            neon_auth_jwks_url: None,
-            jwks_cache: JwksCache::new(),
+            platform: None,
             auth_cache: AuthCache::new(),
             health_db_cache: HealthDbCache::new(),
             live_bus: LiveBus::new(),
@@ -2076,7 +1945,7 @@ mod tests {
         assert!(parsed["authUrl"].is_null());
 
         let mut configured_state = test_state();
-        configured_state.neon_auth_base_url = Some("https://backup.example/exonovel/auth/".into());
+        configured_state.platform = ExoPlatformClient::from_url_and_token("https://exofactory.example", "exosvc_test_tok");
         let configured_app = build_api_test_router(configured_state);
         let req2 = axum::extract::Request::builder()
             .method("GET")
@@ -2090,9 +1959,6 @@ mod tests {
             .unwrap();
         let parsed2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
         assert_eq!(parsed2["authConfigured"].as_bool(), Some(true));
-        assert_eq!(
-            parsed2["authUrl"].as_str(),
-            Some("https://backup.example/exonovel/auth")
-        );
+        assert_eq!(parsed2["authConfigured"].as_bool(), Some(true));
     }
 }

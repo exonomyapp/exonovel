@@ -11,7 +11,7 @@ use base64::{
     Engine as _,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
 use url::{form_urlencoded::byte_serialize, Url};
 
 use crate::{
@@ -282,8 +282,8 @@ async fn unwrap_oauth_token(ciphertext: &str) -> Result<String, String> {
     open_secret(trimmed)
 }
 
-pub async fn ensure_connected_apps_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_connected_apps_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS connected_apps (
             id SERIAL PRIMARY KEY,
@@ -330,7 +330,7 @@ pub async fn api_list_connected_apps(
     AuthUser(user): AuthUser,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.reader_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -339,37 +339,23 @@ pub async fn api_list_connected_apps(
         ));
     };
 
-    let sso_rows = sqlx::query(
-        r#"
-        SELECT
-            COALESCE("providerId", '') AS provider_id,
-            COALESCE("accountId", '') AS account_id,
-            COALESCE("scope", '') AS scopes,
-            COALESCE(to_char("updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), '') AS updated_at
-        FROM neon_auth.account
-        WHERE "userId"::text = $1
-        ORDER BY "updatedAt" DESC
-        "#,
-    )
-    .bind(&user.auth_user_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
-    let sso_accounts: Vec<SsoAccountSummary> = sso_rows
+    let sso_accounts: Vec<SsoAccountSummary> = pool
+        .identity_get_user_accounts(&user.auth_user_id)
+        .await
+        .unwrap_or_default()
         .into_iter()
-        .map(|r| SsoAccountSummary {
-            provider_id: r.try_get("provider_id").unwrap_or_default(),
-            account_id: r.try_get("account_id").unwrap_or_default(),
-            scopes: r.try_get("scopes").unwrap_or_default(),
-            updated_at: r.try_get("updated_at").unwrap_or_default(),
+        .map(|a| SsoAccountSummary {
+            provider_id: a.provider_id,
+            account_id: a.account_id,
+            scopes: String::new(),
+            updated_at: a.created_at,
         })
         .collect();
 
     let mut tx = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let app_rows = sqlx::query(
+    let app_rows = query(
         r#"
         SELECT
             provider,
@@ -388,7 +374,7 @@ pub async fn api_list_connected_apps(
         "#,
     )
     .bind(did_peer)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx.commit()
@@ -611,7 +597,7 @@ pub async fn api_google_oauth_callback(
         return Redirect::to(&target).into_response();
     };
 
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         let target = callback_redirect_url(
             &state_payload.return_tab,
             &state_payload.return_doc_path,
@@ -722,7 +708,7 @@ pub async fn api_google_oauth_callback(
     let willow_path = format!("/connected_apps/{GOOGLE_DRIVE_PROVIDER}");
     let save_res: Result<(), String> = async {
         let mut tx = begin_tenant_tx(pool, &state_payload.did_peer, "").await?;
-        sqlx::query(
+        query(
             r#"
             INSERT INTO connected_apps (
                 owner_did, provider, provider_account_id, provider_email, scopes,
@@ -760,7 +746,7 @@ pub async fn api_google_oauth_callback(
         .bind(expires_in as f64)
         .bind(&willow_path)
         .bind(ts_us)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -807,7 +793,7 @@ pub async fn api_google_oauth_revoke(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -819,7 +805,7 @@ pub async fn api_google_oauth_revoke(
     let mut tx_read = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let row = sqlx::query(
+    let row = query(
         r#"
         SELECT encrypted_access_token, encrypted_refresh_token
         FROM connected_apps
@@ -829,7 +815,7 @@ pub async fn api_google_oauth_revoke(
     )
     .bind(did_peer)
     .bind(GOOGLE_DRIVE_PROVIDER)
-    .fetch_optional(&mut *tx_read)
+    .fetch_optional(&mut tx_read)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx_read
@@ -865,7 +851,7 @@ pub async fn api_google_oauth_revoke(
     let mut tx_write = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    sqlx::query(
+    query(
         r#"
         UPDATE connected_apps
         SET status = 'revoked',
@@ -880,7 +866,7 @@ pub async fn api_google_oauth_revoke(
     )
     .bind(did_peer)
     .bind(ts_us)
-    .execute(&mut *tx_write)
+    .execute(&mut tx_write)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx_write
@@ -909,10 +895,10 @@ pub async fn api_google_oauth_revoke(
     })))
 }
 
-async fn mark_google_revoked(pool: &PgPool, did_peer: &str) {
+async fn mark_google_revoked(pool: &ExoDataPool, did_peer: &str) {
     let ts_us = now_timestamp_us();
     if let Ok(mut tx) = begin_tenant_tx(pool, did_peer, "").await {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             UPDATE connected_apps
             SET status = 'revoked',
@@ -927,20 +913,20 @@ async fn mark_google_revoked(pool: &PgPool, did_peer: &str) {
         )
         .bind(did_peer)
         .bind(ts_us)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
         let _ = tx.commit().await;
     }
 }
 
 async fn get_valid_google_access_token(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: &str,
 ) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
     let mut tx_read = begin_tenant_tx(pool, did_peer, "")
         .await
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let row = sqlx::query(
+    let row = query(
         r#"
         SELECT
             status,
@@ -954,7 +940,7 @@ async fn get_valid_google_access_token(
     )
     .bind(did_peer)
     .bind(GOOGLE_DRIVE_PROVIDER)
-    .fetch_optional(&mut *tx_read)
+    .fetch_optional(&mut tx_read)
     .await
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx_read
@@ -1047,7 +1033,7 @@ async fn get_valid_google_access_token(
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     if let Ok(mut tx_write) = begin_tenant_tx(pool, did_peer, "").await {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             UPDATE connected_apps
             SET encrypted_access_token = $2,
@@ -1059,7 +1045,7 @@ async fn get_valid_google_access_token(
         .bind(did_peer)
         .bind(&sealed_access)
         .bind(expires_in as f64)
-        .execute(&mut *tx_write)
+        .execute(&mut tx_write)
         .await;
         let _ = tx_write.commit().await;
     }
@@ -1141,7 +1127,7 @@ pub async fn api_drive_list_files(
     AuthUser(user): AuthUser,
     Query(query): Query<DriveListQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -1309,7 +1295,7 @@ pub async fn api_drive_create_folder(
     AuthUser(user): AuthUser,
     Json(body): Json<CreateDriveFolderBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -1346,7 +1332,7 @@ pub async fn api_drive_read_content(
     Path(file_id): Path<String>,
     Query(query): Query<DriveContentQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -1447,7 +1433,7 @@ pub async fn api_drive_file_action(
     Path(file_id): Path<String>,
     Json(body): Json<DriveFileActionBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -1627,7 +1613,7 @@ pub async fn api_drive_save_doc(
     AuthUser(user): AuthUser,
     Json(body): Json<SaveDriveDocBody>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -1654,7 +1640,7 @@ pub async fn api_drive_save_doc(
                 "Docs access authorization is required to export ExoNovel ADR documents.",
             ));
         }
-        let db_doc = sqlx::query(
+        let db_doc = query(
             "SELECT title, raw_markdown FROM adr_records WHERE rel_path = $1 LIMIT 1",
         )
         .bind(rel)
@@ -1796,7 +1782,7 @@ pub async fn api_drive_backup_archive(
             "Docs access authorization is required to back up ExoNovel Docs.",
         ));
     }
-    let pool_handle = state.writer_db().await.ok_or_else(db_unavailable)?;
+    let pool_handle = state.data_service().await.ok_or_else(db_unavailable)?;
     let pool = &pool_handle;
     let Some(did_peer) = user.did_peer.as_deref() else {
         return Err(err_json(
@@ -1817,7 +1803,7 @@ pub async fn api_drive_backup_archive(
         .filter(|s| !s.is_empty())
         .unwrap_or("ExoNovel Docs");
 
-    let rows = sqlx::query(
+    let rows = query(
         "SELECT rel_path, title, raw_markdown FROM adr_records ORDER BY rel_path ASC",
     )
     .fetch_all(pool)

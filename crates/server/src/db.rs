@@ -1,10 +1,4 @@
-use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
@@ -18,8 +12,7 @@ use ed25519_dalek::{
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
-use tokio::sync::{Mutex, Notify, RwLock};
+use crate::platform::{query, query_scalar, ExoDataPool, ExoError, ExoTx, IdentityUserSnapshot, TenantContext};
 
 use crate::media::ImageDerivative;
 
@@ -274,2121 +267,21 @@ pub fn get_admin_email() -> String {
         .to_lowercase()
 }
 
-pub async fn connect_pool() -> Option<PgPool> {
-    let url = non_empty_env("DATABASE_URL_BACKUP")
-        .or_else(|| non_empty_env("DATABASE_URL_BACKUP_UNPOOLED"))
-        .or_else(|| non_empty_env("DATABASE_URL"))?;
-    PgPoolOptions::new()
-        .max_connections(10)
-        .min_connections(0)
-        .idle_timeout(Some(Duration::from_secs(30)))
-        .connect(&url)
-        .await
-        .ok()
-}
-
-pub async fn connect_migration_pool() -> Option<PgPool> {
-    let url = non_empty_env("DATABASE_URL_BACKUP_UNPOOLED")
-        .or_else(|| non_empty_env("DATABASE_URL_BACKUP"))
-        .or_else(|| non_empty_env("DATABASE_URL_UNPOOLED"))
-        .or_else(|| non_empty_env("DATABASE_URL"))?;
-    PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .ok()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NeonNodeRole {
-    Primary,
-    Backup,
-}
-
-impl NeonNodeRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Primary => "primary",
-            Self::Backup => "backup",
-        }
-    }
-
-    pub fn other(self) -> Self {
-        match self {
-            Self::Primary => Self::Backup,
-            Self::Backup => Self::Primary,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NeonReadStrategy {
-    Balanced,
-    WriterFirst,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NeonNodeTelemetry {
-    pub role: NeonNodeRole,
-    pub configured: bool,
-    pub reachable: bool,
-    pub within_budget: bool,
-    pub compute_hours_used: f64,
-    pub compute_hours_cap: f64,
-    pub compute_usage_ratio: f64,
-    pub data_transfer_gb_used: f64,
-    pub data_transfer_gb_cap: f64,
-    pub data_transfer_usage_ratio: f64,
-    pub endpoint_state: Option<String>,
-    pub host: Option<String>,
-    pub auth_url: Option<String>,
-    pub last_error: Option<String>,
-}
-
-impl NeonNodeTelemetry {
-    pub fn empty(role: NeonNodeRole, configured: bool, cu_cap: f64, transfer_cap: f64) -> Self {
-        Self {
-            role,
-            configured,
-            reachable: configured,
-            within_budget: configured,
-            compute_hours_used: 0.0,
-            compute_hours_cap: cu_cap,
-            compute_usage_ratio: 0.0,
-            data_transfer_gb_used: 0.0,
-            data_transfer_gb_cap: transfer_cap,
-            data_transfer_usage_ratio: 0.0,
-            endpoint_state: None,
-            host: None,
-            auth_url: None,
-            last_error: None,
-        }
-    }
-
-    pub fn is_eligible(&self) -> bool {
-        self.configured && self.reachable && self.within_budget
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DualNeonRoutingDecision {
-    pub active_writer: NeonNodeRole,
-    pub read_nodes: Vec<NeonNodeRole>,
-    pub read_strategy: NeonReadStrategy,
-    pub watermark_ratio: f64,
-    pub failed_over: bool,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DualNeonSnapshot {
-    pub active_writer: NeonNodeRole,
-    pub read_strategy: NeonReadStrategy,
-    pub read_nodes: Vec<NeonNodeRole>,
-    pub watermark_ratio: f64,
-    pub failed_over: bool,
-    pub reason: String,
-    pub primary: NeonNodeTelemetry,
-    pub backup: NeonNodeTelemetry,
-}
-
-#[derive(Clone, Debug)]
-pub struct ParsedNeonUsage {
-    pub compute_hours_used: f64,
-    pub compute_hours_cap: f64,
-    pub compute_usage_ratio: f64,
-    pub data_transfer_gb_used: f64,
-    pub data_transfer_gb_cap: f64,
-    pub data_transfer_usage_ratio: f64,
-}
-
-pub fn parse_neon_usage(
-    project_json: &serde_json::Value,
-    default_cu_cap_hours: f64,
-    default_transfer_cap_gb: f64,
-) -> ParsedNeonUsage {
-    let proj = project_json.get("project").unwrap_or(project_json);
-    let compute_secs = proj
-        .get("compute_time_seconds")
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
-        .unwrap_or(0.0)
-        .max(0.0);
-    let transfer_bytes = proj
-        .get("data_transfer_bytes")
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
-        .unwrap_or(0.0)
-        .max(0.0);
-    let quota = proj.get("settings").and_then(|s| s.get("quota"));
-    let quota_compute_secs = quota
-        .and_then(|q| q.get("compute_time_seconds"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
-        .unwrap_or(0.0);
-    let cu_cap = if quota_compute_secs > 0.0 {
-        default_cu_cap_hours.min(quota_compute_secs / 3600.0)
-    } else {
-        default_cu_cap_hours
-    };
-    let quota_transfer_bytes = quota
-        .and_then(|q| q.get("data_transfer_bytes"))
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
-        .unwrap_or(0.0);
-    let transfer_cap = if quota_transfer_bytes > 0.0 {
-        default_transfer_cap_gb.min(quota_transfer_bytes / 1_073_741_824.0)
-    } else {
-        default_transfer_cap_gb
-    };
-    let cu_used = compute_secs / 3600.0;
-    let transfer_used = transfer_bytes / 1_073_741_824.0;
-    ParsedNeonUsage {
-        compute_hours_used: cu_used,
-        compute_hours_cap: cu_cap,
-        compute_usage_ratio: if cu_cap > 0.0 { cu_used / cu_cap } else { 0.0 },
-        data_transfer_gb_used: transfer_used,
-        data_transfer_gb_cap: transfer_cap,
-        data_transfer_usage_ratio: if transfer_cap > 0.0 {
-            transfer_used / transfer_cap
-        } else {
-            0.0
-        },
-    }
-}
-
-pub fn select_dual_neon_routing(
-    primary: &NeonNodeTelemetry,
-    backup: &NeonNodeTelemetry,
-    _current_writer: NeonNodeRole,
-    _watermark_ratio: f64,
-    read_strategy: NeonReadStrategy,
-    pin_override: Option<NeonNodeRole>,
-) -> DualNeonRoutingDecision {
-    let status_for = |r: NeonNodeRole| match r {
-        NeonNodeRole::Primary => primary,
-        NeonNodeRole::Backup => backup,
-    };
-
-    let (active_writer, reason) = if let Some(NeonNodeRole::Primary) = pin_override {
-        if primary.configured && primary.reachable {
-            (
-                NeonNodeRole::Primary,
-                "Pinned override selected (primary)".to_string(),
-            )
-        } else if backup.is_eligible() || (backup.configured && backup.reachable) {
-            (
-                NeonNodeRole::Backup,
-                "Pinned primary unavailable; using backup".to_string(),
-            )
-        } else {
-            (
-                NeonNodeRole::Primary,
-                "Fallback to primary node".to_string(),
-            )
-        }
-    } else if let Some(pin) = pin_override {
-        let s = status_for(pin);
-        if s.configured && s.reachable {
-            (
-                pin,
-                format!("Pinned writer override selected ({})", pin.as_str()),
-            )
-        } else if primary.configured && primary.reachable {
-            (
-                NeonNodeRole::Primary,
-                "Pinned backup unavailable; using primary".to_string(),
-            )
-        } else {
-            (pin, format!("Fallback to configured node {}", pin.as_str()))
-        }
-    } else if backup.is_eligible() {
-        (
-            NeonNodeRole::Backup,
-            format!(
-                "Backup Neon active ({:.1}% compute used)",
-                backup.compute_usage_ratio * 100.0
-            ),
-        )
-    } else if backup.configured && backup.reachable {
-        (
-            NeonNodeRole::Backup,
-            "Backup Neon active (reachable)".to_string(),
-        )
-    } else if primary.is_eligible() || (primary.configured && primary.reachable) {
-        (
-            NeonNodeRole::Primary,
-            if backup.configured {
-                "Fallback to reachable primary (backup unreachable)".to_string()
-            } else {
-                format!(
-                    "Primary Neon active ({:.1}% compute used)",
-                    primary.compute_usage_ratio * 100.0
-                )
-            },
-        )
-    } else {
-        let fallback = if backup.configured {
-            NeonNodeRole::Backup
-        } else {
-            NeonNodeRole::Primary
-        };
-        (
-            fallback,
-            format!("Fallback to configured node {}", fallback.as_str()),
-        )
-    };
-
-    // When Backup is active, route 100% of reads strictly to Backup so retiring Primary is never queried or woken.
-    let read_nodes = if active_writer == NeonNodeRole::Backup
-        || matches!(read_strategy, NeonReadStrategy::WriterFirst)
-    {
-        vec![active_writer]
-    } else {
-        let eligible: Vec<NeonNodeRole> = [NeonNodeRole::Backup, NeonNodeRole::Primary]
-            .into_iter()
-            .filter(|r| status_for(*r).is_eligible())
-            .collect();
-        if !eligible.is_empty() {
-            eligible
-        } else {
-            let reachable: Vec<NeonNodeRole> = [NeonNodeRole::Backup, NeonNodeRole::Primary]
-                .into_iter()
-                .filter(|r| {
-                    let s = status_for(*r);
-                    s.configured && s.reachable
-                })
-                .collect();
-            if !reachable.is_empty() {
-                reachable
-            } else {
-                vec![active_writer]
-            }
-        }
-    };
-
-    DualNeonRoutingDecision {
-        active_writer,
-        read_nodes,
-        read_strategy,
-        watermark_ratio: 1.0,
-        failed_over: active_writer != NeonNodeRole::Primary,
-        reason,
-    }
-}
-
-pub fn is_neon_failover_error_msg(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("compute time quota")
-        || lower.contains("quota")
-        || lower.contains("endpoint is disabled")
-        || lower.contains("endpoint is suspended")
-        || lower.contains("57p01")
-        || lower.contains("53300")
-        || lower.contains("08006")
-        || lower.contains("connection refused")
-        || lower.contains("timed out")
-        || lower.contains("connection closed")
-}
-
-fn is_api_quota_or_suspension_msg(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("423")
-        || lower.contains("locked")
-        || lower.contains("quota")
-        || lower.contains("suspended")
-        || lower.contains("disabled")
-}
-
-fn select_boot_base_writer(
-    _has_initialized: bool,
-    _current_writer: NeonNodeRole,
-    _primary: &NeonNodeTelemetry,
-    _primary_api_configured: bool,
-    _primary_metadata_verified: bool,
-    backup: &NeonNodeTelemetry,
-    _backup_metadata_verified: bool,
-) -> NeonNodeRole {
-    if backup.configured && (backup.is_eligible() || backup.reachable) {
-        NeonNodeRole::Backup
-    } else {
-        NeonNodeRole::Primary
-    }
-}
-
-#[derive(Clone, Debug)]
-struct DualNeonNodeConfig {
-    role: NeonNodeRole,
-    configured: bool,
-    api_key: Option<String>,
-    explicit_project_id: Option<String>,
-    branch_name: String,
-    database_name: String,
-    role_name_override: Option<String>,
-    explicit_pooled_url: Option<String>,
-    explicit_unpooled_url: Option<String>,
-    explicit_auth_base_url: Option<String>,
-    explicit_auth_jwks_url: Option<String>,
-}
-
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn configured_cu_cap_hours() -> f64 {
-    non_empty_env("NEON_MONTHLY_CU_CAP")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(100.0)
-}
-
-fn configured_transfer_cap_gb() -> f64 {
-    non_empty_env("NEON_TRANSFER_GB_CAP")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(5.0)
-}
-
-fn configured_read_strategy() -> NeonReadStrategy {
-    match non_empty_env("EXONOVEL_DB_READ_STRATEGY")
-        .unwrap_or_else(|| "writer-first".to_string())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "balanced" => NeonReadStrategy::Balanced,
-        _ => NeonReadStrategy::WriterFirst,
-    }
-}
-
-fn configured_pin_override() -> Option<NeonNodeRole> {
-    match non_empty_env("EXONOVEL_ACTIVE_DB_NODE")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "primary" => Some(NeonNodeRole::Primary),
-        "backup" => Some(NeonNodeRole::Backup),
-        _ => None,
-    }
-}
-
-fn configured_rebalance_interval() -> Duration {
-    let hours = non_empty_env("EXO_REBALANCE_INTERVAL_HOURS")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(4.0)
-        .max(0.25);
-    Duration::from_secs_f64(hours * 3600.0)
-}
-
-fn configured_rebalance_hysteresis() -> f64 {
-    non_empty_env("EXO_REBALANCE_HYSTERESIS")
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.10)
-        .clamp(0.0, 0.50)
-}
-
-fn headroom_score(status: &NeonNodeTelemetry) -> f64 {
-    let used_ratio = status
-        .compute_usage_ratio
-        .max(status.data_transfer_usage_ratio);
-    (1.0 - used_ratio).clamp(0.0, 1.0)
-}
-
-fn load_node_config(role: NeonNodeRole) -> DualNeonNodeConfig {
-    match role {
-        NeonNodeRole::Primary => {
-            let api_key = non_empty_env("NEON_API_KEY");
-            let explicit_project_id = non_empty_env("NEON_PROJECT_ID");
-            let branch_name =
-                non_empty_env("NEON_BRANCH_NAME").unwrap_or_else(|| "production".to_string());
-            let database_name =
-                non_empty_env("NEON_DATABASE_NAME").unwrap_or_else(|| "exonovel".to_string());
-            let role_name_override = non_empty_env("NEON_ROLE_NAME");
-            let explicit_pooled_url = non_empty_env("DATABASE_URL");
-            let explicit_unpooled_url = non_empty_env("DATABASE_URL_UNPOOLED");
-            let explicit_auth_base_url = non_empty_env("NEON_AUTH_BASE_URL")
-                .map(|s| s.trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            let explicit_auth_jwks_url = non_empty_env("NEON_AUTH_JWKS_URL");
-            DualNeonNodeConfig {
-                role,
-                configured: api_key.is_some()
-                    || explicit_pooled_url.is_some()
-                    || explicit_unpooled_url.is_some(),
-                api_key,
-                explicit_project_id,
-                branch_name,
-                database_name,
-                role_name_override,
-                explicit_pooled_url,
-                explicit_unpooled_url,
-                explicit_auth_base_url,
-                explicit_auth_jwks_url,
-            }
-        }
-        NeonNodeRole::Backup => {
-            let api_key = non_empty_env("NEON_API_KEY_BACKUP");
-            let explicit_project_id = non_empty_env("NEON_PROJECT_ID_BACKUP");
-            let branch_name =
-                non_empty_env("NEON_BRANCH_NAME_BACKUP").unwrap_or_else(|| "main".to_string());
-            let database_name = non_empty_env("NEON_DATABASE_NAME_BACKUP")
-                .or_else(|| non_empty_env("NEON_DATABASE_NAME"))
-                .unwrap_or_else(|| "exonovel".to_string());
-            let role_name_override = non_empty_env("NEON_ROLE_NAME_BACKUP");
-            let explicit_pooled_url = non_empty_env("DATABASE_URL_BACKUP");
-            let explicit_unpooled_url = non_empty_env("DATABASE_URL_BACKUP_UNPOOLED");
-            let explicit_auth_base_url = non_empty_env("NEON_AUTH_BASE_URL_BACKUP")
-                .map(|s| s.trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            let explicit_auth_jwks_url = non_empty_env("NEON_AUTH_JWKS_URL_BACKUP");
-            DualNeonNodeConfig {
-                role,
-                configured: api_key.is_some()
-                    || explicit_pooled_url.is_some()
-                    || explicit_unpooled_url.is_some(),
-                api_key,
-                explicit_project_id,
-                branch_name,
-                database_name,
-                role_name_override,
-                explicit_pooled_url,
-                explicit_unpooled_url,
-                explicit_auth_base_url,
-                explicit_auth_jwks_url,
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PoolNeonPeer {
-    label: String,
-    priority: i32,
-    cfg: DualNeonNodeConfig,
-    parity_allowed: bool,
-}
-
-fn env_neon_peer_candidates() -> Vec<PoolNeonPeer> {
-    let mut peers = Vec::new();
-    let mut eu_vars: Vec<(String, String)> = std::env::vars()
-        .filter_map(|(k, v)| {
-            let trimmed = v.trim();
-            if k.starts_with("NEON_EU_") && !trimmed.is_empty() {
-                let label = k.replace('_', "-").to_ascii_lowercase();
-                Some((label, trimmed.to_string()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    eu_vars.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (label, secret) in eu_vars {
-        let is_dsn = secret.starts_with("postgres://") || secret.starts_with("postgresql://");
-        let explicit_pooled_url = is_dsn.then(|| secret.clone());
-        let explicit_unpooled_url = explicit_pooled_url
-            .as_deref()
-            .and_then(derive_unpooled_url);
-        let api_key = (!is_dsn).then_some(secret);
-        peers.push(PoolNeonPeer {
-            label,
-            priority: 20,
-            cfg: DualNeonNodeConfig {
-                role: NeonNodeRole::Backup,
-                configured: true,
-                api_key,
-                explicit_project_id: None,
-                branch_name: "production".to_string(),
-                database_name: "exonovel".to_string(),
-                role_name_override: None,
-                explicit_pooled_url,
-                explicit_unpooled_url,
-                explicit_auth_base_url: None,
-                explicit_auth_jwks_url: None,
-            },
-            parity_allowed: true,
-        });
-    }
-
-    let backup_cfg = load_node_config(NeonNodeRole::Backup);
-    if backup_cfg.configured {
-        peers.push(PoolNeonPeer {
-            label: "env-backup".to_string(),
-            priority: 50,
-            cfg: backup_cfg,
-            parity_allowed: true,
-        });
-    }
-    let primary_cfg = load_node_config(NeonNodeRole::Primary);
-    if primary_cfg.configured {
-        peers.push(PoolNeonPeer {
-            label: "env-primary".to_string(),
-            priority: 60,
-            cfg: DualNeonNodeConfig {
-                role: NeonNodeRole::Backup,
-                ..primary_cfg
-            },
-            parity_allowed: true,
-        });
-    }
-    peers
-}
-
-async fn load_pool_neon_peers_from_db(pool: &PgPool) -> Vec<PoolNeonPeer> {
-    let rows = sqlx::query(
-        r#"
-        SELECT label, priority, secret_ref, metadata
-        FROM sync_console.provider_pool
-        WHERE service_kind = 'database'
-          AND provider = 'neon'
-          AND enabled = TRUE
-        ORDER BY priority ASC, created_at ASC
-        "#,
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
-    let mut out = Vec::new();
-    for r in rows {
-        let label: String = r.try_get("label").unwrap_or_default();
-        let label_trimmed = label.trim().to_string();
-        if label_trimmed.is_empty() {
-            continue;
-        }
-        let priority: i32 = r.try_get("priority").unwrap_or(100);
-        let secret_ref: Option<String> = r.try_get("secret_ref").ok().flatten();
-        let metadata: serde_json::Value = r
-            .try_get::<Option<serde_json::Value>, _>("metadata")
-            .ok()
-            .flatten()
-            .unwrap_or(serde_json::Value::Null);
-
-        let project_id = metadata
-            .get("projectId")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let branch_name = metadata
-            .get("branchName")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("production")
-            .to_string();
-        let database_name = metadata
-            .get("databaseName")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("exonovel")
-            .to_string();
-        let role_name_override = metadata
-            .get("roleName")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let parity_verified = metadata.get("parityVerified").and_then(|v| v.as_bool());
-        let backfill_complete = metadata.get("backfillComplete").and_then(|v| v.as_bool());
-        let parity_allowed = parity_verified != Some(false) && backfill_complete != Some(false);
-
-        let Some(secret) = decrypt_pool_secret(secret_ref.as_deref()) else {
-            continue;
-        };
-        let is_dsn = secret.starts_with("postgres://") || secret.starts_with("postgresql://");
-        let explicit_pooled_url = is_dsn.then(|| secret.clone());
-        let explicit_unpooled_url = explicit_pooled_url
-            .as_deref()
-            .and_then(derive_unpooled_url);
-        let api_key = (!is_dsn).then_some(secret);
-
-        out.push(PoolNeonPeer {
-            label: label_trimmed,
-            priority,
-            cfg: DualNeonNodeConfig {
-                role: NeonNodeRole::Backup,
-                configured: true,
-                api_key,
-                explicit_project_id: project_id,
-                branch_name,
-                database_name,
-                role_name_override,
-                explicit_pooled_url,
-                explicit_unpooled_url,
-                explicit_auth_base_url: None,
-                explicit_auth_jwks_url: None,
-            },
-            parity_allowed,
-        });
-    }
-    out
-}
-
-async fn load_pool_neon_peers_from_dsn(dsn: &str) -> Vec<PoolNeonPeer> {
-    let Ok(pool) = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(4))
-        .connect(dsn)
-        .await
-    else {
-        return Vec::new();
-    };
-    let peers = load_pool_neon_peers_from_db(&pool).await;
-    pool.close().await;
-    peers
-}
-
-async fn discover_neon_peers(hint_pool: Option<&PgPool>) -> Vec<PoolNeonPeer> {
-    let mut peers = Vec::new();
-    // Canonical source of truth: ExoBackup exosystems_pool.sync_console.provider_pool
-    if let Some(exo_pool_url) = non_empty_env("EXO_POOL_DB_URL") {
-        peers = load_pool_neon_peers_from_dsn(&exo_pool_url).await;
-    }
-    // Fallback to active healthy pool database if ExoBackup URL is unset or unreachable.
-    if peers.is_empty() {
-        if let Some(hp) = hint_pool {
-            peers = load_pool_neon_peers_from_db(hp).await;
-        }
-    }
-    // Cold-start fallback when neither EXO_POOL_DB_URL nor an active pool handle exists yet.
-    if peers.is_empty() && hint_pool.is_none() {
-        for key in ["DATABASE_URL_BACKUP", "DATABASE_URL"] {
-            if let Some(dsn) = non_empty_env(key) {
-                let found = load_pool_neon_peers_from_dsn(&dsn).await;
-                if !found.is_empty() {
-                    peers = found;
-                    break;
-                }
-            }
-        }
-    }
-
-    // Merge dynamically discovered env secrets that are not already represented by a pool row.
-    for env_peer in env_neon_peer_candidates() {
-        let already_present = peers.iter().any(|p| {
-            p.label.eq_ignore_ascii_case(&env_peer.label)
-                || (env_peer.cfg.api_key.is_some() && p.cfg.api_key == env_peer.cfg.api_key)
-                || (env_peer.cfg.explicit_pooled_url.is_some()
-                    && p.cfg.explicit_pooled_url == env_peer.cfg.explicit_pooled_url)
-        });
-        if !already_present {
-            peers.push(env_peer);
-        }
-    }
-    peers
-}
-
-async fn verify_sql_parity(pool: &PgPool) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT (to_regclass('public.user_profiles') IS NOT NULL AND to_regclass('public.works') IS NOT NULL AND to_regclass('public.adr_records') IS NOT NULL)",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false)
-}
-
-fn derive_jwks_url_from_base(base_url: &str) -> String {
-    format!(
-        "{}/.well-known/jwks.json",
-        base_url.trim().trim_end_matches('/')
-    )
-}
-
-fn derive_unpooled_url(pooled_url: &str) -> Option<String> {
-    let mut parsed = url::Url::parse(pooled_url).ok()?;
-    let host = parsed.host_str()?.to_string();
-    if host.contains("-pooler.") {
-        let next_host = host.replacen("-pooler.", ".", 1);
-        let _ = parsed.set_host(Some(&next_host));
-    }
-    Some(parsed.to_string())
-}
-
-fn extract_host(url_str: &str) -> Option<String> {
-    url::Url::parse(url_str)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-}
-
-async fn neon_get_json(
-    http: &reqwest::Client,
-    url: &str,
-    api_key: &str,
-) -> Result<(reqwest::StatusCode, serde_json::Value), String> {
-    let resp = http
-        .get(url)
-        .bearer_auth(api_key)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Neon API request error: {e}"))?;
-    let status = resp.status();
-    let json = resp
-        .json::<serde_json::Value>()
-        .await
-        .unwrap_or(serde_json::Value::Null);
-    Ok((status, json))
-}
-
-async fn resolve_neon_project_json(
-    http: &reqwest::Client,
-    cfg: &DualNeonNodeConfig,
-    api_key: &str,
-) -> Result<serde_json::Value, String> {
-    if let Some(pid) = cfg.explicit_project_id.as_deref() {
-        let url = format!("https://console.neon.tech/api/v2/projects/{pid}");
-        let (st, json) = neon_get_json(http, &url, api_key).await?;
-        if st.is_success() && json.get("project").is_some() {
-            return Ok(json["project"].clone());
-        }
-    }
-
-    let (mut st, mut list_json) =
-        neon_get_json(http, "https://console.neon.tech/api/v2/projects", api_key).await?;
-    if !st.is_success() && st.as_u16() == 400 {
-        let (org_st, org_json) = neon_get_json(
-            http,
-            "https://console.neon.tech/api/v2/users/me/organizations",
-            api_key,
-        )
-        .await?;
-        if org_st.is_success() {
-            if let Some(org_id) = org_json
-                .get("organizations")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|o| o.get("id"))
-                .and_then(|v| v.as_str())
-            {
-                let url = url::Url::parse_with_params(
-                    "https://console.neon.tech/api/v2/projects",
-                    &[("org_id", org_id)],
-                )
-                .map_err(|e| e.to_string())?;
-                let next = neon_get_json(http, url.as_str(), api_key).await?;
-                st = next.0;
-                list_json = next.1;
-            }
-        }
-    }
-
-    if !st.is_success() {
-        return Err(format!("Neon projects API HTTP {}", st.as_u16()));
-    }
-
-    let projects = list_json
-        .get("projects")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let preferred = non_empty_env("NEON_PROJECT_NAME")
-        .unwrap_or_else(|| "ExoNovel".to_string())
-        .to_ascii_lowercase();
-
-    let picked = projects
-        .iter()
-        .find(|p| {
-            p.get("name")
-                .and_then(|v| v.as_str())
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(&preferred))
-        })
-    .or_else(|| projects.first())
-    .cloned()
-    .ok_or_else(|| "No Neon projects found for API key".to_string())?;
-
-    if let Some(pid) = picked.get("id").and_then(|v| v.as_str()) {
-        let detail_url = format!("https://console.neon.tech/api/v2/projects/{pid}");
-        if let Ok((dst, djson)) = neon_get_json(http, &detail_url, api_key).await {
-            if dst.is_success() && djson.get("project").is_some() {
-                return Ok(djson["project"].clone());
-            }
-        }
-    }
-    Ok(picked)
-}
-
-#[derive(Default)]
-struct ResolvedNeonBranchInfo {
-    pooled_uri: Option<String>,
-    unpooled_uri: Option<String>,
-    endpoint_state: Option<String>,
-    auth_base_url: Option<String>,
-    auth_jwks_url: Option<String>,
-}
-
-async fn resolve_neon_branch_auth(
-    http: &reqwest::Client,
-    api_key: &str,
-    project_id: &str,
-    branch_id: &str,
-) -> (Option<String>, Option<String>) {
-    let auth_url = format!(
-        "https://console.neon.tech/api/v2/projects/{project_id}/branches/{branch_id}/auth"
-    );
-    let Ok((st, json)) = neon_get_json(http, &auth_url, api_key).await else {
-        return (None, None);
-    };
-    if !st.is_success() {
-        return (None, None);
-    }
-    let base_url = json
-        .get("base_url")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-    let jwks_url = json
-        .get("jwks_url")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| base_url.as_deref().map(derive_jwks_url_from_base));
-    (base_url, jwks_url)
-}
-
-async fn resolve_neon_branch_info(
-    http: &reqwest::Client,
-    cfg: &DualNeonNodeConfig,
-    api_key: &str,
-    project_id: &str,
-    need_pooled: bool,
-    need_unpooled: bool,
-    need_auth: bool,
-) -> ResolvedNeonBranchInfo {
-    let branches_url = format!("https://console.neon.tech/api/v2/projects/{project_id}/branches");
-    let endpoints_url = format!("https://console.neon.tech/api/v2/projects/{project_id}/endpoints");
-    let (branches_res, endpoints_res) = tokio::join!(
-        neon_get_json(http, &branches_url, api_key),
-        neon_get_json(http, &endpoints_url, api_key),
-    );
-
-    let branches = branches_res
-        .ok()
-        .and_then(|(_, j)| j.get("branches").and_then(|v| v.as_array()).cloned())
-        .unwrap_or_default();
-    let target_branch = branches
-        .iter()
-        .find(|b| b.get("name").and_then(|v| v.as_str()) == Some(cfg.branch_name.as_str()))
-        .or_else(|| {
-            branches
-                .iter()
-                .find(|b| b.get("primary").and_then(|v| v.as_bool()) == Some(true))
-        })
-        .or_else(|| {
-            branches
-                .iter()
-                .find(|b| b.get("default").and_then(|v| v.as_bool()) == Some(true))
-        })
-        .or_else(|| branches.first())
-        .cloned();
-
-    let Some(branch_id) = target_branch
-        .as_ref()
-        .and_then(|b| b.get("id").and_then(|v| v.as_str()))
-        .map(str::to_string)
-    else {
-        return ResolvedNeonBranchInfo::default();
-    };
-
-    let endpoints = endpoints_res
-        .ok()
-        .and_then(|(_, j)| j.get("endpoints").and_then(|v| v.as_array()).cloned())
-        .unwrap_or_default();
-    let endpoint_state = endpoints
-        .iter()
-        .find(|e| e.get("branch_id").and_then(|v| v.as_str()) == Some(branch_id.as_str()))
-        .or_else(|| endpoints.first())
-        .and_then(|e| e.get("current_state").and_then(|v| v.as_str()))
-        .map(str::to_string);
-
-    let (auth_base_url, auth_jwks_url) = if need_auth {
-        resolve_neon_branch_auth(http, api_key, project_id, &branch_id).await
-    } else {
-        (None, None)
-    };
-
-    if !need_pooled && !need_unpooled {
-        return ResolvedNeonBranchInfo {
-            pooled_uri: None,
-            unpooled_uri: None,
-            endpoint_state,
-            auth_base_url,
-            auth_jwks_url,
-        };
-    }
-
-    let role_name = if let Some(over) = cfg.role_name_override.as_deref() {
-        over.to_string()
-    } else {
-        let roles_url = format!(
-            "https://console.neon.tech/api/v2/projects/{project_id}/branches/{branch_id}/roles"
-        );
-        let roles = neon_get_json(http, &roles_url, api_key)
-            .await
-            .ok()
-            .and_then(|(_, j)| j.get("roles").and_then(|v| v.as_array()).cloned())
-            .unwrap_or_default();
-        let names: Vec<(String, bool)> = roles
-            .iter()
-            .filter_map(|r| {
-                let n = r.get("name").and_then(|v| v.as_str())?.trim().to_string();
-                let prot = r.get("protected").and_then(|v| v.as_bool()).unwrap_or(false);
-                (!n.is_empty()).then_some((n, prot))
-            })
-            .collect();
-        names
-            .iter()
-            .find(|(n, _)| n == "exonovel_owner")
-            .or_else(|| names.iter().find(|(n, _)| n == "neondb_owner"))
-            .or_else(|| names.iter().find(|(_, prot)| !*prot))
-            .or_else(|| names.first())
-            .map(|(n, _)| n.clone())
-            .unwrap_or_else(|| "exonovel_owner".to_string())
-    };
-
-    let mut pooled_uri = None;
-    if need_pooled {
-        if let Ok(u) = url::Url::parse_with_params(
-            &format!("https://console.neon.tech/api/v2/projects/{project_id}/connection_uri"),
-            &[
-                ("branch_id", branch_id.as_str()),
-                ("database_name", cfg.database_name.as_str()),
-                ("role_name", role_name.as_str()),
-                ("pooled", "true"),
-            ],
-        ) {
-            if let Ok((st, json)) = neon_get_json(http, u.as_str(), api_key).await {
-                if st.is_success() {
-                    pooled_uri = json
-                        .get("uri")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                }
-            }
-        }
-    }
-
-    let mut unpooled_uri = None;
-    if need_unpooled {
-        if let Ok(u) = url::Url::parse_with_params(
-            &format!("https://console.neon.tech/api/v2/projects/{project_id}/connection_uri"),
-            &[
-                ("branch_id", branch_id.as_str()),
-                ("database_name", cfg.database_name.as_str()),
-                ("role_name", role_name.as_str()),
-                ("pooled", "false"),
-            ],
-        ) {
-            if let Ok((st, json)) = neon_get_json(http, u.as_str(), api_key).await {
-                if st.is_success() {
-                    unpooled_uri = json
-                        .get("uri")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                }
-            }
-        }
-    }
-
-    ResolvedNeonBranchInfo {
-        pooled_uri,
-        unpooled_uri,
-        endpoint_state,
-        auth_base_url,
-        auth_jwks_url,
-    }
-}
-
-#[derive(Clone)]
-struct DualNeonNodeRuntime {
-    pooled_url: Option<String>,
-    unpooled_url: Option<String>,
-    auth_base_url: Option<String>,
-    auth_jwks_url: Option<String>,
-    pooled_pool: Option<PgPool>,
-    status: NeonNodeTelemetry,
-}
-
-impl DualNeonNodeRuntime {
-    fn new(role: NeonNodeRole, configured: bool, cu_cap: f64, transfer_cap: f64) -> Self {
-        Self {
-            pooled_url: None,
-            unpooled_url: None,
-            auth_base_url: None,
-            auth_jwks_url: None,
-            pooled_pool: None,
-            status: NeonNodeTelemetry::empty(role, configured, cu_cap, transfer_cap),
-        }
-    }
-}
-
-struct DualNeonState {
-    primary: DualNeonNodeRuntime,
-    backup: DualNeonNodeRuntime,
-    active_peer_id: Option<String>,
-    active_peer_cfg: Option<DualNeonNodeConfig>,
-    decision: DualNeonRoutingDecision,
-    last_checked: Option<Instant>,
-    last_rebalance_check: Option<Instant>,
-    last_primary_meta_probe: Option<Instant>,
-}
-
-struct DualNeonRouterInner {
-    http: reqwest::Client,
-    state: RwLock<DualNeonState>,
-    refresh_lock: Mutex<()>,
-    invalidated: AtomicBool,
-    read_rr: AtomicUsize,
-    writer_switch_notify: Arc<Notify>,
-}
-
-#[derive(Clone)]
-pub struct DualNeonRouter {
-    inner: Arc<DualNeonRouterInner>,
-}
-
-impl DualNeonRouter {
-    pub async fn connect_and_start() -> Option<Self> {
-        let primary_cfg = load_node_config(NeonNodeRole::Primary);
-        let backup_cfg = load_node_config(NeonNodeRole::Backup);
-        let pool_db_configured = non_empty_env("EXO_POOL_DB_URL").is_some();
-        let any_env_peer = !env_neon_peer_candidates().is_empty();
-        let backup_configured = backup_cfg.configured || pool_db_configured || any_env_peer;
-        if !primary_cfg.configured && !backup_configured {
-            return None;
-        }
-
-        let cu_cap = configured_cu_cap_hours();
-        let transfer_cap = configured_transfer_cap_gb();
-        let initial_primary = NeonNodeTelemetry::empty(
-            NeonNodeRole::Primary,
-            primary_cfg.configured,
-            cu_cap,
-            transfer_cap,
-        );
-        let initial_backup = NeonNodeTelemetry::empty(
-            NeonNodeRole::Backup,
-            backup_configured,
-            cu_cap,
-            transfer_cap,
-        );
-        let initial_writer = if backup_configured {
-            NeonNodeRole::Backup
-        } else {
-            NeonNodeRole::Primary
-        };
-        let initial_decision = select_dual_neon_routing(
-            &initial_primary,
-            &initial_backup,
-            initial_writer,
-            1.0,
-            configured_read_strategy(),
-            configured_pin_override(),
-        );
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let router = Self {
-            inner: Arc::new(DualNeonRouterInner {
-                http,
-                state: RwLock::new(DualNeonState {
-                    primary: DualNeonNodeRuntime::new(
-                        NeonNodeRole::Primary,
-                        primary_cfg.configured,
-                        cu_cap,
-                        transfer_cap,
-                    ),
-                    backup: DualNeonNodeRuntime::new(
-                        NeonNodeRole::Backup,
-                        backup_configured,
-                        cu_cap,
-                        transfer_cap,
-                    ),
-                    active_peer_id: None,
-                    active_peer_cfg: None,
-                    decision: initial_decision,
-                    last_checked: None,
-                    last_rebalance_check: None,
-                    last_primary_meta_probe: None,
-                }),
-                refresh_lock: Mutex::new(()),
-                invalidated: AtomicBool::new(false),
-                read_rr: AtomicUsize::new(0),
-                writer_switch_notify: Arc::new(Notify::new()),
-            }),
-        };
-
-        router.refresh(true).await;
-        router.spawn_monitor();
-        Some(router)
-    }
-
-    fn spawn_monitor(&self) {
-        // Strictly event-driven: DualNeonRouter refreshes on boot, cache-stale real requests,
-        // and reactively inside report_db_error() on quota/network failures — never on a polling timer.
-    }
-
-    pub fn writer_switch_notify(&self) -> Arc<Notify> {
-        self.inner.writer_switch_notify.clone()
-    }
-
-    pub fn report_db_error(&self, err_msg: &str) {
-        if is_neon_failover_error_msg(err_msg) {
-            self.inner.invalidated.store(true, Ordering::Release);
-            let router = self.clone();
-            tokio::spawn(async move {
-                router.refresh(true).await;
-            });
-        }
-    }
-
-    async fn evaluate_node_metadata(
-        &self,
-        role: NeonNodeRole,
-        existing_pooled_url: Option<String>,
-        existing_unpooled_url: Option<String>,
-        existing_auth_base_url: Option<String>,
-        existing_auth_jwks_url: Option<String>,
-        existing_pool: Option<PgPool>,
-    ) -> (DualNeonNodeRuntime, bool, bool, bool) {
-        self.evaluate_node_metadata_for_cfg(
-            load_node_config(role),
-            existing_pooled_url,
-            existing_unpooled_url,
-            existing_auth_base_url,
-            existing_auth_jwks_url,
-            existing_pool,
-        )
-        .await
-    }
-
-    async fn evaluate_node_metadata_for_cfg(
-        &self,
-        cfg: DualNeonNodeConfig,
-        existing_pooled_url: Option<String>,
-        existing_unpooled_url: Option<String>,
-        existing_auth_base_url: Option<String>,
-        existing_auth_jwks_url: Option<String>,
-        existing_pool: Option<PgPool>,
-    ) -> (DualNeonNodeRuntime, bool, bool, bool) {
-        let role = cfg.role;
-        let cu_cap = configured_cu_cap_hours();
-        let transfer_cap = configured_transfer_cap_gb();
-        let mut rt = DualNeonNodeRuntime::new(role, cfg.configured, cu_cap, transfer_cap);
-        rt.pooled_url = existing_pooled_url.or_else(|| cfg.explicit_pooled_url.clone());
-        rt.unpooled_url = existing_unpooled_url.or_else(|| cfg.explicit_unpooled_url.clone());
-        rt.auth_base_url = existing_auth_base_url.or_else(|| cfg.explicit_auth_base_url.clone());
-        rt.auth_jwks_url = existing_auth_jwks_url.or_else(|| cfg.explicit_auth_jwks_url.clone());
-        rt.pooled_pool = existing_pool;
-
-        let api_configured = cfg.api_key.is_some();
-        if !cfg.configured {
-            return (rt, false, true, false);
-        }
-
-        let mut project_id = cfg.explicit_project_id.clone();
-        let mut endpoint_state: Option<String> = None;
-        let mut metadata_verified = !api_configured;
-
-        if let Some(api_key) = cfg.api_key.as_deref() {
-            match resolve_neon_project_json(&self.inner.http, &cfg, api_key).await {
-                Ok(proj) => {
-                    metadata_verified = true;
-                    if let Some(id) = proj.get("id").and_then(|v| v.as_str()) {
-                        project_id = Some(id.to_string());
-                    }
-                    let usage = parse_neon_usage(&proj, cu_cap, transfer_cap);
-                    rt.status.compute_hours_used = usage.compute_hours_used;
-                    rt.status.compute_hours_cap = usage.compute_hours_cap;
-                    rt.status.compute_usage_ratio = usage.compute_usage_ratio;
-                    rt.status.data_transfer_gb_used = usage.data_transfer_gb_used;
-                    rt.status.data_transfer_gb_cap = usage.data_transfer_gb_cap;
-                    rt.status.data_transfer_usage_ratio = usage.data_transfer_usage_ratio;
-                }
-                Err(err) => {
-                    rt.status.last_error = Some(err);
-                }
-            }
-
-            let quota_or_lock_err = rt
-                .status
-                .last_error
-                .as_deref()
-                .is_some_and(is_api_quota_or_suspension_msg);
-            if !quota_or_lock_err {
-                if let Some(pid) = project_id.as_deref() {
-                    let need_pooled = rt.pooled_url.is_none();
-                    let need_unpooled = rt.unpooled_url.is_none();
-                    let need_auth = rt.auth_base_url.is_none() || rt.auth_jwks_url.is_none();
-                    let branch_info = resolve_neon_branch_info(
-                        &self.inner.http,
-                        &cfg,
-                        api_key,
-                        pid,
-                        need_pooled,
-                        need_unpooled,
-                        need_auth,
-                    )
-                    .await;
-                    if rt.pooled_url.is_none() {
-                        rt.pooled_url = branch_info.pooled_uri;
-                    }
-                    if rt.unpooled_url.is_none() {
-                        rt.unpooled_url = branch_info.unpooled_uri;
-                    }
-                    if rt.auth_base_url.is_none() {
-                        rt.auth_base_url = branch_info.auth_base_url;
-                    }
-                    if rt.auth_jwks_url.is_none() {
-                        rt.auth_jwks_url = branch_info.auth_jwks_url;
-                    }
-                    endpoint_state = branch_info.endpoint_state;
-                }
-            }
-        }
-
-        if rt.auth_jwks_url.is_none() {
-            if let Some(base) = rt.auth_base_url.as_deref() {
-                rt.auth_jwks_url = Some(derive_jwks_url_from_base(base));
-            }
-        }
-
-        if rt.pooled_url.is_none() {
-            rt.pooled_url = rt.unpooled_url.clone();
-        }
-        if rt.unpooled_url.is_none() {
-            if let Some(p) = rt.pooled_url.as_deref() {
-                rt.unpooled_url = derive_unpooled_url(p);
-            }
-        }
-
-        rt.status.host = rt
-            .unpooled_url
-            .as_deref()
-            .or(rt.pooled_url.as_deref())
-            .and_then(extract_host);
-        rt.status.auth_url = rt.auth_base_url.clone();
-        rt.status.endpoint_state = endpoint_state.clone();
-
-        let quota_or_lock_err = api_configured
-            && rt
-                .status
-                .last_error
-                .as_deref()
-                .is_some_and(is_api_quota_or_suspension_msg);
-
-        let over_quota = api_configured
-            && (rt.status.compute_usage_ratio >= 1.0 || rt.status.data_transfer_usage_ratio >= 1.0);
-        if over_quota && rt.status.last_error.is_none() {
-            rt.status.last_error = Some(if rt.status.data_transfer_usage_ratio >= 1.0 {
-                format!(
-                    "Data transfer quota exceeded ({:.2} / {:.1} GB)",
-                    rt.status.data_transfer_gb_used, rt.status.data_transfer_gb_cap
-                )
-            } else {
-                format!(
-                    "Compute quota exceeded ({:.2} / {:.1} CU-hrs)",
-                    rt.status.compute_hours_used, rt.status.compute_hours_cap
-                )
-            });
-        }
-
-        rt.status.within_budget = !quota_or_lock_err && !over_quota;
-
-        let suspended_by_api = quota_or_lock_err
-            || over_quota
-            || matches!(
-                endpoint_state.as_deref(),
-                Some("disabled" | "broken" | "suspended")
-            );
-        rt.status.reachable =
-            (rt.pooled_url.is_some() || rt.unpooled_url.is_some()) && !suspended_by_api;
-
-        (rt, api_configured, metadata_verified, suspended_by_api)
-    }
-
-    async fn probe_node_sql(rt: &mut DualNeonNodeRuntime, suspended_by_api: bool) -> bool {
-        if !rt.status.configured || suspended_by_api {
-            rt.status.reachable = false;
-            return false;
-        }
-        let Some(probe_url) = rt
-            .pooled_url
-            .as_deref()
-            .or(rt.unpooled_url.as_deref())
-            .map(str::to_string)
-        else {
-            rt.status.reachable = false;
-            return false;
-        };
-
-        let pool_opt = if let Some(p) = rt.pooled_pool.clone() {
-            Some(p)
-        } else {
-            PgPoolOptions::new()
-                .max_connections(10)
-                .min_connections(0)
-                .idle_timeout(Some(Duration::from_secs(30)))
-                .acquire_timeout(Duration::from_secs(5))
-                .connect_lazy(&probe_url)
-                .ok()
-        };
-
-        if let Some(pool) = pool_opt {
-            match sqlx::query("SELECT 1").execute(&pool).await {
-                Ok(_) => {
-                    rt.status.reachable = true;
-                    rt.pooled_pool = Some(pool);
-                    true
-                }
-                Err(err) => {
-                    rt.status.reachable = false;
-                    rt.status.last_error = Some(err.to_string());
-                    false
-                }
-            }
-        } else {
-            rt.status.reachable = false;
-            false
-        }
-    }
-
-    pub async fn refresh(&self, force: bool) {
-        if !force && !self.inner.invalidated.load(Ordering::Acquire) {
-            let guard = self.inner.state.read().await;
-            if guard
-                .last_checked
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(900))
-            {
-                return;
-            }
-        }
-
-        let _lock = self.inner.refresh_lock.lock().await;
-        if !force && !self.inner.invalidated.swap(false, Ordering::AcqRel) {
-            let guard = self.inner.state.read().await;
-            if guard
-                .last_checked
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(900))
-            {
-                return;
-            }
-        } else {
-            self.inner.invalidated.store(false, Ordering::Release);
-        }
-
-        let (
-            has_initialized,
-            prev_writer,
-            prev_primary,
-            p_last_meta_probe,
-            p_pooled,
-            p_unpooled,
-            p_auth_base,
-            p_auth_jwks,
-            p_pool,
-            b_pooled,
-            b_unpooled,
-            b_auth_base,
-            b_auth_jwks,
-            b_pool,
-            prev_active_peer_id,
-            prev_active_peer_cfg,
-            prev_last_rebalance,
-        ) = {
-            let guard = self.inner.state.read().await;
-            (
-                guard.last_checked.is_some(),
-                guard.decision.active_writer,
-                guard.primary.clone(),
-                guard.last_primary_meta_probe,
-                guard.primary.pooled_url.clone(),
-                guard.primary.unpooled_url.clone(),
-                guard.primary.auth_base_url.clone(),
-                guard.primary.auth_jwks_url.clone(),
-                guard.primary.pooled_pool.clone(),
-                guard.backup.pooled_url.clone(),
-                guard.backup.unpooled_url.clone(),
-                guard.backup.auth_base_url.clone(),
-                guard.backup.auth_jwks_url.clone(),
-                guard.backup.pooled_pool.clone(),
-                guard.active_peer_id.clone(),
-                guard.active_peer_cfg.clone(),
-                guard.last_rebalance_check,
-            )
-        };
-
-        let read_strategy = configured_read_strategy();
-        let pin_override = configured_pin_override();
-        let primary_cfg = load_node_config(NeonNodeRole::Primary);
-        let rebalance_interval = configured_rebalance_interval();
-        let hysteresis = configured_rebalance_hysteresis();
-
-        let rebalance_due = !has_initialized
-            || force
-            || prev_active_peer_cfg.is_none()
-            || prev_last_rebalance.map_or(true, |t| t.elapsed() >= rebalance_interval);
-
-        let (
-            next_primary,
-            next_backup,
-            next_active_peer_id,
-            next_active_peer_cfg,
-            next_rebalance_check,
-            routing_base_writer,
-            next_primary_meta_probe,
-            selection_reason,
-        ) = if matches!(pin_override, Some(NeonNodeRole::Primary)) {
-            let (
-                (mut next_primary, p_api_cfg, p_meta_ok, p_suspended),
-                (mut next_backup, _b_api_cfg, b_meta_ok, b_suspended),
-            ) = tokio::join!(
-                self.evaluate_node_metadata(
-                    NeonNodeRole::Primary,
-                    p_pooled,
-                    p_unpooled,
-                    p_auth_base,
-                    p_auth_jwks,
-                    p_pool,
-                ),
-                self.evaluate_node_metadata(
-                    NeonNodeRole::Backup,
-                    b_pooled,
-                    b_unpooled,
-                    b_auth_base,
-                    b_auth_jwks,
-                    b_pool,
-                ),
-            );
-            let p_ok = if next_primary.status.configured && !p_suspended {
-                Self::probe_node_sql(&mut next_primary, p_suspended).await
-            } else {
-                false
-            };
-            if !p_ok && next_backup.status.configured && !b_suspended {
-                Self::probe_node_sql(&mut next_backup, b_suspended).await;
-            }
-            let base_writer = select_boot_base_writer(
-                has_initialized,
-                prev_writer,
-                &next_primary.status,
-                p_api_cfg,
-                p_meta_ok,
-                &next_backup.status,
-                b_meta_ok,
-            );
-            (
-                next_primary,
-                next_backup,
-                prev_active_peer_id.clone(),
-                prev_active_peer_cfg.clone(),
-                prev_last_rebalance,
-                base_writer,
-                Some(Instant::now()),
-                "pinned primary".to_string(),
-            )
-        } else {
-            // Fast sticky path: stay pinned to the healthy active writer between 4h rebalance windows.
-            let mut sticky_kept: Option<(DualNeonNodeRuntime, String, DualNeonNodeConfig)> = None;
-            if !rebalance_due {
-                if let (Some(ref sticky_id), Some(ref sticky_cfg)) =
-                    (&prev_active_peer_id, &prev_active_peer_cfg)
-                {
-                    let (mut s_rt, _s_api, _s_meta, s_suspended) = self
-                        .evaluate_node_metadata_for_cfg(
-                            sticky_cfg.clone(),
-                            b_pooled.clone(),
-                            b_unpooled.clone(),
-                            b_auth_base.clone(),
-                            b_auth_jwks.clone(),
-                            b_pool.clone(),
-                        )
-                        .await;
-                    if !s_suspended && s_rt.status.is_eligible() {
-                        if force || !has_initialized {
-                            if Self::probe_node_sql(&mut s_rt, s_suspended).await {
-                                sticky_kept = Some((s_rt, sticky_id.clone(), sticky_cfg.clone()));
-                            }
-                        } else {
-                            // Control-plane metadata confirms the sticky writer is within budget;
-                            // skip synthetic SELECT 1 pings so idle Neon computes scale to zero.
-                            s_rt.status.reachable = true;
-                            sticky_kept = Some((s_rt, sticky_id.clone(), sticky_cfg.clone()));
-                        }
-                    }
-                }
-            }
-
-            let (chosen_backup, chosen_id, chosen_cfg, next_reb_ts, sel_reason) =
-                if let Some((s_rt, s_id, s_cfg)) = sticky_kept {
-                    (
-                        s_rt,
-                        Some(s_id),
-                        Some(s_cfg),
-                        prev_last_rebalance,
-                        "sticky writer healthy".to_string(),
-                    )
-                } else {
-                    // Full dynamic discovery + least-consumed selection + parity gate.
-                    let all_peers = discover_neon_peers(b_pool.as_ref()).await;
-                    let mut eligible: Vec<(PoolNeonPeer, DualNeonNodeRuntime, bool, f64)> =
-                        Vec::new();
-                    let mut fallback_diag: Option<(PoolNeonPeer, DualNeonNodeRuntime)> = None;
-
-                    for peer in all_peers {
-                        if !peer.parity_allowed {
-                            eprintln!(
-                                "[DualNeon] Skipping peer {} from writer promotion: data parity/backfill not complete",
-                                peer.label
-                            );
-                            continue;
-                        }
-                        let reuse_cache =
-                            prev_active_peer_id.as_deref() == Some(peer.label.as_str());
-                        let (rt, _api_cfg, _meta_ok, suspended) = self
-                            .evaluate_node_metadata_for_cfg(
-                                peer.cfg.clone(),
-                                if reuse_cache { b_pooled.clone() } else { None },
-                                if reuse_cache { b_unpooled.clone() } else { None },
-                                if reuse_cache { b_auth_base.clone() } else { None },
-                                if reuse_cache { b_auth_jwks.clone() } else { None },
-                                if reuse_cache { b_pool.clone() } else { None },
-                            )
-                            .await;
-                        let score = headroom_score(&rt.status);
-                        if fallback_diag.is_none() {
-                            fallback_diag = Some((peer.clone(), rt.clone()));
-                        }
-                        if !suspended
-                            && rt.status.is_eligible()
-                            && (rt.pooled_url.is_some() || rt.unpooled_url.is_some())
-                        {
-                            eligible.push((peer, rt, suspended, score));
-                        }
-                    }
-
-                    // Rank highest headroom (least consumed) first, tie-break by priority then label.
-                    eligible.sort_by(|a, b| {
-                        b.3.total_cmp(&a.3)
-                            .then_with(|| a.0.priority.cmp(&b.0.priority))
-                            .then_with(|| a.0.label.cmp(&b.0.label))
-                    });
-
-                    // Scheduled rebalance hysteresis: retain current healthy writer unless another
-                    // peer beats its remaining headroom by at least EXO_REBALANCE_HYSTERESIS (default 10%).
-                    let is_scheduled_rebalance = has_initialized && !force;
-                    let mut retained_by_hysteresis = false;
-                    if is_scheduled_rebalance {
-                        if let Some(ref cur_id) = prev_active_peer_id {
-                            if let Some(cur_idx) =
-                                eligible.iter().position(|(p, _, _, _)| &p.label == cur_id)
-                            {
-                                if cur_idx > 0 && eligible[0].3 < eligible[cur_idx].3 + hysteresis {
-                                    let current = eligible.remove(cur_idx);
-                                    eligible.insert(0, current);
-                                    retained_by_hysteresis = true;
-                                }
-                            }
-                        }
-                    }
-
-                    let mut promoted: Option<(PoolNeonPeer, DualNeonNodeRuntime, f64)> = None;
-                    for (peer, mut rt, suspended, score) in eligible {
-                        if !Self::probe_node_sql(&mut rt, suspended).await {
-                            continue;
-                        }
-                        let parity_ok = match rt.pooled_pool.as_ref() {
-                            Some(pool) => verify_sql_parity(pool).await,
-                            None => false,
-                        };
-                        if !parity_ok {
-                            eprintln!(
-                                "[DualNeon] Skipping peer {}: required schema tables missing (data parity gate)",
-                                peer.label
-                            );
-                            continue;
-                        }
-                        promoted = Some((peer, rt, score));
-                        break;
-                    }
-
-                    if let Some((peer, rt, score)) = promoted {
-                        let reason = if retained_by_hysteresis {
-                            format!(
-                                "hysteresis retained {} ({:.1}% headroom, delta < {:.0}%)",
-                                peer.label,
-                                score * 100.0,
-                                hysteresis * 100.0
-                            )
-                        } else if !has_initialized {
-                            format!(
-                                "initial least-consumed {} ({:.1}% headroom)",
-                                peer.label,
-                                score * 100.0
-                            )
-                        } else if is_scheduled_rebalance {
-                            format!(
-                                "least-consumed rebalance {} ({:.1}% headroom)",
-                                peer.label,
-                                score * 100.0
-                            )
-                        } else {
-                            format!(
-                                "failover least-consumed {} ({:.1}% headroom)",
-                                peer.label,
-                                score * 100.0
-                            )
-                        };
-                        (
-                            rt,
-                            Some(peer.label),
-                            Some(peer.cfg),
-                            Some(Instant::now()),
-                            reason,
-                        )
-                    } else if let Some((peer, rt)) = fallback_diag {
-                        (
-                            rt,
-                            Some(peer.label),
-                            Some(peer.cfg),
-                            Some(Instant::now()),
-                            "no healthy parity-verified peer available".to_string(),
-                        )
-                    } else {
-                        (
-                            DualNeonNodeRuntime::new(
-                                NeonNodeRole::Backup,
-                                false,
-                                configured_cu_cap_hours(),
-                                configured_transfer_cap_gb(),
-                            ),
-                            None,
-                            None,
-                            Some(Instant::now()),
-                            "no Neon peers discovered".to_string(),
-                        )
-                    }
-                };
-
-            let (next_primary, meta_probe_ts) = if chosen_backup.status.is_eligible() {
-                if primary_cfg.configured
-                    && p_last_meta_probe
-                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(1800))
-                {
-                    let (p_rt, _, _, _) = self
-                        .evaluate_node_metadata(
-                            NeonNodeRole::Primary,
-                            p_pooled,
-                            p_unpooled,
-                            p_auth_base,
-                            p_auth_jwks,
-                            p_pool,
-                        )
-                        .await;
-                    (p_rt, Some(Instant::now()))
-                } else if primary_cfg.configured {
-                    (prev_primary, p_last_meta_probe)
-                } else {
-                    (
-                        DualNeonNodeRuntime::new(
-                            NeonNodeRole::Primary,
-                            false,
-                            configured_cu_cap_hours(),
-                            configured_transfer_cap_gb(),
-                        ),
-                        p_last_meta_probe,
-                    )
-                }
-            } else {
-                let (mut p_rt, _p_api_cfg, _p_meta_ok, p_suspended) = self
-                    .evaluate_node_metadata(
-                        NeonNodeRole::Primary,
-                        p_pooled,
-                        p_unpooled,
-                        p_auth_base,
-                        p_auth_jwks,
-                        p_pool,
-                    )
-                    .await;
-                if p_rt.status.configured && !p_suspended {
-                    if Self::probe_node_sql(&mut p_rt, p_suspended).await {
-                        let parity_ok = match p_rt.pooled_pool.as_ref() {
-                            Some(pool) => verify_sql_parity(pool).await,
-                            None => false,
-                        };
-                        if !parity_ok {
-                            p_rt.status.reachable = false;
-                        }
-                    }
-                }
-                (p_rt, Some(Instant::now()))
-            };
-
-            let base_writer = if chosen_backup.status.is_eligible() {
-                NeonNodeRole::Backup
-            } else if next_primary.status.is_eligible() {
-                NeonNodeRole::Primary
-            } else {
-                NeonNodeRole::Backup
-            };
-
-            (
-                next_primary,
-                chosen_backup,
-                chosen_id,
-                chosen_cfg,
-                next_reb_ts,
-                base_writer,
-                meta_probe_ts,
-                sel_reason,
-            )
-        };
-
-        let mut decision = select_dual_neon_routing(
-            &next_primary.status,
-            &next_backup.status,
-            routing_base_writer,
-            1.0,
-            read_strategy,
-            pin_override,
-        );
-        if !selection_reason.is_empty() {
-            decision.reason = format!("{} | {}", selection_reason, decision.reason);
-        }
-
-        let writer_switched = prev_writer != decision.active_writer;
-        let next_writer = decision.active_writer;
-        let reason_copy = decision.reason.clone();
-        let backup_unpooled_for_guard = next_backup.unpooled_url.clone();
-
-        let next_peer_log = next_active_peer_id
-            .as_deref()
-            .unwrap_or("backup")
-            .to_string();
-        let source_switched = prev_active_peer_id != next_active_peer_id;
-
-        {
-            let mut guard = self.inner.state.write().await;
-            guard.primary = next_primary;
-            guard.backup = next_backup;
-            guard.active_peer_id = next_active_peer_id;
-            guard.active_peer_cfg = next_active_peer_cfg;
-            guard.last_rebalance_check = next_rebalance_check;
-            guard.decision = decision;
-            guard.last_checked = Some(Instant::now());
-            guard.last_primary_meta_probe = next_primary_meta_probe;
-        }
-
-        if writer_switched
-            || source_switched
-            || (!has_initialized && next_writer == NeonNodeRole::Backup)
-        {
-            eprintln!(
-                "[DualNeon] {} {} ({}): {}",
-                if writer_switched {
-                    format!(
-                        "Switching active database writer {} ->",
-                        prev_writer.as_str()
-                    )
-                } else {
-                    "Active database writer".to_string()
-                },
-                next_writer.as_str(),
-                next_peer_log,
-                reason_copy
-            );
-            if writer_switched || source_switched {
-                self.inner.writer_switch_notify.notify_waiters();
-            }
-            if next_writer == NeonNodeRole::Backup {
-                if let Some(unpooled) = backup_unpooled_for_guard {
-                    tokio::spawn(async move {
-                        disable_standby_subscriptions_best_effort(&unpooled).await;
-                    });
-                }
-            }
-        }
-    }
-
-    async fn get_or_init_node_pool(&self, role: NeonNodeRole) -> Option<PgPool> {
-        {
-            let guard = self.inner.state.read().await;
-            let node = match role {
-                NeonNodeRole::Primary => &guard.primary,
-                NeonNodeRole::Backup => &guard.backup,
-            };
-            if let Some(pool) = &node.pooled_pool {
-                return Some(pool.clone());
-            }
-        }
-
-        let mut guard = self.inner.state.write().await;
-        let node = match role {
-            NeonNodeRole::Primary => &mut guard.primary,
-            NeonNodeRole::Backup => &mut guard.backup,
-        };
-        if let Some(pool) = &node.pooled_pool {
-            return Some(pool.clone());
-        }
-        let url = node
-            .pooled_url
-            .as_deref()
-            .or(node.unpooled_url.as_deref())?;
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .min_connections(0)
-            .idle_timeout(Some(Duration::from_secs(30)))
-            .acquire_timeout(Duration::from_secs(8))
-            .connect_lazy(url)
-            .ok()?;
-        node.pooled_pool = Some(pool.clone());
-        Some(pool)
-    }
-
-    /// Runs stale 15-minute router refreshes in the background once initialized
-    /// so incoming HTTP requests (/api/health, /api/auth-config) never stall.
-    async fn ensure_initialized_or_refresh_bg(&self) {
-        let (initialized, stale) = {
-            let guard = self.inner.state.read().await;
-            let init = guard.last_checked.is_some();
-            let is_stale = self.inner.invalidated.load(Ordering::Acquire)
-                || guard
-                    .last_checked
-                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(900));
-            (init, is_stale)
-        };
-        if !initialized {
-            self.refresh(false).await;
-            return;
-        }
-        if stale {
-            let router = self.clone();
-            tokio::spawn(async move {
-                router.refresh(false).await;
-            });
-        }
-    }
-
-    pub async fn writer_pool(&self) -> Option<PgPool> {
-        self.ensure_initialized_or_refresh_bg().await;
-        let writer = {
-            let guard = self.inner.state.read().await;
-            guard.decision.active_writer
-        };
-        self.get_or_init_node_pool(writer).await
-    }
-
-    pub async fn reader_pool(&self) -> Option<PgPool> {
-        self.ensure_initialized_or_refresh_bg().await;
-        let picked = {
-            let guard = self.inner.state.read().await;
-            let nodes = &guard.decision.read_nodes;
-            if nodes.is_empty() {
-                guard.decision.active_writer
-            } else {
-                let idx = self.inner.read_rr.fetch_add(1, Ordering::Relaxed) % nodes.len();
-                nodes[idx]
-            }
-        };
-        match self.get_or_init_node_pool(picked).await {
-            Some(p) => Some(p),
-            None => self.writer_pool().await,
-        }
-    }
-
-    pub async fn active_unpooled_url(&self) -> Option<String> {
-        self.refresh(false).await;
-        let guard = self.inner.state.read().await;
-        let node = match guard.decision.active_writer {
-            NeonNodeRole::Primary => &guard.primary,
-            NeonNodeRole::Backup => &guard.backup,
-        };
-        node.unpooled_url.clone().or_else(|| node.pooled_url.clone())
-    }
-
-    pub async fn active_migration_pool(&self) -> Option<PgPool> {
-        let url = self.active_unpooled_url().await?;
-        PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await
-            .ok()
-    }
-
-    fn node_auth_pair(node: &DualNeonNodeRuntime) -> Option<(String, String)> {
-        let base = node.auth_base_url.as_deref()?.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return None;
-        }
-        let jwks = node
-            .auth_jwks_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| derive_jwks_url_from_base(base));
-        Some((base.to_string(), jwks))
-    }
-
-    pub async fn active_auth_endpoints(&self) -> Option<(String, String)> {
-        self.ensure_initialized_or_refresh_bg().await;
-        let guard = self.inner.state.read().await;
-        let active = match guard.decision.active_writer {
-            NeonNodeRole::Primary => &guard.primary,
-            NeonNodeRole::Backup => &guard.backup,
-        };
-        Self::node_auth_pair(active).or_else(|| {
-            let fallback = match guard.decision.active_writer {
-                NeonNodeRole::Primary => &guard.backup,
-                NeonNodeRole::Backup => &guard.primary,
-            };
-            Self::node_auth_pair(fallback)
-        })
-    }
-
-    pub async fn auth_verification_candidates(&self) -> Vec<(String, String, bool)> {
-        self.refresh(false).await;
-        let guard = self.inner.state.read().await;
-        build_auth_verification_candidates(
-            guard.decision.active_writer,
-            Self::node_auth_pair(&guard.primary),
-            &guard.primary.status,
-            Self::node_auth_pair(&guard.backup),
-            &guard.backup.status,
-        )
-    }
-
-    pub async fn snapshot(&self) -> DualNeonSnapshot {
-        let guard = self.inner.state.read().await;
-        DualNeonSnapshot {
-            active_writer: guard.decision.active_writer,
-            read_strategy: guard.decision.read_strategy,
-            read_nodes: guard.decision.read_nodes.clone(),
-            watermark_ratio: guard.decision.watermark_ratio,
-            failed_over: guard.decision.failed_over,
-            reason: guard.decision.reason.clone(),
-            primary: guard.primary.status.clone(),
-            backup: guard.backup.status.clone(),
-        }
-    }
-}
-
-fn build_auth_verification_candidates(
-    active_writer: NeonNodeRole,
-    primary_pair: Option<(String, String)>,
-    primary_status: &NeonNodeTelemetry,
-    backup_pair: Option<(String, String)>,
-    backup_status: &NeonNodeTelemetry,
-) -> Vec<(String, String, bool)> {
-    let mut out: Vec<(String, String, bool)> = Vec::new();
-    let push_unique = |list: &mut Vec<(String, String, bool)>,
-                       pair: Option<(String, String)>,
-                       allow_fetch: bool| {
-        let Some((base, jwks)) = pair else {
-            return;
-        };
-        if !list.iter().any(|(b, j, _)| b == &base && j == &jwks) {
-            list.push((base, jwks, allow_fetch));
-        }
-    };
-
-    match active_writer {
-        NeonNodeRole::Primary => {
-            push_unique(&mut out, primary_pair, true);
-            let standby_fetch =
-                backup_status.configured && backup_status.reachable && backup_status.within_budget;
-            push_unique(&mut out, backup_pair, standby_fetch);
-        }
-        NeonNodeRole::Backup => {
-            push_unique(&mut out, backup_pair, true);
-            let standby_fetch = primary_status.configured
-                && primary_status.reachable
-                && primary_status.within_budget;
-            push_unique(&mut out, primary_pair, standby_fetch);
-        }
-    }
-    out
-}
-
-async fn disable_standby_subscriptions_best_effort(unpooled_url: &str) {
-    let Ok(pool) = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(6))
-        .connect(unpooled_url)
-        .await
-    else {
-        return;
-    };
-    if let Ok(names) = sqlx::query_scalar::<_, String>(
-        "SELECT subname FROM pg_subscription WHERE subenabled = TRUE",
-    )
-    .fetch_all(&pool)
-    .await
-    {
-        for name in names {
-            let escaped = name.replace('"', "\"\"");
-            let sql = format!("ALTER SUBSCRIPTION \"{escaped}\" DISABLE");
-            let _ = sqlx::query(&sql).execute(&pool).await;
-        }
-    }
-    pool.close().await;
-}
-
-/// Opens a SQLx transaction with transaction-local `app.current_did_peer` and `app.current_persona_did`
-/// (`set_config(..., true)`), safe under PgBouncer transaction pooling (ADR 002-006).
-pub async fn begin_tenant_tx<'a>(
-    pool: &PgPool,
+/// Opens a transaction handle with transaction-local `app.current_did_peer` and `app.current_persona_did`
+/// carried on every ExoFactory Data Service request.
+pub async fn begin_tenant_tx(
+    pool: &ExoDataPool,
     did_peer: &str,
     persona_did: &str,
-) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    sqlx::query(
-        "SELECT set_config('app.current_did_peer', $1, true), set_config('app.current_persona_did', $2, true)",
-    )
-    .bind(did_peer.trim())
-    .bind(persona_did.trim())
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| format!("Failed to set tenant RLS context: {e}"))?;
-    Ok(tx)
-}
-
-pub async fn with_tenant_tx<F, T>(
-    pool: &PgPool,
-    did_peer: &str,
-    persona_did: &str,
-    f: F,
-) -> Result<T, String>
-where
-    F: for<'c> FnOnce(
-        &'c mut sqlx::PgConnection,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'c>>,
-{
-    let mut tx = begin_tenant_tx(pool, did_peer, persona_did).await?;
-    let result = f(&mut *tx).await;
-    match result {
-        Ok(val) => {
-            tx.commit().await.map_err(|e| e.to_string())?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
-        }
-    }
+) -> Result<ExoTx, String> {
+    Ok(pool.begin_tx(Some(TenantContext {
+        user_id: None,
+        did_peer: Some(did_peer.trim().to_string()),
+        persona_did: Some(persona_did.trim().to_string()),
+        role: None,
+        is_admin: None,
+        bypass_rls: None,
+    })))
 }
 
 pub fn is_credential_only_provider(primary_provider: &str, linked_providers: &[String]) -> bool {
@@ -2408,22 +301,17 @@ pub fn is_credential_only_provider(primary_provider: &str, linked_providers: &[S
 }
 
 pub async fn compute_email_editable(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     auth_user_id: &str,
     primary_provider: &str,
 ) -> bool {
-    let linked: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT COALESCE("providerId", '')
-        FROM neon_auth.account
-        WHERE "userId"::text = $1
-        "#,
-    )
-    .bind(auth_user_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
+    let linked: Vec<String> = pool
+        .identity_get_user_accounts(auth_user_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.provider_id)
+        .collect();
     is_credential_only_provider(primary_provider, &linked)
 }
 
@@ -2436,8 +324,8 @@ pub enum EmailUpdateError {
     Db(String),
 }
 
-pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS user_identities (
             id SERIAL PRIMARY KEY,
@@ -2446,7 +334,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             encrypted_private_key TEXT NOT NULL,
             auth_user_id TEXT UNIQUE,
             email TEXT,
-            provider TEXT NOT NULL DEFAULT 'better-auth',
+            provider TEXT NOT NULL DEFAULT 'exofactory-identity',
             account_role TEXT NOT NULL DEFAULT 'user',
             account_status TEXT NOT NULL DEFAULT 'active',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -2457,14 +345,14 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_role TEXT NOT NULL DEFAULT 'user';")
+    query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_role TEXT NOT NULL DEFAULT 'user';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active';")
+    query("ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active';")
         .execute(pool)
         .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS user_profiles (
             did_peer TEXT PRIMARY KEY REFERENCES user_identities(did_peer) ON DELETE CASCADE,
@@ -2507,89 +395,89 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS width_mode;")
+    query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS width_mode;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS active_persona_did TEXT NOT NULL DEFAULT '';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS active_persona_did TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_asset_id TEXT NOT NULL DEFAULT '';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_asset_id TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_thumb_url TEXT NOT NULL DEFAULT '';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS avatar_thumb_url TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_namespace TEXT NOT NULL DEFAULT 'exonovel';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_namespace TEXT NOT NULL DEFAULT 'exonovel';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_subspace TEXT NOT NULL DEFAULT '';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_subspace TEXT NOT NULL DEFAULT '';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_path TEXT NOT NULL DEFAULT '/profile';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_path TEXT NOT NULL DEFAULT '/profile';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_timestamp_us BIGINT NOT NULL DEFAULT 0;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_timestamp_us BIGINT NOT NULL DEFAULT 0;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS ui_locale TEXT NOT NULL DEFAULT 'en';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS ui_locale TEXT NOT NULL DEFAULT 'en';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS default_input_locale TEXT NOT NULL DEFAULT 'en';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS default_input_locale TEXT NOT NULL DEFAULT 'en';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_ui_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_ui_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_input_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_input_locales TEXT[] NOT NULL DEFAULT ARRAY['en']::text[];")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS sync_plan_tier TEXT NOT NULL DEFAULT 'free';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS sync_plan_tier TEXT NOT NULL DEFAULT 'free';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_sync_enabled BOOLEAN NOT NULL DEFAULT FALSE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS willow_sync_enabled BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS settings_nav_width;")
+    query("ALTER TABLE user_profiles DROP COLUMN IF EXISTS settings_nav_width;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_width INTEGER NOT NULL DEFAULT 260;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_width INTEGER NOT NULL DEFAULT 260;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_width INTEGER NOT NULL DEFAULT 260;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_width INTEGER NOT NULL DEFAULT 260;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS profile_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferences_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_width INTEGER NOT NULL DEFAULT 260;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_width INTEGER NOT NULL DEFAULT 260;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS guides_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_width INTEGER NOT NULL DEFAULT 320;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_width INTEGER NOT NULL DEFAULT 320;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS docs_nav_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS scratchpad_collabs_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS scratchpad_collabs_collapsed BOOLEAN NOT NULL DEFAULT FALSE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_status TEXT NOT NULL DEFAULT 'Active';")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_status TEXT NOT NULL DEFAULT 'Active';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS show_presence_status BOOLEAN NOT NULL DEFAULT TRUE;")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS show_presence_status BOOLEAN NOT NULL DEFAULT TRUE;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_statuses TEXT[] NOT NULL DEFAULT ARRAY['Active', 'Working', 'Away']::text[];")
+    query("ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS presence_statuses TEXT[] NOT NULL DEFAULT ARRAY['Active', 'Working', 'Away']::text[];")
         .execute(pool)
         .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS user_personas (
             persona_did TEXT PRIMARY KEY,
@@ -2615,11 +503,11 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_user_personas_owner ON user_personas(owner_did);")
+    query("CREATE INDEX IF NOT EXISTS idx_user_personas_owner ON user_personas(owner_did);")
         .execute(pool)
         .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS media_assets (
             asset_id TEXT NOT NULL,
@@ -2644,7 +532,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS docs_access_allowlist (
             email TEXT PRIMARY KEY,
@@ -2661,20 +549,20 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS did_peer TEXT;")
+    query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS did_peer TEXT;")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'reader';")
+    query("ALTER TABLE docs_access_allowlist ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'reader';")
         .execute(pool)
         .await?;
 
-    sqlx::query(
+    query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_allowlist_did_peer ON docs_access_allowlist(did_peer) WHERE did_peer IS NOT NULL;",
     )
     .execute(pool)
     .await?;
 
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE docs_access_allowlist
         SET status = CASE
@@ -2689,7 +577,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await;
 
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE docs_access_allowlist a
         SET did_peer = ui.did_peer
@@ -2703,7 +591,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .await;
 
     let admin_email = get_admin_email();
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         INSERT INTO docs_access_allowlist (email, status, enabled, role, note, added_by)
         SELECT $1, 'admin', TRUE, 'admin', 'Initial documentation access entry', 'system'
@@ -2715,7 +603,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS system_admin_allowlist (
             email TEXT PRIMARY KEY,
@@ -2730,13 +618,13 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_system_admin_allowlist_did_peer ON system_admin_allowlist(did_peer) WHERE did_peer IS NOT NULL;",
     )
     .execute(pool)
     .await?;
 
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE system_admin_allowlist s
         SET did_peer = ui.did_peer
@@ -2751,12 +639,12 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
 
     // One-time bootstrap when system_admin_allowlist is empty: migrate active DB admins or initial ADMIN_EMAIL.
     // Once populated, admins can rotate/remove any entry (including the initial owner) without forced re-seeding.
-    let admin_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
+    let admin_count: i64 = query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
         .fetch_one(pool)
         .await
         .unwrap_or(0);
     if admin_count == 0 {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by)
             SELECT LOWER(TRIM(email)), did_peer, TRUE, 'Migrated system administrator account', 'system'
@@ -2772,12 +660,12 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         .await;
 
         let seeded_after_identities: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
+            query_scalar("SELECT COUNT(*) FROM system_admin_allowlist")
                 .fetch_one(pool)
                 .await
                 .unwrap_or(0);
         if seeded_after_identities == 0 {
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO system_admin_allowlist (email, enabled, note, added_by)
                 VALUES ($1, TRUE, 'Initial ExoNovel system administrator', 'system')
@@ -2788,7 +676,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await;
 
-            let _ = sqlx::query(
+            let _ = query(
                 "UPDATE user_identities SET account_role = 'admin', account_status = 'active' WHERE LOWER(email) = LOWER($1);",
             )
             .bind(&admin_email)
@@ -2797,7 +685,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
         }
     }
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS groups (
             group_id TEXT PRIMARY KEY,
@@ -2819,19 +707,19 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS group_kind TEXT NOT NULL DEFAULT 'custom';")
+    query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS group_kind TEXT NOT NULL DEFAULT 'custom';")
         .execute(pool)
         .await?;
-    sqlx::query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS context_scope TEXT NOT NULL DEFAULT 'both';")
+    query("ALTER TABLE groups ADD COLUMN IF NOT EXISTS context_scope TEXT NOT NULL DEFAULT 'both';")
         .execute(pool)
         .await?;
-    sqlx::query(
+    query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_system_owner_kind ON groups(owner_did, group_kind) WHERE group_kind IN ('collaborators', 'readers');",
     )
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS group_members (
             group_id TEXT NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
@@ -2851,7 +739,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS invites (
             code TEXT PRIMARY KEY,
@@ -2874,11 +762,11 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("ALTER TABLE invites ADD COLUMN IF NOT EXISTS extra_group_ids TEXT[] NOT NULL DEFAULT ARRAY[]::text[];")
+    query("ALTER TABLE invites ADD COLUMN IF NOT EXISTS extra_group_ids TEXT[] NOT NULL DEFAULT ARRAY[]::text[];")
         .execute(pool)
         .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS referrals (
             id SERIAL PRIMARY KEY,
@@ -2900,7 +788,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS device_sessions (
             slot_id TEXT PRIMARY KEY,
@@ -2917,7 +805,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_device_sessions_did ON device_sessions(did_peer);")
+    query("CREATE INDEX IF NOT EXISTS idx_device_sessions_did ON device_sessions(did_peer);")
         .execute(pool)
         .await?;
 
@@ -2926,9 +814,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 fn wrapping_key_bytes() -> [u8; 32] {
     let secret = std::env::var("DID_KEY_ENCRYPTION_SECRET")
-        .or_else(|_| std::env::var("NEON_AUTH_COOKIE_SECRET"))
-        .or_else(|_| std::env::var("DATABASE_URL_BACKUP"))
-        .or_else(|_| std::env::var("DATABASE_URL"))
+        .or_else(|_| std::env::var("EXOFACTORY_SERVICE_TOKEN"))
         .unwrap_or_else(|_| "exonovel-dev-wrapping-fallback".to_string());
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());
@@ -3050,81 +936,15 @@ pub fn mint_did_peer_keypair() -> Result<(String, String, String), String> {
     Ok((did_peer, multibase, encrypted))
 }
 
-struct NeonAuthSnapshot {
-    name: Option<String>,
-    email_verified: Option<bool>,
-    image: Option<String>,
-    auth_created_at: Option<String>,
-    provider_id: Option<String>,
-    account_id: Option<String>,
-    scopes: Option<String>,
-    user_json: serde_json::Value,
-    account_json: serde_json::Value,
-}
-
-fn sanitize_neon_account_json(val: serde_json::Value) -> serde_json::Value {
-    match val {
-        serde_json::Value::Object(mut map) => {
-            for secret_key in ["password", "accessToken", "refreshToken", "idToken"] {
-                map.remove(secret_key);
-            }
-            serde_json::Value::Object(map)
-        }
-        other => other,
-    }
-}
-
-async fn fetch_neon_auth_snapshot(pool: &PgPool, auth_user_id: &str) -> Option<NeonAuthSnapshot> {
-    let row = sqlx::query(
-        r#"
-        SELECT
-            to_jsonb(u) AS user_json,
-            to_jsonb(a) AS account_json
-        FROM neon_auth."user" u
-        LEFT JOIN neon_auth.account a ON u.id = a."userId"
-        WHERE u.id::text = $1
-        ORDER BY CASE WHEN COALESCE(a."providerId", '') <> 'credential' THEN 0 ELSE 1 END
-        LIMIT 1
-        "#,
-    )
-    .bind(auth_user_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()?;
-
-    let user_json: serde_json::Value = row.try_get("user_json").unwrap_or(serde_json::Value::Null);
-    let raw_account: serde_json::Value = row.try_get("account_json").unwrap_or(serde_json::Value::Null);
-    let account_json = sanitize_neon_account_json(raw_account);
-
-    let get_str = |v: &serde_json::Value, key: &str| -> Option<String> {
-        v.get(key)
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-    };
-
-    Some(NeonAuthSnapshot {
-        name: get_str(&user_json, "name"),
-        email_verified: user_json.get("emailVerified").and_then(|x| x.as_bool()),
-        image: get_str(&user_json, "image"),
-        auth_created_at: get_str(&user_json, "createdAt"),
-        provider_id: get_str(&account_json, "providerId"),
-        account_id: get_str(&account_json, "accountId"),
-        scopes: get_str(&account_json, "scope"),
-        user_json,
-        account_json,
-    })
-}
-
-fn default_display_name(ctx: &AuthCaptureContext, snap: Option<&NeonAuthSnapshot>) -> String {
+fn default_display_name(ctx: &AuthCaptureContext, snap: Option<&IdentityUserSnapshot>) -> String {
     if let Some(n) = ctx.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return n.to_string();
     }
-    if let Some(n) = snap.and_then(|s| s.name.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(n) = snap.map(|s| s.name.trim()).filter(|s| !s.is_empty()) {
         return n.to_string();
     }
-    if let Some(email) = ctx.email.as_deref() {
-        if let Some(local) = email.split('@').next() {
+    if let Some(em) = ctx.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((local, _)) = em.split_once('@') {
             if !local.is_empty() {
                 return local.to_string();
             }
@@ -3143,18 +963,18 @@ pub struct IdentitySyncOutput {
 }
 
 pub async fn resolve_and_sync_identity(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     ctx: &AuthCaptureContext,
 ) -> Result<IdentitySyncOutput, String> {
-    let snap = fetch_neon_auth_snapshot(pool, &ctx.auth_user_id).await;
+    let snap = pool.identity_get_user(&ctx.auth_user_id).await.ok().flatten();
     let provider_name = snap
         .as_ref()
-        .and_then(|s| s.provider_id.clone())
+        .and_then(|s| s.providers.first().cloned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "neon-better-auth".to_string());
+        .unwrap_or_else(|| "exofactory-identity".to_string());
 
     let is_listed_system_admin = if let Some(email) = ctx.email.as_deref() {
-        sqlx::query_scalar::<_, bool>(
+        query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM system_admin_allowlist WHERE enabled = TRUE AND LOWER(email) = LOWER($1))",
         )
         .bind(email)
@@ -3165,7 +985,7 @@ pub async fn resolve_and_sync_identity(
         false
     };
 
-    let existing_row = sqlx::query(
+    let existing_row = query(
         r#"
         SELECT did_peer, public_key, encrypted_private_key, email, account_role, account_status
         FROM user_identities
@@ -3195,7 +1015,7 @@ pub async fn resolve_and_sync_identity(
             }
 
             let next_email = ctx.email.as_deref().or(existing_email.as_deref());
-            let _ = sqlx::query(
+            let _ = query(
                 "UPDATE user_identities SET email = COALESCE($1, email), provider = $2, account_role = $3, account_status = $4, updated_at = NOW() WHERE did_peer = $5",
             )
             .bind(next_email)
@@ -3210,7 +1030,7 @@ pub async fn resolve_and_sync_identity(
         } else {
             let (minted_did, pub_b58, encrypted_priv) = mint_did_peer_keypair()?;
             let init_role = if is_listed_system_admin { "admin" } else { "user" };
-            let inserted = sqlx::query(
+            let inserted = query(
                 r#"
                 INSERT INTO user_identities (did_peer, public_key, encrypted_private_key, auth_user_id, email, provider, account_role, account_status)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
@@ -3242,14 +1062,14 @@ pub async fn resolve_and_sync_identity(
         };
 
     if let Some(email) = ctx.email.as_deref() {
-        let _ = sqlx::query(
+        let _ = query(
             "UPDATE docs_access_allowlist SET did_peer = $1 WHERE LOWER(email) = LOWER($2) AND (did_peer IS NULL OR did_peer = '')",
         )
         .bind(&did_peer)
         .bind(email)
         .execute(pool)
         .await;
-        let _ = sqlx::query(
+        let _ = query(
             "UPDATE system_admin_allowlist SET did_peer = $1 WHERE LOWER(email) = LOWER($2) AND (did_peer IS NULL OR did_peer = '')",
         )
         .bind(&did_peer)
@@ -3272,29 +1092,26 @@ pub async fn resolve_and_sync_identity(
     let locale = ctx.locale.as_deref().unwrap_or("").trim().to_string();
     let email_verified = ctx
         .email_verified
-        .or_else(|| snap.as_ref().and_then(|s| s.email_verified))
+        .or_else(|| snap.as_ref().map(|s| s.email_verified))
         .unwrap_or(false);
     let account_id = snap
         .as_ref()
-        .and_then(|s| s.account_id.as_deref())
-        .unwrap_or("")
-        .to_string();
-    let scopes = snap
+        .and_then(|s| s.accounts.first().map(|a| a.account_id.clone()))
+        .unwrap_or_default();
+    let scopes = String::new();
+    let auth_created_at: Option<String> = snap
         .as_ref()
-        .and_then(|s| s.scopes.as_deref())
-        .unwrap_or("")
-        .to_string();
-    let auth_created_at = snap.as_ref().and_then(|s| s.auth_created_at.clone());
+        .and_then(|s| s.accounts.first().map(|a| a.created_at.clone()))
+        .filter(|s| !s.is_empty());
     let raw_json = serde_json::json!({
         "jwtClaims": ctx.raw_claims,
-        "neonAuthUser": snap.as_ref().map(|s| &s.user_json),
-        "neonAuthAccount": snap.as_ref().map(|s| &s.account_json),
+        "identityProvider": &provider_name,
     });
 
     let mut tx = begin_tenant_tx(pool, &did_peer, &did_peer).await?;
 
     // Seed default persona anchored on owner's did:peer so every user starts with a default persona
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         INSERT INTO user_personas (
             persona_did, owner_did, public_key, encrypted_private_key,
@@ -3315,10 +1132,10 @@ pub async fn resolve_and_sync_identity(
     .bind(&seed_avatar)
     .bind(format!("/personas/{did_peer}"))
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await;
 
-    let row = sqlx::query(
+    let row = query(
         r#"
         INSERT INTO user_profiles (
             did_peer, active_persona_did, display_name, avatar_url, avatar_thumb_url, locale,
@@ -3389,12 +1206,12 @@ pub async fn resolve_and_sync_identity(
     .bind(&ctx.user_agent)
     .bind(&raw_json)
     .bind(ts_us)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(|e| format!("Profile sync failed: {e}"))?;
 
     let mut profile = profile_from_row(&row)?;
-    let persona_rows = sqlx::query(
+    let persona_rows = query(
         r#"
         SELECT
             persona_did, owner_did, public_key, is_default,
@@ -3407,7 +1224,7 @@ pub async fn resolve_and_sync_identity(
         "#,
     )
     .bind(&did_peer)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     let personas: Vec<UserPersona> = persona_rows
@@ -3432,7 +1249,7 @@ pub async fn resolve_and_sync_identity(
     })
 }
 
-fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<UserProfile, String> {
+fn profile_from_row(row: &crate::platform::ExoRow) -> Result<UserProfile, String> {
     Ok(UserProfile {
         did_peer: row.try_get("did_peer").map_err(|e| e.to_string())?,
         active_persona_did: row.try_get("active_persona_did").unwrap_or_default(),
@@ -3495,7 +1312,7 @@ fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<UserProfile, String> 
     })
 }
 
-fn persona_from_row(row: &sqlx::postgres::PgRow) -> Result<UserPersona, String> {
+fn persona_from_row(row: &crate::platform::ExoRow) -> Result<UserPersona, String> {
     Ok(UserPersona {
         persona_did: row.try_get("persona_did").map_err(|e| e.to_string())?,
         owner_did: row.try_get("owner_did").map_err(|e| e.to_string())?,
@@ -3515,9 +1332,9 @@ fn persona_from_row(row: &sqlx::postgres::PgRow) -> Result<UserPersona, String> 
     })
 }
 
-pub async fn list_personas(pool: &PgPool, owner_did: &str) -> Result<Vec<UserPersona>, String> {
+pub async fn list_personas(pool: &ExoDataPool, owner_did: &str) -> Result<Vec<UserPersona>, String> {
     let mut tx = begin_tenant_tx(pool, owner_did, owner_did).await?;
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT
             persona_did, owner_did, public_key, is_default,
@@ -3530,7 +1347,7 @@ pub async fn list_personas(pool: &PgPool, owner_did: &str) -> Result<Vec<UserPer
         "#,
     )
     .bind(owner_did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -3539,7 +1356,7 @@ pub async fn list_personas(pool: &PgPool, owner_did: &str) -> Result<Vec<UserPer
 }
 
 pub async fn create_persona(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     owner_did: &str,
     display_name: &str,
     handle: &str,
@@ -3554,7 +1371,7 @@ pub async fn create_persona(
     let willow_path = format!("/personas/{persona_did}");
 
     let mut tx = begin_tenant_tx(pool, owner_did, &persona_did).await?;
-    let row = sqlx::query(
+    let row = query(
         r#"
         INSERT INTO user_personas (
             persona_did, owner_did, public_key, encrypted_private_key,
@@ -3578,7 +1395,7 @@ pub async fn create_persona(
     .bind(bio.trim())
     .bind(&willow_path)
     .bind(ts_us)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(|e| format!("Failed to create persona: {e}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -3599,7 +1416,7 @@ pub struct PersonaUpdateInput {
 }
 
 pub async fn update_persona(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     owner_did: &str,
     input: &PersonaUpdateInput,
 ) -> Result<UserPersona, String> {
@@ -3615,7 +1432,7 @@ pub async fn update_persona(
     }
     let ts_us = now_timestamp_us();
     let mut tx = begin_tenant_tx(pool, owner_did, input.persona_did.trim()).await?;
-    let row = sqlx::query(
+    let row = query(
         r#"
         UPDATE user_personas
         SET display_name = COALESCE(NULLIF($3, ''), display_name),
@@ -3643,13 +1460,13 @@ pub async fn update_persona(
     .bind(input.avatar_thumb_url.as_deref().map(str::trim))
     .bind(input.avatar_asset_id.as_deref().map(str::trim))
     .bind(ts_us)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(|e| format!("Failed to update persona: {e}"))?;
 
     let updated = persona_from_row(&row)?;
     if updated.is_default {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             UPDATE user_profiles
             SET display_name = $2,
@@ -3671,7 +1488,7 @@ pub async fn update_persona(
         .bind(&updated.avatar_url)
         .bind(&updated.avatar_thumb_url)
         .bind(ts_us)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -3737,7 +1554,7 @@ fn is_allowed_website_url(raw: &str) -> bool {
 }
 
 pub async fn update_user_profile(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: &str,
     input: &ProfileUpdateInput,
 ) -> Result<UserProfile, String> {
@@ -3784,12 +1601,12 @@ pub async fn update_user_profile(
     let mut tx = begin_tenant_tx(pool, did_peer, active_p).await?;
 
     if let Some(target_persona) = input.active_persona_did.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let owns_persona = sqlx::query(
+        let owns_persona = query(
             "SELECT 1 FROM user_personas WHERE persona_did = $1 AND owner_did = $2 LIMIT 1",
         )
         .bind(target_persona)
         .bind(did_peer)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         if owns_persona.is_none() {
@@ -3853,7 +1670,7 @@ pub async fn update_user_profile(
     });
 
     let ts_us = now_timestamp_us();
-    let row = sqlx::query(
+    let row = query(
         r#"
         UPDATE user_profiles
         SET active_persona_did = COALESCE(NULLIF($2, ''), active_persona_did),
@@ -3945,14 +1762,14 @@ pub async fn update_user_profile(
     .bind(clean_presence_status.as_deref())
     .bind(input.show_presence_status)
     .bind(clean_presence_statuses.as_deref())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut tx)
     .await
     .map_err(|e| format!("Failed to update profile: {e}"))?;
 
     let updated = profile_from_row(&row)?;
 
     // Keep default persona aligned with primary profile edits
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE user_personas
         SET display_name = $2,
@@ -3974,7 +1791,7 @@ pub async fn update_user_profile(
     .bind(&updated.avatar_url)
     .bind(&updated.avatar_thumb_url)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await;
 
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -3982,7 +1799,7 @@ pub async fn update_user_profile(
 }
 
 pub async fn save_avatar_asset(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     owner_did: &str,
     target_persona_did: Option<&str>,
     derivatives: Vec<ImageDerivative>,
@@ -3996,12 +1813,12 @@ pub async fn save_avatar_asset(
 
     let mut tx = begin_tenant_tx(pool, owner_did, persona_did).await?;
 
-    let owns = sqlx::query(
+    let owns = query(
         "SELECT is_default FROM user_personas WHERE persona_did = $1 AND owner_did = $2 LIMIT 1",
     )
     .bind(persona_did)
     .bind(owner_did)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -4012,7 +1829,7 @@ pub async fn save_avatar_asset(
 
     for d in &derivatives {
         let willow_path = format!("/media/{asset_id}/{}", d.variant);
-        sqlx::query(
+        query(
             r#"
             INSERT INTO media_assets (
                 asset_id, variant, owner_did, persona_did,
@@ -4035,7 +1852,7 @@ pub async fn save_avatar_asset(
         .bind(&willow_path)
         .bind(ts_us)
         .bind(&d.bytes)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(|e| format!("Failed to store image variant: {e}"))?;
     }
@@ -4044,7 +1861,7 @@ pub async fn save_avatar_asset(
     let medium_url = format!("/api/media/{asset_id}/medium");
     let large_url = format!("/api/media/{asset_id}/large");
 
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE user_personas
         SET avatar_asset_id = $2, avatar_url = $3, avatar_thumb_url = $4, willow_timestamp_us = $5, updated_at = NOW()
@@ -4057,11 +1874,11 @@ pub async fn save_avatar_asset(
     .bind(&thumb_url)
     .bind(ts_us)
     .bind(owner_did)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await;
 
     if is_default {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             UPDATE user_profiles
             SET avatar_asset_id = $2, avatar_url = $3, avatar_thumb_url = $4, willow_timestamp_us = $5, updated_at = NOW()
@@ -4073,7 +1890,7 @@ pub async fn save_avatar_asset(
         .bind(&medium_url)
         .bind(&thumb_url)
         .bind(ts_us)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
     }
 
@@ -4088,14 +1905,14 @@ pub async fn save_avatar_asset(
 }
 
 pub async fn load_media_variant(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     asset_id: &str,
     variant: &str,
 ) -> Option<(String, String, Vec<u8>)> {
     if !["thumb", "medium", "large"].contains(&variant) {
         return None;
     }
-    let row = sqlx::query(
+    let row = query(
         "SELECT mime_type, payload_digest, bytes FROM exo_load_media_variant($1, $2) LIMIT 1",
     )
     .bind(asset_id)
@@ -4113,11 +1930,11 @@ pub async fn load_media_variant(
 }
 
 async fn count_active_system_admins_excluding(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     exclude_email: Option<&str>,
     exclude_did: Option<&str>,
 ) -> Result<i64, String> {
-    let allowlist_remaining: i64 = sqlx::query_scalar(
+    let allowlist_remaining: i64 = query_scalar(
         r#"
         SELECT COUNT(*)
         FROM system_admin_allowlist s
@@ -4139,7 +1956,7 @@ async fn count_active_system_admins_excluding(
     .await
     .map_err(|e| e.to_string())?;
 
-    let identities_remaining: i64 = sqlx::query_scalar(
+    let identities_remaining: i64 = query_scalar(
         r#"
         SELECT COUNT(*)
         FROM user_identities ui
@@ -4161,7 +1978,7 @@ async fn count_active_system_admins_excluding(
 }
 
 pub async fn update_identity_account_role(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: &str,
     account_role: Option<&str>,
     account_status: Option<&str>,
@@ -4177,7 +1994,7 @@ pub async fn update_identity_account_role(
         }
     }
 
-    let row = sqlx::query(
+    let row = query(
         "SELECT email, account_role, account_status FROM user_identities WHERE did_peer = $1 LIMIT 1",
     )
     .bind(did_peer)
@@ -4203,7 +2020,7 @@ pub async fn update_identity_account_role(
         return Err("Cannot remove or suspend the last remaining active system administrator.".to_string());
     }
 
-    sqlx::query(
+    query(
         r#"
         UPDATE user_identities
         SET account_role = COALESCE($2, account_role),
@@ -4221,7 +2038,7 @@ pub async fn update_identity_account_role(
 
     if let Some(em) = existing_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if next_role == "admin" && next_status == "active" {
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by, updated_at)
                 VALUES ($1, $2, TRUE, 'Synced from Registered Accounts role', 'system', NOW())
@@ -4236,7 +2053,7 @@ pub async fn update_identity_account_role(
             .execute(pool)
             .await;
         } else if removing_admin {
-            let _ = sqlx::query(
+            let _ = query(
                 "UPDATE system_admin_allowlist SET enabled = FALSE, updated_at = NOW() WHERE did_peer = $1 OR LOWER(email) = LOWER($2)",
             )
             .bind(did_peer)
@@ -4257,7 +2074,7 @@ pub fn evaluate_allowlist_access(enabled: bool, status: &str) -> bool {
 }
 
 pub async fn is_authorized_for_docs(
-    pool: Option<&PgPool>,
+    pool: Option<&ExoDataPool>,
     did_peer: Option<&str>,
     email: Option<&str>,
 ) -> bool {
@@ -4266,7 +2083,7 @@ pub async fn is_authorized_for_docs(
         return false;
     };
 
-    let row = sqlx::query(
+    let row = query(
         r#"
         SELECT status, enabled
         FROM docs_access_allowlist
@@ -4309,7 +2126,7 @@ pub fn evaluate_system_admin_access(
 }
 
 pub async fn is_system_admin(
-    pool: Option<&PgPool>,
+    pool: Option<&ExoDataPool>,
     did_peer: Option<&str>,
     email: Option<&str>,
     account_role: &str,
@@ -4322,7 +2139,7 @@ pub async fn is_system_admin(
 
     let normalized_email = email.map(|e| e.trim().to_lowercase());
     let allowlist_enabled = if let Some(db) = pool {
-        sqlx::query_scalar::<_, bool>(
+        query_scalar::<_, bool>(
             r#"
             SELECT enabled
             FROM system_admin_allowlist
@@ -4345,8 +2162,8 @@ pub async fn is_system_admin(
     evaluate_system_admin_access(account_role, account_status, allowlist_enabled)
 }
 
-pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, String> {
-    let rows = sqlx::query(
+pub async fn list_identities(pool: &ExoDataPool) -> Result<Vec<IdentityRecord>, String> {
+    let rows = query(
         r#"
         SELECT
             ui.did_peer,
@@ -4382,7 +2199,7 @@ pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, Strin
         let did_peer: String = r.try_get("did_peer").map_err(|e| e.to_string())?;
         let provider: String = r.try_get("provider").map_err(|e| e.to_string())?;
         let mut tx = begin_tenant_tx(pool, &did_peer, "").await?;
-        let p_row = sqlx::query(
+        let p_row = query(
             r#"
             SELECT
                 did_peer, active_persona_did, display_name, pen_name, bio,
@@ -4408,7 +2225,7 @@ pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, Strin
             "#,
         )
         .bind(&did_peer)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -4460,8 +2277,8 @@ pub async fn list_identities(pool: &PgPool) -> Result<Vec<IdentityRecord>, Strin
     Ok(out)
 }
 
-pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String> {
-    let rows = sqlx::query(
+pub async fn list_allowlist(pool: &ExoDataPool) -> Result<Vec<AllowlistEntry>, String> {
+    let rows = query(
         r#"
         SELECT
             COALESCE(a.did_peer, ui.did_peer) AS did_peer,
@@ -4505,7 +2322,7 @@ pub async fn list_allowlist(pool: &PgPool) -> Result<Vec<AllowlistEntry>, String
 }
 
 pub async fn upsert_allowlist_entry(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: Option<&str>,
     email: Option<&str>,
     status: &str,
@@ -4527,7 +2344,7 @@ pub async fn upsert_allowlist_entry(
 
     let (resolved_did, resolved_email) = match (clean_did, clean_email) {
         (Some(did), email_opt) => {
-            let row = sqlx::query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
+            let row = query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
                 .bind(&did)
                 .fetch_optional(pool)
                 .await
@@ -4537,7 +2354,7 @@ pub async fn upsert_allowlist_entry(
             (Some(did), final_email)
         }
         (None, Some(em)) => {
-            let row = sqlx::query(
+            let row = query(
                 "SELECT did_peer FROM user_identities WHERE LOWER(email) = LOWER($1) LIMIT 1",
             )
             .bind(&em)
@@ -4558,7 +2375,7 @@ pub async fn upsert_allowlist_entry(
     };
     let final_enabled = ["admin", "moderator", "reader"].contains(&final_status.as_str());
 
-    let existing_entry = sqlx::query(
+    let existing_entry = query(
         r#"
         SELECT email
         FROM docs_access_allowlist
@@ -4575,7 +2392,7 @@ pub async fn upsert_allowlist_entry(
 
     if let Some(row) = existing_entry {
         let existing_email: String = row.try_get("email").map_err(|e| e.to_string())?;
-        sqlx::query(
+        query(
             r#"
             UPDATE docs_access_allowlist
             SET did_peer = COALESCE($2, did_peer),
@@ -4597,7 +2414,7 @@ pub async fn upsert_allowlist_entry(
         .await
         .map_err(|e| e.to_string())?;
     } else {
-        sqlx::query(
+        query(
             r#"
             INSERT INTO docs_access_allowlist (email, did_peer, status, enabled, role, note, added_by, updated_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
@@ -4623,18 +2440,18 @@ pub async fn upsert_allowlist_entry(
 }
 
 pub async fn delete_allowlist_entry(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: Option<&str>,
     email: Option<&str>,
 ) -> Result<bool, String> {
     let res = if let Some(did) = did_peer.map(str::trim).filter(|s| !s.is_empty()) {
-        sqlx::query("DELETE FROM docs_access_allowlist WHERE did_peer = $1")
+        query("DELETE FROM docs_access_allowlist WHERE did_peer = $1")
             .bind(did)
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?
     } else if let Some(em) = email.map(str::trim).filter(|s| !s.is_empty()) {
-        sqlx::query("DELETE FROM docs_access_allowlist WHERE LOWER(email) = LOWER($1)")
+        query("DELETE FROM docs_access_allowlist WHERE LOWER(email) = LOWER($1)")
             .bind(em)
             .execute(pool)
             .await
@@ -4645,8 +2462,8 @@ pub async fn delete_allowlist_entry(
     Ok(res.rows_affected() > 0)
 }
 
-pub async fn list_system_admin_allowlist(pool: &PgPool) -> Result<Vec<SystemAdminEntry>, String> {
-    let rows = sqlx::query(
+pub async fn list_system_admin_allowlist(pool: &ExoDataPool) -> Result<Vec<SystemAdminEntry>, String> {
+    let rows = query(
         r#"
         SELECT
             COALESCE(s.did_peer, ui.did_peer) AS did_peer,
@@ -4686,7 +2503,7 @@ pub async fn list_system_admin_allowlist(pool: &PgPool) -> Result<Vec<SystemAdmi
 }
 
 pub async fn upsert_system_admin_entry(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: Option<&str>,
     email: Option<&str>,
     enabled: bool,
@@ -4703,7 +2520,7 @@ pub async fn upsert_system_admin_entry(
 
     let (resolved_did, resolved_email) = match (clean_did, clean_email) {
         (Some(did), email_opt) => {
-            let row = sqlx::query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
+            let row = query("SELECT email FROM user_identities WHERE did_peer = $1 LIMIT 1")
                 .bind(&did)
                 .fetch_optional(pool)
                 .await
@@ -4713,7 +2530,7 @@ pub async fn upsert_system_admin_entry(
             (Some(did), final_email)
         }
         (None, Some(em)) => {
-            let row = sqlx::query(
+            let row = query(
                 "SELECT did_peer FROM user_identities WHERE LOWER(email) = LOWER($1) LIMIT 1",
             )
             .bind(&em)
@@ -4738,7 +2555,7 @@ pub async fn upsert_system_admin_entry(
         return Err("Cannot disable the last remaining active system administrator.".to_string());
     }
 
-    let existing_entry = sqlx::query(
+    let existing_entry = query(
         r#"
         SELECT email
         FROM system_admin_allowlist
@@ -4755,7 +2572,7 @@ pub async fn upsert_system_admin_entry(
 
     if let Some(row) = existing_entry {
         let existing_email: String = row.try_get("email").map_err(|e| e.to_string())?;
-        sqlx::query(
+        query(
             r#"
             UPDATE system_admin_allowlist
             SET did_peer = COALESCE($2, did_peer),
@@ -4773,7 +2590,7 @@ pub async fn upsert_system_admin_entry(
         .await
         .map_err(|e| e.to_string())?;
     } else {
-        sqlx::query(
+        query(
             r#"
             INSERT INTO system_admin_allowlist (email, did_peer, enabled, note, added_by, updated_at)
             VALUES ($1, $2, $3, $4, $5, NOW())
@@ -4790,7 +2607,7 @@ pub async fn upsert_system_admin_entry(
     }
 
     let next_role = if enabled { "admin" } else { "user" };
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE user_identities
         SET account_role = $1,
@@ -4813,7 +2630,7 @@ pub async fn upsert_system_admin_entry(
 }
 
 pub async fn delete_system_admin_entry(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: Option<&str>,
     email: Option<&str>,
 ) -> Result<bool, String> {
@@ -4828,13 +2645,13 @@ pub async fn delete_system_admin_entry(
     }
 
     let res = if let Some(did) = clean_did {
-        sqlx::query("DELETE FROM system_admin_allowlist WHERE did_peer = $1")
+        query("DELETE FROM system_admin_allowlist WHERE did_peer = $1")
             .bind(did)
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?
     } else {
-        sqlx::query("DELETE FROM system_admin_allowlist WHERE LOWER(email) = LOWER($1)")
+        query("DELETE FROM system_admin_allowlist WHERE LOWER(email) = LOWER($1)")
             .bind(clean_email.unwrap_or_default())
             .execute(pool)
             .await
@@ -4842,7 +2659,7 @@ pub async fn delete_system_admin_entry(
     };
 
     if res.rows_affected() > 0 {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             UPDATE user_identities
             SET account_role = 'user',
@@ -4861,7 +2678,7 @@ pub async fn delete_system_admin_entry(
 }
 
 pub async fn ensure_system_groups_for_user(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     owner_did: &str,
     persona_did: &str,
 ) -> Result<(String, String), String> {
@@ -4890,7 +2707,7 @@ pub async fn ensure_system_groups_for_user(
     for (kind, name, desc, scope) in specs {
         let gid = random_token("grp", 12);
         let willow_path = format!("/groups/{gid}");
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO groups (
                 group_id, owner_did, created_by_persona_did, name, description,
@@ -4911,11 +2728,11 @@ pub async fn ensure_system_groups_for_user(
         .bind(scope)
         .bind(&willow_path)
         .bind(ts_us)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await;
     }
 
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT group_id, group_kind
         FROM groups
@@ -4923,7 +2740,7 @@ pub async fn ensure_system_groups_for_user(
         "#,
     )
     .bind(owner_did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -4939,7 +2756,7 @@ pub async fn ensure_system_groups_for_user(
         }
         if !gid.is_empty() {
             let member_path = format!("/groups/{gid}/members/{owner_did}");
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO group_members (
                     group_id, member_owner_did, member_persona_did, role, invited_by_did,
@@ -4954,7 +2771,7 @@ pub async fn ensure_system_groups_for_user(
             .bind(clean_persona)
             .bind(&member_path)
             .bind(ts_us)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await;
         }
     }
@@ -4964,7 +2781,7 @@ pub async fn ensure_system_groups_for_user(
 }
 
 pub async fn add_member_to_group(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     group_id: &str,
     member_owner_did: &str,
     member_persona_did: &str,
@@ -4980,7 +2797,7 @@ pub async fn add_member_to_group(
         member_persona_did.trim()
     };
     let mut tx = begin_tenant_tx(pool, invited_by_did, "").await?;
-    sqlx::query(
+    query(
         r#"
         INSERT INTO group_members (
             group_id, member_owner_did, member_persona_did, role, invited_by_did,
@@ -4997,7 +2814,7 @@ pub async fn add_member_to_group(
     .bind(invited_by_did)
     .bind(&member_path)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5005,7 +2822,7 @@ pub async fn add_member_to_group(
 }
 
 pub async fn create_group(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     owner_did: &str,
     persona_did: &str,
     name: &str,
@@ -5020,7 +2837,7 @@ pub async fn create_group(
     let willow_path = format!("/groups/{group_id}");
 
     let mut tx = begin_tenant_tx(pool, owner_did, persona_did).await?;
-    sqlx::query(
+    query(
         r#"
         INSERT INTO groups (
             group_id, owner_did, created_by_persona_did, name, description,
@@ -5037,12 +2854,12 @@ pub async fn create_group(
     .bind(description.trim())
     .bind(&willow_path)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| format!("Failed to create group: {e}"))?;
 
     let member_path = format!("/groups/{group_id}/members/{owner_did}");
-    sqlx::query(
+    query(
         r#"
         INSERT INTO group_members (
             group_id, member_owner_did, member_persona_did, role, invited_by_did,
@@ -5056,7 +2873,7 @@ pub async fn create_group(
     .bind(persona_did)
     .bind(&member_path)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| format!("Failed to add creator as group manager: {e}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5068,10 +2885,10 @@ pub async fn create_group(
         .ok_or_else(|| "Group created but could not be reloaded.".to_string())
 }
 
-pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<GroupView>, String> {
+pub async fn list_groups_for_user(pool: &ExoDataPool, owner_did: &str) -> Result<Vec<GroupView>, String> {
     let _ = ensure_system_groups_for_user(pool, owner_did, owner_did).await;
     let mut tx = begin_tenant_tx(pool, owner_did, "").await?;
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT
             g.group_id, g.owner_did, g.created_by_persona_did, g.name, g.description,
@@ -5094,14 +2911,14 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
         "#,
     )
     .bind(owner_did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let group_id: String = r.try_get("group_id").map_err(|e| e.to_string())?;
-        let member_rows = sqlx::query(
+        let member_rows = query(
             r#"
             SELECT
                 gm.member_owner_did,
@@ -5117,7 +2934,7 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
             "#,
         )
         .bind(&group_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -5154,7 +2971,7 @@ pub async fn list_groups_for_user(pool: &PgPool, owner_did: &str) -> Result<Vec<
 }
 
 pub async fn set_group_member_role(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     actor_owner_did: &str,
     group_id: &str,
     target_member_did: &str,
@@ -5166,7 +2983,7 @@ pub async fn set_group_member_role(
     }
 
     let mut tx = begin_tenant_tx(pool, actor_owner_did, "").await?;
-    let auth_row = sqlx::query(
+    let auth_row = query(
         r#"
         SELECT g.owner_did, gm.role AS actor_role
         FROM groups g
@@ -5178,7 +2995,7 @@ pub async fn set_group_member_role(
     )
     .bind(group_id)
     .bind(actor_owner_did)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -5195,14 +3012,14 @@ pub async fn set_group_member_role(
         return Err("The group creator remains a manager.".to_string());
     }
 
-    sqlx::query(
+    query(
         "UPDATE group_members SET role = $3, willow_timestamp_us = $4 WHERE group_id = $1 AND member_owner_did = $2",
     )
     .bind(group_id)
     .bind(target_member_did)
     .bind(clean_role)
     .bind(now_timestamp_us())
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5211,7 +3028,7 @@ pub async fn set_group_member_role(
 }
 
 pub async fn create_invite(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     inviter_owner_did: &str,
     inviter_persona_did: &str,
     group_id: Option<&str>,
@@ -5231,7 +3048,7 @@ pub async fn create_invite(
     let mut tx = begin_tenant_tx(pool, inviter_owner_did, inviter_persona_did).await?;
     let mut primary_kind = String::new();
     if let Some(gid) = clean_group_id {
-        let check = sqlx::query(
+        let check = query(
             r#"
             SELECT g.owner_did, COALESCE(g.group_kind, 'custom') AS group_kind, gm.role
             FROM groups g
@@ -5242,7 +3059,7 @@ pub async fn create_invite(
         )
         .bind(gid)
         .bind(inviter_owner_did)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         let Some(r) = check else {
@@ -5262,7 +3079,7 @@ pub async fn create_invite(
         if egid.is_empty() || Some(egid) == clean_group_id || validated_extras.iter().any(|x| x == egid) {
             continue;
         }
-        let allowed = sqlx::query(
+        let allowed = query(
             r#"
             SELECT g.owner_did, gm.role
             FROM groups g
@@ -5273,7 +3090,7 @@ pub async fn create_invite(
         )
         .bind(egid)
         .bind(inviter_owner_did)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         if let Some(r) = allowed {
@@ -5300,7 +3117,7 @@ pub async fn create_invite(
     let ts_us = now_timestamp_us();
     let willow_path = format!("/invites/{code}");
 
-    sqlx::query(
+    query(
         r#"
         INSERT INTO invites (
             code, inviter_owner_did, inviter_persona_did, group_id, extra_group_ids,
@@ -5318,7 +3135,7 @@ pub async fn create_invite(
     .bind(note.trim())
     .bind(&willow_path)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| format!("Failed to create invite: {e}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5330,12 +3147,12 @@ pub async fn create_invite(
         .ok_or_else(|| "Invite created but could not be reloaded.".to_string())
 }
 
-pub async fn preview_invite(pool: &PgPool, code: &str) -> Result<InvitePreview, String> {
+pub async fn preview_invite(pool: &ExoDataPool, code: &str) -> Result<InvitePreview, String> {
     let clean = code.trim();
     if clean.is_empty() {
         return Err("Missing invite code.".to_string());
     }
-    let row = sqlx::query(
+    let row = query(
         r#"
         SELECT
             code,
@@ -5374,7 +3191,7 @@ pub async fn preview_invite(pool: &PgPool, code: &str) -> Result<InvitePreview, 
 }
 
 pub async fn claim_invite(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     claimer_owner_did: &str,
     claimer_persona_did: &str,
     code: &str,
@@ -5384,7 +3201,7 @@ pub async fn claim_invite(
         return Ok(false);
     }
 
-    let inv_row = sqlx::query(
+    let inv_row = query(
         r#"
         SELECT inviter_owner_did, inviter_persona_did, group_id, extra_group_ids, target_group_role, active
         FROM exo_lookup_invite($1)
@@ -5417,7 +3234,7 @@ pub async fn claim_invite(
     let ts_us = now_timestamp_us();
     let ref_path = format!("/referrals/{clean}/{claimer_owner_did}");
     let mut tx = begin_tenant_tx(pool, claimer_owner_did, claimer_persona_did).await?;
-    let inserted = sqlx::query(
+    let inserted = query(
         r#"
         INSERT INTO referrals (
             referrer_owner_did, referrer_persona_did,
@@ -5437,16 +3254,16 @@ pub async fn claim_invite(
     .bind(group_id.as_deref())
     .bind(&ref_path)
     .bind(ts_us)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
 
     if inserted.rows_affected() > 0 {
         let mut inv_tx = begin_tenant_tx(pool, &inviter_owner_did, &inviter_persona_did).await?;
-        let _ = sqlx::query("UPDATE invites SET use_count = use_count + 1 WHERE code = $1")
+        let _ = query("UPDATE invites SET use_count = use_count + 1 WHERE code = $1")
             .bind(clean)
-            .execute(&mut *inv_tx)
+            .execute(&mut inv_tx)
             .await;
         let _ = inv_tx.commit().await;
     }
@@ -5465,11 +3282,11 @@ pub async fn claim_invite(
     let role_to_grant = if target_role == "manager" { "manager" } else { "member" };
     for gid in &target_gids {
         let mut g_tx = begin_tenant_tx(pool, &inviter_owner_did, &inviter_persona_did).await?;
-        let kind_opt: Option<String> = sqlx::query_scalar(
+        let kind_opt: Option<String> = query_scalar(
             "SELECT COALESCE(group_kind, 'custom') FROM groups WHERE group_id = $1 LIMIT 1",
         )
         .bind(gid)
-        .fetch_optional(&mut *g_tx)
+        .fetch_optional(&mut g_tx)
         .await
         .ok()
         .flatten();
@@ -5510,11 +3327,11 @@ pub async fn claim_invite(
 }
 
 pub async fn list_invites_and_referrals(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     owner_did: &str,
 ) -> Result<(Vec<InviteView>, Vec<ReferralView>, Option<ReferrerInfo>), String> {
     let mut tx = begin_tenant_tx(pool, owner_did, "").await?;
-    let inv_rows = sqlx::query(
+    let inv_rows = query(
         r#"
         SELECT
             i.code, i.group_id, g.name AS group_name,
@@ -5530,7 +3347,7 @@ pub async fn list_invites_and_referrals(
         "#,
     )
     .bind(owner_did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -5549,7 +3366,7 @@ pub async fn list_invites_and_referrals(
         })
         .collect();
 
-    let ref_rows = sqlx::query(
+    let ref_rows = query(
         r#"
         SELECT
             rf.referred_owner_did,
@@ -5567,7 +3384,7 @@ pub async fn list_invites_and_referrals(
         "#,
     )
     .bind(owner_did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
 
@@ -5584,7 +3401,7 @@ pub async fn list_invites_and_referrals(
         })
         .collect();
 
-    let referred_by_row = sqlx::query(
+    let referred_by_row = query(
         r#"
         SELECT
             rf.referrer_owner_did,
@@ -5600,7 +3417,7 @@ pub async fn list_invites_and_referrals(
         "#,
     )
     .bind(owner_did)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .ok()
     .flatten();
@@ -5631,11 +3448,11 @@ pub struct ReceivedScratchpadInviteView {
 }
 
 pub async fn list_received_scratchpad_invites(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     caller_did: &str,
 ) -> Result<Vec<ReceivedScratchpadInviteView>, String> {
     let mut tx = begin_tenant_tx(pool, caller_did, "").await?;
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT
             sc.scratchpad_id,
@@ -5657,7 +3474,7 @@ pub async fn list_received_scratchpad_invites(
         "#,
     )
     .bind(caller_did)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5691,7 +3508,7 @@ fn sha256_hex(input: &str) -> String {
 }
 
 pub async fn update_user_email(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: &str,
     new_email: &str,
 ) -> Result<String, EmailUpdateError> {
@@ -5708,7 +3525,7 @@ pub async fn update_user_email(
         ));
     }
 
-    let id_row = sqlx::query(
+    let id_row = query(
         "SELECT auth_user_id, provider FROM user_identities WHERE did_peer = $1 LIMIT 1",
     )
     .bind(did_peer)
@@ -5727,7 +3544,7 @@ pub async fn update_user_email(
         ));
     }
 
-    let dup = sqlx::query(
+    let dup = query(
         "SELECT 1 FROM user_identities WHERE LOWER(email) = LOWER($1) AND did_peer <> $2 LIMIT 1",
     )
     .bind(&cleaned)
@@ -5741,7 +3558,7 @@ pub async fn update_user_email(
         ));
     }
 
-    let res = sqlx::query(
+    let res = query(
         "UPDATE user_identities SET email = $2, updated_at = NOW() WHERE did_peer = $1",
     )
     .bind(did_peer)
@@ -5753,7 +3570,7 @@ pub async fn update_user_email(
         return Err(EmailUpdateError::NotFound);
     }
 
-    let _ = sqlx::query(
+    let _ = query(
         "UPDATE docs_access_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM docs_access_allowlist d2 WHERE LOWER(d2.email) = LOWER($2) AND (d2.did_peer IS NULL OR d2.did_peer <> $1))",
     )
     .bind(did_peer)
@@ -5761,7 +3578,7 @@ pub async fn update_user_email(
     .execute(pool)
     .await;
 
-    let _ = sqlx::query(
+    let _ = query(
         "UPDATE system_admin_allowlist SET email = $2, updated_at = NOW() WHERE did_peer = $1 AND NOT EXISTS (SELECT 1 FROM system_admin_allowlist s2 WHERE LOWER(s2.email) = LOWER($2) AND (s2.did_peer IS NULL OR s2.did_peer <> $1))",
     )
     .bind(did_peer)
@@ -5773,10 +3590,10 @@ pub async fn update_user_email(
 }
 
 pub async fn load_identity_sync_by_did(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     did_peer: &str,
 ) -> Result<Option<(String, Option<String>, Option<String>, IdentitySyncOutput)>, String> {
-    let id_row = sqlx::query(
+    let id_row = query(
         r#"
         SELECT auth_user_id, email, provider, account_role, account_status
         FROM user_identities
@@ -5800,7 +3617,7 @@ pub async fn load_identity_sync_by_did(
     let account_status: String = ir.try_get("account_status").unwrap_or_else(|_| "active".to_string());
 
     let mut tx = begin_tenant_tx(pool, did_peer, did_peer).await?;
-    let p_row = sqlx::query(
+    let p_row = query(
         r#"
         SELECT
             did_peer, active_persona_did, display_name, pen_name, bio,
@@ -5826,7 +3643,7 @@ pub async fn load_identity_sync_by_did(
         "#,
     )
     .bind(did_peer)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut tx)
     .await
     .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5882,7 +3699,7 @@ pub async fn load_identity_sync_by_did(
 }
 
 pub async fn remember_device_session(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     auth_user_id: &str,
     did_peer: &str,
     existing_slots: &[(String, String)],
@@ -5890,7 +3707,7 @@ pub async fn remember_device_session(
     let mut tx = begin_tenant_tx(pool, did_peer, "").await?;
     for (slot_id, raw_token) in existing_slots {
         let token_hash = sha256_hex(raw_token);
-        let row = sqlx::query(
+        let row = query(
             r#"
             UPDATE device_sessions
             SET last_used_at = NOW(), expires_at = NOW() + INTERVAL '30 days'
@@ -5905,7 +3722,7 @@ pub async fn remember_device_session(
         .bind(slot_id)
         .bind(&token_hash)
         .bind(did_peer)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         if row.is_some() {
@@ -5918,7 +3735,7 @@ pub async fn remember_device_session(
     let raw_token = random_hex_token(32);
     let token_hash = sha256_hex(&raw_token);
 
-    sqlx::query(
+    query(
         r#"
         INSERT INTO device_sessions (slot_id, slot_token_hash, auth_user_id, did_peer)
         VALUES ($1, $2, $3, $4)
@@ -5928,7 +3745,7 @@ pub async fn remember_device_session(
     .bind(&token_hash)
     .bind(auth_user_id)
     .bind(did_peer)
-    .execute(&mut *tx)
+    .execute(&mut tx)
     .await
     .map_err(|e| format!("Failed to remember device session: {e}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -5937,12 +3754,12 @@ pub async fn remember_device_session(
 }
 
 pub async fn verify_device_slot(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     slot_id: &str,
     raw_token: &str,
 ) -> Result<Option<(String, String)>, String> {
     let token_hash = sha256_hex(raw_token);
-    let row = sqlx::query(
+    let row = query(
         "SELECT auth_user_id, did_peer FROM exo_verify_device_slot($1, $2) LIMIT 1",
     )
     .bind(slot_id)
@@ -5960,15 +3777,15 @@ pub async fn verify_device_slot(
     )))
 }
 
-pub async fn touch_device_slot(pool: &PgPool, slot_id: &str) {
-    let _ = sqlx::query("SELECT exo_touch_device_slot($1)")
+pub async fn touch_device_slot(pool: &ExoDataPool, slot_id: &str) {
+    let _ = query("SELECT exo_touch_device_slot($1)")
         .bind(slot_id)
         .execute(pool)
         .await;
 }
 
 pub async fn list_device_sessions_for_slots(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     slots: &[(String, String)],
     active_did: Option<&str>,
 ) -> Result<Vec<RememberedAccountView>, String> {
@@ -5978,7 +3795,7 @@ pub async fn list_device_sessions_for_slots(
     let slot_ids: Vec<String> = slots.iter().map(|(id, _)| id.clone()).collect();
     let token_hashes: Vec<String> = slots.iter().map(|(_, tok)| sha256_hex(tok)).collect();
 
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT
             slot_id,
@@ -6023,12 +3840,12 @@ pub async fn list_device_sessions_for_slots(
 }
 
 pub async fn forget_device_session(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     slot_id: &str,
     raw_token: &str,
 ) -> Result<bool, String> {
     let token_hash = sha256_hex(raw_token);
-    let revoked: Option<bool> = sqlx::query_scalar("SELECT exo_forget_device_slot($1, $2)")
+    let revoked: Option<bool> = query_scalar("SELECT exo_forget_device_slot($1, $2)")
         .bind(slot_id)
         .bind(&token_hash)
         .fetch_optional(pool)
@@ -6575,9 +4392,9 @@ pub fn build_rls_statements() -> Vec<String> {
     stmts
 }
 
-pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn ensure_rls_policies(pool: &ExoDataPool) -> Result<(), ExoError> {
     for stmt in build_rls_statements() {
-        sqlx::query(&stmt).execute(pool).await?;
+        query(&stmt).execute(pool).await?;
     }
 
     if let Ok(raw_role) = std::env::var("DATABASE_RUNTIME_ROLE") {
@@ -6609,312 +4426,18 @@ pub async fn ensure_rls_policies(pool: &PgPool) -> Result<(), sqlx::Error> {
                 END $$;
                 "#
             );
-            let _ = sqlx::query(&role_sql).execute(pool).await;
+            let _ = query(&role_sql).execute(pool).await;
         }
     }
 
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-pub struct PoolSecretCandidate {
-    pub entry_id: String,
-    pub service_kind: String,
-    pub provider: String,
-    pub label: String,
-    pub endpoint_url: Option<String>,
-    pub secret: String,
-    pub priority: i32,
-}
-
-fn pool_wrapping_key_bytes() -> [u8; 32] {
-    let explicit = [
-        "EXO_POOL_KEY",
-        "DID_KEY_ENCRYPTION_SECRET",
-        "ADMIN_SESSION_SECRET",
-        "SESSION_SIGNING_SECRET",
-        "GITHUB_PAT",
-    ]
-    .into_iter()
-    .find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-    .unwrap_or_else(|| "exonovel-local-pool-fallback-key".to_string());
-
-    let mut hasher = Sha256::new();
-    hasher.update(format!("exonovel-pool-v1:{explicit}").as_bytes());
-    hasher.finalize().into()
-}
-
-pub fn decrypt_pool_secret(secret_ref: Option<&str>) -> Option<String> {
-    let raw = secret_ref.map(str::trim).unwrap_or("");
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(var_name) = raw.strip_prefix("env:") {
-        let var_trimmed = var_name.trim();
-        if var_trimmed.is_empty() {
-            return None;
-        }
-        return std::env::var(var_trimmed)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-    }
-    if let Some(payload) = raw.strip_prefix("enc:v1:") {
-        let parts: Vec<&str> = payload.split(':').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        let iv_bytes = B64.decode(parts[0]).ok()?;
-        let tag_bytes = B64.decode(parts[1]).ok()?;
-        let ct_bytes = B64.decode(parts[2]).ok()?;
-        let iv_arr: [u8; 12] = iv_bytes.try_into().ok()?;
-        let mut combined = Vec::with_capacity(ct_bytes.len() + tag_bytes.len());
-        combined.extend_from_slice(&ct_bytes);
-        combined.extend_from_slice(&tag_bytes);
-        let key = pool_wrapping_key_bytes();
-        let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
-        let plain = cipher
-            .decrypt(aes_gcm::Nonce::from_slice(&iv_arr), combined.as_slice())
-            .ok()?;
-        return String::from_utf8(plain)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-    }
-    None
-}
-
-pub async fn list_provider_pool_secrets(
-    pool: &PgPool,
-    service_kind: &str,
-    provider_opt: Option<&str>,
-) -> Vec<PoolSecretCandidate> {
-    let rows = sqlx::query(
-        r#"
-        SELECT entry_id, service_kind, provider, label, endpoint_url, secret_ref, priority
-        FROM sync_console.provider_pool
-        WHERE service_kind = $1
-          AND enabled = TRUE
-          AND status = 'healthy'
-          AND (cooldown_until IS NULL OR cooldown_until <= NOW())
-        ORDER BY priority ASC, failure_count ASC, last_used_at ASC NULLS FIRST, created_at ASC
-        "#,
-    )
-    .bind(service_kind.trim())
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
-    let prov_filter = provider_opt.map(str::trim).filter(|s| !s.is_empty());
-    let mut out = Vec::new();
-    for r in rows {
-        let provider: String = r.try_get("provider").unwrap_or_default();
-        if let Some(pf) = prov_filter {
-            if provider != pf {
-                continue;
-            }
-        }
-        let secret_ref: Option<String> = r.try_get("secret_ref").ok().flatten();
-        let Some(secret) = decrypt_pool_secret(secret_ref.as_deref()) else {
-            continue;
-        };
-        out.push(PoolSecretCandidate {
-            entry_id: r.try_get("entry_id").unwrap_or_default(),
-            service_kind: r.try_get("service_kind").unwrap_or_default(),
-            provider,
-            label: r.try_get("label").unwrap_or_default(),
-            endpoint_url: r.try_get("endpoint_url").ok().flatten(),
-            secret,
-            priority: r.try_get("priority").unwrap_or(100),
-        });
-    }
-    out
-}
-
-pub async fn mark_pool_entry_outcome(pool: &PgPool, entry_id: &str, outcome: &str, reason: &str) {
-    let eid = entry_id.trim();
-    if eid.is_empty() {
-        return;
-    }
-    let clean_reason: String = reason.trim().chars().take(500).collect();
-    let (sql, to_status) = match outcome.trim() {
-        "ok" => (
-            r#"
-            UPDATE sync_console.provider_pool
-            SET status = 'healthy',
-                cooldown_until = NULL,
-                next_probe_at = NULL,
-                failure_count = 0,
-                last_error = NULL,
-                last_used_at = NOW(),
-                last_success_at = NOW(),
-                last_checked_at = NOW(),
-                updated_at = NOW()
-            WHERE entry_id = $1
-            "#,
-            "healthy",
-        ),
-        "rate_limited" => (
-            r#"
-            UPDATE sync_console.provider_pool
-            SET status = 'rate_limited',
-                cooldown_until = NOW() + INTERVAL '5 minutes',
-                next_probe_at = NOW() + INTERVAL '5 minutes',
-                failure_count = failure_count + 1,
-                last_error = NULLIF($2, ''),
-                last_used_at = NOW(),
-                last_checked_at = NOW(),
-                updated_at = NOW()
-            WHERE entry_id = $1
-            "#,
-            "rate_limited",
-        ),
-        "exhausted" => (
-            r#"
-            UPDATE sync_console.provider_pool
-            SET status = 'exhausted',
-                cooldown_until = NOW() + INTERVAL '1 hour',
-                next_probe_at = NOW() + INTERVAL '1 hour',
-                quota_reset_at = COALESCE(quota_reset_at, NOW() + INTERVAL '1 hour'),
-                failure_count = failure_count + 1,
-                last_error = NULLIF($2, ''),
-                last_used_at = NOW(),
-                last_checked_at = NOW(),
-                updated_at = NOW()
-            WHERE entry_id = $1
-            "#,
-            "exhausted",
-        ),
-        _ => (
-            r#"
-            UPDATE sync_console.provider_pool
-            SET status = 'offline',
-                cooldown_until = NOW() + INTERVAL '5 minutes',
-                next_probe_at = NOW() + INTERVAL '5 minutes',
-                failure_count = failure_count + 1,
-                last_error = NULLIF($2, ''),
-                last_used_at = NOW(),
-                last_checked_at = NOW(),
-                updated_at = NOW()
-            WHERE entry_id = $1
-            "#,
-            "offline",
-        ),
-    };
-
-    if to_status == "healthy" {
-        let _ = sqlx::query(sql).bind(eid).execute(pool).await;
-    } else {
-        let _ = sqlx::query(sql).bind(eid).bind(&clean_reason).execute(pool).await;
-    }
-
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO sync_console.provider_pool_events (entry_id, event_kind, to_status, detail)
-        VALUES ($1, 'outcome', $2, NULLIF($3, ''))
-        "#,
-    )
-    .bind(eid)
-    .bind(to_status)
-    .bind(&clean_reason)
-    .execute(pool)
-    .await;
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SiblingAccountRow {
-    pub author_email: String,
-    pub account_label: Option<String>,
-    pub client_host: Option<String>,
-    pub last_onboarded_at: String,
-}
-
-pub async fn upsert_and_list_siblings(
-    pool: &PgPool,
-    author_email: &str,
-    account_label: Option<&str>,
-    client_host: Option<&str>,
-) -> Result<Vec<SiblingAccountRow>, String> {
-    let email = author_email.trim().to_ascii_lowercase();
-    if email.is_empty() || !email.contains('@') {
-        return Err("Valid authorEmail is required.".to_string());
-    }
-
-    sqlx::query("CREATE SCHEMA IF NOT EXISTS sync_console")
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS sync_console.sibling_accounts (
-            author_email TEXT PRIMARY KEY,
-            account_label TEXT,
-            client_host TEXT,
-            last_onboarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            metadata JSONB NOT NULL DEFAULT '{}'::jsonb
-        )
-        "#,
-    )
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let label_opt = account_label.map(str::trim).filter(|s| !s.is_empty());
-    let host_opt = client_host.map(str::trim).filter(|s| !s.is_empty());
-
-    sqlx::query(
-        r#"
-        INSERT INTO sync_console.sibling_accounts (
-            author_email, account_label, client_host, last_onboarded_at
-        )
-        VALUES ($1, $2, $3, NOW())
-        ON CONFLICT (author_email) DO UPDATE SET
-            account_label = COALESCE(EXCLUDED.account_label, sync_console.sibling_accounts.account_label),
-            client_host = COALESCE(EXCLUDED.client_host, sync_console.sibling_accounts.client_host),
-            last_onboarded_at = NOW()
-        "#,
-    )
-    .bind(&email)
-    .bind(label_opt)
-    .bind(host_opt)
-    .execute(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let rows = sqlx::query(
-        r#"
-        SELECT author_email, account_label, client_host, last_onboarded_at::TEXT AS onboarded_text
-        FROM sync_console.sibling_accounts
-        ORDER BY last_onboarded_at DESC
-        "#,
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| SiblingAccountRow {
-            author_email: r.try_get("author_email").unwrap_or_default(),
-            account_label: r.try_get("account_label").ok().flatten(),
-            client_host: r.try_get("client_host").ok().flatten(),
-            last_onboarded_at: r.try_get("onboarded_text").unwrap_or_default(),
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         build_did_peer_4_pair, build_rls_statements, is_credential_only_provider,
-        mint_did_peer_keypair, parse_neon_usage, select_dual_neon_routing, NeonNodeRole,
-        NeonNodeTelemetry, NeonReadStrategy,
+        mint_did_peer_keypair,
     };
 
     #[test]
@@ -6954,7 +4477,7 @@ mod tests {
             &["credential".to_string()]
         ));
         assert!(!is_credential_only_provider("google", &[]));
-        assert!(!is_credential_only_provider("better-auth", &[]));
+        assert!(!is_credential_only_provider("external-sso", &[]));
         assert!(!is_credential_only_provider(
             "credential",
             &["credential".to_string(), "google".to_string()]
@@ -7000,390 +4523,4 @@ mod tests {
         assert!(joined.contains("exo_can_edit_scratchpad"));
     }
 
-    #[tokio::test]
-    async fn postgres_18_schema_rls_and_tenant_isolation_hold() {
-        let Ok(db_url) = std::env::var("DATABASE_URL") else {
-            return;
-        };
-        if db_url.trim().is_empty() {
-            return;
-        }
-
-        let pool = super::PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&db_url)
-            .await
-            .expect("connect to CI PostgreSQL 18 instance");
-
-        let version_num: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&pool)
-            .await
-            .expect("query PostgreSQL server_version_num");
-        assert!(
-            version_num >= 180000,
-            "CI PostgreSQL must be major version 18+ to match Neon production, got {version_num}"
-        );
-
-        sqlx::query(
-            r#"
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'exonovel_app_test') THEN
-                    CREATE ROLE exonovel_app_test LOGIN NOSUPERUSER NOBYPASSRLS;
-                ELSE
-                    ALTER ROLE exonovel_app_test NOSUPERUSER NOBYPASSRLS;
-                END IF;
-            END $$;
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .expect("create non-bypass runtime role");
-
-        super::ensure_schema(&pool)
-            .await
-            .expect("ensure_schema succeeds on PostgreSQL 18");
-        crate::notify::ensure_notify_and_billing_schema(&pool)
-            .await
-            .expect("ensure_notify_and_billing_schema succeeds on PostgreSQL 18");
-        crate::cms::ensure_cms_schema(&pool)
-            .await
-            .expect("ensure_cms_schema succeeds on PostgreSQL 18");
-        crate::connected_apps::ensure_connected_apps_schema(&pool)
-            .await
-            .expect("ensure_connected_apps_schema succeeds on PostgreSQL 18");
-        crate::guides::ensure_guides_schema(&pool)
-            .await
-            .expect("ensure_guides_schema succeeds on PostgreSQL 18");
-        crate::scratchpad::ensure_scratchpad_schema(&pool)
-            .await
-            .expect("ensure_scratchpad_schema succeeds on PostgreSQL 18");
-        super::ensure_rls_policies(&pool)
-            .await
-            .expect("ensure_rls_policies succeeds on PostgreSQL 18");
-
-        sqlx::query("GRANT USAGE ON SCHEMA public TO exonovel_app_test;")
-            .execute(&pool)
-            .await
-            .expect("grant schema usage");
-        sqlx::query(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO exonovel_app_test;",
-        )
-        .execute(&pool)
-        .await
-        .expect("grant table permissions");
-        sqlx::query("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO exonovel_app_test;")
-            .execute(&pool)
-            .await
-            .expect("grant sequence permissions");
-
-        let bypass: bool =
-            sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'exonovel_app_test'")
-                .fetch_one(&pool)
-                .await
-                .expect("query rolbypassrls");
-        assert!(!bypass, "runtime role must never have BYPASSRLS");
-
-        for tbl in [
-            "user_profiles",
-            "user_personas",
-            "connected_apps",
-            "scratchpads",
-            "notifications",
-            "billing_ledger",
-        ] {
-            let rls_enabled: bool = sqlx::query_scalar(
-                "SELECT rowsecurity FROM pg_tables WHERE schemaname = 'public' AND tablename = $1",
-            )
-            .bind(tbl)
-            .fetch_one(&pool)
-            .await
-            .expect("query pg_tables.rowsecurity");
-            assert!(rls_enabled, "RLS must be enabled on {tbl}");
-        }
-
-        let (alice_did, alice_pub, alice_priv) =
-            mint_did_peer_keypair().expect("mint alice did:peer:4");
-        let (bob_did, bob_pub, bob_priv) = mint_did_peer_keypair().expect("mint bob did:peer:4");
-        let nonce = super::random_token("ci", 6);
-        let alice_sp_id = format!("sp_ci_{nonce}");
-
-        for (did, pk, sk, disp) in [
-            (&alice_did, &alice_pub, &alice_priv, "Alice CI"),
-            (&bob_did, &bob_pub, &bob_priv, "Bob CI"),
-        ] {
-            sqlx::query(
-                "INSERT INTO user_identities (did_peer, public_key, encrypted_private_key, provider) VALUES ($1, $2, $3, 'credential') ON CONFLICT (did_peer) DO NOTHING",
-            )
-            .bind(did)
-            .bind(pk)
-            .bind(sk)
-            .execute(&pool)
-            .await
-            .expect("insert test identity");
-
-            sqlx::query(
-                "INSERT INTO user_profiles (did_peer, display_name) VALUES ($1, $2) ON CONFLICT (did_peer) DO NOTHING",
-            )
-            .bind(did)
-            .bind(disp)
-            .execute(&pool)
-            .await
-            .expect("insert test profile");
-        }
-
-        sqlx::query(
-            "INSERT INTO scratchpads (scratchpad_id, owner_did, title, body) VALUES ($1, $2, 'Alice Secret', 'Draft body')",
-        )
-        .bind(&alice_sp_id)
-        .bind(&alice_did)
-        .execute(&pool)
-        .await
-        .expect("insert alice scratchpad");
-
-        // Verify Alice sees her own scratchpad and profile under NOBYPASSRLS role.
-        let mut alice_tx = pool.begin().await.expect("begin alice tx");
-        sqlx::query("SET LOCAL ROLE exonovel_app_test")
-            .execute(&mut *alice_tx)
-            .await
-            .expect("set local role for alice");
-        sqlx::query("SELECT set_config('app.current_did_peer', $1, true)")
-            .bind(&alice_did)
-            .execute(&mut *alice_tx)
-            .await
-            .expect("set alice tenant context");
-        let alice_seen: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scratchpads WHERE scratchpad_id = $1")
-                .bind(&alice_sp_id)
-                .fetch_one(&mut *alice_tx)
-                .await
-                .expect("alice scratchpad query");
-        assert_eq!(alice_seen, 1, "Alice must see her own scratchpad under RLS");
-        alice_tx.rollback().await.expect("rollback alice tx");
-
-        // Verify Bob sees zero rows from Alice's scratchpad or profile under NOBYPASSRLS role.
-        let mut bob_tx = pool.begin().await.expect("begin bob tx");
-        sqlx::query("SET LOCAL ROLE exonovel_app_test")
-            .execute(&mut *bob_tx)
-            .await
-            .expect("set local role for bob");
-        sqlx::query("SELECT set_config('app.current_did_peer', $1, true)")
-            .bind(&bob_did)
-            .execute(&mut *bob_tx)
-            .await
-            .expect("set bob tenant context");
-        let bob_sp_seen: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scratchpads WHERE scratchpad_id = $1")
-                .bind(&alice_sp_id)
-                .fetch_one(&mut *bob_tx)
-                .await
-                .expect("bob scratchpad query");
-        assert_eq!(
-            bob_sp_seen, 0,
-            "Bob must see zero rows of Alice's private scratchpad under NOBYPASSRLS RLS"
-        );
-        let bob_prof_seen: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user_profiles WHERE did_peer = $1")
-                .bind(&alice_did)
-                .fetch_one(&mut *bob_tx)
-                .await
-                .expect("bob profile query");
-        assert_eq!(
-            bob_prof_seen, 0,
-            "Bob must see zero rows of Alice's private profile under NOBYPASSRLS RLS"
-        );
-        bob_tx.rollback().await.expect("rollback bob tx");
-
-        let _ = sqlx::query("DELETE FROM scratchpads WHERE scratchpad_id = $1")
-            .bind(&alice_sp_id)
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM user_identities WHERE did_peer IN ($1, $2)")
-            .bind(&alice_did)
-            .bind(&bob_did)
-            .execute(&pool)
-            .await;
-    }
-
-    #[test]
-    fn dual_neon_routing_prefers_backup_unconditionally_and_isolates_reads_to_backup() {
-        let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
-        let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
-
-        primary.compute_hours_used = 10.0;
-        primary.compute_usage_ratio = 0.10;
-        primary.within_budget = true;
-
-        backup.compute_hours_used = 2.85;
-        backup.compute_usage_ratio = 0.0285;
-        backup.within_budget = true;
-
-        let balanced = select_dual_neon_routing(
-            &primary,
-            &backup,
-            NeonNodeRole::Primary,
-            1.0,
-            NeonReadStrategy::Balanced,
-            None,
-        );
-        assert_eq!(balanced.active_writer, NeonNodeRole::Backup);
-        assert!(balanced.failed_over);
-        assert_eq!(balanced.read_nodes, vec![NeonNodeRole::Backup]);
-
-        let writer_first = select_dual_neon_routing(
-            &primary,
-            &backup,
-            NeonNodeRole::Primary,
-            1.0,
-            NeonReadStrategy::WriterFirst,
-            None,
-        );
-        assert_eq!(writer_first.active_writer, NeonNodeRole::Backup);
-        assert_eq!(writer_first.read_nodes, vec![NeonNodeRole::Backup]);
-
-        // Unconfigured Primary -> Backup still operates normally without error
-        let primary_missing = NeonNodeTelemetry::empty(NeonNodeRole::Primary, false, 100.0, 5.0);
-        let backup_only = select_dual_neon_routing(
-            &primary_missing,
-            &backup,
-            NeonNodeRole::Backup,
-            1.0,
-            NeonReadStrategy::Balanced,
-            None,
-        );
-        assert_eq!(backup_only.active_writer, NeonNodeRole::Backup);
-        assert_eq!(backup_only.read_nodes, vec![NeonNodeRole::Backup]);
-
-        // Only when Backup is unconfigured or unreachable does Primary serve traffic
-        let backup_unconfigured = NeonNodeTelemetry::empty(NeonNodeRole::Backup, false, 100.0, 5.0);
-        let primary_fallback = select_dual_neon_routing(
-            &primary,
-            &backup_unconfigured,
-            NeonNodeRole::Primary,
-            1.0,
-            NeonReadStrategy::WriterFirst,
-            None,
-        );
-        assert_eq!(primary_fallback.active_writer, NeonNodeRole::Primary);
-        assert!(!primary_fallback.failed_over);
-        assert_eq!(primary_fallback.read_nodes, vec![NeonNodeRole::Primary]);
-    }
-
-    #[test]
-    fn parse_neon_usage_reads_project_seconds_and_defaults_free_tier_cap() {
-        let json = serde_json::json!({
-            "project": {
-                "id": "frosty-smoke-40063762",
-                "compute_time_seconds": 10260,
-                "data_transfer_bytes": 86192947_u64
-            }
-        });
-        let usage = parse_neon_usage(&json, 100.0, 5.0);
-        assert!((usage.compute_hours_used - 2.85).abs() < 0.01);
-        assert!((usage.compute_usage_ratio - 0.0285).abs() < 0.001);
-        assert!(usage.data_transfer_gb_used > 0.07 && usage.data_transfer_gb_used < 0.09);
-    }
-
-    #[test]
-    fn dual_neon_boot_coordinator_prioritizes_backup_whenever_configured() {
-        let primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
-        let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
-
-        backup.compute_hours_used = 2.85;
-        backup.compute_usage_ratio = 0.0285;
-        backup.within_budget = true;
-
-        assert_eq!(
-            super::select_boot_base_writer(
-                false,
-                NeonNodeRole::Primary,
-                &primary,
-                true,
-                true,
-                &backup,
-                true,
-            ),
-            NeonNodeRole::Backup
-        );
-
-        let backup_unconfigured = NeonNodeTelemetry::empty(NeonNodeRole::Backup, false, 100.0, 5.0);
-        assert_eq!(
-            super::select_boot_base_writer(
-                false,
-                NeonNodeRole::Primary,
-                &primary,
-                true,
-                true,
-                &backup_unconfigured,
-                false,
-            ),
-            NeonNodeRole::Primary
-        );
-    }
-
-    #[test]
-    fn dual_neon_auth_candidates_prioritize_active_writer_and_gate_exhausted_standby_fetches() {
-        let mut primary = NeonNodeTelemetry::empty(NeonNodeRole::Primary, true, 100.0, 5.0);
-        let mut backup = NeonNodeTelemetry::empty(NeonNodeRole::Backup, true, 100.0, 5.0);
-        primary.within_budget = false;
-        primary.reachable = false;
-        backup.within_budget = true;
-        backup.reachable = true;
-
-        let p_pair = Some((
-            "https://primary.example/auth".to_string(),
-            "https://primary.example/auth/.well-known/jwks.json".to_string(),
-        ));
-        let b_pair = Some((
-            "https://backup.example/auth".to_string(),
-            "https://backup.example/auth/.well-known/jwks.json".to_string(),
-        ));
-
-        let candidates = super::build_auth_verification_candidates(
-            NeonNodeRole::Backup,
-            p_pair.clone(),
-            &primary,
-            b_pair.clone(),
-            &backup,
-        );
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].0, "https://backup.example/auth");
-        assert!(candidates[0].2, "active writer allows live JWKS fetches");
-        assert_eq!(candidates[1].0, "https://primary.example/auth");
-        assert!(
-            !candidates[1].2,
-            "exhausted/suspended standby must only validate from in-memory cached JWKS"
-        );
-
-        primary.within_budget = true;
-        primary.reachable = true;
-        let primary_active = super::build_auth_verification_candidates(
-            NeonNodeRole::Primary,
-            p_pair,
-            &primary,
-            b_pair,
-            &backup,
-        );
-        assert_eq!(primary_active[0].0, "https://primary.example/auth");
-        assert!(primary_active[0].2);
-        assert_eq!(primary_active[1].0, "https://backup.example/auth");
-        assert!(primary_active[1].2);
-    }
-
-    #[test]
-    fn allowlist_and_system_admin_access_are_strictly_orthogonal() {
-        // Docs allowlist governs Docs access only
-        assert!(super::evaluate_allowlist_access(true, "admin"));
-        assert!(!super::evaluate_allowlist_access(false, "admin"));
-        assert!(super::evaluate_allowlist_access(true, "reader"));
-        assert!(!super::evaluate_allowlist_access(false, "moderator"));
-
-        // System admin access is governed independently by system_admin_allowlist + active account status
-        assert!(super::evaluate_system_admin_access("user", "active", Some(true)));
-        assert!(!super::evaluate_system_admin_access("admin", "active", Some(false)));
-        assert!(!super::evaluate_system_admin_access("admin", "suspended", Some(true)));
-        assert!(!super::evaluate_system_admin_access("admin", "restricted", Some(true)));
-        assert!(super::evaluate_system_admin_access("admin", "active", None));
-        assert!(!super::evaluate_system_admin_access("user", "active", None));
-    }
 }

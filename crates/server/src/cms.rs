@@ -7,11 +7,11 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use crate::platform::{query, query_scalar, ExoDataPool, ExoError};
 
 use crate::{
     auth::{verify_same_origin, AuthUser},
-    db::{list_provider_pool_secrets, mark_pool_entry_outcome, now_timestamp_us},
+    db::now_timestamp_us,
     docs::{extract_title_and_headings, render_safe_gfm_html, DocHeading},
     live::{emit_live_patch, LiveBus},
     notify::{dispatch_notification_full, get_or_init_preferences},
@@ -170,8 +170,8 @@ pub struct UpgradeAuditItem {
     pub created_at: String,
 }
 
-pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn ensure_cms_schema(pool: &ExoDataPool) -> Result<(), ExoError> {
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS adr_records (
             id SERIAL PRIMARY KEY,
@@ -207,7 +207,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS adr_translations (
             id SERIAL PRIMARY KEY,
@@ -229,7 +229,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS tooling_catalog (
             tool_key TEXT PRIMARY KEY,
@@ -249,7 +249,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS tooling_versions (
             id SERIAL PRIMARY KEY,
@@ -267,7 +267,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS adr_tooling_dependencies (
             adr_id INTEGER NOT NULL REFERENCES adr_records(id) ON DELETE CASCADE,
@@ -283,7 +283,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS maturity_proposal_notes (
             id SERIAL PRIMARY KEY,
@@ -304,7 +304,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS provider_models (
             provider TEXT NOT NULL,
@@ -323,7 +323,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS owner_external_tasks (
             task_key TEXT PRIMARY KEY,
@@ -343,7 +343,7 @@ pub async fn ensure_cms_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    query(
         r#"
         CREATE TABLE IF NOT EXISTS admin_upgrade_audits (
             id SERIAL PRIMARY KEY,
@@ -914,7 +914,7 @@ fn collect_md_files(dir: &Path, rel_prefix: &str, out: &mut Vec<(String, String)
     }
 }
 
-pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
+pub async fn seed_cms_from_disk(pool: &ExoDataPool, root_dir: &Path) {
     let mut files: Vec<(String, String)> = Vec::new();
     let docs_dir = root_dir.join("docs");
     if docs_dir.is_dir() {
@@ -957,7 +957,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         let parent_adr_id: Option<i32> = if doc_kind == "sub-adr" {
             if let Some(parent_dir) = Path::new(&rel_path).parent() {
                 let candidate_rel = format!("{}.md", parent_dir.to_string_lossy().replace('\\', "/"));
-                sqlx::query_scalar::<_, i32>(
+                query_scalar::<_, i32>(
                     "SELECT id FROM adr_records WHERE rel_path = $1 LIMIT 1",
                 )
                 .bind(candidate_rel)
@@ -972,7 +972,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
             None
         };
 
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO adr_records (
                 adr_number, parent_adr_id, doc_kind, title, slug, rel_path, status,
@@ -1017,11 +1017,11 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         .await;
     }
 
-    let _ = sqlx::query("DELETE FROM adr_records WHERE rel_path LIKE 'docs/i18n/%'")
+    let _ = query("DELETE FROM adr_records WHERE rel_path LIKE 'docs/i18n/%'")
         .execute(pool)
         .await;
 
-    let _ = sqlx::query("DELETE FROM adr_translations")
+    let _ = query("DELETE FROM adr_translations")
         .execute(pool)
         .await;
 
@@ -1082,7 +1082,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
     ];
 
     for (key, name, eco, pkg, repo, inst, purpose) in seed_tools {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO tooling_catalog (tool_key, name, ecosystem, package_name, repo_url, installed_version, latest_version, release_notes_url, purpose)
             VALUES ($1, $2, $3, $4, $5, $6, $6, $5 || '/releases', $7)
@@ -1110,7 +1110,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
     // Seed/refresh GitHub Actions referenced in .github/workflows/*.yml
     for (key, repo, ver) in discover_workflow_actions(root_dir) {
         let repo_url = format!("https://github.com/{repo}");
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO tooling_catalog (tool_key, name, ecosystem, package_name, repo_url, installed_version, latest_version, release_notes_url, purpose)
             VALUES ($1, $2, 'github-actions', $2, $3, $4, $4, $3 || '/releases', 'GitHub Actions workflow step in .github/workflows/')
@@ -1136,12 +1136,12 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
     ];
     for (rel_path, tool_key, constraint, cap, satisfied) in link_pairs {
         if let Ok(Some(adr_id)) =
-            sqlx::query_scalar::<_, i32>("SELECT id FROM adr_records WHERE rel_path = $1 LIMIT 1")
+            query_scalar::<_, i32>("SELECT id FROM adr_records WHERE rel_path = $1 LIMIT 1")
                 .bind(rel_path)
                 .fetch_optional(pool)
                 .await
         {
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO adr_tooling_dependencies (adr_id, tool_key, required_constraint, blocking_capability, is_satisfied)
                 VALUES ($1, $2, $3, $4, $5)
@@ -1158,7 +1158,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         }
     }
 
-    let _ = sqlx::query(
+    let _ = query(
         "DELETE FROM provider_models WHERE model_id LIKE 'gemini-2.5%' OR model_id LIKE '%qwen2.5%' OR model_id LIKE '%distill-qwen-32b%'",
     )
     .execute(pool)
@@ -1171,7 +1171,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
         ("nvidia_nim", nvidia_nim_key().is_some()),
     ] {
         if !has_key {
-            let _ = sqlx::query("DELETE FROM provider_models WHERE provider = $1")
+            let _ = query("DELETE FROM provider_models WHERE provider = $1")
                 .bind(prov_name)
                 .execute(pool)
                 .await;
@@ -1185,7 +1185,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
             ("nvidia_nim", "meta/llama-3.3-70b-instruct", "Llama 3.3 70B Instruct (NVIDIA NIM)", true, true),
         ];
         for (prov, model_id, display, free, tools) in seed_nim_models {
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO provider_models (provider, model_id, display_name, is_free, supports_tools, is_active)
                 VALUES ($1, $2, $3, $4, $5, TRUE)
@@ -1203,7 +1203,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
     }
 
     // Migrate any legacy vendor-branded task keys/labels to vendor-neutral names
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE owner_external_tasks
         SET task_key = 'prod-iroh-udp-firewall'
@@ -1214,12 +1214,12 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
     )
     .execute(pool)
     .await;
-    let _ = sqlx::query(
+    let _ = query(
         "DELETE FROM owner_external_tasks WHERE task_key LIKE '%-iroh-udp-firewall' AND task_key <> 'prod-iroh-udp-firewall'",
     )
     .execute(pool)
     .await;
-    let _ = sqlx::query(
+    let _ = query(
         r#"
         UPDATE owner_external_tasks
         SET completed_by = 'Production Server Verified'
@@ -1312,7 +1312,7 @@ pub async fn seed_cms_from_disk(pool: &PgPool, root_dir: &Path) {
     ];
 
     for (key, cat, actor, title, steps, snippet, sort_order, default_done, default_by) in external_tasks {
-        let _ = sqlx::query(
+        let _ = query(
             r#"
             INSERT INTO owner_external_tasks (task_key, category, owner_actor, title, step_by_step, copy_snippet, sort_order, is_done, completed_by, completed_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $8 THEN NOW() ELSE NULL END)
@@ -1356,7 +1356,7 @@ pub async fn api_cms_list_adrs(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1367,7 +1367,7 @@ pub async fn api_cms_list_adrs(
     let _ = &query.locale;
     let req_locale = "en";
 
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT a.id, a.adr_number, a.parent_adr_id, a.doc_kind,
                a.title, a.slug, a.rel_path, a.status, a.superseded_by_id,
@@ -1390,7 +1390,7 @@ pub async fn api_cms_list_adrs(
         )
     })?;
 
-    let dep_rows = sqlx::query(
+    let dep_rows = query(
         r#"
         SELECT d.adr_id, d.tool_key, tc.name AS tool_name, tc.installed_version, tc.latest_version,
                d.required_constraint, d.blocking_capability, d.is_satisfied
@@ -1515,7 +1515,7 @@ pub async fn api_cms_upsert_adr(
             Json(serde_json::json!({ "error": "Admin privileges required to modify ADR records." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1569,7 +1569,7 @@ pub async fn api_cms_upsert_adr(
     let doc_kind = body.doc_kind.unwrap_or_else(|| "adr".to_string());
 
     let existing_deps: Vec<AdrToolDependencyView> = if let Some(eid) = body.id {
-        let rows = sqlx::query(
+        let rows = query(
             r#"
             SELECT d.tool_key, tc.name AS tool_name, tc.installed_version, tc.latest_version,
                    d.required_constraint, d.blocking_capability, d.is_satisfied
@@ -1629,7 +1629,7 @@ pub async fn api_cms_upsert_adr(
         ),
     };
 
-    let row_id: i32 = sqlx::query_scalar(
+    let row_id: i32 = query_scalar(
         r#"
         INSERT INTO adr_records (
             adr_number, parent_adr_id, doc_kind, title, slug, rel_path, status,
@@ -1693,7 +1693,7 @@ pub async fn api_cms_upsert_adr(
     })?;
 
     if let Some(note_id) = body.source_note_id {
-        let _ = sqlx::query(
+        let _ = query(
             "UPDATE maturity_proposal_notes SET adr_id = $1, status = 'accepted' WHERE id = $2",
         )
         .bind(row_id)
@@ -1734,7 +1734,7 @@ pub async fn api_cms_export_adr(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -1742,7 +1742,7 @@ pub async fn api_cms_export_adr(
     };
     let pool = &pool_handle;
 
-    let row = sqlx::query(
+    let row = query(
         r#"
         SELECT id, title, slug, rel_path, status, context_problem, decision_drivers,
                considered_options_json, decision_outcome, consequences_pros_cons,
@@ -1770,7 +1770,7 @@ pub async fn api_cms_export_adr(
         ));
     };
 
-    let dep_rows = sqlx::query(
+    let dep_rows = query(
         r#"
         SELECT d.tool_key, tc.name AS tool_name, tc.installed_version, tc.latest_version,
                d.required_constraint, d.blocking_capability, d.is_satisfied
@@ -1900,8 +1900,8 @@ pub async fn api_cms_export_adr(
     .into_response())
 }
 
-async fn list_admin_dids(pool: &PgPool) -> Vec<String> {
-    let rows = sqlx::query(
+async fn list_admin_dids(pool: &ExoDataPool) -> Vec<String> {
+    let rows = query(
         r#"
         SELECT DISTINCT ui.did_peer
         FROM user_identities ui
@@ -1925,7 +1925,7 @@ async fn list_admin_dids(pool: &PgPool) -> Vec<String> {
 }
 
 async fn notify_admins_release_discovered(
-    pool: &PgPool,
+    pool: &ExoDataPool,
     bus: &LiveBus,
     tool_key: &str,
     package_name: &str,
@@ -1967,8 +1967,8 @@ async fn notify_admins_release_discovered(
     }
 }
 
-pub async fn evaluate_maturity_unblocks(pool: &PgPool, bus: &LiveBus) -> (usize, usize) {
-    let rows = sqlx::query(
+pub async fn evaluate_maturity_unblocks(pool: &ExoDataPool, bus: &LiveBus) -> (usize, usize) {
+    let rows = query(
         r#"
         SELECT d.adr_id, d.tool_key, d.required_constraint, d.is_satisfied,
                tc.installed_version, tc.latest_version
@@ -1995,7 +1995,7 @@ pub async fn evaluate_maturity_unblocks(pool: &PgPool, bus: &LiveBus) -> (usize,
 
         let sat_now = semver_satisfies(&inst_v, &req_c) || semver_satisfies(&lat_v, &req_c);
         if sat_now != prev_sat {
-            if sqlx::query(
+            if query(
                 "UPDATE adr_tooling_dependencies SET is_satisfied = $3, updated_at = NOW() WHERE adr_id = $1 AND tool_key = $2",
             )
             .bind(adr_id)
@@ -2010,7 +2010,7 @@ pub async fn evaluate_maturity_unblocks(pool: &PgPool, bus: &LiveBus) -> (usize,
         }
     }
 
-    let ready_adrs = sqlx::query(
+    let ready_adrs = query(
         r#"
         SELECT a.id, a.title, a.rel_path
         FROM adr_records a
@@ -2034,7 +2034,7 @@ pub async fn evaluate_maturity_unblocks(pool: &PgPool, bus: &LiveBus) -> (usize,
         let adr_id: i32 = ar.try_get("id").unwrap_or(0);
         let title: String = ar.try_get("title").unwrap_or_default();
         let rel_path: String = ar.try_get("rel_path").unwrap_or_default();
-        if sqlx::query(
+        if query(
             "UPDATE adr_records SET status = 'ready-to-build', updated_at = NOW() WHERE id = $1 AND status = 'on-hold'",
         )
         .bind(adr_id)
@@ -2106,7 +2106,7 @@ pub async fn api_cms_link_dependency(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -2114,7 +2114,7 @@ pub async fn api_cms_link_dependency(
     };
     let pool = &pool_handle;
 
-    sqlx::query(
+    query(
         r#"
         INSERT INTO adr_tooling_dependencies (adr_id, tool_key, required_constraint, blocking_capability, is_satisfied)
         VALUES ($1, $2, $3, $4, $5)
@@ -2166,7 +2166,7 @@ pub async fn api_cms_tooling_and_notes(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -2174,7 +2174,7 @@ pub async fn api_cms_tooling_and_notes(
     };
     let pool = &pool_handle;
 
-    let t_rows = sqlx::query(
+    let t_rows = query(
         r#"
         SELECT tool_key, name, ecosystem, package_name, repo_url, installed_version, latest_version,
                release_notes_url, purpose,
@@ -2203,7 +2203,7 @@ pub async fn api_cms_tooling_and_notes(
         })
         .collect();
 
-    let n_rows = sqlx::query(
+    let n_rows = query(
         r#"
         SELECT n.id, n.adr_id, a.title AS adr_title, n.tool_key, n.target_version, n.note_kind,
                n.title, n.rationale, n.proposed_feature_changes, n.provider_used, n.model_used, n.status,
@@ -2237,7 +2237,7 @@ pub async fn api_cms_tooling_and_notes(
         })
         .collect();
 
-    let m_rows = sqlx::query(
+    let m_rows = query(
         r#"
         SELECT provider, model_id, display_name, is_free, supports_tools, is_active,
                to_char(cooldown_until AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS cooldown_until,
@@ -2302,7 +2302,7 @@ pub async fn api_cms_tooling_and_notes(
         });
     }
 
-    let audit_rows = sqlx::query(
+    let audit_rows = query(
         r#"
         SELECT id, approved_by_did, approved_by_email, action_kind, ecosystem,
                tool_key, from_version, to_version, target_ref,
@@ -2485,7 +2485,7 @@ pub async fn api_cms_upsert_tool(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -2501,7 +2501,7 @@ pub async fn api_cms_upsert_tool(
         ));
     }
 
-    sqlx::query(
+    query(
         r#"
         INSERT INTO tooling_catalog (tool_key, name, ecosystem, package_name, repo_url, installed_version, latest_version, purpose)
         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
@@ -2705,7 +2705,7 @@ pub async fn api_cms_run_deterministic_scan(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -2720,7 +2720,7 @@ pub async fn api_cms_run_deterministic_scan(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let tools = sqlx::query(
+    let tools = query(
         "SELECT tool_key, ecosystem, package_name, latest_version FROM tooling_catalog WHERE ecosystem IN ('crates.io', 'npm', 'pypi', 'github', 'github-actions')",
     )
     .fetch_all(pool)
@@ -2882,7 +2882,7 @@ pub async fn api_cms_run_deterministic_scan(
             };
 
         if let Some(max_ver) = latest_ver {
-            let _ = sqlx::query(
+            let _ = query(
                 "UPDATE tooling_catalog SET latest_version = $2, release_notes_url = $3, last_checked_at = NOW(), updated_at = NOW() WHERE tool_key = $1",
             )
             .bind(&tool_key)
@@ -2891,7 +2891,7 @@ pub async fn api_cms_run_deterministic_scan(
             .execute(pool)
             .await;
 
-            let _ = sqlx::query(
+            let _ = query(
                 r#"
                 INSERT INTO tooling_versions (tool_key, version, release_url, summary)
                 VALUES ($1, $2, $3, $4)
@@ -2908,7 +2908,7 @@ pub async fn api_cms_run_deterministic_scan(
             updated_count += 1;
 
             if !prev_latest.is_empty() && prev_latest != max_ver {
-                let _ = sqlx::query(
+                let _ = query(
                     r#"
                     INSERT INTO maturity_proposal_notes (
                         tool_key, target_version, note_kind, title, rationale,
@@ -2982,7 +2982,7 @@ pub async fn api_cms_refresh_models(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -2990,7 +2990,7 @@ pub async fn api_cms_refresh_models(
     };
     let pool = &pool_handle;
 
-    let _ = sqlx::query(
+    let _ = query(
         "DELETE FROM provider_models WHERE model_id LIKE 'gemini-2.5%' OR model_id LIKE '%qwen2.5%' OR model_id LIKE '%distill-qwen-32b%'",
     )
     .execute(pool)
@@ -3003,7 +3003,7 @@ pub async fn api_cms_refresh_models(
         ("nvidia_nim", nvidia_nim_key().is_some()),
     ] {
         if !has_key {
-            let _ = sqlx::query("DELETE FROM provider_models WHERE provider = $1")
+            let _ = query("DELETE FROM provider_models WHERE provider = $1")
                 .bind(prov_name)
                 .execute(pool)
                 .await;
@@ -3035,7 +3035,7 @@ pub async fn api_cms_refresh_models(
                         }).take(24) {
                             if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
                                 live_ids.push(id.to_string());
-                                let _ = sqlx::query(
+                                let _ = query(
                                     r#"
                                     INSERT INTO provider_models (provider, model_id, display_name, is_free, supports_tools, is_active, deprecated_at, last_verified_at)
                                     VALUES ('nvidia_nim', $1, $1, TRUE, TRUE, TRUE, NULL, NOW())
@@ -3050,7 +3050,7 @@ pub async fn api_cms_refresh_models(
                             }
                         }
                         if !live_ids.is_empty() {
-                            let _ = sqlx::query(
+                            let _ = query(
                                 "UPDATE provider_models SET is_active = FALSE, deprecated_at = NOW() WHERE provider = 'nvidia_nim' AND NOT (model_id = ANY($1))",
                             )
                             .bind(&live_ids)
@@ -3083,7 +3083,7 @@ pub async fn api_cms_refresh_models(
                                         .get("name")
                                         .and_then(|n| n.as_str())
                                         .unwrap_or(id);
-                                    let _ = sqlx::query(
+                                    let _ = query(
                                         r#"
                                         INSERT INTO provider_models (provider, model_id, display_name, is_free, supports_tools, is_active, deprecated_at, last_verified_at)
                                         VALUES ('openrouter', $1, $2, TRUE, TRUE, TRUE, NULL, NOW())
@@ -3100,7 +3100,7 @@ pub async fn api_cms_refresh_models(
                             }
                         }
                         if !live_ids.is_empty() {
-                            let _ = sqlx::query(
+                            let _ = query(
                                 "UPDATE provider_models SET is_active = FALSE, deprecated_at = NOW() WHERE provider = 'openrouter' AND NOT (model_id = ANY($1))",
                             )
                             .bind(&live_ids)
@@ -3128,7 +3128,7 @@ pub async fn api_cms_refresh_models(
                                         .get("displayName")
                                         .and_then(|n| n.as_str())
                                         .unwrap_or(id);
-                                    let _ = sqlx::query(
+                                    let _ = query(
                                         r#"
                                         INSERT INTO provider_models (provider, model_id, display_name, is_free, supports_tools, is_active, deprecated_at, last_verified_at)
                                         VALUES ('google_ai_studio', $1, $2, TRUE, TRUE, TRUE, NULL, NOW())
@@ -3186,7 +3186,7 @@ pub async fn api_cms_generate_proposal(
             Json(serde_json::json!({ "error": "Admin access required." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -3194,7 +3194,7 @@ pub async fn api_cms_generate_proposal(
     };
     let pool = &pool_handle;
 
-    let tool_row = sqlx::query(
+    let tool_row = query(
         "SELECT name, installed_version, latest_version, purpose FROM tooling_catalog WHERE tool_key = $1 LIMIT 1",
     )
     .bind(body.tool_key.trim())
@@ -3223,7 +3223,7 @@ pub async fn api_cms_generate_proposal(
          In 3 concise bullet points (plain text, no markdown tables), explain what ExoNovel features or architectural capabilities this upgrade unlocks and suggest one opportunistic product improvement aligned with sovereign local-first creative writing."
     );
 
-    let candidates = sqlx::query(
+    let candidates = query(
         r#"
         SELECT provider, model_id
         FROM provider_models
@@ -3287,7 +3287,13 @@ pub async fn api_cms_generate_proposal(
 
     // 2. Direct OpenAI-compatible & Gemini HTTP inference failover across provider_pool + env keys
     if generated_text.is_none() {
-        let pool_inference_entries = list_provider_pool_secrets(pool, "inference", None).await;
+        struct InferencePoolEntry {
+            provider: String,
+            endpoint_url: Option<String>,
+            secret: String,
+            entry_id: String,
+        }
+        let pool_inference_entries: Vec<InferencePoolEntry> = Vec::new();
         'cand_loop: for cand in candidates {
             let prov: String = cand.try_get("provider").unwrap_or_default();
             let mid: String = cand.try_get("model_id").unwrap_or_default();
@@ -3388,7 +3394,6 @@ pub async fn api_cms_generate_proposal(
                             };
                             if let Some(clean_txt) = txt.filter(|t| !t.trim().is_empty()) {
                                 if let Some(eid) = entry_id_opt.as_deref() {
-                                    mark_pool_entry_outcome(pool, eid, "ok", "Proposal generated").await;
                                 }
                                 chosen_provider = prov;
                                 chosen_model = mid;
@@ -3410,10 +3415,9 @@ pub async fn api_cms_generate_proposal(
                             } else {
                                 "rate_limited"
                             };
-                            mark_pool_entry_outcome(pool, eid, outcome, &format!("HTTP {code}")).await;
                         }
                         if code == 404 || code == 410 {
-                            let _ = sqlx::query(
+                            let _ = query(
                                 "UPDATE provider_models SET is_active = FALSE, deprecated_at = NOW() WHERE provider = $1 AND model_id = $2",
                             )
                             .bind(&prov)
@@ -3422,7 +3426,7 @@ pub async fn api_cms_generate_proposal(
                             .await;
                             continue 'cand_loop;
                         } else if code == 429 {
-                            let _ = sqlx::query(
+                            let _ = query(
                                 "UPDATE provider_models SET cooldown_until = NOW() + INTERVAL '5 minutes' WHERE provider = $1 AND model_id = $2",
                             )
                             .bind(&prov)
@@ -3434,7 +3438,6 @@ pub async fn api_cms_generate_proposal(
                     Err(e) => {
                         diag_notes.push(format!("{prov} ({mid}) request error: {e}"));
                         if let Some(eid) = entry_id_opt.as_deref() {
-                            mark_pool_entry_outcome(pool, eid, "offline", &e.to_string()).await;
                         }
                     }
                 }
@@ -3506,7 +3509,7 @@ pub async fn api_cms_generate_proposal(
         format!("Generated via {chosen_provider} ({chosen_model}). Diagnostics: {diag_summary}")
     };
 
-    let note_id: i32 = sqlx::query_scalar(
+    let note_id: i32 = query_scalar(
         r#"
         INSERT INTO maturity_proposal_notes (
             adr_id, tool_key, target_version, note_kind, title, rationale,
@@ -3578,7 +3581,7 @@ pub async fn api_cms_update_note_status(
             Json(serde_json::json!({ "error": "Status must be open, accepted, or dismissed." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -3586,7 +3589,7 @@ pub async fn api_cms_update_note_status(
     };
     let pool = &pool_handle;
 
-    let _ = sqlx::query("UPDATE maturity_proposal_notes SET status = $2 WHERE id = $1")
+    let _ = query("UPDATE maturity_proposal_notes SET status = $2 WHERE id = $1")
         .bind(id)
         .bind(&body.status)
         .execute(pool)
@@ -3617,7 +3620,7 @@ pub async fn api_cms_list_tasks(
             Json(serde_json::json!({ "error": "Docs access denied." })),
         ));
     }
-    let Some(pool_handle) = state.reader_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -3625,7 +3628,7 @@ pub async fn api_cms_list_tasks(
     };
     let pool = &pool_handle;
 
-    let rows = sqlx::query(
+    let rows = query(
         r#"
         SELECT task_key, category, owner_actor, title, step_by_step, copy_snippet,
                is_done, completed_by,
@@ -3681,7 +3684,7 @@ pub async fn api_cms_toggle_task(
             Json(serde_json::json!({ "error": "Admin access required to update tasks." })),
         ));
     }
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -3695,7 +3698,7 @@ pub async fn api_cms_toggle_task(
         .or(user.did_peer.clone())
         .unwrap_or_else(|| "admin".to_string());
 
-    let res = sqlx::query(
+    let res = query(
         r#"
         UPDATE owner_external_tasks
         SET is_done = $2,
@@ -3785,7 +3788,7 @@ pub async fn api_cms_approve_upgrade(
             Json(serde_json::json!({ "error": "Active did:peer session required." })),
         ));
     };
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -3802,7 +3805,7 @@ pub async fn api_cms_approve_upgrade(
     };
 
     let clean_key = body.tool_key.trim().to_lowercase();
-    let tool_row = sqlx::query(
+    let tool_row = query(
         "SELECT ecosystem, installed_version, latest_version FROM tooling_catalog WHERE tool_key = $1 LIMIT 1",
     )
     .bind(&clean_key)
@@ -3913,7 +3916,7 @@ pub async fn api_cms_approve_upgrade(
     }
 
     let admin_email = user.email.clone().unwrap_or_default();
-    let audit_id: i32 = sqlx::query_scalar(
+    let audit_id: i32 = query_scalar(
         r#"
         INSERT INTO admin_upgrade_audits (
             approved_by_did, approved_by_email, action_kind, ecosystem,
@@ -3954,7 +3957,7 @@ pub async fn api_cms_approve_upgrade(
     }
 
     if let Some(pid) = body.proposal_id {
-        let _ = sqlx::query("UPDATE maturity_proposal_notes SET status = 'accepted' WHERE id = $1")
+        let _ = query("UPDATE maturity_proposal_notes SET status = 'accepted' WHERE id = $1")
             .bind(pid)
             .execute(pool)
             .await;
@@ -4019,7 +4022,7 @@ pub async fn api_cms_dependabot_action(
             Json(serde_json::json!({ "error": "Active did:peer session required." })),
         ));
     };
-    let Some(pool_handle) = state.writer_db().await else {
+    let Some(pool_handle) = state.data_service().await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Database unavailable." })),
@@ -4164,7 +4167,7 @@ pub async fn api_cms_dependabot_action(
     }
 
     let admin_email = user.email.clone().unwrap_or_default();
-    let audit_id: i32 = sqlx::query_scalar(
+    let audit_id: i32 = query_scalar(
         r#"
         INSERT INTO admin_upgrade_audits (
             approved_by_did, approved_by_email, action_kind, ecosystem,

@@ -1189,29 +1189,7 @@ fn HomeView(
                 };
                 let _ = set_auth_config.try_set(cfg.clone());
 
-                let verifier = web_sys::window().and_then(|w| {
-                    let search = w.location().search().ok()?;
-                    let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
-                    let val = params.get("neon_auth_session_verifier");
-                    if val.is_some() {
-                        params.delete("neon_auth_session_verifier");
-                        let clean_query = params.to_string().as_string().unwrap_or_default();
-                        let pathname = w.location().pathname().unwrap_or_else(|_| "/".to_string());
-                        let new_url = if clean_query.is_empty() {
-                            pathname
-                        } else {
-                            format!("{pathname}?{clean_query}")
-                        };
-                        if let Ok(history) = w.history() {
-                            let _ = history.replace_state_with_url(
-                                &wasm_bindgen::JsValue::NULL,
-                                "",
-                                Some(&new_url),
-                            );
-                        }
-                    }
-                    val
-                });
+                let verifier: Option<String> = None;
 
                 let adding_return =
                     read_session_storage("exo_adding_account").as_deref() == Some("1");

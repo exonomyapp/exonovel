@@ -16,7 +16,6 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use jsonwebtoken::{decode, decode_header, jwk::JwkSet, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -37,9 +36,7 @@ pub const LEGACY_ACTIVE_ACCOUNT_COOKIE: &str = "exo_active_account";
 
 fn cookie_hmac_key() -> [u8; 32] {
     let secret = std::env::var("DID_KEY_ENCRYPTION_SECRET")
-        .or_else(|_| std::env::var("NEON_AUTH_COOKIE_SECRET"))
-        .or_else(|_| std::env::var("DATABASE_URL_BACKUP"))
-        .or_else(|_| std::env::var("DATABASE_URL"))
+        .or_else(|_| std::env::var("EXOFACTORY_SERVICE_TOKEN"))
         .unwrap_or_else(|_| "exonovel-dev-cookie-hmac-fallback".to_string());
     let mut hasher = Sha256::new();
     hasher.update(b"exonovel-device-cookie-v1:");
@@ -359,65 +356,6 @@ pub struct VerifiedSessionUser {
     pub active_persona: Option<UserPersona>,
 }
 
-#[derive(Clone)]
-pub struct JwksCache {
-    http: reqwest::Client,
-    inner: Arc<RwLock<HashMap<String, (Instant, JwkSet)>>>,
-}
-
-impl JwksCache {
-    pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            http,
-            inner: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    pub async fn get_cached_jwks(&self, url: &str) -> Option<JwkSet> {
-        let key = url.trim();
-        if key.is_empty() {
-            return None;
-        }
-        let guard = self.inner.read().await;
-        guard
-            .get(key)
-            .filter(|(fetched_at, _)| fetched_at.elapsed() < Duration::from_secs(3600))
-            .map(|(_, set)| set.clone())
-    }
-
-    pub async fn get_jwks(&self, url: &str, force_refresh: bool) -> Result<JwkSet, String> {
-        let key = url.trim().to_string();
-        if key.is_empty() {
-            return Err("Empty JWKS URL.".to_string());
-        }
-        if !force_refresh {
-            if let Some(cached) = self.get_cached_jwks(&key).await {
-                return Ok(cached);
-            }
-        }
-
-        let jwks = self
-            .http
-            .get(&key)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to fetch JWKS: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("JWKS endpoint error: {e}"))?
-            .json::<JwkSet>()
-            .await
-            .map_err(|e| format!("Invalid JWKS payload: {e}"))?;
-
-        let mut guard = self.inner.write().await;
-        guard.insert(key, (Instant::now(), jwks.clone()));
-        Ok(jwks)
-    }
-}
-
 const PRIMARY_AUTH_CACHE_TTL: Duration = Duration::from_secs(120);
 const SLOT_AUTH_CACHE_TTL: Duration = Duration::from_secs(120);
 const SLOT_TOUCH_THROTTLE: Duration = Duration::from_secs(900);
@@ -552,201 +490,78 @@ struct TokenClaims {
     extra: HashMap<String, serde_json::Value>,
 }
 
-pub async fn verify_neon_auth_token(
+pub async fn verify_identity_token(
     state: &AppState,
     token: &str,
     ip_address: String,
     user_agent: String,
     accept_language: Option<String>,
 ) -> Result<VerifiedSessionUser, (StatusCode, Json<serde_json::Value>)> {
-    let candidates = state.auth_verification_candidates().await;
-    if candidates.is_empty() {
+    let Some(platform) = state.platform.as_ref() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "Authentication service is not configured." })),
         ));
-    }
+    };
 
-    let header = decode_header(token).map_err(|_| {
+    let verified = platform.identity_verify(token).await.map_err(|msg| {
         (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Malformed session token." })),
+            Json(serde_json::json!({ "error": msg })),
         )
     })?;
 
-    let mut decoded_claims: Option<TokenClaims> = None;
-    let mut last_err: Option<(StatusCode, Json<serde_json::Value>)> = None;
-
-    for (base_url, jwks_url, allow_fetch) in candidates {
-        let jwks = if allow_fetch {
-            match state.jwks_cache.get_jwks(&jwks_url, false).await {
-                Ok(set) => set,
-                Err(_) => {
-                    last_err.get_or_insert_with(|| {
-                        (
-                            StatusCode::UNAUTHORIZED,
-                            Json(serde_json::json!({ "error": "Unable to load auth keys." })),
-                        )
-                    });
-                    continue;
-                }
-            }
-        } else {
-            match state.jwks_cache.get_cached_jwks(&jwks_url).await {
-                Some(set) => set,
-                None => continue,
-            }
-        };
-
-        let mut matched = header
-            .kid
-            .as_deref()
-            .and_then(|kid| jwks.find(kid))
-            .or_else(|| jwks.keys.first())
-            .cloned();
-
-        if matched.is_none() && allow_fetch {
-            if let Ok(fresh) = state.jwks_cache.get_jwks(&jwks_url, true).await {
-                matched = header
-                    .kid
-                    .as_deref()
-                    .and_then(|kid| fresh.find(kid))
-                    .or_else(|| fresh.keys.first())
-                    .cloned();
-            }
-        }
-
-        let Some(jwk) = matched else {
-            last_err.get_or_insert_with(|| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "No matching signing key." })),
-                )
-            });
-            continue;
-        };
-
-        let Ok(decoding_key) = DecodingKey::from_jwk(&jwk) else {
-            last_err.get_or_insert_with(|| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "Invalid JWK key." })),
-                )
-            });
-            continue;
-        };
-
-        let mut validation = Validation::new(header.alg);
-        validation.validate_aud = false;
-        if let Ok(parsed) = reqwest::Url::parse(&base_url) {
-            let origin = parsed.origin().ascii_serialization();
-            validation.set_issuer(&[base_url.as_str(), origin.as_str()]);
-        }
-
-        match decode::<TokenClaims>(token, &decoding_key, &validation) {
-            Ok(data) => {
-                decoded_claims = Some(data.claims);
-                break;
-            }
-            Err(_) => {
-                last_err = Some((
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "Invalid or expired session token." })),
-                ));
-            }
-        }
-    }
-
-    let claims = match decoded_claims {
-        Some(c) => c,
-        None => {
-            return Err(last_err.unwrap_or_else(|| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "Invalid or expired session token." })),
-                )
-            }));
-        }
+    let email = {
+        let trimmed = verified.email.trim().to_lowercase();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
     };
-    let email = claims
-        .email
-        .as_deref()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty());
 
     let primary_cache_key = AuthCache::hash_key(&format!(
         "{}:{}:{}",
-        claims.sub,
+        verified.user_id,
         email.as_deref().unwrap_or(""),
-        claims.email_verified.unwrap_or(false)
+        verified.email_verified
     ));
     if let Some(cached) = state.auth_cache.get_primary(&primary_cache_key).await {
         return Ok(cached);
     }
 
-    let locale = claims
-        .locale
-        .clone()
-        .or_else(|| {
-            accept_language
-                .as_deref()
-                .and_then(|s| s.split(',').next())
-                .map(|s| s.trim().to_string())
-        })
+    let locale = accept_language
+        .as_deref()
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut raw_claims = serde_json::Map::new();
-    for (k, v) in claims.extra {
-        raw_claims.insert(k, v);
-    }
-    raw_claims.insert("sub".to_string(), serde_json::Value::String(claims.sub.clone()));
-    if let Some(em) = &email {
-        raw_claims.insert("email".to_string(), serde_json::Value::String(em.clone()));
-    }
-    if let Some(ev) = claims.email_verified {
-        raw_claims.insert("email_verified".to_string(), serde_json::Value::Bool(ev));
-    }
-    if let Some(nm) = &claims.name {
-        raw_claims.insert("name".to_string(), serde_json::Value::String(nm.clone()));
-    }
-    if let Some(gn) = &claims.given_name {
-        raw_claims.insert("given_name".to_string(), serde_json::Value::String(gn.clone()));
-    }
-    if let Some(fnm) = &claims.family_name {
-        raw_claims.insert("family_name".to_string(), serde_json::Value::String(fnm.clone()));
-    }
-    if let Some(loc) = &locale {
-        raw_claims.insert("locale".to_string(), serde_json::Value::String(loc.clone()));
-    }
+    let raw_claims = serde_json::json!({
+        "sub": verified.user_id,
+        "email": email,
+        "email_verified": verified.email_verified,
+        "name": verified.name,
+        "picture": verified.image,
+        "provider_id": verified.provider_id,
+        "providers": verified.providers,
+    });
 
     let capture = AuthCaptureContext {
-        auth_user_id: claims.sub.clone(),
+        auth_user_id: verified.user_id.clone(),
         email: email.clone(),
-        email_verified: claims.email_verified,
-        name: claims.name.clone(),
-        given_name: claims.given_name.clone(),
-        family_name: claims.family_name.clone(),
-        picture: claims.picture.clone().or(claims.image.clone()),
+        email_verified: Some(verified.email_verified),
+        name: if verified.name.trim().is_empty() { None } else { Some(verified.name.clone()) },
+        given_name: None,
+        family_name: None,
+        picture: verified.image.clone(),
         locale,
         ip_address,
         user_agent,
-        raw_claims: serde_json::Value::Object(raw_claims),
+        raw_claims,
     };
 
-    let writer_pool_handle = state.writer_db().await;
-    let sync_out = if let Some(pool) = writer_pool_handle.as_ref() {
-        match resolve_and_sync_identity(pool, &capture).await {
-            Ok(out) => Some(out),
-            Err(err) => {
-                if let Some(router) = &state.db_router {
-                    router.report_db_error(&err);
-                }
-                eprintln!("resolve_and_sync_identity warning: {err}");
-                None
-            }
+    let sync_out = match resolve_and_sync_identity(platform, &capture).await {
+        Ok(out) => Some(out),
+        Err(err) => {
+            eprintln!("resolve_and_sync_identity warning: {err}");
+            None
         }
-    } else {
-        None
     };
 
     let (did_peer, email_editable, account_role, account_status, profile, personas, active_persona) =
@@ -769,25 +584,12 @@ pub async fn verify_neon_auth_token(
                     active_p,
                 )
             }
-            None => (
-                None,
-                false,
-                "user".to_string(),
-                "active".to_string(),
-                None,
-                Vec::new(),
-                None,
-            ),
+            None => (verified.did_peer.clone(), false, "member".to_string(), "active".to_string(), None, Vec::new(), None),
         };
 
-    let authorized = is_authorized_for_docs(
-        writer_pool_handle.as_ref(),
-        did_peer.as_deref(),
-        email.as_deref(),
-    )
-    .await;
+    let authorized = is_authorized_for_docs(Some(platform), did_peer.as_deref(), email.as_deref()).await;
     let is_admin = is_system_admin(
-        writer_pool_handle.as_ref(),
+        Some(platform),
         did_peer.as_deref(),
         email.as_deref(),
         &account_role,
@@ -795,11 +597,11 @@ pub async fn verify_neon_auth_token(
     )
     .await;
 
-    let verified_user = VerifiedSessionUser {
-        auth_user_id: claims.sub,
+    let user = VerifiedSessionUser {
+        auth_user_id: verified.user_id,
         email,
         email_editable,
-        name: claims.name,
+        name: if verified.name.trim().is_empty() { None } else { Some(verified.name) },
         did_peer,
         is_primary_session: true,
         account_role,
@@ -810,67 +612,15 @@ pub async fn verify_neon_auth_token(
         personas,
         active_persona,
     };
-    if verified_user.did_peer.is_some() {
-        state
-            .auth_cache
-            .put_primary(primary_cache_key, verified_user.clone())
-            .await;
-    }
-    Ok(verified_user)
+
+    state.auth_cache.put_primary(primary_cache_key, user.clone()).await;
+    Ok(user)
 }
 
-pub async fn build_verified_user_from_did(
-    pool: &sqlx::PgPool,
-    target_did: &str,
-) -> Result<Option<VerifiedSessionUser>, (StatusCode, Json<serde_json::Value>)> {
-    let loaded = load_identity_sync_by_did(pool, target_did)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-        })?;
-    let Some((t_auth_id, t_email, t_name, out)) = loaded else {
-        return Ok(None);
-    };
-    let authorized =
-        is_authorized_for_docs(Some(pool), Some(&out.did_peer), t_email.as_deref()).await;
-    let is_admin = is_system_admin(
-        Some(pool),
-        Some(&out.did_peer),
-        t_email.as_deref(),
-        &out.account_role,
-        &out.account_status,
-    )
-    .await;
-    let active_did = out.profile.active_persona_did.clone();
-    let active_p = out
-        .personas
-        .iter()
-        .find(|p| p.persona_did == active_did)
-        .or_else(|| out.personas.first())
-        .cloned();
-    Ok(Some(VerifiedSessionUser {
-        auth_user_id: t_auth_id,
-        email: t_email,
-        email_editable: out.email_editable,
-        name: t_name,
-        did_peer: Some(out.did_peer),
-        is_primary_session: false,
-        account_role: out.account_role,
-        account_status: out.account_status,
-        authorized,
-        is_admin,
-        profile: Some(out.profile),
-        personas: out.personas,
-        active_persona: active_p,
-    }))
-}
 
-pub async fn resolve_active_device_user(
+async fn resolve_active_device_user(
     state: &AppState,
-    pool: &sqlx::PgPool,
+    pool: &crate::platform::ExoDataPool,
     headers: &HeaderMap,
     require_same_origin: bool,
 ) -> Result<Option<(String, VerifiedSessionUser)>, (StatusCode, Json<serde_json::Value>)> {
@@ -913,7 +663,7 @@ pub async fn resolve_active_device_user(
 }
 
 pub async fn verify_any_device_slot(
-    pool: &sqlx::PgPool,
+    pool: &crate::platform::ExoDataPool,
     headers: &HeaderMap,
 ) -> Option<(String, String)> {
     let slots = parse_device_slots(headers);
@@ -966,7 +716,7 @@ async fn try_bearer_primary_user(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    Some(verify_neon_auth_token(state, token, ip_address, user_agent, accept_language).await)
+    Some(verify_identity_token(state, token, ip_address, user_agent, accept_language).await)
 }
 
 #[allow(dead_code)]
@@ -1021,9 +771,9 @@ impl FromRequestParts<AppState> for OptionalAuthUser {
         );
         let bearer_attempt = try_bearer_primary_user(parts, state).await;
         let auth_pool_handle = if is_mutation {
-            state.writer_db().await
+            state.data_service().await
         } else {
-            state.reader_db().await
+            state.data_service().await
         };
 
         if let Some(Ok(mut primary_user)) = bearer_attempt {
@@ -1069,9 +819,9 @@ impl FromRequestParts<AppState> for AuthUser {
         let bearer_attempt = try_bearer_primary_user(parts, state).await;
 
         let auth_pool_handle = if is_mutation {
-            state.writer_db().await
+            state.data_service().await
         } else {
-            state.reader_db().await
+            state.data_service().await
         };
 
         if let Some(Ok(mut primary_user)) = bearer_attempt {
@@ -1126,7 +876,7 @@ mod tests {
     use super::{
         append_session_cookies, build_cookie_header, encode_active_slot, encode_device_slots,
         is_https_request, parse_active_slot, parse_device_slots, verify_expected_did_header,
-        verify_same_origin, AuthCache, AuthUser, JwksCache, VerifiedSessionUser,
+        verify_same_origin, AuthCache, AuthUser, VerifiedSessionUser,
         ACTIVE_ACCOUNT_COOKIE, DEVICE_ACCOUNTS_COOKIE, LEGACY_ACTIVE_ACCOUNT_COOKIE,
         LEGACY_DEVICE_ACCOUNTS_COOKIE,
     };
@@ -1135,11 +885,7 @@ mod tests {
     fn test_app_state() -> AppState {
         AppState {
             leptos_options: LeptosOptions::builder().output_name("exonovel").build(),
-            db: None,
-            db_router: None,
-            neon_auth_base_url: None,
-            neon_auth_jwks_url: None,
-            jwks_cache: JwksCache::new(),
+            platform: None,
             auth_cache: AuthCache::new(),
             health_db_cache: HealthDbCache::new(),
             live_bus: LiveBus::new(),
@@ -1378,38 +1124,6 @@ mod tests {
 
         cache.invalidate_did("did:peer:0zWriter").await;
         assert!(cache.get_primary("k1").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn jwks_cache_indexes_keysets_independently_by_url() {
-        let cache = JwksCache::new();
-        let set_primary: jsonwebtoken::jwk::JwkSet =
-            serde_json::from_value(serde_json::json!({ "keys": [] })).unwrap();
-        let set_backup: jsonwebtoken::jwk::JwkSet =
-            serde_json::from_value(serde_json::json!({ "keys": [] })).unwrap();
-        {
-            let mut guard = cache.inner.write().await;
-            guard.insert(
-                "https://primary.example/.well-known/jwks.json".to_string(),
-                (std::time::Instant::now(), set_primary),
-            );
-            guard.insert(
-                "https://backup.example/.well-known/jwks.json".to_string(),
-                (std::time::Instant::now(), set_backup),
-            );
-        }
-        assert!(cache
-            .get_cached_jwks("https://primary.example/.well-known/jwks.json")
-            .await
-            .is_some());
-        assert!(cache
-            .get_cached_jwks("https://backup.example/.well-known/jwks.json")
-            .await
-            .is_some());
-        assert!(cache
-            .get_cached_jwks("https://unknown.example/.well-known/jwks.json")
-            .await
-            .is_none());
     }
 }
 
