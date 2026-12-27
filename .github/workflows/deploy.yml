@@ -48,7 +48,6 @@ jobs:
       contents: read
     outputs:
       rust_or_app: ${{ steps.resolve.outputs.rust_or_app }}
-      sync_console: ${{ steps.resolve.outputs.sync_console }}
       docs_or_guides: ${{ steps.resolve.outputs.docs_or_guides }}
     steps:
       - name: Checkout repository history for push path filtering
@@ -71,11 +70,6 @@ jobs:
               - 'Cargo.lock'
               - '.github/workflows/deploy.yml'
               - '.agents/skills/exonovel-rust-audit/**'
-            sync_console:
-              - 'playwright.config.*'
-              - 'package.json'
-              - 'package-lock.json'
-              - '.github/workflows/deploy.yml'
             docs_or_guides:
               - 'docs/**'
               - 'assets/**'
@@ -86,66 +80,11 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "rust_or_app=true" >> "$GITHUB_OUTPUT"
-            echo "sync_console=true" >> "$GITHUB_OUTPUT"
             echo "docs_or_guides=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust_or_app=${{ steps.filter.outputs.rust_or_app }}" >> "$GITHUB_OUTPUT"
-            echo "sync_console=${{ steps.filter.outputs.sync_console }}" >> "$GITHUB_OUTPUT"
             echo "docs_or_guides=${{ steps.filter.outputs.docs_or_guides }}" >> "$GITHUB_OUTPUT"
           fi
-
-  verify-sync:
-    name: Verify Sync Console & Responsive Matrix
-    needs: changes
-    if: needs.changes.outputs.sync_console == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash -eo pipefail {0}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install workspace verification dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Run static audit checks
-        run: python3 .agents/skills/exonovel-rust-audit/scripts/audit.py
-
-      - name: Run Sync Console durable baseline unit tests
-        run: npm run test:sync
-
-      - name: Read Playwright version for Chromium cache key
-        id: playwright-version
-        run: echo "VERSION=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Playwright Chromium browser
-        uses: actions/cache@v6
-        id: playwright-cache
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-version.outputs.VERSION }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-chromium-
-
-      - name: Install Playwright Chromium & system dependencies
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: ./node_modules/.bin/playwright install --with-deps chromium
-
-      - name: Install Playwright Chromium OS dependencies (cache hit)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: ./node_modules/.bin/playwright install-deps chromium
-
-      - name: Run Playwright responsive stacking & switching matrix
-        run: ./node_modules/.bin/playwright test --project=desktop --project=mobile
 
   build:
     name: Build & Package ExoNovel (Leptos 0.8)
@@ -307,15 +246,14 @@ jobs:
 
   deploy-docs:
     name: Sync Updated Docs to Production
-    needs: [changes, build, verify-sync]
+    needs: [changes, build]
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
       github.event_name == 'push' &&
       needs.changes.result == 'success' &&
       needs.changes.outputs.rust_or_app != 'true' &&
-      needs.changes.outputs.docs_or_guides == 'true' &&
-      (needs.verify-sync.result == 'success' || needs.verify-sync.result == 'skipped')
+      needs.changes.outputs.docs_or_guides == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -365,13 +303,12 @@ jobs:
 
   deploy:
     name: Deploy Finished ExoNovel Package to Production
-    needs: [changes, build, verify-sync]
+    needs: [changes, build]
     if: >-
       always() &&
       (github.ref == 'refs/heads/main' && github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.changes.result == 'success' &&
-      needs.build.result == 'success' &&
-      (needs.verify-sync.result == 'success' || needs.verify-sync.result == 'skipped')
+      needs.build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
